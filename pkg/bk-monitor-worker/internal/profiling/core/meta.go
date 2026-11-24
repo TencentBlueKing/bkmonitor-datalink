@@ -142,8 +142,8 @@ func decodeDataIDInfo(dataID uint64, value []byte) (DataIDInfo, error) {
 	if info.DataID != dataID {
 		return DataIDInfo{}, fmt.Errorf("Active Profiling DataID key %d does not match Consul config bk_data_id %d", dataID, info.DataID)
 	}
-	if info.TenantID == "" || info.BizID <= 0 {
-		return DataIDInfo{}, fmt.Errorf("Active Profiling DataID %d config requires bk_tenant_id and positive bk_biz_id", dataID)
+	if info.TenantID == "" {
+		return DataIDInfo{}, fmt.Errorf("Active Profiling DataID %d config requires bk_tenant_id", dataID)
 	}
 	if info.KafkaInfo.Host == "" || info.KafkaInfo.Topic == "" {
 		return DataIDInfo{}, fmt.Errorf("Active Profiling DataID %d config requires Kafka host and topic", dataID)

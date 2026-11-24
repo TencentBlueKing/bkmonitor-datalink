@@ -95,9 +95,6 @@ func decodeEvent(envelope map[string]json.RawMessage) (*Event, error) {
 	if err := validateConfigObject(content.Config); err != nil {
 		return nil, err
 	}
-	if content.SchemaVersion > 1 {
-		return nil, fmt.Errorf("%w: unsupported schema_version %d", ErrInvalidEvent, content.SchemaVersion)
-	}
 	if len(content.Processes) == 0 || bytes.Equal(bytes.TrimSpace(content.Processes), []byte("null")) {
 		content.Processes = json.RawMessage("[]")
 	}
@@ -122,27 +119,22 @@ func decodeEvent(envelope map[string]json.RawMessage) (*Event, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i, target := range content.TargetHosts {
-		if target.HostID <= 0 {
-			return nil, fmt.Errorf("%w: target_hosts[%d].bk_host_id must be positive", ErrInvalidEvent, i)
-		}
-	}
 
 	status := dimensions["status"]
 	if name == EventStarted {
 		if status == "" {
 			status = StatusRunning
 		}
-		if status != StatusRunning || content.StartedAt <= 0 {
-			return nil, fmt.Errorf("%w: started event requires running status and positive started_at", ErrInvalidEvent)
+		if status != StatusRunning {
+			return nil, fmt.Errorf("%w: started event requires running status", ErrInvalidEvent)
 		}
 	} else {
-		if !isTerminalStatus(status) || content.FinishedAt <= 0 || content.StartedAt <= 0 {
-			return nil, fmt.Errorf("%w: finished event requires a terminal status and positive started_at/finished_at", ErrInvalidEvent)
+		if !isTerminalStatus(status) {
+			return nil, fmt.Errorf("%w: finished event requires a terminal status", ErrInvalidEvent)
 		}
 	}
-	if timestamp <= 0 || dimensions["bk_tenant_id"] == "" || dimensions["schedule_type"] == "" {
-		return nil, fmt.Errorf("%w: timestamp, bk_tenant_id and schedule_type are required", ErrInvalidEvent)
+	if dimensions["bk_tenant_id"] == "" || dimensions["schedule_type"] == "" {
+		return nil, fmt.Errorf("%w: bk_tenant_id and schedule_type are required", ErrInvalidEvent)
 	}
 
 	return &Event{
@@ -270,16 +262,16 @@ func requiredDimensionInt(dimensions map[string]string, key string) (int, error)
 		return 0, err
 	}
 	parsed := int(value)
-	if int64(parsed) != value || parsed <= 0 {
-		return 0, fmt.Errorf("%w: dimension %s must be a positive integer", ErrInvalidEvent, key)
+	if int64(parsed) != value {
+		return 0, fmt.Errorf("%w: dimension %s is out of range", ErrInvalidEvent, key)
 	}
 	return parsed, nil
 }
 
 func requiredDimensionInt64(dimensions map[string]string, key string) (int64, error) {
 	value, err := strconv.ParseInt(strings.TrimSpace(dimensions[key]), 10, 64)
-	if err != nil || value <= 0 {
-		return 0, fmt.Errorf("%w: dimension %s must be a positive integer", ErrInvalidEvent, key)
+	if err != nil {
+		return 0, fmt.Errorf("%w: dimension %s must be an integer", ErrInvalidEvent, key)
 	}
 	return value, nil
 }
@@ -291,7 +283,7 @@ func optionalDimensionInt(dimensions map[string]string, key string) (int, error)
 		return 0, nil
 	}
 	value, err := strconv.ParseInt(text, 10, 64)
-	if err != nil || value < 0 || int64(int(value)) != value {
+	if err != nil || int64(int(value)) != value {
 		return 0, fmt.Errorf("dimension %s must be a non-negative integer", key)
 	}
 	return int(value), nil

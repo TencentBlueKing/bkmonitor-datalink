@@ -202,13 +202,13 @@ func objectHostID(value any) (int, bool) {
 	switch id := rawID.(type) {
 	case json.Number:
 		parsed, err := id.Int64()
-		return int(parsed), err == nil && parsed > 0 && int64(int(parsed)) == parsed
+		return int(parsed), err == nil && int64(int(parsed)) == parsed
 	case float64:
 		parsed := int(id)
-		return parsed, float64(parsed) == id && parsed > 0
+		return parsed, float64(parsed) == id
 	case string:
 		parsed, err := json.Number(id).Int64()
-		return int(parsed), err == nil && parsed > 0 && int64(int(parsed)) == parsed
+		return int(parsed), err == nil && int64(int(parsed)) == parsed
 	default:
 		return 0, false
 	}

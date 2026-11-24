@@ -157,23 +157,16 @@ func ValidateEvent(event Event) error {
 	if event.Name != EventStarted && event.Name != EventFinished {
 		return fmt.Errorf("%w: event_name %q", ErrUnsupportedEvent, event.Name)
 	}
-	if event.TenantID == "" || event.BizID <= 0 || event.TaskID < 0 || event.ScheduledAt <= 0 ||
-		event.HostID <= 0 || event.Timestamp <= 0 || event.ScheduleType == "" {
+	if event.TenantID == "" || event.TaskID < 0 || event.ScheduleType == "" {
 		return ErrInvalidEvent
 	}
 	if err := validateConfigObject(event.Content.Config); err != nil {
 		return err
 	}
-	for _, target := range event.Content.TargetHosts {
-		if target.HostID <= 0 {
-			return ErrInvalidEvent
-		}
-	}
-	if event.Name == EventStarted && (event.Status != "" && event.Status != StatusRunning || event.Content.StartedAt <= 0) {
+	if event.Name == EventStarted && event.Status != "" && event.Status != StatusRunning {
 		return ErrInvalidEvent
 	}
-	if event.Name == EventFinished && (!isTerminalStatus(event.Status) || event.Content.StartedAt <= 0 ||
-		event.Content.FinishedAt <= 0 || event.Content.ExecutionDurationMS < 0) {
+	if event.Name == EventFinished && (!isTerminalStatus(event.Status) || event.Content.ExecutionDurationMS < 0) {
 		return ErrInvalidEvent
 	}
 	return nil

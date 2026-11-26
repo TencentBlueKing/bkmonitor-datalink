@@ -445,6 +445,10 @@ func (n *ConditionNode) String() string {
 	} else if _, ok := n.value.(*StringNode); ok {
 		value = normalizeStringConditionValue(value, false)
 		value = escapeSQLStringValue(value)
+	} else {
+		// 通配和正则保留写法里的反斜杠（LIKE 的转义、正则的转义），按字面量规则再转义一次，
+		// 让它们原样到达 LIKE 和 REGEXP；不转义时字面量会先把反斜杠消费掉
+		value = escapeSQLStringValue(value)
 	}
 
 	switch op {
@@ -481,6 +485,8 @@ func (n *ConditionNode) String() string {
 	return fmt.Sprintf("%s %s '%s'", field, op, value)
 }
 
+// escapeSQLStringValue 是值在 Doris 单引号字面量里的写法：Doris 按 MySQL 规则解析字面量，反斜杠是转义符，
+// 先写成两个，再把单引号翻倍。
 func escapeSQLStringValue(value string) string {
 	return strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(value)
 }

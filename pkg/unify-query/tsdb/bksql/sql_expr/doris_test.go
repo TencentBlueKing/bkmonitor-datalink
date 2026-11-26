@@ -462,7 +462,7 @@ func TestDorisSQLExpr_ParserAllConditions(t *testing.T) {
 					},
 				},
 			},
-			want: "CAST(object['field'] AS STRING) LIKE '%pa\\*tial_'",
+			want: "CAST(object['field'] AS STRING) LIKE '%pa\\\\*tial_'",
 		},
 		{
 			name: "doris test OR condition",
@@ -1043,7 +1043,7 @@ func TestDorisSQLExpr_ParserAllConditions(t *testing.T) {
 					},
 				},
 			},
-			want: "(`host` LIKE '%Go%' OR `host` LIKE '%a\\_b\\%c\\\\\\\\%') AND `host` NOT LIKE '%Task%'",
+			want: "(`host` LIKE '%Go%' OR `host` LIKE '%a\\\\_b\\\\%c\\\\\\\\%') AND `host` NOT LIKE '%Task%'",
 		},
 	}
 

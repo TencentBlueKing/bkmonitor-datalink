@@ -438,25 +438,25 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0])
 	case metadata.ConditionGte:
 		op = ">="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0])
 	case metadata.ConditionLt:
 		op = "<"
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0])
 	case metadata.ConditionLte:
 		op = "<="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0])
 	default:
 		return "", fmt.Errorf("unknown operator %s", c.Operator)
 	}
@@ -467,11 +467,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	return val, nil
 }
 
+// valueTransform 是值在单引号字面量里的写法（sqlStringValue）。
 func (d *DefaultSQLExpr) valueTransform(s string) string {
-	if strings.Contains(s, "'") {
-		s = strings.ReplaceAll(s, "'", "''")
-	}
-	return s
+	return sqlStringValue(s)
 }
 
 func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {

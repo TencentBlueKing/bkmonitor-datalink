@@ -480,6 +480,10 @@ func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {
 	if len(fs) > 1 {
 		return "", fmt.Errorf("query is not support object with %s", s)
 	}
+	// 字段名写在反引号里，名字自己带反引号时写不成一个完整的标识符
+	if strings.Contains(s, "`") {
+		return "", fmt.Errorf("field name %q contains a backtick", s)
+	}
 
 	return fmt.Sprintf("`%s`", s), nil
 }

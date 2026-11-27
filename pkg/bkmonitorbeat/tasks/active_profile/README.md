@@ -14,6 +14,31 @@ helper。当前实现覆盖三种采集方式：
 协议基线见 [`active-profiling-technical-sharing.md`](../../../../docs/active-profiling-technical-sharing.md)
 与 [`active-profiling-data-model.md`](../../../../docs/active-profiling-data-model.md)。
 
+## 代码结构
+
+| 目录 | 职责 |
+| --- | --- |
+| `tasks/active_profile/` | 编排层：调度、进程选择、执行键与运行目录、取消、Event 与上报、轻量 CLI。`collector.go` 按 `collection_method` 注册采集方式 |
+| `executor/` | 各采集方式共用的内核：`Request` / `Result`、错误标记、资源保护、子进程治理、产物上限、样本标签与落盘 |
+| `executor/perf/` | perf record / perf script、profile 构建与符号化 |
+| `executor/gopprof/` | Go pprof endpoint |
+| `executor/java/` | Java attach 流水线、安全预检、库投放；`java/asyncprofiler/` 内嵌官方 tarball，`java/jfr/` 是 JFR 预检与转换（转换子进程的入口） |
+| `executor/procfs/` | 目标进程身份（starttime、euid、NStgid、SIGQUIT）与 `/proc/<pid>/root` 下的安全访问，容器场景通用 |
+| `executor/internal/executortest/` | 测试辅助：假资源探针、任务配置构造 |
+
+依赖是单向的：各采集方式子包依赖共享内核与 `procfs`，共享内核不依赖任何子包，按采集方式分发
+放在编排层。
+
+新增一种采集方式要改的地方：
+
+1. `configs/active_profile.go`：`collection_method` / `collection_type` 常量与 `collector_config` 清洗。
+2. `executor/<方式>/`：实现采集并返回 `executor.Result`，通用能力从共享内核与 `procfs` 取，不复制。
+3. `collector.go`：实现 `collector`（目标解析、采集、部分成功收敛）并注册到 `collectors`，
+   `collector_test.go` 的覆盖测试补上新方式。
+4. `event.go` 的配置快照、`execution.go` 的 `errorTypeFor`（有新的错误标记时），以及资源保护的启动余量。
+5. 下发模板 `write_active_profile_conf_tpl.sh` 增加该方式的 `collector_config` 分支，重新生成
+   support-files；README 补章节，并写明与 SaaS 的上线顺序。
+
 ## 两个执行入口
 
 | 入口 | 调度类型 | started | finished | 取消 |

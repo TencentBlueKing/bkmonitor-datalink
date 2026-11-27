@@ -14,7 +14,9 @@ import (
 // 配置清洗接受的每种采集方式都必须注册了 collector，否则通过清洗的任务进入 collect 时
 // 找不到入口。
 func TestCollectorsCoverSupportedMethods(t *testing.T) {
-	for _, method := range []string{configs.ActiveProfileMethodPerf, configs.ActiveProfileMethodGolang} {
+	for _, method := range []string{
+		configs.ActiveProfileMethodPerf, configs.ActiveProfileMethodGolang, configs.ActiveProfileMethodJava,
+	} {
 		if collectors[method] == nil {
 			t.Errorf("collection_method %q has no collector", method)
 		}

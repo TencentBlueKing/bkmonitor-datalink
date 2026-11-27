@@ -40,10 +40,12 @@ const (
 )
 
 // 启动采集时在保留余量之上还要求的可用内存。perf 路径要同时容纳 perf record、perf script
-// 与符号化工具的启动开销，Go 路径只有一次 HTTP 拉取和解析的固定开销。
+// 与符号化工具的启动开销，Go 路径只有一次 HTTP 拉取和解析的固定开销。Java 路径的 asprof
+// 很轻，余量主要留给 JFR 转换子进程，长时间录制时它要一两百 MB。
 const (
 	perfStartHeadroomBytes = 128 * BytesPerMB
 	goStartHeadroomBytes   = 32 * BytesPerMB
+	javaStartHeadroomBytes = 256 * BytesPerMB
 )
 
 // ResourceGuardPolicy 是平台下发的资源保护策略。两项保护相互独立：内存是宿主
@@ -147,7 +149,7 @@ func (directoryUsageProbe) DirectoryUsageBytes(path string) (uint64, error) {
 			return infoErr
 		}
 		if size := info.Size(); size > 0 {
-			total = saturatingAdd(total, uint64(size))
+			total = SaturatingAdd(total, uint64(size))
 		}
 		return nil
 	})
@@ -215,8 +217,11 @@ func ResourceGuardPolicyFromConfig(conf *configs.ActiveProfileTaskConfig, runDir
 		return ResourceGuardPolicy{}
 	}
 	startHeadroom := perfStartHeadroomBytes
-	if conf.CollectionMethod == configs.ActiveProfileMethodGolang {
+	switch conf.CollectionMethod {
+	case configs.ActiveProfileMethodGolang:
 		startHeadroom = goStartHeadroomBytes
+	case configs.ActiveProfileMethodJava:
+		startHeadroom = javaStartHeadroomBytes
 	}
 	return ResourceGuardPolicy{
 		RunDir:             runDir,
@@ -227,7 +232,7 @@ func ResourceGuardPolicyFromConfig(conf *configs.ActiveProfileTaskConfig, runDir
 	}
 }
 
-func saturatingAdd(left, right uint64) uint64 {
+func SaturatingAdd(left, right uint64) uint64 {
 	if right > math.MaxUint64-left {
 		return math.MaxUint64
 	}
@@ -334,7 +339,7 @@ func (g *ResourceGuard) checkAdmission(policy ResourceGuardPolicy) error {
 	if err != nil {
 		return newResourceCheckError(resourceMemory, err)
 	}
-	threshold := saturatingAdd(policy.MinFreeMemoryBytes, policy.StartHeadroomBytes)
+	threshold := SaturatingAdd(policy.MinFreeMemoryBytes, policy.StartHeadroomBytes)
 	if memoryAvailable <= threshold {
 		return newResourcePressureError(resourceMemory, memoryAvailable, threshold)
 	}
@@ -355,7 +360,7 @@ func (g *ResourceGuard) MemoryHeadroom(runID string) (headroom uint64, protected
 	if err != nil {
 		return 0, true, newResourceCheckError(resourceMemory, err)
 	}
-	floor := saturatingAdd(run.policy.MinFreeMemoryBytes, reserved)
+	floor := SaturatingAdd(run.policy.MinFreeMemoryBytes, reserved)
 	if available <= floor {
 		return 0, true, newResourcePressureError(resourceMemory, available, floor)
 	}
@@ -372,6 +377,31 @@ func (g *ResourceGuard) CheckMemory(runID string) error {
 	return err
 }
 
+// CheckDiskQuota 供一次性写入运行目录之前预检磁盘配额：已用量加上即将写入的字节数达到
+// 配额时，与定时复查一样取消本次执行并返回取消原因。未开启磁盘配额时不检查。
+func (g *ResourceGuard) CheckDiskQuota(runID string, incoming uint64) error {
+	g.mu.Lock()
+	run, ok := g.runs[runID]
+	g.mu.Unlock()
+	if !ok || !run.policy.diskEnabled() {
+		return nil
+	}
+	used, err := g.probe.DirectoryUsageBytes(run.policy.RunDir)
+	var guardErr *ResourceGuardError
+	switch {
+	case err != nil:
+		guardErr = newResourceCheckError(resourceDisk, err)
+	case SaturatingAdd(used, incoming) >= run.policy.MaxDiskUsageBytes:
+		guardErr = newResourceQuotaError(resourceDisk, SaturatingAdd(used, incoming), run.policy.MaxDiskUsageBytes)
+	default:
+		return nil
+	}
+	if g.cancelRun(runID, guardErr) {
+		logger.Warnf("[active_profile] run %s stopped by resource guard: %v", runID, guardErr)
+	}
+	return guardErr
+}
+
 // reserveMemory 在一次性分配之前占住估算的内存：可用内存扣掉低水位与其他执行已占住的
 // 部分后放不下时拒绝。返回的释放函数幂等。未开启内存保护时不占用。
 func (g *ResourceGuard) ReserveMemory(runID string, bytes uint64) (func(), error) {
@@ -385,7 +415,7 @@ func (g *ResourceGuard) ReserveMemory(runID string, bytes uint64) (func(), error
 	if err != nil {
 		return func() {}, newResourceCheckError(resourceMemory, err)
 	}
-	needed := saturatingAdd(saturatingAdd(run.policy.MinFreeMemoryBytes, g.reservedMemory), bytes)
+	needed := SaturatingAdd(SaturatingAdd(run.policy.MinFreeMemoryBytes, g.reservedMemory), bytes)
 	if available <= needed {
 		return func() {}, newResourcePressureError(resourceMemory, available, needed)
 	}

@@ -100,6 +100,13 @@ type Result struct {
 	SymbolizationError      string
 	RecordStderr            string
 	ScriptStderr            string
+
+	// JavaAttachFailed 只用于 Java 采集：部分 JVM 没有采集到时，其中是否有 attach 失败。
+	// 上层据此在 java_attach_failed 与 processes_exited 之间选部分成功的原因，逐 PID 的
+	// 说明放在 Message 里。
+	JavaAttachFailed bool
+	// JavaTargets 是本次 Java 采集的目标数，只用于本机日志。
+	JavaTargets int
 }
 
 // ProfileReader 打开待发送的产物，屏蔽两种采集方式载体不同这件事：perf 的产物在运行

@@ -22,6 +22,8 @@ var (
 	ErrNoTargetProcess = errors.New("no target process")
 	// ErrGoEndpoint 表示无法从 Go pprof endpoint 取到可用的产物。
 	ErrGoEndpoint = errors.New("go pprof endpoint failed")
+	// ErrJavaAttach 表示 attach 目标 JVM 或运行 async-profiler 失败，包括预检拒绝与产物不可用。
+	ErrJavaAttach = errors.New("java attach failed")
 	// ErrInvalidConfig 表示配置不被当前采集器支持，多为 SaaS 与采集器版本不一致。
 	ErrInvalidConfig = errors.New("invalid config")
 	// ErrMemoryLimit 与 ErrDiskLimit 由资源保护触发，ResourceGuardError 按触发类别匹配。

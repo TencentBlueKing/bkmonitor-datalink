@@ -24,10 +24,20 @@ type Request struct {
 	// pid/comm 标签只能来自按 endpoint 端口反查的唯一监听进程。反查不到时为 nil，
 	// 产物只带执行定位标签。
 	GoEndpointProcess *GoEndpointProcess
+
+	// JavaProcesses 只用于 Java 采集：进程选择器解析出的目标及其进程名。样本的 comm
+	// 取这里的进程名，不取 JFR 里的线程名。
+	JavaProcesses []JavaProcess
 }
 
 // GoEndpointProcess 是 pprof endpoint 端口反查到的监听进程。
 type GoEndpointProcess struct {
+	PID  int32
+	Comm string
+}
+
+// JavaProcess 是一个待 attach 的目标进程。
+type JavaProcess struct {
 	PID  int32
 	Comm string
 }

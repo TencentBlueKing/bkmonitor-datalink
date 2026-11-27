@@ -25,8 +25,14 @@ const (
 )
 
 func RunCommand(ctx context.Context, path string, args []string, stdout io.Writer) (string, error) {
+	return RunCommandIO(ctx, path, args, nil, stdout)
+}
+
+// RunCommandIO 与 RunCommand 相同，额外把 stdin 交给子进程。
+func RunCommandIO(ctx context.Context, path string, args []string, stdin io.Reader, stdout io.Writer) (string, error) {
 	stderr := &LimitedBuffer{Limit: MaxCommandStderr}
 	cmd := exec.Command(path, args...)
+	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -113,6 +119,16 @@ func (b *LimitedBuffer) Write(p []byte) (int, error) {
 	}
 	_, _ = b.buf.Write(p)
 	return originalLen, nil
+}
+
+// Bytes 返回已写入且未被截断的内容。
+func (b *LimitedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
+
+// Truncated 表示写入的内容超过了上限。
+func (b *LimitedBuffer) Truncated() bool {
+	return b.truncated
 }
 
 func (b *LimitedBuffer) String() string {

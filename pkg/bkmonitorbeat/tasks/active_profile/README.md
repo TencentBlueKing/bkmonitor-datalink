@@ -1,14 +1,15 @@
-# Active Profile: Perf / Native CPU、Golang / Go CPU、Go Heap
+# Active Profile: Perf / Native CPU、Golang / Go CPU、Go Heap、Java / CPU、Allocation
 
 Active Profile 由 `bkmonitorbeat` 在目标 Linux 机器上完成采集，不包含也不启动自研常驻
-helper。当前实现覆盖一期协议中的两种采集方式，`java` 协议已定义、实现待后续阶段补齐：
+helper。当前实现覆盖三种采集方式：
 
 | `collection_method` | `collection_type` | 采集手段 |
 | --- | --- | --- |
 | `perf` | `native_cpu` | 直接执行系统 `perf record` / `perf script`，再转换并符号化为 pprof |
 | `golang` | `go_cpu` / `go_heap` | HTTP 读取目标进程的 `net/http/pprof` endpoint，产物已带符号 |
+| `java` | `java_cpu` / `java_allocation` | 用内嵌的 async-profiler 4.6 attach 目标 JVM 录制 JFR，在子进程里转换为 pprof |
 
-两者的调度、并发保护、取消、Event 与终态指标完全一致，差异只在采集与产物获取方式。
+三者的调度、并发保护、取消、Event 与终态指标完全一致，差异只在采集与产物获取方式。
 
 协议基线见 [`active-profiling-technical-sharing.md`](../../../../docs/active-profiling-technical-sharing.md)
 与 [`active-profiling-data-model.md`](../../../../docs/active-profiling-data-model.md)。
@@ -34,6 +35,9 @@ bkmonitorbeat                -active-profile-match  < process_selector.json
 
 前两个子命令必须显式传 `-c`：运行目录由主配置的 `path.data` 推导，这是常驻 Beat 与轻量 CLI
 唯一的共同真值来源。`-active-profile-cancel` 对立即执行和计划任务通用。
+
+另有一个内部子命令 `-active-profile-jfr2pprof`，只由 Java 采集经 `/proc/self/exe` 拉起，
+平台不调用，见「Java 采集」。
 
 ## 匹配预览
 
@@ -119,9 +123,12 @@ write_active_profile_conf_tpl.sh` 生成，改结构要改生成脚本，不要�
 - key 是 `bk_host_id` 的**字符串**形式。模板用 `cmdb_instance.host.bk_host_id` 取当前主机那一组；
   取不到就下发 `tasks: []`，该主机上的主动 Profiling 计划任务随之全部移出调度。
 - 模板按 `collection_method` / `collection_type` / `schedule.type` 只渲染协议规定的字段子集：
-  golang 不渲染 `process_selector`，`go_heap` 不渲染 `duration_sec`，`once_at` 只有
-  `execute_at`，`cron` 才有 `cron_expression` 与可选的生效窗口；`resource_guard_config` 整段可省略。
-  task 里多出来的键不会进入子配置。
+  golang 不渲染 `process_selector`，`go_heap` 不渲染 `duration_sec`，java 的 `collector_config`
+  只渲染 `duration_sec`，`once_at` 只有 `execute_at`，`cron` 才有 `cron_expression` 与可选的
+  生效窗口；`resource_guard_config` 整段可省略。task 里多出来的键不会进入子配置。
+- 不带 java 分支的旧模板遇到 java 任务会渲染失败（缺少的 perf 字段经 `tojson` 报错），整份
+  子配置下发不了，同主机的其他任务也受影响。所以上线顺序是先发布带 Java 支持的插件包，
+  再在 SaaS 开放 Java 类型。
 - `target_hosts` 是计划全部目标主机的快照，`ip` 为下发时 CMDB 内网 IP、查不到为空串。全部主机
   共用一份，放在公共上下文而不是每台主机的 task 里，避免订阅参数随主机数平方增长；模板把它原样
   渲染进每个 task，Beat 不用于采集，只写入 Event content。
@@ -300,6 +307,114 @@ Golang 采集会清零，不进入 Event 配置快照。
 跨主机时不改用 `/debug/pprof/cmdline` 补进程名：它拿不到 PID，而 Event `processes` 的每一项
 都要求 `pid` 与 `process_name` 同时存在，SaaS 的 PID 候选与筛选都依赖 `pid`。
 
+## Java 采集
+
+Java 和 perf 一样按 `process_selector` 定位目标（不支持本地调试用的 `system`），
+`collector_config` 只有 `duration_sec`。Beat 内嵌官方发布的 async-profiler 4.6（linux x64 /
+arm64 各一份 tarball，按构建标签只编入当前架构，单测校验 release digest），不依赖目标机器上
+的 JDK 工具。其他平台的构建不内嵌，Java 采集以 `java_attach_failed` 失败。async-profiler 以
+Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
+
+**前置条件是 Beat 以 root 运行。** 检查放在进程解析和读 maps 之前，非 root 直接以
+`java_attach_failed` 失败，提示明确。
+
+### 目标解析
+
+选择器解析出的进程先逐行扫描 `/proc/<pid>/maps`：只有读取成功、内容非空且不含 `libjvm.so` 的
+进程才确定不是 JVM（如 shell 包装、grep），直接剔除，不算目标、也不会收到任何信号。升级 JDK
+后未重启的 JVM 仍映射着旧库，显示为 `libjvm.so (deleted)` 或 RPM 留下的
+`libjvm.so;<8 位十六进制> (deleted)`，同样算 JVM。读不到
+或内容为空（已退出、僵尸）的 PID 仍是目标，由下文的预检归为"采集开始前已退出"，否则会被误报
+成"都不是 JVM"。一个 JVM 都没有时以 `process_not_found` 失败。
+
+### 每个 JVM 一条流水线
+
+每个 JVM 独立执行 start → 等待 `duration_sec` → stop → 取回，各自计时；同时运行的 asprof
+进程最多 8 个，等待采样窗口不占名额，单条命令限 15 秒，超时只让该 JVM 失败。
+
+1. **预检**，不通过就跳过该 JVM 且不发任何信号：
+   - 缓存进程身份：`/proc/<pid>/stat` 第 22 列 `starttime` 的原始 clock ticks（不用只精确到
+     秒的 `CreateTime`）、`euid`、`NStgid` 最后一项（4.1 以下内核跨 namespace 时视为未知）。
+     start 前、stop 前与失败后都复核 `starttime`，不一致说明 PID 已被复用，**绝不执行 stop**。
+   - 目标没有捕获 SIGQUIT（如 `-Xrs`）且没有 attach socket 时跳过：jattach 会发 SIGQUIT 拉起
+     Attach Listener，这个信号会直接杀掉进程。
+   - 按 `JAVA_TOOL_OPTIONS`、`JDK_JAVA_OPTIONS`、命令行、`_JAVA_OPTIONS` 的生效顺序识别
+     `-XX:[+-]DisableAttachMechanism`，以最后一次出现为准，逐项完整比对。
+   - maps 里已有不属于本版本的 `libasyncProfiler`（持续 Profiling agent、旧版本 Beat 等）时
+     复用它：同一个 JVM 里不能有两份 agent，两份同时录制会争用信号处理器，JDK 8 上的分配采集
+     还会同时改写 libjvm 的函数入口。按它在 JVM 里的路径再 load 一次，JVM 会先按路径字符串、
+     再按 inode 认出已加载的那份，所以要求映射没有标为 `(deleted)`、且目标根目录下该路径的
+     inode 与映射一致；文件已被删除或替换时跳过，要重启 JVM 才能再采。本版本的判定按路径后缀，
+     覆盖容器私有 mount namespace、chroot 前缀与 `(deleted)`。本版本的库被清理后会重新投放，
+     glibc 按路径名认出已加载的那份；musl（如 Alpine 镜像）只按 inode 认，会装进第二份，这种
+     JVM 跳过，要重启才能再采。
+2. **投放库文件**（复用已加载的 async-profiler 时跳过）到目标根目录下的
+   `/tmp/bkmonitorbeat-asprof-<sha256 前 12 位>/`。目录 fd 从
+   `/proc/<pid>/root` 起逐级打开，`tmp` 起每级都带 `O_NOFOLLOW`；目标 `/tmp` 必须属 root，可被
+   他人写时必须带 sticky 位（K8s emptyDir 默认没有，按提示在 initContainer 里 `chmod 1777 /tmp`）。
+   库目录与文件只认 root 属主、group/other 不可写，文件还要与内嵌库 sha256 一致才复用，否则
+   在已校验的目录里用临时文件加 rename 重建；目录被其他属主占用时直接拒绝，不删除重建。
+   库目录按内容寻址、跨执行复用，不清理：被采过的 JVM 仍映射着它。
+3. **start / stop 都走 `asprof load <pid> <库路径> true <agent 选项>` 透传给内嵌的 jattach**，
+   绕过 asprof 自己在可预测路径上的临时文件读写。两次用同一个库路径（内嵌库或已加载的那份）：
+   - start：`start,event=cpu,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，
+     Beat 崩溃时会话也会自己停下；
+   - stop：`stop,jfr,file=<同一 JFR>`，只给录制封口，不受取消影响（独立的 15 秒预算）；
+   - 每条命令带随机名的 `log=/tmp/asprof-log.bkm-*`，返回后立即读取并删除。失败时日志、
+     stderr 与 stdout 都进入错误详情：库加载失败（如目标 `/tmp` 为 noexec）时 agent 不会执行，
+     详情只在 stdout 里。
+   - "Profiler already started" 是其他任务、人工或复用的那份 agent 自己的会话，本轮不会生成
+     自己的 JFR，因此绝不会被 stop。本轮 JFR 已经出现但 start 报错（如超时）时，会话属于本轮，
+     照常 stop。
+4. **取回**：用同一个目录 fd 以 `O_NOFOLLOW | O_NONBLOCK` 打开 JFR，必须是普通文件且属主是
+   目标 JVM 的 `euid`。单个 JFR 上限 256 MiB，超限该 JVM 失败、不截断。复制进运行目录前加锁做
+   磁盘配额预检，超额时取消整次执行。无论成败，目标 `/tmp` 里的本轮 JFR 都会删除。取回结束
+   当下记录该 JVM 是否存活，供下文归类。
+
+### 转换子进程
+
+JFR 在目标 JVM 用户可写的目录里，jfr-parser 又会按文件里的计数预分配内存，Go 的内存耗尽
+无法 recover，所以转换放在同一二进制的隐藏子命令 `-active-profile-jfr2pprof` 里：参数经
+stdin 传入，stdout 只有逐文件状态的摘要 JSON，解析器的任何故障都只会杀掉子进程。
+
+- 子进程先把 `GOMAXPROCS` 压到 2，再按"当前已映射的虚拟内存 + 预算"设置 `RLIMIT_AS`，预算为
+  16 × JFR 总大小、至少 512 MiB、至多 2 GiB。Go runtime 起步就保留了数百 MiB 虚拟地址空间，
+  按小的固定值设上限会让它直接崩溃；子进程逐个文件读取、读完即释放，多 JVM 时按总大小放大会
+  远超实际需要，所以封顶。
+- 解析前线性走一遍分帧：chunk 头部、metadata 偏移（合法文件恒为 68）必须指向 metadata 事件、
+  事件 size 在 chunk 内严格前进、常量池 delta 链的每一跳都指向常量池事件且不成环，保证
+  jfr-parser 的内部循环一定终止。只记下这两类事件的偏移，预检的额外内存与采样事件数无关。
+  未封口（录制中的 1GB 占位头）与损坏分别报告。
+- jfr-parser 每个 chunk 都会重置 ref 表，所以每个 chunk 独立建 parser。单个文件先在文件内
+  暂存，整份解析成功才合入产物，失败的文件不留下任何样本。暂存的调用栈只记文件内帧名表的
+  下标并按下标序列去重，合入时才建 Location：长时间录制的唯一栈上万、平均几十层，按完整帧名
+  拼接去重键会让转换内存翻倍。
+- `java_cpu` 只计 `jdk.ExecutionSample`（跳过 `STATE_SLEEPING`），`java_allocation` 合并 TLAB
+  内、外两类事件，只输出出现过的那组列。帧名为 `Class.method`，样本按 `pid + comm + 栈`
+  聚合，`comm` 取进程名而不是 JFR 里的线程名。
+- 子进程失败时已取回的 JVM 记为 attach 失败；触达转换上限时整次执行失败，不输出部分产物。
+
+### 产物与终态
+
+| `collection_type` | `SampleType` | `PeriodType` / `Period` |
+| --- | --- | --- |
+| `java_cpu` | `cpu/nanoseconds` | `cpu/nanoseconds`，10ms |
+| `java_allocation` | `alloc_in_new_tlab_{objects,bytes}`、`alloc_outside_tlab_{objects,bytes}` 中出现过的列 | `space/bytes`，512 KiB |
+
+命名与 bk-collector 的 JFR 转换一致。逐 JVM 归类后按下表收敛，未采到的 JVM 逐个写进 `message`：
+
+| 情况 | 终态 |
+| --- | --- |
+| 所有 JVM 都有产物 | `succeed` |
+| 部分 JVM 有产物，其余中有 attach 失败 | `partial_succeed` + `java_attach_failed` |
+| 部分 JVM 有产物，其余都是退出 | `partial_succeed` + `processes_exited` |
+| 没有样本，其中有 attach 失败 | `failed` + `java_attach_failed` |
+| 没有样本，attach 成功的 JVM 空闲，或进程在采样窗口内退出 | `failed` + `empty_profile` |
+| 全部在采集开始前退出 | `failed` + `process_not_found` |
+
+"未封口 / 损坏"按取回当下的存活快照区分：进程已退出算退出，仍存活算 attach 失败。取消、
+资源保护熔断与总超时都直接丢弃已取回的 JFR，不解析、不上报半成品。
+
 ## 资源保护
 
 `resource_guard_config` 的两个阈值单位均为 MB，**语义不同且相互独立**：
@@ -319,7 +434,8 @@ Beat 进程内完成，实测内存放大为最终 pprof 的 38~49 倍（perf）
 
 - 内存低水位不低于 Beat 的保留余量 `max(64MB, cgroup 内存上限的 20%)`，没有 cgroup 上限时取
   64MB；`min_mem_level` 更高时以它为准，配成 0 也不关闭这项保护。可用内存的口径不变。
-- 启动时在低水位之上还要求 perf 128MB、Golang 32MB 的余量，不够直接拒绝。
+- 启动时在低水位之上还要求 perf 128MB、Golang 32MB、Java 64MB 的余量，不够直接拒绝。Java
+  的转换不在 Beat 进程内，由子进程自己的 `RLIMIT_AS` 约束，开关关闭时同样生效，见「Java 采集」。
 - perf 转换在每秒复查之外，每新增 1024 个唯一样本同步复查一次，触发时与定时复查同样取消。
 - Golang 在 `ParseData` 之前按剩余内存限长解压，并在进程级账本里占住
   `20MB + 20 × 未压缩大小`，放不下就拒绝；并发执行按账本累计。
@@ -335,7 +451,7 @@ cgroup 里时，本次采集拉起的 preflight 探测、perf record、perf scri
 移不出时进程留在原 cgroup 继续执行并记告警。开关打开时子进程留在 cgroup 内。轻量 CLI
 由 JOB 拉起，本来就不在 Beat 的 cgroup 里。
 
-两种采集方式共用同一套策略，不按 `collection_method` 分叉：
+各采集方式共用同一套策略，不按 `collection_method` 分叉：
 
 - `min_mem_level` 判的是**宿主**可用内存，与采集方式无关，宿主吃紧就该停止采集。Golang
   采集的 HTTP 请求是 context 绑定的，熔断能中断在途 fetch——而 go_cpu 的绝大部分时间正好
@@ -393,7 +509,12 @@ watcher 的作用域就是这一轮执行，只做 `os.Stat`，随执行结束�
 
 `keep_artifacts` 在两个入口语义一致：`false` 时转换成功后删 `perf.data`、执行结束删整个
 运行目录；`true` 时保留 `perf.data` 与 `profile.pprof`。Golang 采集只有后者，且这是唯一能
-拿到文件的方式——它的产物正常不落盘。产物是未压缩 protobuf，可直接用 pprof 工具打开。
+拿到文件的方式——它的产物正常不落盘。Java 采集保留每个 JVM 的 `<pid>.jfr` 与
+`profile.pprof`；关闭时转换子进程读完一个 JFR 就删除它，降低多 JVM 时的磁盘峰值。产物是
+未压缩 protobuf，可直接用 pprof 工具打开。
+
+asprof 释放在运行目录同级的 `<path.data>/active_profile/tools/async-profiler-4.6/`，不会被
+残留清扫删掉，存在就直接用，缺失才从内嵌包释放。
 
 ## 超时
 
@@ -403,7 +524,8 @@ record、perf script、pprof 转换和符号化的总执行截止时间。`go_he
 
 只有总预算耗尽才是 `timeout`。preflight 中每条 perf 命令单独限 10 秒，单条命令超时说明
 perf 在本机启动过慢（典型是多个采集挤在 Beat 的 CPU 配额里），按 `failed` +
-`perf_unavailable` 收敛，message 写明超时的步骤。
+`perf_unavailable` 收敛，message 写明超时的步骤。Java 的每条 asprof 命令单独限 15 秒，超时
+只让该 JVM 记为 attach 失败。
 
 ## perf 版本兼容
 
@@ -459,7 +581,8 @@ JIT 匿名映射和容器内路径在那里能直接区分。
 撑大 Beat，内部紧急边界为：每栈 1,024 帧、字符串 4,096 bytes、Mapping/DSO 8,192、
 Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 保留的 Location
 引用合计 8,000,000。所有边界均在插入前检查，触发后停止 `perf script`，不写部分 pprof。
-这些是不可由任务调大的节点保命上限，作用于合并后的整个主机产物。
+这些是不可由任务调大的节点保命上限，作用于合并后的整个主机产物。Java 沿用同一组上限，只有
+每栈帧数放宽到 4,096：async-profiler 默认最多 2,048 层 Java 帧，另有一百多层 native 帧。
 
 ## 已知边界
 
@@ -478,6 +601,27 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   约束。正式开启默认 `auto` 前需用目标发行版工具做畸形文件和大 DWARF 压测。
 - 未增加 Beat 自身 RSS/堆的硬上限。开关关闭时，进程内转换过大仍可能让 Beat 被所在 cgroup
   OOM。
+- 复用 JVM 里已加载的 async-profiler 时，能力取决于对方的版本，实测 3.0 的 CPU 与分配在宿主上
+  都可用；但 3.x 在容器里拿不到 perf_events 时 CPU 不会像 4.x 那样降级到 ctimer，该 JVM 以
+  attach 失败跳过。对方正在录制（如持续 Profiling agent）时返回 "Profiler already started"，
+  同样跳过。已加载的库文件被删除或替换时要重启 JVM 才能再采。
+- 目标 `/tmp` 只读、noexec、不属 root，或可被他人写但没有 sticky 位时，该 JVM 以 attach 失败
+  跳过，`message` 给出具体原因。
+- 没有捕获 SIGQUIT 且没有 attach socket 的 JVM（如 `-Xrs`）会被跳过，避免 attach 把它杀掉；
+  4.1 以下内核上跨 PID namespace 的 JVM 拿不到容器内 PID，这种情况同样跳过。
+- 转换内存与单个 JFR 上限按实测定（TencentOS 4、Kona 8/11/17/21、Spring PetClinic 满载
+  压测）。CPU 录制随核数增长很慢：4 核上 600 秒 12.8 MB，16 核上单个 JVM 用满 13 核 600 秒
+  28.7 MiB，转换子进程匿名内存峰值约 227 MiB，约为文件的 8 到 9 倍；4 个 JVM 合并转换 85 MiB
+  时约 351 MiB，约为总大小的 4 倍。分配录制在 JDK 8 上事件最密，7 核 600 秒到 89.4 MiB，
+  转换约 150 MiB。预算按 16 倍、至少 512 MiB、至多 2 GiB 计算，并作为子进程的 Go 内存上限，
+  实测能转成功的最小预算约为 CPU 录制的 4 倍，单个文件到 256 MiB 上限时仍在封顶之内。多个
+  JVM 合并时最小预算约为总大小的 3 倍，按此推算合计超过约 600 MiB 会撞上封顶，子进程以内存
+  不足退出，这一轮取回的 JVM 都记为失败。
+- start 命令超时（如目标 JVM 正处于超过 15 秒的长 Safepoint）时，jattach 可能已经把命令交给
+  了 JVM。Beat 杀掉 asprof、结束这条流水线之后，JVM 仍会执行这条命令：会话录到
+  `duration_sec + 30` 秒自停，随机名的 JFR 与日志留在目标 `/tmp`，在此之前该 JVM 的下一轮
+  会因 "Profiler already started" 失败。Beat 不补发 stop：本轮文件没出现时无法确认会话属于
+  本轮，补发可能停掉其他任务或人工的会话。
 
 ## 上报链路
 
@@ -498,8 +642,8 @@ Event 载荷是 `{dataid, data:[{event_name, event:{content}, target, dimension,
 pprof 载荷是 `{dataid, data:[{data, app, biz_id, type, service_name}]}`。`app / service_name`
 与两个 DataID 同源，由平台注入，用户不填，也不进入 Event `config`。
 
-**`type` 取产物 pprof 的 `PeriodType.Type`**：perf 与 `go_cpu` 是 `cpu`，`go_heap` 是
-`space`。它不是可选的展示字段——Profiling 结果表的清洗规则逐条读 `app / biz_id / type /
+**`type` 取产物 pprof 的 `PeriodType.Type`**：perf、`go_cpu` 与 `java_cpu` 是 `cpu`，`go_heap`
+与 `java_allocation` 是 `space`。它不是可选的展示字段——Profiling 结果表的清洗规则逐条读 `app / biz_id / type /
 service_name` 四个键并各自落一列，缺 `type` 会让整条记录清洗不出来，表现为数据到了 Kafka
 却始终不落库。采集端拿不到 `PeriodType` 时直接报错，不发一条注定入不了库的产物。
 

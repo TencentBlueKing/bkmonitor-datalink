@@ -383,9 +383,9 @@ func TestRunConfigKeepsRejectedCollection(t *testing.T) {
 		BizID:            11,
 		BKHostID:         1002,
 		TaskID:           1202,
-		Name:             "java-on-an-older-beat",
-		CollectionMethod: "java",
-		CollectionType:   "java_cpu",
+		Name:             "python-on-an-older-beat",
+		CollectionMethod: "python",
+		CollectionType:   "python_cpu",
 		Schedule: configs.ActiveProfileScheduleConfig{
 			Type:      configs.ActiveProfileScheduleImmediate,
 			ExecuteAt: 1789032616000,

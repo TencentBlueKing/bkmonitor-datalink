@@ -11,6 +11,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/gopprof"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/java"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/perf"
 )
 
@@ -27,12 +28,15 @@ type collector interface {
 		processes []ProcessResult,
 		runKey string,
 	) (*executor.Result, error)
+	// partial 收敛部分进程没有采集到的执行。
+	partial(collected, processes []ProcessResult, result *executor.Result) ExecutionOutcome
 }
 
 // collectors 覆盖配置清洗接受的全部 collection_method。被拒绝的配置不会进入 collect。
 var collectors = map[string]collector{
 	configs.ActiveProfileMethodPerf:   perfCollector{},
 	configs.ActiveProfileMethodGolang: goCollector{},
+	configs.ActiveProfileMethodJava:   javaCollector{},
 }
 
 type perfCollector struct{}
@@ -51,6 +55,10 @@ func (perfCollector) run(
 	result, err := perf.RunCPU(ctx, conf, req)
 	logExecutorResult(runKey, result)
 	return result, err
+}
+
+func (perfCollector) partial(collected, processes []ProcessResult, _ *executor.Result) ExecutionOutcome {
+	return processesExitedOutcome(collected, processes)
 }
 
 // goCollector 没有 process_selector：目标由 pprof endpoint 决定，进程只是采集后尽力
@@ -77,4 +85,33 @@ func (goCollector) run(
 	result, err := gopprof.RunGoPprof(ctx, conf, req)
 	logGoExecutorResult(runKey, result)
 	return result, err
+}
+
+func (goCollector) partial(collected, processes []ProcessResult, _ *executor.Result) ExecutionOutcome {
+	return processesExitedOutcome(collected, processes)
+}
+
+// javaCollector 逐个 attach 目标 JVM。目标解析先确认 Beat 以 root 运行，再剔除确定不是
+// JVM 的进程；部分 JVM 没有采到时，按其中是否有 attach 失败选择原因。
+type javaCollector struct{}
+
+func (javaCollector) targets(_ context.Context, conf *configs.ActiveProfileTaskConfig) ([]ProcessResult, error) {
+	return resolveJavaProcesses(&conf.ProcessSelector)
+}
+
+func (javaCollector) run(
+	ctx context.Context,
+	conf *configs.ActiveProfileTaskConfig,
+	req executor.Request,
+	processes []ProcessResult,
+	runKey string,
+) (*executor.Result, error) {
+	req.JavaProcesses = javaProcesses(processes)
+	result, err := java.RunJava(ctx, conf, req)
+	logJavaExecutorResult(runKey, result)
+	return result, err
+}
+
+func (javaCollector) partial(collected, _ []ProcessResult, result *executor.Result) ExecutionOutcome {
+	return javaPartialOutcome(collected, result)
 }

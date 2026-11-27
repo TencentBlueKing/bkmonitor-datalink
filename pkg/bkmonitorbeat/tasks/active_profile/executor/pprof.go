@@ -19,6 +19,9 @@ import (
 // Profiling 结果表的清洗规则按它逐条入库。
 const PeriodTypeCPU = "cpu"
 
+// PeriodTypeSpace 是 java_allocation 产物的 PeriodType.Type，与 go_heap 相同。
+const PeriodTypeSpace = "space"
+
 // NewBaseSampleLabels 生成 pprof 的执行定位标签。ip 取主机执行时地址，解析不到时
 // 保持标签不存在。
 func NewBaseSampleLabels(labels SampleLabels) map[string][]string {

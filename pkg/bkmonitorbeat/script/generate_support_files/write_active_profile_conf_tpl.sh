@@ -77,6 +77,8 @@ tasks:{% if not tasks %} []{% endif %}
       ip_address: {{ task.collector_config.ip_address | tojson }}
       port: {{ task.collector_config.port | tojson }}
       {% if task.collection_type == "go_cpu" %}duration_sec: {{ task.collector_config.duration_sec | tojson }}{% endif %}
+      {% elif task.collection_method == "java" %}
+      duration_sec: {{ task.collector_config.duration_sec | tojson }}
       {% else %}
       duration_sec: {{ task.collector_config.duration_sec | tojson }}
       frequency_hz: {{ task.collector_config.frequency_hz | tojson }}

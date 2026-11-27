@@ -116,9 +116,9 @@ func readHostMemoryAvailable(path string) (uint64, error) {
 	if !freeOK || !buffersOK || !cachedOK {
 		return 0, errors.New("/proc/meminfo has neither MemAvailable nor fallback fields")
 	}
-	available := saturatingAdd(memFree, buffers)
-	available = saturatingAdd(available, cached)
-	available = saturatingAdd(available, values["SReclaimable"])
+	available := SaturatingAdd(memFree, buffers)
+	available = SaturatingAdd(available, cached)
+	available = SaturatingAdd(available, values["SReclaimable"])
 	shmem := values["Shmem"]
 	if shmem >= available {
 		available = 0

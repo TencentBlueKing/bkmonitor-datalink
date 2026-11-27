@@ -134,19 +134,8 @@ func collect(
 		return failedOutcome(ctx, reportErr, collected)
 	}
 
-	// 单次 perf record 覆盖全部目标进程，无法逐进程判定成败；能观察到的失败是
-	// 解析之后、采集之前退出的进程。至少一个进程被采集就保留合并产物。
 	if len(collected) < len(processes) {
-		return ExecutionOutcome{
-			Status:    StatusPartialSucceed,
-			Processes: collected,
-			ErrorType: ErrorTypeProcessesExited,
-			ErrorMessage: fmt.Sprintf(
-				"%d of %d matched processes were no longer available when profiling started",
-				len(processes)-len(collected),
-				len(processes),
-			),
-		}
+		return method.partial(collected, processes, result)
 	}
 	return ExecutionOutcome{Status: StatusSucceed, Processes: collected}
 }
@@ -240,6 +229,8 @@ func errorTypeFor(err error) string {
 		return ErrorTypePerfUnavailable
 	case errors.Is(err, executor.ErrGoEndpoint):
 		return ErrorTypeGoEndpointFailed
+	case errors.Is(err, executor.ErrJavaAttach):
+		return ErrorTypeJavaAttachFailed
 	case errors.Is(err, executor.ErrMemoryLimit):
 		return ErrorTypeMemoryLimit
 	case errors.Is(err, executor.ErrDiskLimit):
@@ -253,6 +244,45 @@ func errorTypeFor(err error) string {
 	default:
 		return ErrorTypeCollectFailed
 	}
+}
+
+// processesExitedOutcome 收敛 perf 与 golang 的部分成功：单次 perf record 覆盖全部目标
+// 进程，无法逐进程判定成败；能观察到的失败是解析之后、采集之前退出的进程。至少一个进程
+// 被采集就保留合并产物。
+func processesExitedOutcome(collected, processes []ProcessResult) ExecutionOutcome {
+	return ExecutionOutcome{
+		Status:    StatusPartialSucceed,
+		Processes: collected,
+		ErrorType: ErrorTypeProcessesExited,
+		ErrorMessage: fmt.Sprintf(
+			"%d of %d matched processes were no longer available when profiling started",
+			len(processes)-len(collected),
+			len(processes),
+		),
+	}
+}
+
+// javaPartialOutcome 收敛部分 JVM 没有采集到的执行：其中有 attach 失败时归为
+// java_attach_failed，否则只是进程退出。逐 PID 的原因由执行器写在 Message 里。
+func javaPartialOutcome(collected []ProcessResult, result *executor.Result) ExecutionOutcome {
+	errorType := ErrorTypeProcessesExited
+	if result.JavaAttachFailed {
+		errorType = ErrorTypeJavaAttachFailed
+	}
+	return ExecutionOutcome{
+		Status:       StatusPartialSucceed,
+		Processes:    collected,
+		ErrorType:    errorType,
+		ErrorMessage: result.Message,
+	}
+}
+
+func javaProcesses(processes []ProcessResult) []executor.JavaProcess {
+	targets := make([]executor.JavaProcess, 0, len(processes))
+	for _, process := range processes {
+		targets = append(targets, executor.JavaProcess{PID: process.PID, Comm: process.ProcessName})
+	}
+	return targets
 }
 
 // collectedProcesses 保留实际交给 perf 的进程，顺序与解析结果一致。
@@ -299,6 +329,18 @@ func logGoExecutorResult(runKey string, result *executor.Result) {
 	logger.Infof(
 		"[active_profile] run=%s samples=%d profile_bytes=%d",
 		runKey, result.SampleCount, result.ProfileBytes,
+	)
+}
+
+// logJavaExecutorResult 记录 Java 产物统计。Java 没有 perf 的字段探测与符号化过程，
+// 逐 JVM 的原因只进本机日志与 message，不进入 Event 维度。
+func logJavaExecutorResult(runKey string, result *executor.Result) {
+	if result == nil {
+		return
+	}
+	logger.Infof(
+		"[active_profile] run=%s java_targets=%d collected=%d samples=%d profile_bytes=%d message=%s",
+		runKey, result.JavaTargets, len(result.CollectedPIDs), result.SampleCount, result.ProfileBytes, result.Message,
 	)
 }
 

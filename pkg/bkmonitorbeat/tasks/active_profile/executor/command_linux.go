@@ -1,0 +1,123 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
+// Licensed under the MIT License (the "License");
+
+//go:build linux
+
+package executor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	MaxCommandStderr      = 64 * 1024
+	ProcessInterruptGrace = 2 * time.Second
+)
+
+func RunCommand(ctx context.Context, path string, args []string, stdout io.Writer) (string, error) {
+	stderr := &LimitedBuffer{Limit: MaxCommandStderr}
+	cmd := exec.Command(path, args...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		return stderr.String(), err
+	}
+	LeaveResourceLimit(ctx, cmd.Process.Pid)
+	PreferChildOOMKill(ctx, cmd.Process.Pid)
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		return stderr.String(), err
+	case <-ctx.Done():
+		stopErr := StopProcessGroup(cmd.Process.Pid, done, ProcessInterruptGrace)
+		ctxErr := ContextCause(ctx)
+		if stopErr != nil {
+			return stderr.String(), fmt.Errorf("%w; stop process group: %v", ctxErr, stopErr)
+		}
+		return stderr.String(), ctxErr
+	}
+}
+
+func StopProcessGroup(pid int, done <-chan error, grace time.Duration) error {
+	interruptErr := SignalProcessGroup(pid, syscall.SIGINT)
+	if interruptErr != nil {
+		_ = SignalProcessGroup(pid, syscall.SIGKILL)
+		<-done
+		return interruptErr
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		if err := SignalProcessGroup(pid, syscall.SIGKILL); err != nil {
+			return err
+		}
+		<-done
+		return nil
+	}
+}
+
+func SignalProcessGroup(pid int, signal syscall.Signal) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid process id %d", pid)
+	}
+	err := syscall.Kill(-pid, signal)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func ErrWithOutput(err error, output string) error {
+	if strings.TrimSpace(output) == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, strings.TrimSpace(output))
+}
+
+type LimitedBuffer struct {
+	buf       bytes.Buffer
+	Limit     int
+	truncated bool
+}
+
+func (b *LimitedBuffer) Write(p []byte) (int, error) {
+	originalLen := len(p)
+	remaining := b.Limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return originalLen, nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return originalLen, nil
+	}
+	_, _ = b.buf.Write(p)
+	return originalLen, nil
+}
+
+func (b *LimitedBuffer) String() string {
+	if b.truncated {
+		return b.buf.String() + "\n...[truncated]"
+	}
+	return b.buf.String()
+}

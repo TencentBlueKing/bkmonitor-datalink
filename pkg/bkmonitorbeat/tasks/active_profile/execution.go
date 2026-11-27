@@ -16,6 +16,8 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/define/stats"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/gopprof"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/perf"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -139,10 +141,10 @@ func collect(
 				Comm: processes[0].ProcessName,
 			}
 		}
-		result, err = executor.RunGoPprof(ctx, conf, req)
+		result, err = gopprof.RunGoPprof(ctx, conf, req)
 		logGoExecutorResult(run.Key, result)
 	} else {
-		result, err = executor.RunCPU(ctx, conf, req)
+		result, err = perf.RunCPU(ctx, conf, req)
 		logExecutorResult(run.Key, result)
 	}
 	if err != nil {

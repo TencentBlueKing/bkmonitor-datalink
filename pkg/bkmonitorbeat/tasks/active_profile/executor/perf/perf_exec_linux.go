@@ -5,10 +5,9 @@
 
 //go:build linux
 
-package executor
+package perf
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,14 +22,11 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
-const (
-	maxCommandStderr      = 64 * 1024
-	processInterruptGrace = 2 * time.Second
-
-	scriptNoInlineFlag = "--no-inline"
-)
+const scriptNoInlineFlag = "--no-inline"
 
 // preflightCommandTimeout 是 preflight 中单条 perf 命令的超时。Beat 在 resource_limit
 // cgroup 内且多个采集同时启动时，perf 启动会被 CPU 配额拖慢。
@@ -38,7 +34,7 @@ var preflightCommandTimeout = 10 * time.Second
 
 // executePerf 在调用方提供的运行目录内完成一次采集。目录的创建与清理都由调用方
 // 负责，因此这里不再自行创建临时目录，也不会在失败时删除整个目录。
-func executePerf(ctx context.Context, conf perfConfig) (result perfResult, returnErr error) {
+func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, returnErr error) {
 	if err := conf.validate(); err != nil {
 		result.Message = err.Error()
 		return result, err
@@ -48,9 +44,9 @@ func executePerf(ctx context.Context, conf perfConfig) (result perfResult, retur
 		result.Message = err.Error()
 		return result, err
 	}
-	if conf.ResourceGuardPolicy.enabled() {
+	if conf.ResourceGuardPolicy.Enabled() {
 		if conf.ResourceGuard == nil {
-			conf.ResourceGuard = defaultResourceGuard
+			conf.ResourceGuard = executor.DefaultResourceGuard
 		}
 		guardedCtx, cancel := context.WithCancelCause(ctx)
 		unregister, err := conf.ResourceGuard.Register(
@@ -67,7 +63,7 @@ func executePerf(ctx context.Context, conf perfConfig) (result perfResult, retur
 		ctx = guardedCtx
 		defer func() {
 			unregister()
-			guardErr := resourceGuardError(context.Cause(guardedCtx))
+			guardErr := executor.AsResourceGuardError(context.Cause(guardedCtx))
 			cancel(nil)
 			if guardErr == nil {
 				return
@@ -94,11 +90,11 @@ func executePerf(ctx context.Context, conf perfConfig) (result perfResult, retur
 	recordArgs := buildRecordArgs(conf, preflight.AlivePIDs, perfDataPath)
 	// 采样前后各读一次目标进程的 CPU 时间，只用于没有样本时说明原因。
 	cpuBefore := readTargetCPUTimes(preflight.AlivePIDs)
-	recordStderr, err := runCommand(ctx, preflight.PerfPath, recordArgs, io.Discard)
+	recordStderr, err := executor.RunCommand(ctx, preflight.PerfPath, recordArgs, io.Discard)
 	cpuAfter := readTargetCPUTimes(preflight.AlivePIDs)
 	result.RecordStderr = recordStderr
 	if err != nil {
-		result.Message = errWithOutput(err, recordStderr).Error()
+		result.Message = executor.ErrWithOutput(err, recordStderr).Error()
 		return result, err
 	}
 	if info, statErr := os.Stat(perfDataPath); statErr == nil {
@@ -125,10 +121,10 @@ func executePerf(ctx context.Context, conf perfConfig) (result perfResult, retur
 	)
 	result.ScriptStderr = scriptStderr
 	if scriptErr != nil {
-		if errors.Is(scriptErr, ErrEmptyProfile) {
+		if errors.Is(scriptErr, executor.ErrEmptyProfile) {
 			scriptErr = emptyProfileError(scriptErr, conf, cpuBefore, cpuAfter)
 		}
-		result.Message = errWithOutput(scriptErr, scriptStderr).Error()
+		result.Message = executor.ErrWithOutput(scriptErr, scriptStderr).Error()
 		return result, scriptErr
 	}
 	result.SampleCount = stats.Samples
@@ -163,8 +159,8 @@ func executePerf(ctx context.Context, conf perfConfig) (result perfResult, retur
 
 // runPreflight 检查 perf 可用性与权限，并把目标进程收敛为当前仍然可采集的集合。
 // 部分进程在解析之后退出属于预期结果，只有全部目标都不可用时才失败。
-func runPreflight(ctx context.Context, conf perfConfig) (preflightResult, error) {
-	result := preflightResult{
+func runPreflight(ctx context.Context, conf perfConfig) (executor.PerfPreflight, error) {
+	result := executor.PerfPreflight{
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
 		EffectiveUID: os.Geteuid(),
@@ -173,14 +169,14 @@ func runPreflight(ctx context.Context, conf perfConfig) (preflightResult, error)
 
 	resolved, err := exec.LookPath(conf.PerfPath)
 	if err != nil {
-		return result, MarkError(ErrPerfUnavailable, fmt.Errorf("locate perf %q: %w", conf.PerfPath, err))
+		return result, executor.MarkError(executor.ErrPerfUnavailable, fmt.Errorf("locate perf %q: %w", conf.PerfPath, err))
 	}
 	result.PerfPath = resolved
 
 	versionCtx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
 	defer cancel()
-	versionOut := &limitedBuffer{limit: maxCommandStderr}
-	versionStderr, err := runCommand(versionCtx, resolved, []string{"version"}, versionOut)
+	versionOut := &executor.LimitedBuffer{Limit: executor.MaxCommandStderr}
+	versionStderr, err := executor.RunCommand(versionCtx, resolved, []string{"version"}, versionOut)
 	if err != nil {
 		output := strings.TrimSpace(versionOut.String())
 		if stderr := strings.TrimSpace(versionStderr); stderr != "" {
@@ -190,8 +186,8 @@ func runPreflight(ctx context.Context, conf perfConfig) (preflightResult, error)
 				output = stderr
 			}
 		}
-		return result, MarkError(
-			ErrPerfUnavailable,
+		return result, executor.MarkError(
+			executor.ErrPerfUnavailable,
 			fmt.Errorf("run perf version: %w: %s",
 				preflightCommandError(ctx, versionCtx, err), output),
 		)
@@ -220,7 +216,7 @@ func runPreflight(ctx context.Context, conf perfConfig) (preflightResult, error)
 			alive = append(alive, pid)
 		}
 		if len(alive) == 0 {
-			return result, MarkError(ErrNoTargetProcess, fmt.Errorf("no target process is available: %w", lastErr))
+			return result, executor.MarkError(executor.ErrNoTargetProcess, fmt.Errorf("no target process is available: %w", lastErr))
 		}
 		result.AlivePIDs = alive
 		result.ReadableTargetPIDs = len(alive)
@@ -240,15 +236,15 @@ func runPreflight(ctx context.Context, conf perfConfig) (preflightResult, error)
 
 	probeCtx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
 	defer cancel()
-	probeStderr, err := runCommand(
+	probeStderr, err := executor.RunCommand(
 		probeCtx,
 		resolved,
 		buildProbeArgs(conf, result.AlivePIDs, probePath),
 		io.Discard,
 	)
 	if err != nil {
-		return result, MarkError(
-			ErrPerfUnavailable,
+		return result, executor.MarkError(
+			executor.ErrPerfUnavailable,
 			fmt.Errorf("perf event probe failed: %w: %s",
 				preflightCommandError(ctx, probeCtx, err), strings.TrimSpace(probeStderr)),
 		)
@@ -273,7 +269,7 @@ func runPreflight(ctx context.Context, conf perfConfig) (preflightResult, error)
 func probeScriptNoInline(ctx context.Context, perfPath, probePath, fields string) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
 	defer cancel()
-	_, err := runCommand(
+	_, err := executor.RunCommand(
 		probeCtx,
 		perfPath,
 		[]string{"script", "-i", probePath, "-F", fields, scriptNoInlineFlag},
@@ -288,7 +284,7 @@ func probeScriptFields(ctx context.Context, perfPath, probePath string) (scriptF
 	var lastErr error
 	for _, candidate := range scriptFieldCandidates {
 		probeCtx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
-		stderr, err := runCommand(
+		stderr, err := executor.RunCommand(
 			probeCtx,
 			perfPath,
 			[]string{"script", "-i", probePath, "-F", candidate.Fields},
@@ -302,8 +298,8 @@ func probeScriptFields(ctx context.Context, perfPath, probePath string) (scriptF
 		lastErr = fmt.Errorf("perf script rejected fields %q: %w: %s",
 			candidate.Fields, err, strings.TrimSpace(stderr))
 	}
-	return scriptFieldCandidate{}, MarkError(
-		ErrPerfUnavailable,
+	return scriptFieldCandidate{}, executor.MarkError(
+		executor.ErrPerfUnavailable,
 		fmt.Errorf("no supported perf script field set: %w", lastErr),
 	)
 }
@@ -390,7 +386,7 @@ func kernelRelease() (string, error) {
 	return string(value), nil
 }
 
-func readProcessSecurityStatus(result *preflightResult) {
+func readProcessSecurityStatus(result *executor.PerfPreflight) {
 	raw, err := os.ReadFile("/proc/self/status")
 	if err != nil {
 		return
@@ -420,43 +416,13 @@ func hasCapability(capabilities uint64, capability uint) bool {
 	return capabilities&(uint64(1)<<capability) != 0
 }
 
-func runCommand(ctx context.Context, path string, args []string, stdout io.Writer) (string, error) {
-	stderr := &limitedBuffer{limit: maxCommandStderr}
-	cmd := exec.Command(path, args...)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	if err := cmd.Start(); err != nil {
-		return stderr.String(), err
-	}
-	leaveResourceLimit(ctx, cmd.Process.Pid)
-	preferChildOOMKill(ctx, cmd.Process.Pid)
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case err := <-done:
-		return stderr.String(), err
-	case <-ctx.Done():
-		stopErr := stopProcessGroup(cmd.Process.Pid, done, processInterruptGrace)
-		ctxErr := contextCause(ctx)
-		if stopErr != nil {
-			return stderr.String(), fmt.Errorf("%w; stop process group: %v", ctxErr, stopErr)
-		}
-		return stderr.String(), ctxErr
-	}
-}
-
 func runScriptCommand(
 	ctx context.Context,
 	path string,
 	args []string,
 	consume func(io.Reader) (profileStats, error),
 ) (profileStats, string, error) {
-	stderr := &limitedBuffer{limit: maxCommandStderr}
+	stderr := &executor.LimitedBuffer{Limit: executor.MaxCommandStderr}
 	cmd := exec.Command(path, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -467,8 +433,8 @@ func runScriptCommand(
 	if err := cmd.Start(); err != nil {
 		return profileStats{}, stderr.String(), err
 	}
-	leaveResourceLimit(ctx, cmd.Process.Pid)
-	preferChildOOMKill(ctx, cmd.Process.Pid)
+	executor.LeaveResourceLimit(ctx, cmd.Process.Pid)
+	executor.PreferChildOOMKill(ctx, cmd.Process.Pid)
 
 	stopWatch := make(chan struct{})
 	watchExited := make(chan struct{})
@@ -476,13 +442,13 @@ func runScriptCommand(
 		defer close(watchExited)
 		select {
 		case <-ctx.Done():
-			_ = signalProcessGroup(cmd.Process.Pid, syscall.SIGINT)
-			timer := time.NewTimer(processInterruptGrace)
+			_ = executor.SignalProcessGroup(cmd.Process.Pid, syscall.SIGINT)
+			timer := time.NewTimer(executor.ProcessInterruptGrace)
 			defer timer.Stop()
 			select {
 			case <-stopWatch:
 			case <-timer.C:
-				_ = signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+				_ = executor.SignalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
 			}
 		case <-stopWatch:
 		}
@@ -490,7 +456,7 @@ func runScriptCommand(
 
 	stats, parseErr := consume(stdout)
 	if parseErr != nil && ctx.Err() == nil {
-		_ = signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		_ = executor.SignalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
 	}
 	// 先停掉 watcher 再回收子进程，避免 cmd.Wait() 释放 PID 后 watcher 向复用 PID 发信号。
 	close(stopWatch)
@@ -504,83 +470,15 @@ func runScriptCommand(
 	select {
 	case waitErr = <-waitDone:
 	case <-ctx.Done():
-		_ = stopProcessGroup(cmd.Process.Pid, waitDone, processInterruptGrace)
-		waitErr = contextCause(ctx)
+		_ = executor.StopProcessGroup(cmd.Process.Pid, waitDone, executor.ProcessInterruptGrace)
+		waitErr = executor.ContextCause(ctx)
 	}
 
 	if ctx.Err() != nil {
-		return stats, stderr.String(), contextCause(ctx)
+		return stats, stderr.String(), executor.ContextCause(ctx)
 	}
 	if parseErr != nil {
 		return stats, stderr.String(), parseErr
 	}
 	return stats, stderr.String(), waitErr
-}
-
-func stopProcessGroup(pid int, done <-chan error, grace time.Duration) error {
-	interruptErr := signalProcessGroup(pid, syscall.SIGINT)
-	if interruptErr != nil {
-		_ = signalProcessGroup(pid, syscall.SIGKILL)
-		<-done
-		return interruptErr
-	}
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return nil
-	case <-timer.C:
-		if err := signalProcessGroup(pid, syscall.SIGKILL); err != nil {
-			return err
-		}
-		<-done
-		return nil
-	}
-}
-
-func signalProcessGroup(pid int, signal syscall.Signal) error {
-	if pid <= 0 {
-		return fmt.Errorf("invalid process id %d", pid)
-	}
-	err := syscall.Kill(-pid, signal)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
-}
-
-func errWithOutput(err error, output string) error {
-	if strings.TrimSpace(output) == "" {
-		return err
-	}
-	return fmt.Errorf("%w: %s", err, strings.TrimSpace(output))
-}
-
-type limitedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	originalLen := len(p)
-	remaining := b.limit - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return originalLen, nil
-	}
-	if len(p) > remaining {
-		_, _ = b.buf.Write(p[:remaining])
-		b.truncated = true
-		return originalLen, nil
-	}
-	_, _ = b.buf.Write(p)
-	return originalLen, nil
-}
-
-func (b *limitedBuffer) String() string {
-	if b.truncated {
-		return b.buf.String() + "\n...[truncated]"
-	}
-	return b.buf.String()
 }

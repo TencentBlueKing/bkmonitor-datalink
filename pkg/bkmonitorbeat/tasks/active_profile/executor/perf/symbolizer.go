@@ -3,7 +3,7 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package perf
 
 import (
 	"bufio"
@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
 const (
@@ -551,8 +553,8 @@ func startSymbolizerProcess(ctx context.Context, path string, args []string) (*s
 		_ = stdin.Close()
 		return nil, err
 	}
-	leaveResourceLimit(ctx, cmd.Process.Pid)
-	preferChildOOMKill(ctx, cmd.Process.Pid)
+	executor.LeaveResourceLimit(ctx, cmd.Process.Pid)
+	executor.PreferChildOOMKill(ctx, cmd.Process.Pid)
 	process := &symbolizerProcess{
 		cmd:    cmd,
 		stdin:  stdin,

@@ -5,7 +5,7 @@
 
 //go:build !windows
 
-package executor
+package perf
 
 import (
 	"context"

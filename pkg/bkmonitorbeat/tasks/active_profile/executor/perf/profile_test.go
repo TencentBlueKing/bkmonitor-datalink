@@ -3,7 +3,7 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package perf
 
 import (
 	"context"
@@ -17,6 +17,9 @@ import (
 	"time"
 
 	pprofprofile "github.com/google/pprof/profile"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/internal/executortest"
 )
 
 type fakeInlineSymbolizer struct {
@@ -154,7 +157,7 @@ func TestParseSampleIdentity(t *testing.T) {
 }
 
 func TestParseFrameUnknownWithDSOOffset(t *testing.T) {
-	frame, ok := parseFrame("  7f00 [unknown] (/usr/lib64/libc.so.6+0x1234)", offsetModeDSOFF)
+	frame, ok := parseFrame("  7f00 [unknown] (/usr/lib64/libc.so.6+0x1234)", executor.OffsetModeDSOFF)
 	if !ok {
 		t.Fatal("parseFrame returned false")
 	}
@@ -170,7 +173,7 @@ func TestParseFrameUnknownWithDSOOffset(t *testing.T) {
 // 第一列对非内核 DSO 本身就是文件偏移。
 func TestParseFrameLegacyOffsetMode(t *testing.T) {
 	t.Run("userspace frame uses the first column as a file offset", func(t *testing.T) {
-		frame, ok := parseFrame("  235d3 memset+0x53 (/usr/lib64/ld-2.31.so)", offsetModeLegacyIP)
+		frame, ok := parseFrame("  235d3 memset+0x53 (/usr/lib64/ld-2.31.so)", executor.OffsetModeLegacyIP)
 		if !ok {
 			t.Fatal("parseFrame returned false")
 		}
@@ -182,7 +185,7 @@ func TestParseFrameLegacyOffsetMode(t *testing.T) {
 	t.Run("kernel frame keeps the raw ip", func(t *testing.T) {
 		frame, ok := parseFrame(
 			"  ffffffff81234567 native_write_msr+0x7 ([kernel.kallsyms])",
-			offsetModeLegacyIP,
+			executor.OffsetModeLegacyIP,
 		)
 		if !ok {
 			t.Fatal("parseFrame returned false")
@@ -194,7 +197,7 @@ func TestParseFrameLegacyOffsetMode(t *testing.T) {
 
 	// 同一行在 dsoff 模式下不应该被当成偏移：那时第一列是 raw ip。
 	t.Run("dsoff mode keeps the first column as an address", func(t *testing.T) {
-		frame, ok := parseFrame("  235d3 memset+0x53 (/usr/lib64/ld-2.31.so)", offsetModeDSOFF)
+		frame, ok := parseFrame("  235d3 memset+0x53 (/usr/lib64/ld-2.31.so)", executor.OffsetModeDSOFF)
 		if !ok {
 			t.Fatal("parseFrame returned false")
 		}
@@ -209,14 +212,14 @@ func TestScriptFieldCandidatesCoverLegacyPerf(t *testing.T) {
 		t.Fatal("a legacy candidate is required to support perf < 6.4")
 	}
 	first := scriptFieldCandidates[0]
-	if !strings.Contains(first.Fields, "dsoff") || first.Mode != offsetModeDSOFF {
+	if !strings.Contains(first.Fields, "dsoff") || first.Mode != executor.OffsetModeDSOFF {
 		t.Fatalf("the preferred candidate must request dsoff: %+v", first)
 	}
 	for _, candidate := range scriptFieldCandidates[1:] {
 		if strings.Contains(candidate.Fields, "dsoff") {
 			t.Fatalf("fallback candidates must not request dsoff: %+v", candidate)
 		}
-		if candidate.Mode != offsetModeLegacyIP {
+		if candidate.Mode != executor.OffsetModeLegacyIP {
 			t.Fatalf("fallback candidates must read the first column as an offset: %+v", candidate)
 		}
 		// 覆盖到 4.x：period 在这些版本上可用，保留它以获得准确的样本权重。
@@ -413,7 +416,7 @@ func TestConvertPerfScriptContextCancelledStopsConversion(t *testing.T) {
 }
 
 func TestDefaultProfileBuildLimits(t *testing.T) {
-	limits := defaultProfileBuildLimits()
+	limits := executor.DefaultProfileBuildLimits()
 	if limits.MaxFramesPerSample != 1_024 ||
 		limits.MaxStringBytes != 4_096 ||
 		limits.MaxMappings != 8_192 ||
@@ -429,7 +432,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
 	tests := []struct {
 		name     string
 		script   string
-		limits   profileBuildLimits
+		limits   executor.ProfileBuildLimits
 		resource string
 	}{
 		{
@@ -439,7 +442,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   2 second (/tmp/a)
 
 `,
-			limits:   profileBuildLimits{MaxFramesPerSample: 1},
+			limits:   executor.ProfileBuildLimits{MaxFramesPerSample: 1},
 			resource: "sample_stack_depth",
 		},
 		{
@@ -448,7 +451,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   1 first (/tmp/a)
 
 `,
-			limits:   profileBuildLimits{MaxStringBytes: 4},
+			limits:   executor.ProfileBuildLimits{MaxStringBytes: 4},
 			resource: "comm_string_bytes",
 		},
 		{
@@ -457,7 +460,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   1 first (/tmp/long-dso)
 
 `,
-			limits:   profileBuildLimits{MaxStringBytes: 4},
+			limits:   executor.ProfileBuildLimits{MaxStringBytes: 4},
 			resource: "dso_string_bytes",
 		},
 		{
@@ -466,7 +469,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   1 long-symbol (/a)
 
 `,
-			limits:   profileBuildLimits{MaxStringBytes: 4},
+			limits:   executor.ProfileBuildLimits{MaxStringBytes: 4},
 			resource: "symbol_string_bytes",
 		},
 		{
@@ -476,7 +479,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   2 second (/tmp/b)
 
 `,
-			limits:   profileBuildLimits{MaxMappings: 1},
+			limits:   executor.ProfileBuildLimits{MaxMappings: 1},
 			resource: "mappings",
 		},
 		{
@@ -486,7 +489,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   2 second (/tmp/a)
 
 `,
-			limits:   profileBuildLimits{MaxLocations: 1},
+			limits:   executor.ProfileBuildLimits{MaxLocations: 1},
 			resource: "locations",
 		},
 		{
@@ -496,7 +499,7 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
   2 second (/tmp/a)
 
 `,
-			limits:   profileBuildLimits{MaxFunctions: 1},
+			limits:   executor.ProfileBuildLimits{MaxFunctions: 1},
 			resource: "functions",
 		},
 		{
@@ -508,7 +511,7 @@ cpu 2 1.100: 10 cpu-clock:
   1 first (/tmp/a)
 
 `,
-			limits:   profileBuildLimits{MaxUniqueSamples: 1},
+			limits:   executor.ProfileBuildLimits{MaxUniqueSamples: 1},
 			resource: "unique_samples",
 		},
 		{
@@ -522,7 +525,7 @@ cpu 2 1.100: 10 cpu-clock:
   2 second (/tmp/a)
 
 `,
-			limits:   profileBuildLimits{MaxUniqueSampleFrameRefs: 2},
+			limits:   executor.ProfileBuildLimits{MaxUniqueSampleFrameRefs: 2},
 			resource: "unique_sample_frame_refs",
 		},
 	}
@@ -538,7 +541,7 @@ cpu 2 1.100: 10 cpu-clock:
 				outputPath,
 				conf,
 			)
-			var limitErr *profileConversionLimitError
+			var limitErr *executor.ProfileConversionLimitError
 			if !errors.As(err, &limitErr) || limitErr.Resource != test.resource {
 				t.Fatalf("conversion error = %v, want resource %q", err, test.resource)
 			}
@@ -552,13 +555,13 @@ cpu 2 1.100: 10 cpu-clock:
 // 开启内存保护时，转换每新增 uniqueSamplesPerMemoryCheck 个唯一样本同步复查一次，触发时
 // 取消本次执行并让转换以同一个原因失败。
 func TestProfileBuilderChecksMemoryEveryUniqueSamples(t *testing.T) {
-	probe := &fakeResourceProbe{memoryAvailable: 1024 * bytesPerMB}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1024 * executor.BytesPerMB}
+	guard := executor.NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	conf := validPerfConfig()
 	conf.OutputDir = t.TempDir()
 	conf.ResourceGuard = guard
-	conf.ResourceGuardPolicy = ResourceGuardPolicy{RunDir: conf.OutputDir, ProtectBeat: true}
+	conf.ResourceGuardPolicy = executor.ResourceGuardPolicy{RunDir: conf.OutputDir, ProtectBeat: true}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	unregister, err := guard.Register(conf.OutputDir, time.Now(), conf.ResourceGuardPolicy, cancel)
@@ -569,7 +572,7 @@ func TestProfileBuilderChecksMemoryEveryUniqueSamples(t *testing.T) {
 	builder := newProfileBuilderWithSymbolizer(conf, nil)
 	defer builder.close()
 
-	probe.set(64*bytesPerMB, 0)
+	probe.Set(64*executor.BytesPerMB, 0)
 	for pid := 1; pid <= uniqueSamplesPerMemoryCheck; pid++ {
 		err = builder.addSample(perfSample{
 			Period: 10,
@@ -581,15 +584,17 @@ func TestProfileBuilderChecksMemoryEveryUniqueSamples(t *testing.T) {
 			t.Fatalf("sample %d checked memory before the interval: %v", pid, err)
 		}
 	}
-	if !errors.Is(err, ErrMemoryLimit) {
+	if !errors.Is(err, executor.ErrMemoryLimit) {
 		t.Fatalf("addSample() error = %v, want ErrMemoryLimit", err)
 	}
-	assertGuardCause(t, ctx, resourceMemory, guardKindPressure)
+	if cause := context.Cause(ctx); !errors.Is(cause, executor.ErrMemoryLimit) {
+		t.Fatalf("context cause = %v, want the memory pressure that cancelled the run", cause)
+	}
 }
 
 func TestDuplicateStackOnlyAddsWeightNotFrameReferences(t *testing.T) {
 	conf := validPerfConfig()
-	conf.ProfileBuildLimits = profileBuildLimits{MaxUniqueSampleFrameRefs: 2}
+	conf.ProfileBuildLimits = executor.ProfileBuildLimits{MaxUniqueSampleFrameRefs: 2}
 	builder := newProfileBuilderWithSymbolizer(conf, nil)
 	defer builder.close()
 	sample := perfSample{
@@ -639,7 +644,7 @@ func TestSymbolizedProfileStringLimits(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			conf := validPerfConfig()
-			conf.ProfileBuildLimits = profileBuildLimits{MaxStringBytes: 4}
+			conf.ProfileBuildLimits = executor.ProfileBuildLimits{MaxStringBytes: 4}
 			builder := newProfileBuilderWithSymbolizer(
 				conf,
 				&fakeInlineSymbolizer{frames: []symbolizedFrame{test.frame}},
@@ -653,7 +658,7 @@ func TestSymbolizedProfileStringLimits(t *testing.T) {
 				PID:    123,
 				Frames: []perfFrame{{IP: 1, DSO: "/a", Symbol: "fn"}},
 			})
-			var limitErr *profileConversionLimitError
+			var limitErr *executor.ProfileConversionLimitError
 			if !errors.As(err, &limitErr) || limitErr.Resource != test.resource {
 				t.Fatalf("addSample() error = %v, want resource %q", err, test.resource)
 			}
@@ -732,11 +737,11 @@ func TestConvertPerfScriptHandlesSpacesOperatorsAndSameAddressInlines(t *testing
 	}
 
 	// 验证不带括号参数的 operator new / operator delete 也不会坍缩成 operator
-	fNew, ok := parseFrame("  400100 operator new+0x10 (/usr/lib64/libstdc++.so.6+0x100)", offsetModeDSOFF)
+	fNew, ok := parseFrame("  400100 operator new+0x10 (/usr/lib64/libstdc++.so.6+0x100)", executor.OffsetModeDSOFF)
 	if !ok || fNew.Symbol != "operator new" || fNew.DSO != "/usr/lib64/libstdc++.so.6" || fNew.DSOOffset != 0x100 {
 		t.Fatalf("parseFrame(operator new) = (%+v, %t)", fNew, ok)
 	}
-	fDel, ok := parseFrame("  400200 operator delete+0x10 (/usr/lib64/libstdc++.so.6+0x200)", offsetModeDSOFF)
+	fDel, ok := parseFrame("  400200 operator delete+0x10 (/usr/lib64/libstdc++.so.6+0x200)", executor.OffsetModeDSOFF)
 	if !ok || fDel.Symbol != "operator delete" || fDel.DSO != "/usr/lib64/libstdc++.so.6" || fDel.DSOOffset != 0x200 {
 		t.Fatalf("parseFrame(operator delete) = (%+v, %t)", fDel, ok)
 	}

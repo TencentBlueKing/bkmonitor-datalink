@@ -5,7 +5,7 @@
 
 //go:build linux
 
-package executor
+package perf
 
 import (
 	"os"

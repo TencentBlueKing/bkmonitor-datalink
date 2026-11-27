@@ -3,12 +3,13 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package perf
 
 import (
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
 func validPerfConfig() perfConfig {
@@ -21,7 +22,7 @@ func validPerfConfig() perfConfig {
 		Event:               eventCPUClock,
 		PerfPath:            "perf",
 		OutputDir:           "/tmp/profile",
-		Labels: SampleLabels{
+		Labels: executor.SampleLabels{
 			BizID:       11,
 			TaskID:      1001,
 			ScheduledAt: 1786521405518,
@@ -34,10 +35,10 @@ func validPerfConfig() perfConfig {
 // unknown 帧的 DSO 归类是运维定位"函数名缺失"的唯一依据，格式要稳定：按转换器给出的
 // 顺序原样拼接，没有 unknown 帧时返回空串，让调用方跳过这行日志。
 func TestUnknownDSOSummary(t *testing.T) {
-	if got := (&Result{}).UnknownDSOSummary(); got != "" {
+	if got := (&executor.Result{}).UnknownDSOSummary(); got != "" {
 		t.Fatalf("UnknownDSOSummary() = %q, want empty when nothing is unknown", got)
 	}
-	result := &Result{UnknownDSOTop: []dsoCount{
+	result := &executor.Result{UnknownDSOTop: []executor.DSOCount{
 		{DSO: "/usr/local/bin/workload", Count: 812},
 		{DSO: "[unknown]", Count: 34},
 	}}

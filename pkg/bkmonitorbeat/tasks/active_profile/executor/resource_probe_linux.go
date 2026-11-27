@@ -44,7 +44,7 @@ type linuxResourceProbe struct {
 	cgroupWarnOnce sync.Once
 }
 
-func newHostResourceProbe() resourceProbe {
+func newHostResourceProbe() ResourceProbe {
 	return &linuxResourceProbe{
 		meminfoPath:    "/proc/meminfo",
 		selfCgroupPath: "/proc/self/cgroup",

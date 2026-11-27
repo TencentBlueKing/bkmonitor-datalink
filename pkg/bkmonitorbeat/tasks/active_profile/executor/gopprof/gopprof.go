@@ -3,7 +3,7 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package gopprof
 
 import (
 	"bytes"
@@ -23,6 +23,7 @@ import (
 	pprofprofile "github.com/google/pprof/profile"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -51,7 +52,7 @@ const (
 
 	// goPprofParseBaseBytes 与 goPprofParseFactor 估算解析、加标签和重新序列化一份 pprof 的
 	// 内存：实测 Beat 增量为未压缩大小的 12~19 倍，外加十几 MB 的固定开销。
-	goPprofParseBaseBytes = 20 * bytesPerMB
+	goPprofParseBaseBytes = 20 * executor.BytesPerMB
 	goPprofParseFactor    = 20
 )
 
@@ -77,9 +78,9 @@ var (
 func RunGoPprof(
 	ctx context.Context,
 	conf *configs.ActiveProfileTaskConfig,
-	req Request,
-) (result *Result, returnErr error) {
-	result = &Result{}
+	req executor.Request,
+) (result *executor.Result, returnErr error) {
+	result = &executor.Result{}
 	endpoint, timeout, err := goPprofEndpoint(conf)
 	if err != nil {
 		return result, err
@@ -89,10 +90,10 @@ func RunGoPprof(
 	// "context canceled"。与 perf 路径同一套处理方式。
 	guardedCtx, cancelGuard := context.WithCancelCause(ctx)
 	defer cancelGuard(nil)
-	unregister, err := defaultResourceGuard.Register(
+	unregister, err := executor.DefaultResourceGuard.Register(
 		req.RunDir,
 		time.Now(),
-		resourceGuardPolicyFromConfig(conf, req.RunDir),
+		executor.ResourceGuardPolicyFromConfig(conf, req.RunDir),
 		cancelGuard,
 	)
 	if err != nil {
@@ -101,7 +102,7 @@ func RunGoPprof(
 	}
 	defer func() {
 		unregister()
-		guardErr := resourceGuardError(context.Cause(guardedCtx))
+		guardErr := executor.AsResourceGuardError(context.Cause(guardedCtx))
 		if guardErr == nil {
 			return
 		}
@@ -115,7 +116,7 @@ func RunGoPprof(
 	defer cancelFetch()
 	payload, err := fetchGoPprof(fetchCtx, endpoint)
 	if err != nil {
-		return result, MarkError(ErrGoEndpoint, err)
+		return result, executor.MarkError(executor.ErrGoEndpoint, err)
 	}
 	payload, release, err := reserveGoPprofParse(req.RunDir, endpoint, payload)
 	if err != nil {
@@ -125,11 +126,11 @@ func RunGoPprof(
 
 	profile, err := pprofprofile.ParseData(payload)
 	if err != nil {
-		return result, MarkError(ErrGoEndpoint, fmt.Errorf("parse go pprof payload from %s: %w", endpoint, err))
+		return result, executor.MarkError(executor.ErrGoEndpoint, fmt.Errorf("parse go pprof payload from %s: %w", endpoint, err))
 	}
 	if len(profile.Sample) == 0 {
-		return result, MarkError(
-			ErrEmptyProfile,
+		return result, executor.MarkError(
+			executor.ErrEmptyProfile,
 			fmt.Errorf("go pprof endpoint %s returned a profile without samples", endpoint),
 		)
 	}
@@ -184,7 +185,7 @@ func goPprofEndpoint(conf *configs.ActiveProfileTaskConfig) (string, time.Durati
 		endpoint.Path = goPprofHeapPath
 		return endpoint.String(), goPprofHeapTimeout, nil
 	default:
-		return "", 0, MarkError(ErrInvalidConfig, fmt.Errorf("unsupported golang collection_type %q", conf.CollectionType))
+		return "", 0, executor.MarkError(executor.ErrInvalidConfig, fmt.Errorf("unsupported golang collection_type %q", conf.CollectionType))
 	}
 }
 
@@ -212,7 +213,7 @@ func fetchGoPprof(ctx context.Context, endpoint string) ([]byte, error) {
 		return nil, fmt.Errorf("read go pprof response from %s: %w", endpoint, err)
 	}
 	if len(payload) == 0 {
-		return nil, fmt.Errorf("go pprof endpoint %s returned no data: %w", endpoint, ErrEmptyProfile)
+		return nil, fmt.Errorf("go pprof endpoint %s returned no data: %w", endpoint, executor.ErrEmptyProfile)
 	}
 	if len(payload) > goPprofResponseLimit {
 		return nil, fmt.Errorf(
@@ -227,7 +228,7 @@ func fetchGoPprof(ctx context.Context, endpoint string) ([]byte, error) {
 // 的内存，返回可直接交给 ParseData 的 pprof 与释放函数。ParseData 不可中途打断，只能在
 // 解析之前拒绝。未开启内存保护时原样返回。
 func reserveGoPprofParse(runID, endpoint string, payload []byte) ([]byte, func(), error) {
-	headroom, protected, err := defaultResourceGuard.memoryHeadroom(runID)
+	headroom, protected, err := executor.DefaultResourceGuard.MemoryHeadroom(runID)
 	if err != nil || !protected {
 		return payload, func() {}, err
 	}
@@ -242,31 +243,31 @@ func reserveGoPprofParse(runID, endpoint string, payload []byte) ([]byte, func()
 	if len(payload) >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
 		reader, err := gzip.NewReader(bytes.NewReader(payload))
 		if err != nil {
-			return nil, func() {}, MarkError(ErrGoEndpoint, fmt.Errorf("decompress go pprof from %s: %w", endpoint, err))
+			return nil, func() {}, executor.MarkError(executor.ErrGoEndpoint, fmt.Errorf("decompress go pprof from %s: %w", endpoint, err))
 		}
 		defer reader.Close()
 		data, err = io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 		if err != nil {
-			return nil, func() {}, MarkError(ErrGoEndpoint, fmt.Errorf("decompress go pprof from %s: %w", endpoint, err))
+			return nil, func() {}, executor.MarkError(executor.ErrGoEndpoint, fmt.Errorf("decompress go pprof from %s: %w", endpoint, err))
 		}
 	}
 	if uint64(len(data)) > limit {
 		if limit == goPprofUncompressedLimit {
-			return nil, func() {}, MarkError(ErrMemoryLimit, fmt.Errorf(
+			return nil, func() {}, executor.MarkError(executor.ErrMemoryLimit, fmt.Errorf(
 				"go pprof from %s is too large to parse: its uncompressed size exceeds the %d MB limit",
-				endpoint, goPprofUncompressedLimit/bytesPerMB,
+				endpoint, goPprofUncompressedLimit/executor.BytesPerMB,
 			))
 		}
-		return nil, func() {}, MarkError(ErrMemoryLimit, fmt.Errorf(
+		return nil, func() {}, executor.MarkError(executor.ErrMemoryLimit, fmt.Errorf(
 			"go pprof from %s is too large to parse within the %d MB of memory left for profiling",
-			endpoint, headroom/bytesPerMB,
+			endpoint, headroom/executor.BytesPerMB,
 		))
 	}
 	estimate := goPprofParseBaseBytes + goPprofParseFactor*uint64(len(data))
-	release, err := defaultResourceGuard.reserveMemory(runID, estimate)
+	release, err := executor.DefaultResourceGuard.ReserveMemory(runID, estimate)
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("parse go pprof from %s needs about %d MB: %w",
-			endpoint, estimate/bytesPerMB, err)
+			endpoint, estimate/executor.BytesPerMB, err)
 	}
 	return data, release, nil
 }
@@ -275,8 +276,8 @@ func reserveGoPprofParse(runID, endpoint string, payload []byte) ([]byte, func()
 // 只在按 endpoint 端口反查到唯一监听进程时写入；反查不到时移除样本中应用自报的
 // pid/comm，保持标签不存在、不写占位值，避免与 Event processes 不一致。目标进程自己用
 // pprof.Do 打的其他标签一并保留。
-func labelGoProfileSamples(profile *pprofprofile.Profile, conf *configs.ActiveProfileTaskConfig, req Request) {
-	base := newBaseSampleLabels(SampleLabels{
+func labelGoProfileSamples(profile *pprofprofile.Profile, conf *configs.ActiveProfileTaskConfig, req executor.Request) {
+	base := executor.NewBaseSampleLabels(executor.SampleLabels{
 		BizID:       conf.GetBizID(),
 		TaskID:      conf.GetTaskID(),
 		ScheduledAt: req.ScheduledAt.UnixMilli(),

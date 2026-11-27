@@ -3,7 +3,7 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package perf
 
 import (
 	"errors"
@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
 // 只统计前后两次都读到的进程：窗口内退出的进程读不到结束值，不能把它的起始值
@@ -50,14 +52,14 @@ func TestTargetCPUUsedReportsUnmeasured(t *testing.T) {
 func TestEmptyProfileErrorExplainsIdleTarget(t *testing.T) {
 	conf := validPerfConfig()
 	conf.DurationSec = 30
-	base := fmt.Errorf("perf script contains no samples: %w", ErrEmptyProfile)
+	base := fmt.Errorf("perf script contains no samples: %w", executor.ErrEmptyProfile)
 
 	err := emptyProfileError(
 		base, conf,
 		map[int32]time.Duration{7: time.Second},
 		map[int32]time.Duration{7: time.Second + 23800*time.Microsecond},
 	)
-	if !errors.Is(err, ErrEmptyProfile) {
+	if !errors.Is(err, executor.ErrEmptyProfile) {
 		t.Fatalf("error chain lost ErrEmptyProfile: %v", err)
 	}
 	want := "perf script contains no samples: empty profile: " +
@@ -73,10 +75,10 @@ func TestEmptyProfileErrorExplainsIdleTarget(t *testing.T) {
 func TestEmptyProfileErrorWithoutMeasurementOmitsUsage(t *testing.T) {
 	conf := validPerfConfig()
 	conf.FrequencyHz = 999
-	base := fmt.Errorf("perf script contains no samples: %w", ErrEmptyProfile)
+	base := fmt.Errorf("perf script contains no samples: %w", executor.ErrEmptyProfile)
 
 	err := emptyProfileError(base, conf, nil, nil)
-	if !errors.Is(err, ErrEmptyProfile) {
+	if !errors.Is(err, executor.ErrEmptyProfile) {
 		t.Fatalf("error chain lost ErrEmptyProfile: %v", err)
 	}
 	message := err.Error()
@@ -91,10 +93,10 @@ func TestEmptyProfileErrorWithoutMeasurementOmitsUsage(t *testing.T) {
 // 目标在采样窗口内全部退出时，没有样本与频率无关：只说明进程退出，不给调参建议。
 func TestEmptyProfileErrorReportsExitedTargets(t *testing.T) {
 	conf := validPerfConfig()
-	base := fmt.Errorf("perf script contains no samples: %w", ErrEmptyProfile)
+	base := fmt.Errorf("perf script contains no samples: %w", executor.ErrEmptyProfile)
 
 	err := emptyProfileError(base, conf, map[int32]time.Duration{7: time.Second}, map[int32]time.Duration{})
-	if !errors.Is(err, ErrEmptyProfile) {
+	if !errors.Is(err, executor.ErrEmptyProfile) {
 		t.Fatalf("error chain lost ErrEmptyProfile: %v", err)
 	}
 	want := "perf script contains no samples: empty profile: " +

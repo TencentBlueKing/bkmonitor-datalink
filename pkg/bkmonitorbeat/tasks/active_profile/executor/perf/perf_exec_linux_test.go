@@ -5,7 +5,7 @@
 
 //go:build linux
 
-package executor
+package perf
 
 import (
 	"context"
@@ -16,14 +16,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/internal/executortest"
 )
 
 func TestRunPerfCPUExecutesPerfDirectly(t *testing.T) {
-	conf := newTestTaskConfig(t, int32(os.Getpid()))
+	conf := executortest.NewTaskConfig(t, int32(os.Getpid()))
 	conf.PerfPath = writeFakePerf(t)
 	runDir := filepath.Join(conf.OutputDir, "run")
 
-	result, err := RunCPU(context.Background(), conf, Request{
+	result, err := RunCPU(context.Background(), conf, executor.Request{
 		ScheduledAt: time.UnixMilli(conf.Schedule.ExecuteAt),
 		PIDs:        []int32{int32(os.Getpid())},
 		RunDir:      runDir,
@@ -193,23 +196,22 @@ func TestExecutePerfResourceGuardRejectsBeforePerf(t *testing.T) {
 	if err := os.WriteFile(perfPath, []byte(fmt.Sprintf("#!/bin/sh\ntouch %q\n", marker)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	probe := &fakeResourceProbe{memoryAvailable: 512}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 512}
+	guard := executor.NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	conf := validPerfConfig()
 	conf.PIDs = []int32{int32(os.Getpid())}
 	conf.PerfPath = perfPath
 	conf.OutputDir = t.TempDir()
 	conf.ResourceGuard = guard
-	conf.ResourceGuardPolicy = ResourceGuardPolicy{
+	conf.ResourceGuardPolicy = executor.ResourceGuardPolicy{
 		RunDir:             conf.OutputDir,
 		MinFreeMemoryBytes: 512,
 		MaxDiskUsageBytes:  1024,
 	}
 
 	result, err := executePerf(context.Background(), conf)
-	var guardErr *ResourceGuardError
-	if !errors.As(err, &guardErr) || guardErr.Resource != resourceMemory {
+	if !errors.Is(err, executor.ErrMemoryLimit) {
 		t.Fatalf("executePerf() error=%v result=%+v", err, result)
 	}
 	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
@@ -220,21 +222,21 @@ func TestExecutePerfResourceGuardRejectsBeforePerf(t *testing.T) {
 func TestExecutePerfResourceGuardStopsRunningPerf(t *testing.T) {
 	started := filepath.Join(t.TempDir(), "record-started")
 	perfPath := writeBlockingFakePerf(t, started)
-	probe := &fakeResourceProbe{memoryAvailable: 4096}
-	guard := newResourceGuard(probe, 10*time.Millisecond)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 4096}
+	guard := executor.NewResourceGuardWithProbe(probe, 10*time.Millisecond)
 	defer guard.Close()
 	conf := validPerfConfig()
 	conf.PIDs = []int32{int32(os.Getpid())}
 	conf.PerfPath = perfPath
 	conf.OutputDir = t.TempDir()
 	conf.ResourceGuard = guard
-	conf.ResourceGuardPolicy = ResourceGuardPolicy{
+	conf.ResourceGuardPolicy = executor.ResourceGuardPolicy{
 		RunDir:             conf.OutputDir,
 		MinFreeMemoryBytes: 1024,
 	}
 
 	type response struct {
-		result perfResult
+		result executor.Result
 		err    error
 	}
 	done := make(chan response, 1)
@@ -243,11 +245,10 @@ func TestExecutePerfResourceGuardStopsRunningPerf(t *testing.T) {
 		done <- response{result: result, err: err}
 	}()
 	waitForFile(t, started)
-	probe.set(512, 0)
+	probe.Set(512, 0)
 	select {
 	case response := <-done:
-		var guardErr *ResourceGuardError
-		if !errors.As(response.err, &guardErr) || guardErr.Resource != resourceMemory {
+		if !errors.Is(response.err, executor.ErrMemoryLimit) {
 			t.Fatalf("executePerf() error=%v result=%+v", response.err, response.result)
 		}
 		if response.result.Success {
@@ -263,12 +264,12 @@ func TestExecutePerfStopsPerfScriptOnConversionLimit(t *testing.T) {
 	conf.PIDs = []int32{int32(os.Getpid())}
 	conf.PerfPath = writeBlockingScriptFakePerf(t)
 	conf.OutputDir = t.TempDir()
-	conf.ProfileBuildLimits = profileBuildLimits{MaxUniqueSamples: 1}
+	conf.ProfileBuildLimits = executor.ProfileBuildLimits{MaxUniqueSamples: 1}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	result, err := executePerf(ctx, conf)
-	if err == nil || !isProfileConversionLimitError(err) {
+	if err == nil || !executor.IsProfileConversionLimitError(err) {
 		t.Fatalf("executePerf() error=%v result=%+v", err, result)
 	}
 	if _, statErr := os.Stat(result.ProfilePath); !os.IsNotExist(statErr) {
@@ -288,7 +289,7 @@ func TestPreflightSelectsDSOFFWhenSupported(t *testing.T) {
 		t.Fatalf("executePerf() error = %v result=%+v", err, result)
 	}
 	if !strings.Contains(result.Preflight.ScriptFields, "dsoff") ||
-		result.Preflight.OffsetMode != offsetModeDSOFF {
+		result.Preflight.OffsetMode != executor.OffsetModeDSOFF {
 		t.Fatalf("unexpected field probe result: %+v", result.Preflight)
 	}
 }
@@ -308,7 +309,7 @@ func TestPreflightFallsBackWhenDSOFFRejected(t *testing.T) {
 	if strings.Contains(result.Preflight.ScriptFields, "dsoff") {
 		t.Fatalf("legacy perf must not keep the dsoff field: %q", result.Preflight.ScriptFields)
 	}
-	if result.Preflight.OffsetMode != offsetModeLegacyIP {
+	if result.Preflight.OffsetMode != executor.OffsetModeLegacyIP {
 		t.Fatalf("legacy perf must read the first column as an offset: %+v", result.Preflight)
 	}
 	if !result.Success || result.SampleCount != 1 {
@@ -402,7 +403,7 @@ func TestPreflightCommandTimeoutIsPerfUnavailable(t *testing.T) {
 	conf.OutputDir = t.TempDir()
 
 	_, err := executePerf(context.Background(), conf)
-	if !errors.Is(err, ErrPerfUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+	if !errors.Is(err, executor.ErrPerfUnavailable) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("executePerf() error = %v, want perf unavailable without deadline exceeded", err)
 	}
 	if !strings.Contains(err.Error(), "perf event probe failed: timed out after 200ms") {

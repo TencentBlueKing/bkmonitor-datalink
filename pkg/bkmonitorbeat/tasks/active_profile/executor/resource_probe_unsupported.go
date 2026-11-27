@@ -13,7 +13,7 @@ type unsupportedResourceProbe struct {
 	directoryUsageProbe
 }
 
-func newHostResourceProbe() resourceProbe {
+func newHostResourceProbe() ResourceProbe {
 	return unsupportedResourceProbe{}
 }
 

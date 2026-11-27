@@ -3,7 +3,7 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package gopprof
 
 import (
 	"bytes"
@@ -26,12 +26,14 @@ import (
 	pprofprofile "github.com/google/pprof/profile"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/internal/executortest"
 )
 
 // newTestGoTaskConfig 构造一个指向给定 endpoint 的 Golang 采集配置。
 func newTestGoTaskConfig(t *testing.T, collectionType, host string, port int) *configs.ActiveProfileTaskConfig {
 	t.Helper()
-	conf := newTestTaskConfig(t, 1)
+	conf := executortest.NewTaskConfig(t, 1)
 	conf.CollectionMethod = configs.ActiveProfileMethodGolang
 	conf.CollectionType = collectionType
 	conf.ProcessSelector = configs.ActiveProfileProcessSelector{}
@@ -90,7 +92,7 @@ func newTestGoPprofServer(t *testing.T, handler http.HandlerFunc) (string, int) 
 
 // parseResultProfile 解析采集结果里的产物。Golang 采集不落盘，产物只存在于
 // Result.ProfileData 中。
-func parseResultProfile(t *testing.T, result *Result) *pprofprofile.Profile {
+func parseResultProfile(t *testing.T, result *executor.Result) *pprofprofile.Profile {
 	t.Helper()
 	if len(result.ProfileData) == 0 {
 		t.Fatal("result carries no in-memory profile")
@@ -114,11 +116,11 @@ func TestRunGoPprofLabelsSamples(t *testing.T) {
 	})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
-	req := Request{
+	req := executor.Request{
 		ScheduledAt:       time.UnixMilli(1788310800000),
 		RunDir:            t.TempDir(),
 		IP:                "192.0.2.10",
-		GoEndpointProcess: &GoEndpointProcess{PID: 4321, Comm: "workload"},
+		GoEndpointProcess: &executor.GoEndpointProcess{PID: 4321, Comm: "workload"},
 	}
 
 	result, err := RunGoPprof(context.Background(), conf, req)
@@ -178,7 +180,7 @@ func TestRunGoPprofKeepsProfileInMemory(t *testing.T) {
 	t.Run("default writes nothing to the run dir", func(t *testing.T) {
 		conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
 		runDir := t.TempDir()
-		result, err := RunGoPprof(context.Background(), conf, Request{
+		result, err := RunGoPprof(context.Background(), conf, executor.Request{
 			ScheduledAt: time.UnixMilli(1788310800000),
 			RunDir:      runDir,
 		})
@@ -203,7 +205,7 @@ func TestRunGoPprofKeepsProfileInMemory(t *testing.T) {
 	t.Run("keep_artifacts writes the same bytes", func(t *testing.T) {
 		conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
 		conf.KeepArtifacts = true
-		result, err := RunGoPprof(context.Background(), conf, Request{
+		result, err := RunGoPprof(context.Background(), conf, executor.Request{
 			ScheduledAt: time.UnixMilli(1788310800000),
 			RunDir:      t.TempDir(),
 		})
@@ -226,7 +228,7 @@ func TestRunGoPprofKeepsProfileInMemory(t *testing.T) {
 // ProfileReader 要屏蔽两种载体的差异：内存产物直接读，落盘产物从文件读。
 func TestResultProfileReader(t *testing.T) {
 	t.Run("in-memory profile", func(t *testing.T) {
-		result := &Result{ProfileData: []byte("in-memory")}
+		result := &executor.Result{ProfileData: []byte("in-memory")}
 		reader, err := result.ProfileReader()
 		if err != nil {
 			t.Fatalf("ProfileReader() error = %v", err)
@@ -243,7 +245,7 @@ func TestResultProfileReader(t *testing.T) {
 		if err := os.WriteFile(path, []byte("on-disk"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		result := &Result{ProfilePath: path}
+		result := &executor.Result{ProfilePath: path}
 		reader, err := result.ProfileReader()
 		if err != nil {
 			t.Fatalf("ProfileReader() error = %v", err)
@@ -256,7 +258,7 @@ func TestResultProfileReader(t *testing.T) {
 	})
 
 	t.Run("no profile at all", func(t *testing.T) {
-		if _, err := (&Result{}).ProfileReader(); err == nil {
+		if _, err := (&executor.Result{}).ProfileReader(); err == nil {
 			t.Fatal("ProfileReader() error = nil, want a missing-profile error")
 		}
 	})
@@ -270,7 +272,7 @@ func TestRunGoPprofOmitsProcessLabelsWhenEndpointProcessUnknown(t *testing.T) {
 	})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
-	result, err := RunGoPprof(context.Background(), conf, Request{
+	result, err := RunGoPprof(context.Background(), conf, executor.Request{
 		ScheduledAt: time.UnixMilli(1788310800000),
 		RunDir:      t.TempDir(),
 	})
@@ -297,7 +299,7 @@ func TestRunGoPprofImmediateCarriesTaskIDLabel(t *testing.T) {
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
 	conf.TaskID = 30521
-	result, err := RunGoPprof(context.Background(), conf, Request{
+	result, err := RunGoPprof(context.Background(), conf, executor.Request{
 		ScheduledAt: time.UnixMilli(1788310800000),
 		RunDir:      t.TempDir(),
 	})
@@ -334,7 +336,7 @@ func TestRunGoPprofHeapUsesSnapshotEndpoint(t *testing.T) {
 	})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoHeap, host, port)
-	result, err := RunGoPprof(context.Background(), conf, Request{
+	result, err := RunGoPprof(context.Background(), conf, executor.Request{
 		ScheduledAt: time.UnixMilli(1788310800000),
 		RunDir:      t.TempDir(),
 	})
@@ -363,7 +365,7 @@ func TestRunGoPprofReportsEndpointFailure(t *testing.T) {
 	})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
-	_, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()})
+	_, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()})
 	if err == nil {
 		t.Fatal("RunGoPprof() error = nil, want an endpoint failure")
 	}
@@ -388,20 +390,20 @@ func TestRunGoPprofRejectsProfileWithoutSamples(t *testing.T) {
 	})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
-	_, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()})
+	_, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()})
 	if err == nil || !strings.Contains(err.Error(), "without samples") {
 		t.Fatalf("RunGoPprof() error = %v, want a profile-without-samples failure", err)
 	}
 }
 
 // withStubbedResourceGuard 用受控探针替换进程级资源保护，测试结束后恢复。
-func withStubbedResourceGuard(t *testing.T, probe resourceProbe) {
+func withStubbedResourceGuard(t *testing.T, probe executor.ResourceProbe) {
 	t.Helper()
-	original := defaultResourceGuard
-	stub := newResourceGuard(probe, time.Hour)
-	defaultResourceGuard = stub
+	original := executor.DefaultResourceGuard
+	stub := executor.NewResourceGuardWithProbe(probe, time.Hour)
+	executor.DefaultResourceGuard = stub
 	t.Cleanup(func() {
-		defaultResourceGuard = original
+		executor.DefaultResourceGuard = original
 		stub.Close()
 	})
 }
@@ -416,7 +418,7 @@ func TestRunGoPprofRejectedByHostMemoryWatermark(t *testing.T) {
 		_, _ = w.Write(payload)
 	})
 	// 探针报告宿主只剩 64 MB，低于下面配置的 100 MB 水位。
-	withStubbedResourceGuard(t, &fakeResourceProbe{memoryAvailable: 64 << 20})
+	withStubbedResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 64 << 20})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
 	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
@@ -425,12 +427,11 @@ func TestRunGoPprofRejectedByHostMemoryWatermark(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()})
+	_, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()})
 	if err == nil {
 		t.Fatal("RunGoPprof() error = nil, want a host memory watermark rejection")
 	}
-	guardErr := resourceGuardError(err)
-	if guardErr == nil || guardErr.Resource != resourceMemory {
+	if !errors.Is(err, executor.ErrMemoryLimit) {
 		t.Fatalf("error = %v, want a memory ResourceGuardError", err)
 	}
 	if requested.Load() {
@@ -445,7 +446,7 @@ func TestRunGoPprofSkipsGuardWhenDisabled(t *testing.T) {
 		_, _ = w.Write(payload)
 	})
 	// 探针报告的可用内存远低于水位；开关关闭时不该被读到。
-	probe := &fakeResourceProbe{memoryAvailable: 1}
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1}
 	withStubbedResourceGuard(t, probe)
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoCPU, host, port)
@@ -457,12 +458,12 @@ func TestRunGoPprofSkipsGuardWhenDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()}); err != nil {
+	if _, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()}); err != nil {
 		t.Fatalf("RunGoPprof() error = %v", err)
 	}
-	probe.mu.Lock()
-	calls := probe.memoryCalls
-	probe.mu.Unlock()
+	probe.Mu.Lock()
+	calls := probe.MemoryCalls
+	probe.Mu.Unlock()
 	if calls != 0 {
 		t.Errorf("memory probe was called %d times with protection disabled", calls)
 	}
@@ -487,15 +488,15 @@ func TestRunGoPprofRejectsProfileBeyondMemoryBudget(t *testing.T) {
 		_, _ = w.Write(payload.Bytes())
 	})
 	// 低水位取保留余量 64 MB，剩余 36 MB 扣掉固定开销后只容得下约 0.8 MB 的未压缩 pprof。
-	withStubbedResourceGuard(t, &fakeResourceProbe{memoryAvailable: 100 * bytesPerMB})
+	withStubbedResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 100 * executor.BytesPerMB})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoHeap, host, port)
 	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
 	if err := conf.Clean(); err != nil {
 		t.Fatal(err)
 	}
-	_, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()})
-	if !errors.Is(err, ErrMemoryLimit) || !strings.Contains(err.Error(), "too large to parse") {
+	_, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()})
+	if !errors.Is(err, executor.ErrMemoryLimit) || !strings.Contains(err.Error(), "too large to parse") {
 		t.Fatalf("RunGoPprof() error = %v, want a memory_limit rejection before parsing", err)
 	}
 }
@@ -505,23 +506,35 @@ func TestRunGoPprofReleasesMemoryReservation(t *testing.T) {
 	host, port := newTestGoPprofServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(payload)
 	})
-	withStubbedResourceGuard(t, &fakeResourceProbe{memoryAvailable: 1024 * bytesPerMB})
+	withStubbedResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 1024 * executor.BytesPerMB})
 
 	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoHeap, host, port)
 	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
 	if err := conf.Clean(); err != nil {
 		t.Fatal(err)
 	}
-	result, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()})
+	result, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("RunGoPprof() error = %v", err)
 	}
 	if parsed := parseResultProfile(t, result); len(parsed.Sample) != 1 {
 		t.Fatalf("samples = %d, want 1", len(parsed.Sample))
 	}
-	if reserved := defaultResourceGuard.reservedMemory; reserved != 0 {
-		t.Fatalf("reserved memory = %d after the run", reserved)
+	// 预约必须已经释放：新登记的执行仍能占住低水位之外的全部可用内存，漏放 1 字节都会失败。
+	runID := t.TempDir()
+	_, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	unregister, err := executor.DefaultResourceGuard.Register(runID, time.Now(),
+		executor.ResourceGuardPolicy{RunDir: runID, ProtectBeat: true}, cancel)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer unregister()
+	release, err := executor.DefaultResourceGuard.ReserveMemory(runID, (1024-64)*executor.BytesPerMB-1)
+	if err != nil {
+		t.Fatalf("the run leaked its memory reservation: %v", err)
+	}
+	release()
 }
 
 func TestGoPprofEndpoint(t *testing.T) {
@@ -598,15 +611,17 @@ func TestReserveGoPprofParseCapsUncompressedLimitWithoutCgroup(t *testing.T) {
 	}
 
 	// 模拟无 cgroup 上限的 256 GB 主机
-	withStubbedResourceGuard(t, &fakeResourceProbe{memoryAvailable: 256 * 1024 * bytesPerMB})
+	withStubbedResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 256 * 1024 * executor.BytesPerMB})
 	runID := t.TempDir()
+	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoHeap, "127.0.0.1", 6060)
+	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
+	if err := conf.Clean(); err != nil {
+		t.Fatal(err)
+	}
 	_, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	unregister, err := defaultResourceGuard.Register(runID, time.Now(), ResourceGuardPolicy{
-		RunDir:             runID,
-		ProtectBeat:        true,
-		StartHeadroomBytes: goStartHeadroomBytes,
-	}, cancel)
+	unregister, err := executor.DefaultResourceGuard.Register(runID, time.Now(),
+		executor.ResourceGuardPolicyFromConfig(conf, runID), cancel)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +629,7 @@ func TestReserveGoPprofParseCapsUncompressedLimitWithoutCgroup(t *testing.T) {
 
 	_, release, err := reserveGoPprofParse(runID, "http://127.0.0.1:6060/debug/pprof/heap", compressed.Bytes())
 	defer release()
-	if !errors.Is(err, ErrMemoryLimit) || !strings.Contains(err.Error(), "uncompressed size exceeds") {
+	if !errors.Is(err, executor.ErrMemoryLimit) || !strings.Contains(err.Error(), "uncompressed size exceeds") {
 		t.Fatalf("reserveGoPprofParse() error = %v, want ErrMemoryLimit naming the static uncompressed limit", err)
 	}
 }
@@ -655,7 +670,7 @@ func TestRunGoPprofDoesNotRetainIdleConnections(t *testing.T) {
 		if err := conf.Clean(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := RunGoPprof(context.Background(), conf, Request{RunDir: t.TempDir()}); err != nil {
+		if _, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()}); err != nil {
 			t.Fatalf("RunGoPprof(%s) error = %v", srv.URL, err)
 		}
 	}
@@ -701,7 +716,7 @@ func TestRunGoPprofStripsAppPIDCommLabelsWhenEndpointUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := RunGoPprof(context.Background(), conf, Request{
+	result, err := RunGoPprof(context.Background(), conf, executor.Request{
 		ScheduledAt: time.UnixMilli(conf.Schedule.ExecuteAt),
 		RunDir:      t.TempDir(),
 		IP:          "10.0.0.1",

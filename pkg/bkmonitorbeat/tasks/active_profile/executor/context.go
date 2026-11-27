@@ -3,16 +3,15 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-//go:build !linux
-
 package executor
 
 import (
 	"context"
-	"fmt"
 )
 
-func executePerf(_ context.Context, _ perfConfig) (perfResult, error) {
-	err := MarkError(ErrPerfUnavailable, fmt.Errorf("active profiling with perf is supported on linux only"))
-	return perfResult{Message: err.Error()}, err
+func ContextCause(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return ctx.Err()
 }

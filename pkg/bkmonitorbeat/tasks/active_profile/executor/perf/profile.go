@@ -3,7 +3,7 @@
 // Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
 // Licensed under the MIT License (the "License");
 
-package executor
+package perf
 
 import (
 	"bufio"
@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -21,13 +20,15 @@ import (
 	"time"
 
 	pprofprofile "github.com/google/pprof/profile"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
 type profileStats struct {
 	Samples                 int64
 	TotalFrames             int64
 	UnknownFrames           int64
-	UnknownDSOTop           []dsoCount
+	UnknownDSOTop           []executor.DSOCount
 	SymbolizationStatus     string
 	SymbolizerBackend       string
 	SymbolizationCandidates int64
@@ -84,7 +85,7 @@ func convertPerfScriptReaderContext(
 		return stats, err
 	}
 	if stats.Samples == 0 {
-		return stats, fmt.Errorf("perf script contains no samples: %w", ErrEmptyProfile)
+		return stats, fmt.Errorf("perf script contains no samples: %w", executor.ErrEmptyProfile)
 	}
 
 	stats.UnknownFrames = builder.unknownFrames
@@ -101,16 +102,16 @@ func convertPerfScriptReaderContext(
 	stats.SymbolizationUnresolved = builder.symbolizationUnresolved
 	stats.SymbolizationError = builder.symbolizationError()
 
-	if err := contextCause(ctx); err != nil {
+	if err := executor.ContextCause(ctx); err != nil {
 		return stats, err
 	}
 	if err := builder.profile.CheckValid(); err != nil {
 		return stats, fmt.Errorf("validate pprof: %w", err)
 	}
-	if err := contextCause(ctx); err != nil {
+	if err := executor.ContextCause(ctx); err != nil {
 		return stats, err
 	}
-	if err := writeProfileAtomicContext(ctx, builder.profile, outputPath); err != nil {
+	if err := executor.WriteProfileAtomicContext(ctx, builder.profile, outputPath); err != nil {
 		return stats, err
 	}
 	return stats, nil
@@ -161,7 +162,7 @@ func parsePerfScriptReaderContext(
 	defaultPeriod := int64(time.Second) / int64(conf.FrequencyHz)
 	eventToken := conf.Event + ":"
 
-	limits := conf.ProfileBuildLimits.normalized()
+	limits := conf.ProfileBuildLimits.Normalized()
 	flush := func() error {
 		if current == nil || len(current.Frames) == 0 {
 			current = nil
@@ -183,7 +184,7 @@ func parsePerfScriptReaderContext(
 		// system profiles. Checking every 256 lines keeps cancellation prompt
 		// while preserving streaming throughput.
 		if lines&255 == 0 {
-			if err := contextCause(ctx); err != nil {
+			if err := executor.ContextCause(ctx); err != nil {
 				return stats, err
 			}
 		}
@@ -200,7 +201,7 @@ func parsePerfScriptReaderContext(
 			}
 			comm, pid := parseSampleIdentity(line)
 			if len(comm) > limits.MaxStringBytes {
-				return stats, newProfileConversionLimitError(
+				return stats, executor.NewProfileConversionLimitError(
 					"comm_string_bytes",
 					limits.MaxStringBytes,
 					len(comm),
@@ -219,21 +220,21 @@ func parsePerfScriptReaderContext(
 		frame, ok := parseFrame(line, conf.OffsetMode)
 		if ok {
 			if len(frame.DSO) > limits.MaxStringBytes {
-				return stats, newProfileConversionLimitError(
+				return stats, executor.NewProfileConversionLimitError(
 					"dso_string_bytes",
 					limits.MaxStringBytes,
 					len(frame.DSO),
 				)
 			}
 			if len(frame.Symbol) > limits.MaxStringBytes {
-				return stats, newProfileConversionLimitError(
+				return stats, executor.NewProfileConversionLimitError(
 					"symbol_string_bytes",
 					limits.MaxStringBytes,
 					len(frame.Symbol),
 				)
 			}
 			if len(current.Frames) >= limits.MaxFramesPerSample {
-				return stats, newProfileConversionLimitError(
+				return stats, executor.NewProfileConversionLimitError(
 					"sample_stack_depth",
 					limits.MaxFramesPerSample,
 					len(current.Frames)+1,
@@ -245,7 +246,7 @@ func parsePerfScriptReaderContext(
 	if err := scanner.Err(); err != nil {
 		return stats, err
 	}
-	if err := contextCause(ctx); err != nil {
+	if err := executor.ContextCause(ctx); err != nil {
 		return stats, err
 	}
 	if err := flush(); err != nil {
@@ -289,7 +290,7 @@ func isKernelDSO(dso string) bool {
 	return dso == "" || strings.HasPrefix(dso, "[")
 }
 
-func parseFrame(line string, mode scriptOffsetMode) (perfFrame, bool) {
+func parseFrame(line string, mode executor.ScriptOffsetMode) (perfFrame, bool) {
 	trimmed := strings.TrimSpace(line)
 	sep := strings.IndexAny(trimmed, " \t")
 	if sep <= 0 {
@@ -353,7 +354,7 @@ func parseFrame(line string, mode scriptOffsetMode) (perfFrame, bool) {
 	// 内核模块（.ko）同样被 perf 视为内核 DSO 而打印 raw ip，这里按 DSO 名无法区分，
 	// 属于已知的次要偏差：用户态 CPU profile 中内核模块占比极低，且其符号通常已由
 	// perf 自己的 sym 字段解出。
-	if mode == offsetModeLegacyIP && !frame.HasDSOOffset && !isKernelDSO(frame.DSO) {
+	if mode == executor.OffsetModeLegacyIP && !frame.HasDSOOffset && !isKernelDSO(frame.DSO) {
 		frame.DSOOffset = frame.IP
 		frame.HasDSOOffset = true
 	}
@@ -401,7 +402,7 @@ type profileBuilder struct {
 	totalFrames           int64
 	unknownFrames         int64
 	unknownByDSO          map[string]int64
-	limits                profileBuildLimits
+	limits                executor.ProfileBuildLimits
 	uniqueSampleFrameRefs int
 	// checkMemory 在开启内存保护时按新增唯一样本同步复查内存，未开启时为 nil。
 	checkMemory func() error
@@ -440,12 +441,12 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 				{Type: "samples", Unit: "count"},
 				{Type: "cpu", Unit: "nanoseconds"},
 			},
-			PeriodType:    &pprofprofile.ValueType{Type: periodTypeCPU, Unit: "nanoseconds"},
+			PeriodType:    &pprofprofile.ValueType{Type: executor.PeriodTypeCPU, Unit: "nanoseconds"},
 			Period:        period,
 			TimeNanos:     time.Now().Add(-time.Duration(conf.DurationSec) * time.Second).UnixNano(),
 			DurationNanos: int64(time.Duration(conf.DurationSec) * time.Second),
 		},
-		baseSampleLabels:       newBaseSampleLabels(conf.Labels),
+		baseSampleLabels:       executor.NewBaseSampleLabels(conf.Labels),
 		resolvers:              make(map[string]*elfResolver),
 		mappings:               make(map[string]*pprofprofile.Mapping),
 		functions:              make(map[string]*pprofprofile.Function),
@@ -455,7 +456,7 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 		nextFuncID:             1,
 		nextLocID:              1,
 		unknownByDSO:           make(map[string]int64),
-		limits:                 conf.ProfileBuildLimits.normalized(),
+		limits:                 conf.ProfileBuildLimits.Normalized(),
 		symbolizer:             symbolizer,
 		symbolCache:            make(map[string][]symbolizedFrame),
 		maxSymbolizedLocations: defaultMaxSymbolizedLocations,
@@ -463,9 +464,9 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 		maxELFResolvers:        defaultMaxELFResolvers,
 	}
 	builder.resolveAddress = builder.symbolAddress
-	if conf.ResourceGuard != nil && conf.ResourceGuardPolicy.memoryEnabled() {
+	if conf.ResourceGuard != nil && conf.ResourceGuardPolicy.MemoryEnabled() {
 		guard, runID := conf.ResourceGuard, conf.OutputDir
-		builder.checkMemory = func() error { return guard.checkMemory(runID) }
+		builder.checkMemory = func() error { return guard.CheckMemory(runID) }
 	}
 	return builder
 }
@@ -511,7 +512,7 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 		return nil
 	}
 	if len(b.sampleIndex) >= b.limits.MaxUniqueSamples {
-		return newProfileConversionLimitError(
+		return executor.NewProfileConversionLimitError(
 			"unique_samples",
 			b.limits.MaxUniqueSamples,
 			len(b.sampleIndex)+1,
@@ -519,7 +520,7 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 	}
 	attemptedFrameRefs := b.uniqueSampleFrameRefs + len(locations)
 	if attemptedFrameRefs > b.limits.MaxUniqueSampleFrameRefs {
-		return newProfileConversionLimitError(
+		return executor.NewProfileConversionLimitError(
 			"unique_sample_frame_refs",
 			b.limits.MaxUniqueSampleFrameRefs,
 			attemptedFrameRefs,
@@ -539,21 +540,6 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 	return nil
 }
 
-// newBaseSampleLabels 生成 pprof 的执行定位标签。ip 取主机执行时地址，解析不到时
-// 保持标签不存在。
-func newBaseSampleLabels(labels SampleLabels) map[string][]string {
-	base := map[string][]string{
-		"bk_biz_id":    {strconv.FormatInt(int64(labels.BizID), 10)},
-		"task_id":      {strconv.FormatInt(int64(labels.TaskID), 10)},
-		"scheduled_at": {strconv.FormatInt(labels.ScheduledAt, 10)},
-		"bk_host_id":   {strconv.FormatInt(labels.BKHostID, 10)},
-	}
-	if labels.IP != "" {
-		base["ip"] = []string{labels.IP}
-	}
-	return base
-}
-
 // sampleLabels 在执行定位标签之外附加进程标签，多进程合并产物依赖 pid/comm 区分。
 func (b *profileBuilder) sampleLabels(sample perfSample) map[string][]string {
 	label := make(map[string][]string, len(b.baseSampleLabels)+2)
@@ -565,10 +551,10 @@ func (b *profileBuilder) sampleLabels(sample perfSample) map[string][]string {
 	return label
 }
 
-func (b *profileBuilder) topUnknownDSOs(limit int) []dsoCount {
-	counts := make([]dsoCount, 0, len(b.unknownByDSO))
+func (b *profileBuilder) topUnknownDSOs(limit int) []executor.DSOCount {
+	counts := make([]executor.DSOCount, 0, len(b.unknownByDSO))
 	for dso, count := range b.unknownByDSO {
-		counts = append(counts, dsoCount{DSO: dso, Count: count})
+		counts = append(counts, executor.DSOCount{DSO: dso, Count: count})
 	}
 	sort.Slice(counts, func(i, j int) bool {
 		if counts[i].Count == counts[j].Count {
@@ -626,7 +612,7 @@ func (b *profileBuilder) mapping(dso string) (*pprofprofile.Mapping, error) {
 		return mapping, nil
 	}
 	if len(b.mappings) >= b.limits.MaxMappings {
-		return nil, newProfileConversionLimitError(
+		return nil, executor.NewProfileConversionLimitError(
 			"mappings",
 			b.limits.MaxMappings,
 			len(b.mappings)+1,
@@ -651,7 +637,7 @@ func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool
 		return location, locationHasFunction(location), nil
 	}
 	if len(b.locations) >= b.limits.MaxLocations {
-		return nil, false, newProfileConversionLimitError(
+		return nil, false, executor.NewProfileConversionLimitError(
 			"locations",
 			b.limits.MaxLocations,
 			len(b.locations)+1,
@@ -661,14 +647,14 @@ func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool
 	newFunctions := make(map[string]struct{}, len(frames))
 	for _, frameLine := range frames {
 		if len(frameLine.Function) > b.limits.MaxStringBytes {
-			return nil, false, newProfileConversionLimitError(
+			return nil, false, executor.NewProfileConversionLimitError(
 				"function_string_bytes",
 				b.limits.MaxStringBytes,
 				len(frameLine.Function),
 			)
 		}
 		if len(frameLine.File) > b.limits.MaxStringBytes {
-			return nil, false, newProfileConversionLimitError(
+			return nil, false, executor.NewProfileConversionLimitError(
 				"file_string_bytes",
 				b.limits.MaxStringBytes,
 				len(frameLine.File),
@@ -684,7 +670,7 @@ func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool
 		newFunctions[functionKey] = struct{}{}
 	}
 	if len(b.functions)+len(newFunctions) > b.limits.MaxFunctions {
-		return nil, false, newProfileConversionLimitError(
+		return nil, false, executor.NewProfileConversionLimitError(
 			"functions",
 			b.limits.MaxFunctions,
 			len(b.functions)+len(newFunctions),
@@ -868,7 +854,7 @@ func (b *profileBuilder) function(name, file string, startLine int64) (*pprofpro
 		return function, nil
 	}
 	if len(b.functions) >= b.limits.MaxFunctions {
-		return nil, newProfileConversionLimitError(
+		return nil, executor.NewProfileConversionLimitError(
 			"functions",
 			b.limits.MaxFunctions,
 			len(b.functions)+1,
@@ -998,60 +984,7 @@ func (r *elfResolver) offsetToVirtualAddress(offset uint64) (uint64, bool) {
 	return 0, false
 }
 
-func writeProfileAtomic(profile *pprofprofile.Profile, outputPath string) error {
-	return writeProfileAtomicContext(context.Background(), profile, outputPath)
-}
-
-func writeProfileAtomicContext(ctx context.Context, profile *pprofprofile.Profile, outputPath string) error {
-	if err := contextCause(ctx); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
-		return err
-	}
-	tmpPath := outputPath + ".tmp"
-	fp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	// 写未压缩的 protobuf：上报载荷要求的就是这个形态，采集端不做 gzip，避免产物
-	// 落盘与上报两处形态不一致。
-	if err := profile.WriteUncompressed(&contextWriter{ctx: ctx, writer: fp}); err != nil {
-		_ = fp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := contextCause(ctx); err != nil {
-		_ = fp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := fp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, outputPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
-}
-
-type contextWriter struct {
-	ctx    context.Context
-	writer io.Writer
-}
-
-func (w *contextWriter) Write(value []byte) (int, error) {
-	if err := contextCause(w.ctx); err != nil {
-		return 0, err
-	}
-	return w.writer.Write(value)
-}
-
-func contextCause(ctx context.Context) error {
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	return ctx.Err()
-}
+// uniqueSamplesPerMemoryCheck 是 perf 转换两次同步复查内存之间新增的唯一样本数。新的
+// Location 必然带来新的唯一样本，转换内存随唯一样本增长，实测每个约 4 KB，两次复查之间
+// 最多增长约 4 MB。
+const uniqueSamplesPerMemoryCheck = 1_024

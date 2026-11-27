@@ -5,7 +5,7 @@
 
 //go:build linux
 
-package executor
+package perf
 
 import (
 	"context"
@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
 // 进程级 CPU 时钟要能读到真实消耗：持续空转时读数必须增长。繁忙机器上线程会被抢占，
@@ -103,7 +105,7 @@ func TestExecutePerfExplainsEmptyProfile(t *testing.T) {
 	conf.OutputDir = t.TempDir()
 
 	result, err := executePerf(context.Background(), conf)
-	if !errors.Is(err, ErrEmptyProfile) {
+	if !errors.Is(err, executor.ErrEmptyProfile) {
 		t.Fatalf("executePerf() error = %v, want ErrEmptyProfile", err)
 	}
 	for _, want := range []string{

@@ -16,8 +16,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/define/stats"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/gopprof"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/perf"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -114,17 +112,10 @@ func collect(
 	ip string,
 	sink reportSink,
 ) ExecutionOutcome {
-	// Go 采集没有 process_selector：目标由 pprof endpoint 决定，进程只是采集后
-	// 尽力反查出来的标签来源，反查不到不影响本次执行。
-	var processes []ProcessResult
-	var err error
-	if conf.IsGolang() {
-		processes = resolveGoEndpointProcess(ctx, conf.CollectorConfig.IPAddress, conf.CollectorConfig.Port)
-	} else {
-		processes, err = resolveProcesses(&conf.ProcessSelector)
-		if err != nil {
-			return failedOutcome(ctx, err, nil)
-		}
+	method := collectors[conf.CollectionMethod]
+	processes, err := method.targets(ctx, conf)
+	if err != nil {
+		return failedOutcome(ctx, err, nil)
 	}
 
 	req := executor.Request{
@@ -133,20 +124,7 @@ func collect(
 		RunDir:      run.Dir,
 		IP:          ip,
 	}
-	var result *executor.Result
-	if conf.IsGolang() {
-		if len(processes) == 1 {
-			req.GoEndpointProcess = &executor.GoEndpointProcess{
-				PID:  processes[0].PID,
-				Comm: processes[0].ProcessName,
-			}
-		}
-		result, err = gopprof.RunGoPprof(ctx, conf, req)
-		logGoExecutorResult(run.Key, result)
-	} else {
-		result, err = perf.RunCPU(ctx, conf, req)
-		logExecutorResult(run.Key, result)
-	}
+	result, err := method.run(ctx, conf, req, processes, run.Key)
 	if err != nil {
 		return failedOutcome(ctx, err, processes)
 	}

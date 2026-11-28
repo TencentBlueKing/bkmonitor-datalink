@@ -283,7 +283,9 @@ at 99hz a sample needs 10.1ms of CPU from one thread on one CPU; ...`，用来�
 `partial_succeed`；全部不可用则为 `failed`。
 
 多进程用一次 `perf record -p pid1,pid2,...` 覆盖，一次 `perf script` 转成单个合并 pprof，
-样本靠 `pid/comm` 区分。
+样本靠 `pid/comm` 区分。转换流式读取 `perf script` 的输出：帧缓冲在样本之间复用，聚合键在
+复用缓冲里拼接，同一进程的唯一样本共用一份标签，Location 缓存按结构体键查找，常驻内存主要由
+唯一样本数决定。
 
 `process_selector.type: system` 是不进下发协议的本地调试能力，平台不会下发。
 
@@ -624,8 +626,10 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
 - 目标进程在容器内时，DSO 路径是容器内路径，宿主上的符号化会失败；当前不做容器路径映射。
 - 外部符号化工具解析畸形或恶意 ELF/DWARF 时，其自身瞬时内存无法由 Beat 的 Go 缓存上限
   约束。正式开启默认 `auto` 前需用目标发行版工具做畸形文件和大 DWARF 压测。
-- 未增加 Beat 自身 RSS/堆的硬上限。开关关闭时，进程内转换过大仍可能让 Beat 被所在 cgroup
-  OOM。
+- 未增加 Beat 自身 RSS/堆的硬上限。perf 与 Go 的转换在 Beat 进程内完成，内存随唯一样本数
+  增长：16 核上对 16 个满载 nginx worker 采 600 秒（52.8 万样本、25.2 万唯一样本），Beat 进程
+  峰值约 434 MiB，默认 30 秒约 67 MiB；对约 9 核的 etcd 采 600 秒 `go_cpu` 约 153 MiB。开关
+  关闭时，进程内转换过大仍可能让 Beat 被所在 cgroup OOM。
 - 复用 JVM 里已加载的 async-profiler 时，能力取决于对方的版本，实测 3.0 的 CPU 与分配在宿主上
   都可用；但 3.x 在容器里拿不到 perf_events 时 CPU 不会像 4.x 那样降级到 ctimer，该 JVM 以
   attach 失败跳过。对方正在录制（如持续 Profiling agent）时返回 "Profiler already started"，

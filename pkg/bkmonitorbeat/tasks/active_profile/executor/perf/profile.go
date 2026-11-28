@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,6 +149,9 @@ func parsePerfScriptReader(reader io.Reader, conf perfConfig, consume func(perfS
 	return parsePerfScriptReaderContext(context.Background(), reader, conf, consume)
 }
 
+// parsePerfScriptReaderContext 流式解析 perf script 输出，逐个样本交给 consume。consume 不能
+// 留存 sample.Frames：下一个样本复用同一块帧缓冲，长时间采集的样本数十万，逐个分配会让
+// 转换期间的分配量翻倍。
 func parsePerfScriptReaderContext(
 	ctx context.Context,
 	reader io.Reader,
@@ -155,7 +159,8 @@ func parsePerfScriptReaderContext(
 	consume func(perfSample) error,
 ) (profileStats, error) {
 	var (
-		current *perfSample
+		current perfSample
+		active  bool
 		stats   profileStats
 		lines   uint64
 	)
@@ -164,15 +169,15 @@ func parsePerfScriptReaderContext(
 
 	limits := conf.ProfileBuildLimits.Normalized()
 	flush := func() error {
-		if current == nil || len(current.Frames) == 0 {
-			current = nil
+		if !active || len(current.Frames) == 0 {
+			active = false
 			return nil
 		}
-		if err := consume(*current); err != nil {
+		active = false
+		if err := consume(current); err != nil {
 			return err
 		}
 		stats.Samples++
-		current = nil
 		return nil
 	}
 
@@ -207,14 +212,16 @@ func parsePerfScriptReaderContext(
 					len(comm),
 				)
 			}
-			current = &perfSample{
+			current = perfSample{
 				Period: parseSamplePeriod(line, eventToken, defaultPeriod),
 				Comm:   comm,
 				PID:    pid,
+				Frames: current.Frames[:0],
 			}
+			active = true
 			continue
 		}
-		if current == nil || !startsWithSpace(line) {
+		if !active || !startsWithSpace(line) {
 			continue
 		}
 		frame, ok := parseFrame(line, conf.OffsetMode)
@@ -386,16 +393,35 @@ func stripSymbolOffset(symbol string) string {
 	return symbol
 }
 
+// locationKey 是 Location 的缓存键。perf script 对同地址内联栈会按不同 Symbol 打印多帧，
+// 键纳入 Symbol 避免 inner->middle->outer 在同一 IP 撞缓存坍缩成 inner->inner->outer。
+type locationKey struct {
+	dso    string
+	ip     uint64
+	symbol string
+}
+
+type processKey struct {
+	pid  int64
+	comm string
+}
+
 type profileBuilder struct {
 	profile *pprofprofile.Profile
 	// baseSampleLabels 是本次执行的定位标签，与具体样本无关，因此只构造一次并在
 	// 所有样本间共享。
-	baseSampleLabels      map[string][]string
-	resolvers             map[string]*elfResolver
-	mappings              map[string]*pprofprofile.Mapping
-	functions             map[string]*pprofprofile.Function
-	locations             map[string]*pprofprofile.Location
-	sampleIndex           map[string]*pprofprofile.Sample
+	baseSampleLabels map[string][]string
+	// processLabels 是附加了 pid、comm 的样本标签，同一进程的唯一样本共用一份。
+	processLabels map[processKey]map[string][]string
+	resolvers     map[string]*elfResolver
+	mappings      map[string]*pprofprofile.Mapping
+	functions     map[string]*pprofprofile.Function
+	locations     map[locationKey]*pprofprofile.Location
+	sampleIndex   map[string]*pprofprofile.Sample
+	// sampleKey 与 sampleLocations 是 addSample 的复用缓冲：重复样本占绝大多数，只有
+	// 新的唯一样本才分配。
+	sampleKey             []byte
+	sampleLocations       []*pprofprofile.Location
 	nextMappingID         uint64
 	nextFuncID            uint64
 	nextLocID             uint64
@@ -447,10 +473,11 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 			DurationNanos: int64(time.Duration(conf.DurationSec) * time.Second),
 		},
 		baseSampleLabels:       executor.NewBaseSampleLabels(conf.Labels),
+		processLabels:          make(map[processKey]map[string][]string),
 		resolvers:              make(map[string]*elfResolver),
 		mappings:               make(map[string]*pprofprofile.Mapping),
 		functions:              make(map[string]*pprofprofile.Function),
-		locations:              make(map[string]*pprofprofile.Location),
+		locations:              make(map[locationKey]*pprofprofile.Location),
 		sampleIndex:            make(map[string]*pprofprofile.Sample),
 		nextMappingID:          1,
 		nextFuncID:             1,
@@ -485,9 +512,12 @@ func (b *profileBuilder) close() {
 }
 
 func (b *profileBuilder) addSample(sample perfSample) error {
-	locations := make([]*pprofprofile.Location, 0, len(sample.Frames))
-	keys := make([]string, 0, len(sample.Frames))
-	for _, frame := range sample.Frames {
+	locations := b.sampleLocations[:0]
+	key := append(b.sampleKey[:0], sample.Comm...)
+	key = append(key, 0)
+	key = strconv.AppendInt(key, sample.PID, 10)
+	key = append(key, 0)
+	for i, frame := range sample.Frames {
 		b.totalFrames++
 		location, known, err := b.location(frame)
 		if err != nil {
@@ -502,11 +532,14 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 			b.unknownByDSO[dso]++
 		}
 		locations = append(locations, location)
-		keys = append(keys, strconv.FormatUint(location.ID, 10))
+		if i > 0 {
+			key = append(key, ';')
+		}
+		key = strconv.AppendUint(key, location.ID, 10)
 	}
+	b.sampleLocations, b.sampleKey = locations, key
 
-	key := sample.Comm + "\x00" + strconv.FormatInt(sample.PID, 10) + "\x00" + strings.Join(keys, ";")
-	if existing, ok := b.sampleIndex[key]; ok {
+	if existing, ok := b.sampleIndex[string(key)]; ok {
 		existing.Value[0]++
 		existing.Value[1] += sample.Period
 		return nil
@@ -527,11 +560,11 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 		)
 	}
 	entry := &pprofprofile.Sample{
-		Location: locations,
+		Location: slices.Clone(locations),
 		Value:    []int64{1, sample.Period},
 		Label:    b.sampleLabels(sample),
 	}
-	b.sampleIndex[key] = entry
+	b.sampleIndex[string(key)] = entry
 	b.profile.Sample = append(b.profile.Sample, entry)
 	b.uniqueSampleFrameRefs = attemptedFrameRefs
 	if b.checkMemory != nil && len(b.sampleIndex)%uniqueSamplesPerMemoryCheck == 0 {
@@ -540,14 +573,23 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 	return nil
 }
 
-// sampleLabels 在执行定位标签之外附加进程标签，多进程合并产物依赖 pid/comm 区分。
+// sampleLabels 在执行定位标签之外附加进程标签，多进程合并产物依赖 pid/comm 区分。同一进程
+// 的唯一样本标签完全相同，共用一份 map：长时间多进程采集的唯一样本上十万，各复制一份会
+// 占上百 MB。产物写出前不会修改这些 map。
 func (b *profileBuilder) sampleLabels(sample perfSample) map[string][]string {
+	key := processKey{pid: sample.PID, comm: sample.Comm}
+	if label, ok := b.processLabels[key]; ok {
+		return label
+	}
+	// comm 引用 perf script 的整行，留存前复制。
+	key.comm = strings.Clone(key.comm)
 	label := make(map[string][]string, len(b.baseSampleLabels)+2)
-	for key, value := range b.baseSampleLabels {
-		label[key] = value
+	for name, value := range b.baseSampleLabels {
+		label[name] = value
 	}
 	label["pid"] = []string{strconv.FormatInt(sample.PID, 10)}
-	label["comm"] = []string{sample.Comm}
+	label["comm"] = []string{key.comm}
+	b.processLabels[key] = label
 	return label
 }
 
@@ -588,6 +630,7 @@ func (b *profileBuilder) getELFResolver(dso string) *elfResolver {
 		if len(b.resolvers) >= b.maxELFResolvers {
 			return nil
 		}
+		dso = strings.Clone(dso)
 		var err error
 		resolver, err = newELFResolver(dso)
 		if err != nil {
@@ -618,6 +661,7 @@ func (b *profileBuilder) mapping(dso string) (*pprofprofile.Mapping, error) {
 			len(b.mappings)+1,
 		)
 	}
+	dso = strings.Clone(dso)
 	mapping := &pprofprofile.Mapping{
 		ID:           b.nextMappingID,
 		File:         dso,
@@ -630,9 +674,7 @@ func (b *profileBuilder) mapping(dso string) (*pprofprofile.Mapping, error) {
 }
 
 func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool, error) {
-	// perf script 对同地址内联栈会按不同 Symbol 打印多帧；key 纳入 Symbol 避免
-	// inner->middle->outer 在同一 IP 撞缓存坍缩成 inner->inner->outer。
-	key := frame.DSO + "\x00" + strconv.FormatUint(frame.IP, 16) + "\x00" + frame.Symbol
+	key := locationKey{dso: frame.DSO, ip: frame.IP, symbol: frame.Symbol}
 	if location, ok := b.locations[key]; ok {
 		return location, locationHasFunction(location), nil
 	}
@@ -705,6 +747,8 @@ func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool
 	if len(location.Line) > 1 {
 		mapping.HasInlineFrames = true
 	}
+	// 帧里的字符串引用 perf script 的整行，留存前复制。
+	key.dso, key.symbol = strings.Clone(key.dso), strings.Clone(key.symbol)
 	b.locations[key] = location
 	b.profile.Location = append(b.profile.Location, location)
 	return location, locationHasFunction(location), nil
@@ -860,6 +904,7 @@ func (b *profileBuilder) function(name, file string, startLine int64) (*pprofpro
 			len(b.functions)+1,
 		)
 	}
+	name, file = strings.Clone(name), strings.Clone(file)
 	function := &pprofprofile.Function{
 		ID:         b.nextFuncID,
 		Name:       name,

@@ -103,6 +103,8 @@ func TestRequestTsDBMapOnlyForFieldMap(t *testing.T) {
 		return rec.Body.Bytes()
 	}
 
+	// 不依赖真实 ES，只锁定放行判定；存储不存在时接口返回空字段列表。
+	const bklogFieldMap = `{"bk_biz_id":2,"tsdb_map":{"a":[{"source_type":"bklog","storage_type":"elasticsearch","storage_id":"3","db":"*demo*"}]}}`
 	for _, tc := range []requestCase{
 		{
 			name: "查询拒绝显式 null", path: ts, body: `{"tsdb_map":null}`,
@@ -128,6 +130,12 @@ func TestRequestTsDBMapOnlyForFieldMap(t *testing.T) {
 		{
 			name: "时间序列接口忽略存储映射并记录来源", path: timeSeries,
 			body: `{"tsdb_map":{"a":[{"storage_type":"elasticsearch","db":"demo_*"}]}}`, decision: "ignored",
+		},
+		{
+			name: "放行日志平台形态的索引映射", path: fields, body: bklogFieldMap, decision: "allowed",
+		},
+		{
+			name: "网关代理放行日志平台形态的索引映射", path: proxiedFields, viaProxy: true, body: bklogFieldMap, decision: "allowed",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

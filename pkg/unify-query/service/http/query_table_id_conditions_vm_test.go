@@ -12,9 +12,9 @@ package http
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"testing"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	ffclient "github.com/thomaspoignant/go-feature-flag"
@@ -120,19 +120,21 @@ func TestQueryTsTableIDConditionsOnVM(t *testing.T) {
 	webFilter := `result_table_id="rt_web", __name__="flow_value"`
 
 	for name, c := range map[string]struct {
-		query   func(ctx context.Context) *structured.QueryTs
-		rts     []string
-		filters []string
+		query  func(ctx context.Context) *structured.QueryTs
+		rts    []string
+		filter string
 	}{
+		// 旧版选中了 rt_shop，却在 flow_value 的选择器后又拼了一组应用标签，MetricsQL 解析到第二个 { 时失败。
 		"structured, one application": {
 			query: func(context.Context) *structured.QueryTs { return tableConditionsQuery(applicationConditions("shop")) },
-			rts:   []string{"rt_shop"}, filters: []string{shopFilter},
+			rts:   []string{"rt_shop"}, filter: shopFilter,
 		},
+		// 旧版选中了 rt_shop 和 rt_web，生成执行语句时却报 table_id_conditions OR，查询返回 HTTP 400。
 		"structured, either application": {
 			query: func(context.Context) *structured.QueryTs {
 				return tableConditionsQuery(applicationConditions("shop", "web"))
 			},
-			rts: []string{"rt_shop", "rt_web"}, filters: []string{shopFilter, webFilter},
+			rts: []string{"rt_shop", "rt_web"}, filter: shopFilter + " or " + webFilter,
 		},
 		"promql label selector": {
 			query: func(ctx context.Context) *structured.QueryTs {
@@ -144,10 +146,22 @@ func TestQueryTsTableIDConditionsOnVM(t *testing.T) {
 				qts.SpaceUid = tableConditionsSpace
 				return qts
 			},
-			rts: []string{"rt_shop"}, filters: []string{shopFilter},
+			rts: []string{"rt_shop"}, filter: shopFilter,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Run("preview", func(t *testing.T) {
+				ctx := tableConditionsContext()
+				q := c.query(ctx)
+				qr, err := checkQueryTsToReference(ctx, q)
+				require.NoError(t, err)
+				preview, err := vmCheckMetricql(ctx, q, qr)
+				require.NoError(t, err)
+				_, err = metricsql.Parse(preview)
+				require.NoError(t, err, "%s", preview)
+				require.Equal(t, "count_over_time({"+c.filter+"}[5m])", preview)
+			})
+
 			ctx := tableConditionsContext()
 			result, err := queryTsWithPromEngine(ctx, c.query(ctx))
 			require.NoError(t, err)
@@ -158,15 +172,7 @@ func TestQueryTsTableIDConditionsOnVM(t *testing.T) {
 			vmExpand := metadata.GetExpand(ctx)
 			require.NotNil(t, vmExpand)
 			require.ElementsMatch(t, c.rts, vmExpand.ResultTableList)
-			filter := vmExpand.MetricFilterCondition["a"]
-			for _, want := range c.filters {
-				require.Contains(t, filter, want)
-			}
-			for _, other := range []string{shopFilter, webFilter} {
-				if !slices.Contains(c.filters, other) {
-					require.NotContains(t, filter, other)
-				}
-			}
+			require.Equal(t, c.filter, vmExpand.MetricFilterCondition["a"])
 		})
 	}
 }
@@ -181,18 +187,6 @@ func TestQueryTsTableIDConditionsWithoutMatchingTable(t *testing.T) {
 	require.Empty(t, response.Tables)
 	require.NotNil(t, response.Status)
 	require.Equal(t, metadata.SpaceTableIDFieldIsNotExists, response.Status.Code)
-}
-
-// check 预览与执行一致：MetricQL 里只有命中表的过滤条件，没有表标签条件。
-func TestCheckQueryTsTableIDConditionsPreview(t *testing.T) {
-	setupTableConditionsVM(t)
-	ctx := tableConditionsContext()
-	qts := tableConditionsQuery(applicationConditions("shop"))
-	qr, err := checkQueryTsToReference(ctx, qts)
-	require.NoError(t, err)
-	metricql, err := vmCheckMetricql(ctx, qts, qr)
-	require.NoError(t, err)
-	require.Equal(t, `count_over_time({result_table_id="rt_shop", __name__="flow_value"}[5m])`, metricql)
 }
 
 // 结构体与 PromQL 互转仍写回表标签条件（不带表的指标按数据源前缀命名），转回来条件不变。

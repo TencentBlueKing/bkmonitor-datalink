@@ -195,13 +195,13 @@ func TestCheckQueryTsTableIDConditionsPreview(t *testing.T) {
 	require.Equal(t, `count_over_time({result_table_id="rt_shop", __name__="flow_value"}[5m])`, metricql)
 }
 
-// 结构体与 PromQL 互转仍写回表标签条件，转回来条件不变。
+// 结构体与 PromQL 互转仍写回表标签条件（不带表的指标按数据源前缀命名），转回来条件不变。
 func TestStructToPromQLKeepsTableIDConditions(t *testing.T) {
 	setupTableConditionsVM(t)
 	ctx := tableConditionsContext()
 	converted, err := structToPromQL(ctx, tableConditionsQuery(applicationConditions("shop")))
 	require.NoError(t, err)
-	require.Equal(t, `count_over_time(flow{__bk_query_label_selector_apm_application_name="shop"}[5m])`, converted.PromQL)
+	require.Equal(t, `count_over_time(bkmonitor:flow{__bk_query_label_selector_apm_application_name="shop"}[5m])`, converted.PromQL)
 
 	back, err := promQLToStruct(ctx, converted)
 	require.NoError(t, err)

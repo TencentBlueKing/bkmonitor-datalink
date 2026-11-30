@@ -68,6 +68,6 @@ func TestQueryTs_ToPromExpr_TableIDConditionsOnlyRoute(t *testing.T) {
 	t.Run("struct to promql keeps the condition", func(t *testing.T) {
 		promQL, err := newQueryTs(single).ToPromQL(context.Background())
 		require.NoError(t, err)
-		require.Equal(t, `count_over_time(flow{__bk_query_label_selector_apm_application_name="shop"}[5m])`, promQL)
+		require.Equal(t, `count_over_time(bkmonitor:flow{__bk_query_label_selector_apm_application_name="shop"}[5m])`, promQL)
 	})
 }

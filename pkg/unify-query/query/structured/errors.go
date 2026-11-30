@@ -28,6 +28,8 @@ var (
 	ErrMissingValue                  = errors.New("missing value in condition")
 	// ErrInvalidTableIDConditions 表标签条件不能用于选表：分组、算子或正则不合法（ValidateTableIDConditions）。
 	ErrInvalidTableIDConditions = errors.New("invalid table_id_conditions")
+	// ErrInvalidFieldNameRegexp is_regexp 时 field_name 不是合法正则。
+	ErrInvalidFieldNameRegexp = errors.New("invalid field_name regexp")
 
 	ErrWrongExpressionFormat = errors.New("wrong expression format")
 )

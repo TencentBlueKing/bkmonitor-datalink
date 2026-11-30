@@ -406,7 +406,7 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 		return
 	}
 	// 选表在滚动会话建好之后才发生（queryRawWithScroll），畸形的表标签条件要在碰 Redis 会话之前报错。
-	if err = validateTableIDConditions(queryTs); err != nil {
+	if err = queryTs.ValidateTableIDConditions(ctx); err != nil {
 		return
 	}
 	if queryTs.IsSearchAfter {
@@ -842,23 +842,6 @@ func validateQueryTsDataSource(queryTs *structured.QueryTs) error {
 				"data_source 为 %q 时，table_id 与 table_id_conditions 不能同时为空（reference_name=%s）",
 				ds, q.ReferenceName,
 			)
-		}
-	}
-	return nil
-}
-
-// validateTableIDConditions 按选表时的同一规则（structured.ValidateTableIDConditions）校验每个查询的表标签条件，
-// 给选表之前就有副作用的入口用。
-func validateTableIDConditions(queryTs *structured.QueryTs) error {
-	if queryTs == nil {
-		return nil
-	}
-	for _, q := range queryTs.QueryList {
-		if q == nil {
-			continue
-		}
-		if err := structured.ValidateTableIDConditions(q.TableID, q.TableIDConditions); err != nil {
-			return err
 		}
 	}
 	return nil

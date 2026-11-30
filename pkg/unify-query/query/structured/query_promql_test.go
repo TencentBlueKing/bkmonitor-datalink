@@ -281,8 +281,9 @@ func TestE2E_PromQL_BkQueryLabelSelector_ToQueryMetric_GetTsDBList(t *testing.T)
 	assert.NotEmpty(t, metric.QueryList, "表标签条件 scene=log 应匹配到带 Labels 的 RT")
 }
 
-// TestE2E_PromQL_TableIDConditions_ToPromExpr_After_GetTsDBList 端到端：PromQL → QueryTs → ToQueryMetric 后再 ToPromExpr，表路由标签保留为 __bk_query_label_selector_*
-func TestE2E_PromQL_TableIDConditions_ToPromExpr_After_GetTsDBList(t *testing.T) {
+// TestE2E_PromQL_TableIDConditions_RoundTrip_After_GetTsDBList 端到端：PromQL → QueryTs → ToQueryMetric 选表后，
+// 再按互转选项（KeepTableIDConditions）转回 PromQL，表标签条件写回为 __bk_query_label_selector_*；执行路径不写回。
+func TestE2E_PromQL_TableIDConditions_RoundTrip_After_GetTsDBList(t *testing.T) {
 	log.InitTestLogger()
 	mock.Init()
 	ctx := metadata.InitHashID(context.Background())

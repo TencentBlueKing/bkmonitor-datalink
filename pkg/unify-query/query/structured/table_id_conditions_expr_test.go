@@ -11,6 +11,7 @@ package structured
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,6 +69,19 @@ func TestQueryTs_ToPromExpr_TableIDConditionsOnlyRoute(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, `count_over_time(a{__bk_query_label_selector_apm_application_name="shop"}[5m])`, expr.String())
 	})
+
+	// 互转与执行用同一个校验：修复前 contains 被写成 =、gt 和空算子也写成 =，与执行路径的结论相反。
+	for name, conditions := range map[string]AllConditions{
+		"contains":             {{{DimensionName: "apm_application_name", Value: []string{"shop"}, Operator: ConditionContains}}},
+		"gt":                   {{{DimensionName: "apm_application_name", Value: []string{"shop"}, Operator: "gt"}}},
+		"no operator":          {{{DimensionName: "apm_application_name", Value: []string{"shop"}}}},
+		"a single empty group": {{}},
+	} {
+		t.Run("struct to promql rejects "+name, func(t *testing.T) {
+			_, err := newQueryTs(conditions).ToPromQL(context.Background())
+			require.True(t, errors.Is(err, ErrInvalidTableIDConditions), "%v", err)
+		})
+	}
 
 	t.Run("struct to promql keeps the condition", func(t *testing.T) {
 		promQL, err := newQueryTs(single).ToPromQL(context.Background())

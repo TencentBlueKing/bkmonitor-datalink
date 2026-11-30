@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
 )
 
@@ -519,41 +520,61 @@ func matchResultTableLabelField(field ConditionField, labels map[string]string) 
 	}
 }
 
-// ValidateTableIDConditions 在按结果表 Labels 选表之前校验表标签条件，畸形输入具名报错，不再静默选错表：
+// ValidateTableIDConditions 在按结果表 Labels 选表之前校验表标签条件，畸形输入具名报错（400），不再静默选错表；
+// 被拒绝的查询按原因计数（unify_query_table_id_conditions_rejected_total）。互转（ToPromQL）写回条件前也调用它。
+//   - 任何空组都拒绝：空组匹配所有表。只有 `[]` 表示不过滤，`[[]]` 也拒绝（它还会跳过容器默认过滤和入参完整性检查）；
+//   - field_name 不能为空，值列表不能为空：ne、nreq 遇到表上没有该标签就判满足，会把结果扩成全表；eq、req 配空值会静默选不到表；
 //   - 算子只认 eq、ne、req、nreq，其余一律拒绝（matchResultTableLabelField 的 default 分支会把它们静默判为不满足）；
-//   - req、nreq 的每个值都先编译正则，不看表上有没有这个标签（nreq 遇到缺失标签直接判满足，非法正则不会被编译到）；
-//   - 有多个分组且其中有空组时拒绝（空组匹配所有表，会把结果悄悄扩成全部表）。`[]` 和只有一个空组的 `[[]]` 仍表示不过滤。
+//   - req、nreq 的每个值都先编译正则，不看表上有没有这个标签（nreq 遇到缺失标签直接判满足，非法正则不会被编译到）。
 //
-// 只在未指定 table_id / data_label 时校验：指定了的话条件不参与选表（DataList）。
-func ValidateTableIDConditions(tableID TableID, conditions AllConditions) error {
+// 只在未指定 table_id / data_label 时校验：指定了的话条件不参与选表（DataList）。分组下标从 1 开始。
+func ValidateTableIDConditions(ctx context.Context, tableID TableID, conditions AllConditions) error {
 	if db, _ := tableID.Split(); db != "" {
 		return nil
 	}
+	reason, err := checkTableIDConditions(conditions)
+	if err != nil {
+		metric.TableIDConditionsRejectedAdd(ctx, reason)
+	}
+	return err
+}
+
+func checkTableIDConditions(conditions AllConditions) (string, error) {
 	for index, group := range conditions {
+		number := index + 1
 		if len(group) == 0 {
-			if len(conditions) > 1 {
-				return fmt.Errorf("%w: group %d of %d is empty and would match every result table",
-					ErrInvalidTableIDConditions, index, len(conditions))
-			}
-			continue
+			return metric.TableIDConditionsEmptyGroup, fmt.Errorf(
+				"%w: group %d of %d is empty and would match every result table; send [] for no filter",
+				ErrInvalidTableIDConditions, number, len(conditions))
 		}
 		for _, field := range group {
+			if field.DimensionName == "" {
+				return metric.TableIDConditionsEmptyField, fmt.Errorf("%w: group %d: a condition has no field_name",
+					ErrInvalidTableIDConditions, number)
+			}
 			switch field.Operator {
-			case ConditionEqual, ConditionNotEqual:
-			case ConditionRegEqual, ConditionNotRegEqual:
+			case ConditionEqual, ConditionNotEqual, ConditionRegEqual, ConditionNotRegEqual:
+			default:
+				return metric.TableIDConditionsUnsupportedOp, fmt.Errorf(
+					"%w: group %d: field %q op %q is not supported, use eq, ne, req or nreq",
+					ErrInvalidTableIDConditions, number, field.DimensionName, field.Operator)
+			}
+			if len(field.Value) == 0 {
+				return metric.TableIDConditionsEmptyValue, fmt.Errorf("%w: group %d: field %q op %q has no value",
+					ErrInvalidTableIDConditions, number, field.DimensionName, field.Operator)
+			}
+			if field.Operator == ConditionRegEqual || field.Operator == ConditionNotRegEqual {
 				for _, value := range field.Value {
 					if _, err := regexp.Compile(value); err != nil {
-						return fmt.Errorf("%w: field %q op %q: invalid regexp %q: %s",
-							ErrInvalidTableIDConditions, field.DimensionName, field.Operator, value, err)
+						return metric.TableIDConditionsInvalidRegexp, fmt.Errorf(
+							"%w: group %d: field %q op %q: invalid regexp %q: %s",
+							ErrInvalidTableIDConditions, number, field.DimensionName, field.Operator, value, err)
 					}
 				}
-			default:
-				return fmt.Errorf("%w: field %q op %q is not supported, use eq, ne, req or nreq",
-					ErrInvalidTableIDConditions, field.DimensionName, field.Operator)
 			}
 		}
 	}
-	return nil
+	return "", nil
 }
 
 // MatchResultTableLabels 表标签匹配：AllConditions 形态，多组 OR（任一组内全部条件满足即通过）；空或 nil 视为不过滤（返回 true）。

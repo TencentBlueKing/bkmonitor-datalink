@@ -405,6 +405,10 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	if err = validateQueryTsDataSource(queryTs); err != nil {
 		return
 	}
+	// 选表在滚动会话建好之后才发生（queryRawWithScroll），畸形的表标签条件要在碰 Redis 会话之前报错。
+	if err = queryTs.ValidateTableIDConditions(ctx); err != nil {
+		return
+	}
 	if queryTs.IsSearchAfter {
 		err = fmt.Errorf("is_search_after is not supported by query_raw_with_scroll")
 		return

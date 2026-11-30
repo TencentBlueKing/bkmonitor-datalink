@@ -241,7 +241,8 @@ func TestPromQLWithBkQueryLabelSelector(t *testing.T) {
 	require.Equal(t, "cluster_id", q.TableIDConditions[0][1].DimensionName)
 	require.Equal(t, []string{"1"}, q.TableIDConditions[0][1].Value)
 
-	promExprOpt := &PromExprOption{}
+	// 往返转换：表标签条件写回 PromQL（执行路径不写，见 TestQueryTs_ToPromExpr_TableIDConditionsOnlyRoute）。
+	promExprOpt := &PromExprOption{KeepTableIDConditions: true}
 	promExprOpt.ReferenceNameMetric = make(map[string]string, len(ts.QueryList))
 	promExprOpt.ReferenceNameLabelMatcher = make(map[string][]*labels.Matcher, len(ts.QueryList))
 	for _, sub := range ts.QueryList {
@@ -280,8 +281,9 @@ func TestE2E_PromQL_BkQueryLabelSelector_ToQueryMetric_GetTsDBList(t *testing.T)
 	assert.NotEmpty(t, metric.QueryList, "表标签条件 scene=log 应匹配到带 Labels 的 RT")
 }
 
-// TestE2E_PromQL_TableIDConditions_ToPromExpr_After_GetTsDBList 端到端：PromQL → QueryTs → ToQueryMetric 后再 ToPromExpr，表路由标签保留为 __bk_query_label_selector_*
-func TestE2E_PromQL_TableIDConditions_ToPromExpr_After_GetTsDBList(t *testing.T) {
+// TestE2E_PromQL_TableIDConditions_RoundTrip_After_GetTsDBList 端到端：PromQL → QueryTs → ToQueryMetric 选表后，
+// 再按互转选项（KeepTableIDConditions）转回 PromQL，表标签条件写回为 __bk_query_label_selector_*；执行路径不写回。
+func TestE2E_PromQL_TableIDConditions_RoundTrip_After_GetTsDBList(t *testing.T) {
 	log.InitTestLogger()
 	mock.Init()
 	ctx := metadata.InitHashID(context.Background())
@@ -297,7 +299,8 @@ func TestE2E_PromQL_TableIDConditions_ToPromExpr_After_GetTsDBList(t *testing.T)
 	_, err = ts.QueryList[0].ToQueryMetric(ctx, influxdb.SpaceUid, nil)
 	require.NoError(t, err)
 
-	promExprOpt := &PromExprOption{}
+	// 往返转换：表标签条件写回 PromQL（执行路径不写，见 TestQueryTs_ToPromExpr_TableIDConditionsOnlyRoute）。
+	promExprOpt := &PromExprOption{KeepTableIDConditions: true}
 	promExprOpt.ReferenceNameMetric = make(map[string]string, len(ts.QueryList))
 	promExprOpt.ReferenceNameLabelMatcher = make(map[string][]*labels.Matcher, len(ts.QueryList))
 	for _, sub := range ts.QueryList {

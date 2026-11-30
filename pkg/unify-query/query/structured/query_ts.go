@@ -434,12 +434,17 @@ type PromExprOption struct {
 	ReferenceNameLabelMatcher   map[string][]*labels.Matcher
 	FunctionReplace             map[string]string
 	IgnoreTimeAggregationEnable bool
+	// KeepTableIDConditions 为 true 时，TableIDConditions 写成 __bk_query_label_selector_<维度> 留在表达式里，
+	// 只用于结构体与 PromQL 互转（ToPromQL）。执行和预览只用它选表：这段 matcher 不是序列上的标签，
+	// 写进存储语句会让语句不合法，即使语法能过也匹配不到数据。
+	KeepTableIDConditions bool
 }
 
 func (q *QueryTs) ToPromQL(ctx context.Context) (promQLString string, checkErr error) {
 	promExprOpt := &PromExprOption{
 		ReferenceNameMetric:       make(map[string]string),
 		ReferenceNameLabelMatcher: make(map[string][]*labels.Matcher),
+		KeepTableIDConditions:     true,
 	}
 	for _, ql := range q.QueryList {
 		if len(q.AddDimensions) > 0 {
@@ -554,6 +559,20 @@ func (q *QueryTs) toPromExpr(
 	return result, nil
 }
 
+// ValidateTableIDConditions 给选表之前就有副作用的入口用（query_raw_with_scroll 先建会话再选表）：
+// 只校验之后会经 DataList 选表的查询，范围与 ToQueryMetric 一致——bkdata 不选表，预先给了 tsdb_map 的引用不选表。
+func (q *QueryTs) ValidateTableIDConditions(ctx context.Context) error {
+	for _, query := range q.QueryList {
+		if query == nil || query.DataSource == BkData || len(q.TsDBMap[query.ReferenceName]) > 0 {
+			continue
+		}
+		if err := ValidateTableIDConditions(ctx, query.TableID, query.TableIDConditions); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func cloneQueryForPromExpr(source *Query) *Query {
 	query := *source
 	query.AggregateMethodList = append(AggregateMethodList(nil), source.AggregateMethodList...)
@@ -581,6 +600,7 @@ func clonePromExprOption(source *PromExprOption) *PromExprOption {
 		ReferenceNameLabelMatcher:   make(map[string][]*labels.Matcher, len(source.ReferenceNameLabelMatcher)),
 		FunctionReplace:             make(map[string]string, len(source.FunctionReplace)),
 		IgnoreTimeAggregationEnable: source.IgnoreTimeAggregationEnable,
+		KeepTableIDConditions:       source.KeepTableIDConditions,
 	}
 	for key, value := range source.ReferenceNameMetric {
 		option.ReferenceNameMetric[key] = value
@@ -1492,11 +1512,18 @@ func (q *Query) ToPromExpr(ctx context.Context, promExprOpt *PromExprOption) (pa
 		metricName = ""
 	}
 
-	routeMs, err := q.TableIDConditions.ToPromMatchers(ctx, encodeFunc)
-	if err != nil {
-		return nil, err
+	// 表标签条件只在结构体与 PromQL 互转时写回表达式；执行路径已在 ToQueryReference 里用它选过表。
+	if promExprOpt != nil && promExprOpt.KeepTableIDConditions {
+		// 互转与执行用同一个校验：畸形条件不能被改写成别的匹配（contains 写成 =、空算子写成 =）再写回。
+		if err := ValidateTableIDConditions(ctx, q.TableID, q.TableIDConditions); err != nil {
+			return nil, err
+		}
+		routeMs, err := q.TableIDConditions.ToPromMatchers(ctx, encodeFunc)
+		if err != nil {
+			return nil, err
+		}
+		matchers = append(matchers, routeMs...)
 	}
-	matchers = append(matchers, routeMs...)
 
 	result = &parser.VectorSelector{
 		Name:          metricName,

@@ -350,6 +350,10 @@ func (s *SpaceFilter) DataList(opt *TsDBOption) ([]*query.TsDBV2, error) {
 	if opt == nil {
 		return nil, fmt.Errorf("%s, %s", ErrEmptyTableID.Error(), ErrMetricMissing.Error())
 	}
+	// 表标签条件第一次用于选表的地方：结构化查询、PromQL 的 __bk_query_label_selector_、raw、check 与 info 接口都经这里。
+	if err := ValidateTableIDConditions(s.ctx, opt.TableID, opt.TableIDConditions); err != nil {
+		return nil, err
+	}
 
 	// 允许调用方仅通过 table_id_conditions 做全空间扫表路由
 	// 仅当 table_id、metric_name、table_id_conditions 三者都缺失时才判为"入参不完整"直接拒绝
@@ -375,7 +379,12 @@ func (s *SpaceFilter) DataList(opt *TsDBOption) ([]*query.TsDBV2, error) {
 
 	var fieldNameExp *regexp.Regexp
 	if opt.IsRegexp {
-		fieldNameExp = regexp.MustCompile(opt.FieldName)
+		// 指标名正则来自请求，不合法时具名报错，不能 panic。
+		exp, err := regexp.Compile(opt.FieldName)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %q: %s", ErrInvalidFieldNameRegexp, opt.FieldName, err)
+		}
+		fieldNameExp = exp
 	}
 
 	// tableID 去重，防止重复获取

@@ -49,7 +49,7 @@ type QueryOutput struct {
 }
 
 type QueryTs struct {
-	// TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name
+	// TsDBMap 仅供内部调用指定存储。cluster_metrics 和 struct_to_promql 忽略此字段，其他结构体查询接口收到此字段时返回 400。
 	TsDBMap map[string]TsDBs `json:"tsdb_map,omitempty"`
 	// SpaceUid 空间ID
 	SpaceUid string `json:"space_uid,omitempty"`

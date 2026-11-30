@@ -105,8 +105,7 @@ func HandlerStructToPromQL(c *gin.Context) {
 	defer span.End(&err)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, ignoreTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgTransformTs,
@@ -167,12 +166,11 @@ func HandlerQueryExemplar(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryExemplar,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -246,10 +244,9 @@ func HandlerQueryRaw(c *gin.Context) {
 	span.Set("query-space-uid", user.SpaceUID)
 
 	// 解析请求 body
-	queryTs := &structured.QueryTs{}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.UseNumber()
-	err = decoder.Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -390,10 +387,9 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
-	queryTs := &structured.QueryTs{}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.UseNumber()
-	err = decoder.Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
 	if err != nil {
 		return
 	}
@@ -513,12 +509,11 @@ func HandlerQueryTs(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -721,12 +716,11 @@ func HandlerQueryReference(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryReference,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -792,8 +786,7 @@ func HandlerQueryTsClusterMetrics(c *gin.Context) {
 
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, ignoreTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryClusterMetrics,

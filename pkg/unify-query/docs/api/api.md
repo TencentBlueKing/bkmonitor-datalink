@@ -160,7 +160,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `reference`         | bool   | 否   | 查询开始时间是否需要对齐                                                                                                                                                                                                              |
 | `not_time_align`    | bool   | 否   | 查询开始时间和聚合是否需要对齐                                                                                                                                                                                                        |
 | `from`              | int    | 否   | 翻页起始位置；Doris `is_search_after` 在缺少稳定游标字段时会自动使用该值进行 offset 分页                                                                                                                                                 |
-| `tsdb_map`          | object | 否   | 查询路由匹配中的 tsDB 列表，key 为 `reference_name`，用于直接指定存储信息（高级用法）                                                                                                                                                 |
+| `tsdb_map`          | object | 否   | 已不再支持，携带时返回错误                                                                                                                                                                                                            |
 | `order_by`          | array  | 否   | 排序字段列表，按顺序排序，负数代表倒序，如 `["_time", "-_value"]`                                                                                                                                                                     |
 | `result_columns`    | array  | 否   | 指定保留返回字段值（内部使用）                                                                                                                                                                                                        |
 | `scroll`            | string | 否   | 滚动查询窗口超时时间，如 `3m`（用于 Elasticsearch 滚动查询）                                                                                                                                                                          |
@@ -497,7 +497,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **接口**: `POST /query/ts/cluster_metrics`
 
-**描述**: 查询集群指标数据。
+**描述**: 查询集群指标数据。请求体中的 `tsdb_map` 会被忽略。
 
 **请求头**: 同结构体查询（需要 `X-Bk-Scope-Space-Uid`）
 
@@ -555,7 +555,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `metric_name` | string | 否   | 指标名称（支持正则）         |
 | `is_regexp`   | bool   | 否   | 是否使用正则                 |
 | `conditions`  | object | 否   | 过滤条件                     |
-| `tsdb_map`    | object | 否   | 直接指定存储信息（高级用法） |
+| `tsdb_map`    | object | 否   | 本接口收到此字段时返回 400，包括空对象和 `null` |
 | `limit`       | int    | 否   | 结果数量限制                 |
 | `slimit`      | int    | 否   | Series 数量限制              |
 | `timezone`    | string | 否   | 时区，如 `Asia/Shanghai`     |
@@ -657,7 +657,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **接口**: `POST /query/ts/info/time_series`
 
-**描述**: 查询时间序列信息。
+**描述**: 查询时间序列信息。请求体中的 `tsdb_map` 会被忽略。
 
 **请求头**: 同字段列表查询（需要 `X-Bk-Scope-Space-Uid`）
 
@@ -691,7 +691,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **请求头**: 同字段列表查询（需要 `X-Bk-Scope-Space-Uid`）
 
-**请求体**: 同字段列表查询（需要指定 `data_source` 和 `table_id`）
+**请求体**: 通常按 `data_source` 和 `table_id` 查询。迁移期间，日志平台新建索引集时可以用 `tsdb_map` 指定 ES 索引。当前存储条目及其 `storage_cluster_records` 中出现 `physical_tables` 时返回 400，包括值为 `null` 的情况。
 
 **响应示例**:
 
@@ -754,7 +754,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **接口**: `POST /query/ts/struct_to_promql`
 
-**描述**: 将查询结构体转换为 PromQL 语句。
+**描述**: 将查询结构体转换为 PromQL 语句。请求体中的 `tsdb_map` 会被忽略。
 
 **请求头**: 同结构体查询（需要 `X-Bk-Scope-Space-Uid`）
 

@@ -84,8 +84,7 @@ func HandlerFieldKeys(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-filed-keys")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -166,8 +165,7 @@ func HandlerTagKeys(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-tag-keys")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -247,8 +245,7 @@ func HandlerTagValues(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-tag-values")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -355,8 +352,7 @@ func HandlerTimeSeries(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-time-series")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, ignoreTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -403,8 +399,7 @@ func HandlerSeries(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-series")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -653,8 +648,7 @@ func HandlerFieldMap(c *gin.Context) {
 		}
 	}()
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, allowTsDBMap)
 	if err != nil {
 		return
 	}

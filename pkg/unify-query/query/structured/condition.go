@@ -519,6 +519,43 @@ func matchResultTableLabelField(field ConditionField, labels map[string]string) 
 	}
 }
 
+// ValidateTableIDConditions 在按结果表 Labels 选表之前校验表标签条件，畸形输入具名报错，不再静默选错表：
+//   - 算子只认 eq、ne、req、nreq，其余一律拒绝（matchResultTableLabelField 的 default 分支会把它们静默判为不满足）；
+//   - req、nreq 的每个值都先编译正则，不看表上有没有这个标签（nreq 遇到缺失标签直接判满足，非法正则不会被编译到）；
+//   - 有多个分组且其中有空组时拒绝（空组匹配所有表，会把结果悄悄扩成全部表）。`[]` 和只有一个空组的 `[[]]` 仍表示不过滤。
+//
+// 只在未指定 table_id / data_label 时校验：指定了的话条件不参与选表（DataList）。
+func ValidateTableIDConditions(tableID TableID, conditions AllConditions) error {
+	if db, _ := tableID.Split(); db != "" {
+		return nil
+	}
+	for index, group := range conditions {
+		if len(group) == 0 {
+			if len(conditions) > 1 {
+				return fmt.Errorf("%w: group %d of %d is empty and would match every result table",
+					ErrInvalidTableIDConditions, index, len(conditions))
+			}
+			continue
+		}
+		for _, field := range group {
+			switch field.Operator {
+			case ConditionEqual, ConditionNotEqual:
+			case ConditionRegEqual, ConditionNotRegEqual:
+				for _, value := range field.Value {
+					if _, err := regexp.Compile(value); err != nil {
+						return fmt.Errorf("%w: field %q op %q: invalid regexp %q: %s",
+							ErrInvalidTableIDConditions, field.DimensionName, field.Operator, value, err)
+					}
+				}
+			default:
+				return fmt.Errorf("%w: field %q op %q is not supported, use eq, ne, req or nreq",
+					ErrInvalidTableIDConditions, field.DimensionName, field.Operator)
+			}
+		}
+	}
+	return nil
+}
+
 // MatchResultTableLabels 表标签匹配：AllConditions 形态，多组 OR（任一组内全部条件满足即通过）；空或 nil 视为不过滤（返回 true）。
 func (c AllConditions) MatchResultTableLabels(labels map[string]string) (bool, error) {
 	if len(c) == 0 {

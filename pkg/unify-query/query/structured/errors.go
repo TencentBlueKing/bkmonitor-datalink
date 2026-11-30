@@ -26,6 +26,8 @@ var (
 	ErrUnknownVargType               = errors.New("unknown varg type")
 	ErrMetricMissing                 = errors.New("metric missing")
 	ErrMissingValue                  = errors.New("missing value in condition")
+	// ErrInvalidTableIDConditions 表标签条件不能用于选表：分组、算子或正则不合法（ValidateTableIDConditions）。
+	ErrInvalidTableIDConditions = errors.New("invalid table_id_conditions")
 
 	ErrWrongExpressionFormat = errors.New("wrong expression format")
 )

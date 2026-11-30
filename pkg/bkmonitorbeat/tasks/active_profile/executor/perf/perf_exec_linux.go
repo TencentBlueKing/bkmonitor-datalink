@@ -33,6 +33,9 @@ const scriptNoInlineFlag = "--no-inline"
 // cgroup 内且多个采集同时启动时，perf 启动会被 CPU 配额拖慢。
 var preflightCommandTimeout = 10 * time.Second
 
+// targetExitCheckInterval 是录制期间检查目标是否已全部退出的间隔，也是提前结束时退出时刻的精度。
+var targetExitCheckInterval = 200 * time.Millisecond
+
 // executePerf 在调用方提供的运行目录内完成一次采集。目录的创建与清理都由调用方
 // 负责，因此这里不再自行创建临时目录，也不会在失败时删除整个目录。
 func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, returnErr error) {
@@ -96,17 +99,18 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 	// 采样前后各读一次目标进程的 CPU 时间，只用于没有样本时说明原因。
 	cpuBefore := readTargetCPUTimes(preflight.AlivePIDs)
 	recordStarted := time.Now()
+	stopWatchingTargets := watchTargetsExit(preflight.AlivePIDs)
 	recordStderr, err := executor.RunCommandEnv(ctx, preflight.PerfPath, recordArgs, recordEnv, io.Discard)
-	recordElapsed := time.Since(recordStarted)
+	targetsExitedAt := stopWatchingTargets()
 	removePollFix()
 	cpuAfter := readTargetCPUTimes(preflight.AlivePIDs)
 	result.RecordStderr = recordStderr
 	if err != nil && targetsExitedEarly(ctx, err, preflight.AlivePIDs) {
-		conf.RecordDuration = recordElapsed
+		conf.RecordDuration = targetsExitedAt.Sub(recordStarted)
 		result.Notice = fmt.Sprintf(
 			"all target processes exited about %s into the %ds sampling window; "+
 				"the profile covers the samples taken before they exited",
-			recordElapsed.Round(time.Second), conf.DurationSec,
+			conf.RecordDuration.Round(100*time.Millisecond), conf.DurationSec,
 		)
 		err = nil
 	}
@@ -349,6 +353,46 @@ func targetsExitedEarly(ctx context.Context, err error, targets []int32) bool {
 		}
 	}
 	return true
+}
+
+// watchTargetsExit 在录制期间按 targetExitCheckInterval 检查目标是否已全部退出。返回的函数结束
+// 检查并给出第一次看到全部退出的时刻，到结束时还没看到的取结束检查的时刻。perf 在最后一个目标
+// 退出后还要等 sideband 线程最多 1 秒的 poll 超时才退出，录制耗时不能代表退出时刻。已确认退出的
+// 目标不再检查，平时每次只读排在最前、还活着的那个目标。
+func watchTargetsExit(targets []int32) (stop func() time.Time) {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	var exitedAt time.Time
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(targetExitCheckInterval)
+		defer ticker.Stop()
+		remaining := targets
+		for len(remaining) > 0 {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				for len(remaining) > 0 {
+					if _, err := procfs.Inspect(remaining[0]); !errors.Is(err, procfs.ErrExited) {
+						break
+					}
+					remaining = remaining[1:]
+				}
+				if len(remaining) == 0 {
+					exitedAt = time.Now()
+				}
+			}
+		}
+	}()
+	return func() time.Time {
+		close(done)
+		<-finished
+		if exitedAt.IsZero() {
+			return time.Now()
+		}
+		return exitedAt
+	}
 }
 
 func checkTargetProcess(pid int32) error {

@@ -141,6 +141,49 @@ func TestTargetsExitedEarly(t *testing.T) {
 	}
 }
 
+// 退出时刻取最后一个目标退出后的那次检查，而不是结束检查的时刻；目标退出的先后与列表顺序无关。
+func TestWatchTargetsExitReportsWhenTheLastTargetExited(t *testing.T) {
+	original := targetExitCheckInterval
+	targetExitCheckInterval = 10 * time.Millisecond
+	t.Cleanup(func() { targetExitCheckInterval = original })
+
+	started := time.Now()
+	first := exec.Command("sleep", "0.2")
+	last := exec.Command("sleep", "0.4")
+	for _, cmd := range []*exec.Cmd{first, last} {
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := watchTargetsExit([]int32{int32(last.Process.Pid), int32(first.Process.Pid)})
+	_ = first.Wait()
+	_ = last.Wait()
+	exited := time.Now()
+	time.Sleep(500 * time.Millisecond)
+
+	got := stop()
+	if got.Before(started.Add(400*time.Millisecond)) || got.After(exited.Add(250*time.Millisecond)) {
+		t.Fatalf("exit observed %s after start, the last target exited %s after start",
+			got.Sub(started), exited.Sub(started))
+	}
+}
+
+// 目标一直存活或没有目标时，取结束检查的时刻。
+func TestWatchTargetsExitFallsBackToTheStopTime(t *testing.T) {
+	for name, targets := range map[string][]int32{
+		"target still alive": {int32(os.Getpid())},
+		"no targets":         nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			stop := watchTargetsExit(targets)
+			stopping := time.Now()
+			if got := stop(); got.Before(stopping) {
+				t.Fatalf("stop() = %s, want the stop time %s", got, stopping)
+			}
+		})
+	}
+}
+
 // TestPerfCommandsCoverAllTargetPIDs 覆盖多进程采集：一次 perf record 用逗号分隔
 // 的 PID 列表覆盖全部目标，产出单个合并产物。
 func TestPerfCommandsCoverAllTargetPIDs(t *testing.T) {

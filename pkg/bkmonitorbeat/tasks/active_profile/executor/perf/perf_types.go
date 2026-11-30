@@ -72,7 +72,8 @@ type perfConfig struct {
 	// DSOLocator 由 executePerf 在录制之前按目标进程的 mount namespace 构造，转换据此决定
 	// 符号化打开哪个文件；为 nil 时（非 Linux、测试）沿用 perf 输出的路径。
 	DSOLocator dsoLocator
-	// RecordDuration 只在目标提前全部退出、录制提前结束时设置，产物的时间范围按它计算。
+	// RecordDuration 只在目标提前全部退出、录制提前结束时设置，是从开始录制到看到目标全部退出的
+	// 时长，产物的时间范围按它计算。
 	RecordDuration      time.Duration
 	ResourceGuard       *executor.ResourceGuard
 	ResourceGuardPolicy executor.ResourceGuardPolicy

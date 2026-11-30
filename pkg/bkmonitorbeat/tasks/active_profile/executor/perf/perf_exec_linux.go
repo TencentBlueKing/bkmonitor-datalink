@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/procfs"
 )
 
 const scriptNoInlineFlag = "--no-inline"
@@ -91,11 +92,24 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 	// 之前记下：采样窗口内退出的目标，录制结束后就读不到了。
 	conf.DSOLocator = newMountNamespaceLocator(preflight.AlivePIDs)
 	recordArgs := buildRecordArgs(conf, preflight.AlivePIDs, perfDataPath)
+	recordEnv, removePollFix := preloadPollFix(conf.OutputDir)
 	// 采样前后各读一次目标进程的 CPU 时间，只用于没有样本时说明原因。
 	cpuBefore := readTargetCPUTimes(preflight.AlivePIDs)
-	recordStderr, err := executor.RunCommand(ctx, preflight.PerfPath, recordArgs, io.Discard)
+	recordStarted := time.Now()
+	recordStderr, err := executor.RunCommandEnv(ctx, preflight.PerfPath, recordArgs, recordEnv, io.Discard)
+	recordElapsed := time.Since(recordStarted)
+	removePollFix()
 	cpuAfter := readTargetCPUTimes(preflight.AlivePIDs)
 	result.RecordStderr = recordStderr
+	if err != nil && targetsExitedEarly(ctx, err, preflight.AlivePIDs) {
+		conf.RecordDuration = recordElapsed
+		result.Notice = fmt.Sprintf(
+			"all target processes exited about %s into the %ds sampling window; "+
+				"the profile covers the samples taken before they exited",
+			recordElapsed.Round(time.Second), conf.DurationSec,
+		)
+		err = nil
+	}
 	if err != nil {
 		result.Message = executor.ErrWithOutput(err, recordStderr).Error()
 		return result, err
@@ -314,6 +328,27 @@ func preflightCommandError(parent, command context.Context, err error) error {
 		return fmt.Errorf("timed out after %s", preflightCommandTimeout)
 	}
 	return err
+}
+
+// targetsExitedEarly 判断 perf record 是否因为目标全部退出而提前结束：perf 停止录制后用 SIGTERM
+// 结束计时用的 sleep，再把同一个信号转给自己，所以表现为被 SIGTERM 终止，但 perf.data 已经完整
+// 写好。本次执行被取消、超时或熔断时 ctx 已经结束，不属于这种情况；僵尸进程按已退出算，perf
+// 在目标变成僵尸时就已结束录制。
+func targetsExitedEarly(ctx context.Context, err error, targets []int32) bool {
+	var exitErr *exec.ExitError
+	if ctx.Err() != nil || len(targets) == 0 || !errors.As(err, &exitErr) {
+		return false
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGTERM {
+		return false
+	}
+	for _, pid := range targets {
+		if _, err := procfs.Inspect(pid); !errors.Is(err, procfs.ErrExited) {
+			return false
+		}
+	}
+	return true
 }
 
 func checkTargetProcess(pid int32) error {

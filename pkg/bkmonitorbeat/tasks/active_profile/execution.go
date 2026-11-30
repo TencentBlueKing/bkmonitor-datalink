@@ -137,7 +137,7 @@ func collect(
 	if len(collected) < len(processes) {
 		return method.partial(collected, processes, result)
 	}
-	return ExecutionOutcome{Status: StatusSucceed, Processes: collected}
+	return ExecutionOutcome{Status: StatusSucceed, Processes: collected, ErrorMessage: result.Notice}
 }
 
 // finish 发送 finished Event 与终态运营指标。取消场景下调度 context 已被取消，

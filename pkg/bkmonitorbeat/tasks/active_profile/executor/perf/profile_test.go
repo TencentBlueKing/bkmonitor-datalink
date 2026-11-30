@@ -398,6 +398,17 @@ func TestProfileBuilderDropsPerfSymbolOfExitedContainerProcess(t *testing.T) {
 	}
 }
 
+func TestProfileBuilderUsesRecordDurationWhenRecordingEndedEarly(t *testing.T) {
+	conf := validPerfConfig()
+	if got := newProfileBuilderWithSymbolizer(conf, nil).profile.DurationNanos; got != int64(15*time.Second) {
+		t.Fatalf("duration = %d, want the configured 15s", got)
+	}
+	conf.RecordDuration = 3 * time.Second
+	if got := newProfileBuilderWithSymbolizer(conf, nil).profile.DurationNanos; got != int64(3*time.Second) {
+		t.Fatalf("duration = %d, want the 3s actually recorded", got)
+	}
+}
+
 func TestProfileBuilderSymbolizationLimitFallsBackToPerfSymbol(t *testing.T) {
 	symbolizer := &fakeInlineSymbolizer{frames: []symbolizedFrame{{Function: "resolved"}}}
 	builder := newProfileBuilderWithSymbolizer(validPerfConfig(), symbolizer)

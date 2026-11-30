@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -25,13 +26,25 @@ const (
 )
 
 func RunCommand(ctx context.Context, path string, args []string, stdout io.Writer) (string, error) {
-	return RunCommandIO(ctx, path, args, nil, stdout)
+	return runCommand(ctx, path, args, nil, nil, stdout)
 }
 
 // RunCommandIO 与 RunCommand 相同，额外把 stdin 交给子进程。
 func RunCommandIO(ctx context.Context, path string, args []string, stdin io.Reader, stdout io.Writer) (string, error) {
+	return runCommand(ctx, path, args, nil, stdin, stdout)
+}
+
+// RunCommandEnv 与 RunCommand 相同，额外给子进程追加环境变量。
+func RunCommandEnv(ctx context.Context, path string, args, env []string, stdout io.Writer) (string, error) {
+	return runCommand(ctx, path, args, env, nil, stdout)
+}
+
+func runCommand(ctx context.Context, path string, args, env []string, stdin io.Reader, stdout io.Writer) (string, error) {
 	stderr := &LimitedBuffer{Limit: MaxCommandStderr}
 	cmd := exec.Command(path, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

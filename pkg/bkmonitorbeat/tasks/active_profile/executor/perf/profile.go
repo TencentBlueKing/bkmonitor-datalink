@@ -485,6 +485,10 @@ func newProfileBuilder(ctx context.Context, conf perfConfig) *profileBuilder {
 
 func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolizer) *profileBuilder {
 	period := int64(time.Second) / int64(conf.FrequencyHz)
+	duration := time.Duration(conf.DurationSec) * time.Second
+	if conf.RecordDuration > 0 {
+		duration = conf.RecordDuration
+	}
 	builder := &profileBuilder{
 		profile: &pprofprofile.Profile{
 			SampleType: []*pprofprofile.ValueType{
@@ -493,8 +497,8 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 			},
 			PeriodType:    &pprofprofile.ValueType{Type: executor.PeriodTypeCPU, Unit: "nanoseconds"},
 			Period:        period,
-			TimeNanos:     time.Now().Add(-time.Duration(conf.DurationSec) * time.Second).UnixNano(),
-			DurationNanos: int64(time.Duration(conf.DurationSec) * time.Second),
+			TimeNanos:     time.Now().Add(-duration).UnixNano(),
+			DurationNanos: int64(duration),
 		},
 		baseSampleLabels:       executor.NewBaseSampleLabels(conf.Labels),
 		processLabels:          make(map[processKey]map[string][]string),

@@ -64,8 +64,11 @@ type PerfPreflight struct {
 // the lightweight one-shot CLI. Scheduling and delivery are intentionally not
 // part of this type. 执行阶段与结果码不进入 Event 协议，只用于本机日志。
 type Result struct {
-	Success   bool
-	Message   string
+	Success bool
+	Message string
+	// Notice 是成功终态需要告诉用户的说明，写入 finished 的 message，例如目标在采样窗口内全部
+	// 退出。Message 可能带本机诊断信息，不进入成功终态。
+	Notice    string
 	Preflight PerfPreflight
 	// CollectedPIDs 是实际交给 perf record 的目标进程，用于生成 finished Event
 	// 的 processes 列表。

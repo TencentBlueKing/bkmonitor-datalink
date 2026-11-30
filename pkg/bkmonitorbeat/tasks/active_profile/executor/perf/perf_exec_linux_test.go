@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -104,6 +105,39 @@ func TestExecutePerfKeepsArtifactsForDebugging(t *testing.T) {
 		if info.Size() != wantSize || wantSize <= 0 {
 			t.Fatalf("artifact %q size=%d, recorded=%d", path, info.Size(), wantSize)
 		}
+	}
+}
+
+func TestTargetsExitedEarly(t *testing.T) {
+	terminated := exec.Command("sh", "-c", "kill -TERM $$").Run()
+	failed := exec.Command("sh", "-c", "exit 1").Run()
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	gone := []int32{int32(exited.Process.Pid)}
+	alive := []int32{int32(os.Getpid())}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, test := range []struct {
+		name    string
+		ctx     context.Context
+		err     error
+		targets []int32
+		want    bool
+	}{
+		{name: "all targets exited and perf ended by SIGTERM", ctx: context.Background(), err: terminated, targets: gone, want: true},
+		{name: "a target is still alive", ctx: context.Background(), err: terminated, targets: alive},
+		{name: "perf failed on its own", ctx: context.Background(), err: failed, targets: gone},
+		{name: "the execution was cancelled", ctx: cancelled, err: terminated, targets: gone},
+		{name: "system wide recording has no targets", ctx: context.Background(), err: terminated},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := targetsExitedEarly(test.ctx, test.err, test.targets); got != test.want {
+				t.Fatalf("targetsExitedEarly() = %t, want %t", got, test.want)
+			}
+		})
 	}
 }
 

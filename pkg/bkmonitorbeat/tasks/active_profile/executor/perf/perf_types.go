@@ -8,6 +8,7 @@ package perf
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
@@ -68,9 +69,11 @@ type perfConfig struct {
 	Labels        executor.SampleLabels
 	// OffsetMode 由 preflight 探测本机 perf 接受的字段集后决定，不是配置项。
 	OffsetMode executor.ScriptOffsetMode
-	// DSOLocator 由 executePerf 在录制结束时按目标进程的 mount namespace 构造，转换据此决定
+	// DSOLocator 由 executePerf 在录制之前按目标进程的 mount namespace 构造，转换据此决定
 	// 符号化打开哪个文件；为 nil 时（非 Linux、测试）沿用 perf 输出的路径。
-	DSOLocator          dsoLocator
+	DSOLocator dsoLocator
+	// RecordDuration 只在目标提前全部退出、录制提前结束时设置，产物的时间范围按它计算。
+	RecordDuration      time.Duration
 	ResourceGuard       *executor.ResourceGuard
 	ResourceGuardPolicy executor.ResourceGuardPolicy
 	ProfileBuildLimits  executor.ProfileBuildLimits

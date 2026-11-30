@@ -20,7 +20,7 @@ helper。当前实现覆盖三种采集方式：
 | --- | --- |
 | `tasks/active_profile/` | 编排层：调度、进程选择、执行键与运行目录、取消、Event 与上报、轻量 CLI。`collector.go` 按 `collection_method` 注册采集方式 |
 | `executor/` | 各采集方式共用的内核：`Request` / `Result`、错误标记、资源保护、子进程治理、产物上限、样本标签与落盘 |
-| `executor/perf/` | perf record / perf script、profile 构建与符号化 |
+| `executor/perf/` | perf record / perf script、profile 构建与符号化；`perf/pollfix/` 是给 perf record 预加载的 poll 垫片，C 源码、构建脚本与按架构编好的库一起入库 |
 | `executor/gopprof/` | Go pprof endpoint |
 | `executor/java/` | Java attach 流水线、安全预检、库投放；`java/asyncprofiler/` 内嵌官方 tarball，`java/jfr/` 是 JFR 预检与转换（转换子进程的入口） |
 | `executor/procfs/` | 目标进程身份（starttime、euid、NStgid、mount namespace、SIGQUIT）、映射文件（`map_files`）与 `/proc/<pid>/root` 下的安全访问，容器场景通用 |
@@ -260,6 +260,14 @@ at 99hz a sample needs 10.1ms of CPU from one thread on one CPU; ...`，用来�
 `target processes exited during the 30s sampling window`，不给调参建议。进程不存在的
 两种情况（没有匹配到、采集开始前已全部退出）在这之前就以 `process_not_found` 失败，
 不会走到这里。
+
+目标在采样窗口内全部退出时，perf 会提前结束录制，用 SIGTERM 结束计时用的 `sleep`，再把同一
+信号转给自己，因此表现为被 SIGTERM 终止，但 perf.data 已经完整写好。Beat 把这种情况按正常结束
+处理：转换退出前采到的样本，终态为 `succeed`，`message` 写明目标大约在采样窗口第几秒退出（成功
+终态只有这种情况带 `message`）；一个样本都没有时按上文的 `empty_profile` 失败。本次执行被取消、
+超时或资源保护熔断时不属于这种情况。这个秒数和产物的时长按 perf record 的实际耗时计算，包含
+perf 启动以及结束录制后等待 sideband 线程退出的时间（最多约 1 秒，见“perf 版本兼容”），因此会
+比目标实际被采样的时长偏大，目标很快退出时偏差最明显。
 
 ### once_at 过期
 
@@ -579,6 +587,19 @@ perf 实际拒绝的字段。
 地址换算统一为"有文件偏移就优先用它"：偏移与加载基址无关，两种语义下都正确。只有拿不到
 偏移时才退回第一列，此时它只对非 PIE（`ET_EXEC`）有意义——这类镜像链接地址固定、不参与
 ASLR，运行时地址本身等于 ELF 虚拟地址；`ET_DYN` 缺少偏移则无法反推加载基址。
+
+perf 的 sideband 线程（≥ 5.1）与主循环（≥ 5.9）有一个空转问题：被采集的线程或进程在 attach
+之后退出、其余目标仍在运行时，已退出目标的 ring buffer fd 一直报 `POLLHUP`，`poll()` 每次都
+立即返回，perf 最多占满两个核直到采样窗口结束。16 核 TencentOS 4（perf 6.6.119）实测：15 秒
+窗口里一个线程第 5 秒退出，perf 用掉 22.9 秒 CPU，主循环被唤醒 244 万次。目标全部退出时 perf
+自己结束录制，不会空转。上游修复是 perf-tools-next 的 `f94563fac269`，TencentOS 4 源里目前最新的
+perf 6.6.119-53.12 还不包含。Beat 在 linux amd64 / arm64 上给采样用的 perf record 预加载内嵌的
+poll 垫片（`executor/perf/pollfix`）：`poll()` 返回后把报了 `POLLHUP` / `POLLERR` 的条目置为 -1，
+perf 自己的过滤照常进行，效果与上游修复相同，BPF 事件照常记录；perf 已带修复时垫片不起作用。
+同一场景加垫片后 perf 用 0.25 秒 CPU、唤醒 2 次，两个线程都阻塞在 `poll()`。垫片只依赖 glibc
+导出的 `__poll`，写进运行目录、录制结束即删除；写入失败、perf 静态链接或带 file capabilities
+（动态加载器忽略 `LD_PRELOAD`）时不生效，perf 照常录制、仍会空转。sideband 线程不再空转后，
+perf 结束录制时要等它最多 1 秒的 `poll()` 超时才退出，带上游修复的 perf 也是如此。
 
 ## 符号化
 

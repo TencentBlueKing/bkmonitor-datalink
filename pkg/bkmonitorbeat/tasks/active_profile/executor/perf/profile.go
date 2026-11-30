@@ -48,6 +48,25 @@ type perfFrame struct {
 	DSOOffset    uint64
 	HasDSOOffset bool
 	Symbol       string
+	// Object 是 Beat 为这一帧做符号化时打开的文件，由 addSample 按样本进程填写，解析阶段为空。
+	Object dsoObject
+}
+
+// dsoObject 是 Beat 为某一帧做符号化时打开的文件。
+type dsoObject struct {
+	// path 为空表示不打开任何文件，这一帧只用 perf 自己解析的符号。
+	path string
+	// mountNS 区分不同 mount namespace 里同路径的文件，与 Beat 同一 namespace 时为 0。
+	mountNS uint64
+	// perfSymbolUnreliable 表示进程在转换时已经退出：perf 只能按宿主上的同名路径解析，宿主上
+	// 恰好有同名文件时会给出错误的函数名，因此不采信它的符号。
+	perfSymbolUnreliable bool
+}
+
+// dsoLocator 决定转换时为某个进程的 DSO 打开哪个文件。perf 输出的 DSO 是进程视角的路径，
+// 容器里的进程看到的路径在宿主上未必是同一个文件。
+type dsoLocator interface {
+	locate(pid int64, dso string) dsoObject
 }
 
 type perfSample struct {
@@ -399,6 +418,10 @@ type locationKey struct {
 	dso    string
 	ip     uint64
 	symbol string
+	// mountNS 与 located 让解析方式不同的帧各自成为 Location：不同容器里同路径的文件可能不同，
+	// 拿不到文件的帧也不能与拿到文件的帧共用解析结果。
+	mountNS uint64
+	located bool
 }
 
 type processKey struct {
@@ -434,6 +457,7 @@ type profileBuilder struct {
 	checkMemory func() error
 
 	symbolizer               inlineSymbolizer
+	locator                  dsoLocator
 	symbolCache              map[string][]symbolizedFrame
 	resolveAddress           func(perfFrame) (uint64, bool)
 	maxSymbolizedLocations   int
@@ -485,6 +509,7 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 		unknownByDSO:           make(map[string]int64),
 		limits:                 conf.ProfileBuildLimits.Normalized(),
 		symbolizer:             symbolizer,
+		locator:                conf.DSOLocator,
 		symbolCache:            make(map[string][]symbolizedFrame),
 		maxSymbolizedLocations: defaultMaxSymbolizedLocations,
 		maxSymbolizedBytes:     defaultMaxSymbolizedBytes,
@@ -519,6 +544,10 @@ func (b *profileBuilder) addSample(sample perfSample) error {
 	key = append(key, 0)
 	for i, frame := range sample.Frames {
 		b.totalFrames++
+		frame.Object = b.locateObject(sample.PID, frame.DSO)
+		if frame.Object.perfSymbolUnreliable {
+			frame.Symbol = ""
+		}
 		location, known, err := b.location(frame)
 		if err != nil {
 			return err
@@ -610,40 +639,49 @@ func (b *profileBuilder) topUnknownDSOs(limit int) []executor.DSOCount {
 	return counts
 }
 
+// locateObject 返回 Beat 为这一帧打开的文件。没有 locator 时（非 Linux、测试）沿用 perf
+// 输出的路径。
+func (b *profileBuilder) locateObject(pid int64, dso string) dsoObject {
+	if b.locator == nil || isKernelDSO(dso) {
+		return dsoObject{path: dso}
+	}
+	return b.locator.locate(pid, dso)
+}
+
 func (b *profileBuilder) resolve(frame perfFrame) (string, string, int64, bool) {
 	if frame.DSO == "" || strings.HasPrefix(frame.DSO, "[") {
 		return "", "", 0, false
 	}
-	resolver := b.getELFResolver(frame.DSO)
+	resolver := b.getELFResolver(frame.Object.path)
 	if resolver == nil {
 		return "", "", 0, false
 	}
 	return resolver.resolve(frame)
 }
 
-func (b *profileBuilder) getELFResolver(dso string) *elfResolver {
-	if dso == "" || strings.HasPrefix(dso, "[") {
+func (b *profileBuilder) getELFResolver(path string) *elfResolver {
+	if path == "" || strings.HasPrefix(path, "[") {
 		return nil
 	}
-	resolver, ok := b.resolvers[dso]
+	resolver, ok := b.resolvers[path]
 	if !ok {
 		if len(b.resolvers) >= b.maxELFResolvers {
 			return nil
 		}
-		dso = strings.Clone(dso)
+		path = strings.Clone(path)
 		var err error
-		resolver, err = newELFResolver(dso)
+		resolver, err = newELFResolver(path)
 		if err != nil {
-			b.resolvers[dso] = nil
+			b.resolvers[path] = nil
 			return nil
 		}
-		b.resolvers[dso] = resolver
+		b.resolvers[path] = resolver
 	}
 	return resolver
 }
 
 func (b *profileBuilder) symbolAddress(frame perfFrame) (uint64, bool) {
-	resolver := b.getELFResolver(frame.DSO)
+	resolver := b.getELFResolver(frame.Object.path)
 	if resolver == nil {
 		return 0, false
 	}
@@ -674,7 +712,13 @@ func (b *profileBuilder) mapping(dso string) (*pprofprofile.Mapping, error) {
 }
 
 func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool, error) {
-	key := locationKey{dso: frame.DSO, ip: frame.IP, symbol: frame.Symbol}
+	key := locationKey{
+		dso:     frame.DSO,
+		ip:      frame.IP,
+		symbol:  frame.Symbol,
+		mountNS: frame.Object.mountNS,
+		located: frame.Object.path != "",
+	}
 	if location, ok := b.locations[key]; ok {
 		return location, locationHasFunction(location), nil
 	}
@@ -771,7 +815,7 @@ func (b *profileBuilder) locationFrames(frame perfFrame) []symbolizedFrame {
 		b.symbolizationUnresolved++
 		return b.basicLocationFrames(frame)
 	}
-	cacheKey := fmt.Sprintf("%s:%x", frame.DSO, address)
+	cacheKey := fmt.Sprintf("%s:%x", frame.Object.path, address)
 	if cached, exists := b.symbolCache[cacheKey]; exists {
 		if len(cached) > 0 {
 			return cached
@@ -787,7 +831,7 @@ func (b *profileBuilder) locationFrames(frame perfFrame) []symbolizedFrame {
 		return b.basicLocationFrames(frame)
 	}
 	b.symbolizationAttempts++
-	frames, err := b.symbolizer.Symbolize(frame.DSO, address)
+	frames, err := b.symbolizer.Symbolize(frame.Object.path, address)
 	if err != nil {
 		b.symbolizationFailures++
 		b.symbolCache[cacheKey] = nil

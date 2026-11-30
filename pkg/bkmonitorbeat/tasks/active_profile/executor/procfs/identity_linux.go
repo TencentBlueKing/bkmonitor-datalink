@@ -127,6 +127,15 @@ func Inspect(pid int32) (Identity, error) {
 	return identity, nil
 }
 
+// MountNamespace 返回进程所在 mount namespace 的 inode，同一个容器里的进程相同。
+func MountNamespace(pid int32) (uint64, error) {
+	var stat unix.Stat_t
+	if err := unix.Stat(Path(pid, "ns/mnt"), &stat); err != nil {
+		return 0, readError(pid, err)
+	}
+	return stat.Ino, nil
+}
+
 func samePIDNamespace(pid int32) bool {
 	self, err := os.Stat("/proc/self/ns/pid")
 	if err != nil {

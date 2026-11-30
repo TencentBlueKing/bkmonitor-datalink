@@ -87,6 +87,9 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 	result.ProfilePath = profilePath
 	result.CollectedPIDs = preflight.AlivePIDs
 
+	// 容器里的进程看到的 DSO 路径在宿主上未必是同一个文件。目标的 mount namespace 必须在录制
+	// 之前记下：采样窗口内退出的目标，录制结束后就读不到了。
+	conf.DSOLocator = newMountNamespaceLocator(preflight.AlivePIDs)
 	recordArgs := buildRecordArgs(conf, preflight.AlivePIDs, perfDataPath)
 	// 采样前后各读一次目标进程的 CPU 时间，只用于没有样本时说明原因。
 	cpuBefore := readTargetCPUTimes(preflight.AlivePIDs)

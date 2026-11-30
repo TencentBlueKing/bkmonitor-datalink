@@ -26,6 +26,7 @@ type fakeInlineSymbolizer struct {
 	frames []symbolizedFrame
 	err    error
 	calls  int
+	paths  []string
 }
 
 func (s *fakeInlineSymbolizer) Available() bool { return true }
@@ -39,9 +40,20 @@ func (s *fakeInlineSymbolizer) LastError() string {
 	return s.err.Error()
 }
 
-func (s *fakeInlineSymbolizer) Symbolize(_ string, _ uint64) ([]symbolizedFrame, error) {
+func (s *fakeInlineSymbolizer) Symbolize(path string, _ uint64) ([]symbolizedFrame, error) {
 	s.calls++
+	s.paths = append(s.paths, path)
 	return s.frames, s.err
+}
+
+// fakeDSOLocator 按 PID 返回预设的打开方式，没有预设的进程按与 Beat 同一 namespace 处理。
+type fakeDSOLocator map[int64]dsoObject
+
+func (l fakeDSOLocator) locate(pid int64, dso string) dsoObject {
+	if object, ok := l[pid]; ok {
+		return object
+	}
+	return dsoObject{path: dso}
 }
 
 func (s *fakeInlineSymbolizer) Close() error { return nil }
@@ -285,6 +297,104 @@ func TestProfileBuilderAddsAndCachesInlineFrames(t *testing.T) {
 	}
 	if len(builder.profile.Sample) != 1 || builder.profile.Sample[0].Value[0] != 2 {
 		t.Fatalf("duplicate samples were not aggregated: %+v", builder.profile.Sample)
+	}
+}
+
+func TestProfileBuilderSymbolizesContainerDSOThroughLocatedFile(t *testing.T) {
+	conf := validPerfConfig()
+	conf.DSOLocator = fakeDSOLocator{200: {path: "/proc/200/map_files/7f00-7f10", mountNS: 42}}
+	symbolizer := &fakeInlineSymbolizer{frames: []symbolizedFrame{{Function: "memcpy"}}}
+	builder := newProfileBuilderWithSymbolizer(conf, symbolizer)
+	defer builder.close()
+	builder.resolveAddress = func(frame perfFrame) (uint64, bool) { return frame.IP, true }
+
+	frame := perfFrame{IP: 0x10, DSO: "/usr/lib64/libc.so.6", Symbol: "memcpy"}
+	for _, pid := range []int64{100, 200} {
+		if err := builder.addSample(perfSample{Period: 10, Comm: "app", PID: pid, Frames: []perfFrame{frame}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 宿主进程沿用 perf 输出的路径，容器进程打开定位到的文件，两者不共用符号缓存。
+	want := []string{"/usr/lib64/libc.so.6", "/proc/200/map_files/7f00-7f10"}
+	if strings.Join(symbolizer.paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("symbolized paths = %v, want %v", symbolizer.paths, want)
+	}
+	// 同路径、同地址的帧来自不同 namespace，各自成为 Location；Mapping 仍按 perf 输出的路径展示。
+	if len(builder.profile.Location) != 2 {
+		t.Fatalf("locations = %d, want 2", len(builder.profile.Location))
+	}
+	if len(builder.profile.Mapping) != 1 || builder.profile.Mapping[0].File != "/usr/lib64/libc.so.6" {
+		t.Fatalf("mappings = %+v, want one mapping for the perf path", builder.profile.Mapping)
+	}
+}
+
+func TestProfileBuilderKeepsPerfSymbolWhenContainerDSOIsUnavailable(t *testing.T) {
+	conf := validPerfConfig()
+	conf.DSOLocator = fakeDSOLocator{200: {mountNS: 42}}
+	symbolizer := &fakeInlineSymbolizer{frames: []symbolizedFrame{{Function: "host_only_function"}}}
+	builder := newProfileBuilderWithSymbolizer(conf, symbolizer)
+	defer builder.close()
+
+	err := builder.addSample(perfSample{
+		Period: 10,
+		Comm:   "app",
+		PID:    200,
+		Frames: []perfFrame{
+			{IP: 0x10, DSO: "/usr/lib64/libc.so.6", Symbol: "msort_with_tmp"},
+			{IP: 0x20, DSO: "/usr/lib64/libc.so.6"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 定位不到容器里的文件时不打开任何文件：不调用外部符号化，也不按宿主同名路径兜底解析。
+	if symbolizer.calls != 0 || len(builder.resolvers) != 0 {
+		t.Fatalf("symbolizer calls=%d resolvers=%d, want no file opened", symbolizer.calls, len(builder.resolvers))
+	}
+	if got := builder.profile.Location[0].Line[0].Function.Name; got != "msort_with_tmp" {
+		t.Fatalf("function = %q, want the perf symbol", got)
+	}
+	if len(builder.profile.Location[1].Line) != 0 || builder.unknownFrames != 1 {
+		t.Fatalf("frame without perf symbol lines=%d unknown=%d, want an unknown frame",
+			len(builder.profile.Location[1].Line), builder.unknownFrames)
+	}
+	if builder.symbolizationUnresolved != 2 {
+		t.Fatalf("unresolved = %d, want 2", builder.symbolizationUnresolved)
+	}
+}
+
+func TestProfileBuilderDropsPerfSymbolOfExitedContainerProcess(t *testing.T) {
+	conf := validPerfConfig()
+	conf.DSOLocator = fakeDSOLocator{
+		// 已退出、也没有同 namespace 的存活进程可借用文件。
+		200: {mountNS: 42, perfSymbolUnreliable: true},
+		// 已退出，但同 namespace 的存活进程映射着同一个文件。
+		300: {path: "/proc/301/map_files/7f00-7f10", mountNS: 42, perfSymbolUnreliable: true},
+	}
+	symbolizer := &fakeInlineSymbolizer{frames: []symbolizedFrame{{Function: "alpha_mix"}}}
+	builder := newProfileBuilderWithSymbolizer(conf, symbolizer)
+	defer builder.close()
+	builder.resolveAddress = func(frame perfFrame) (uint64, bool) { return frame.IP, frame.Object.path != "" }
+
+	// perf 按宿主上的同名文件解析出的错误符号。
+	frame := perfFrame{IP: 0x10, DSO: "/opt/zz/libzz.so", Symbol: "beta_padding_block"}
+	for _, pid := range []int64{200, 300} {
+		if err := builder.addSample(perfSample{Period: 10, Comm: "app", PID: pid, Frames: []perfFrame{frame}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(builder.profile.Location) != 2 {
+		t.Fatalf("locations = %d, want 2", len(builder.profile.Location))
+	}
+	if lines := builder.profile.Location[0].Line; len(lines) != 0 || builder.unknownByDSO["/opt/zz/libzz.so"] != 1 {
+		t.Fatalf("exited process without a mapped file: lines=%v unknown=%d, want an unknown frame",
+			lines, builder.unknownByDSO["/opt/zz/libzz.so"])
+	}
+	if got := builder.profile.Location[1].Line[0].Function.Name; got != "alpha_mix" {
+		t.Fatalf("exited process with a mapped file: function = %q, want the symbolized alpha_mix", got)
 	}
 }
 

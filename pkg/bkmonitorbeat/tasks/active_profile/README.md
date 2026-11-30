@@ -23,7 +23,7 @@ helper。当前实现覆盖三种采集方式：
 | `executor/perf/` | perf record / perf script、profile 构建与符号化 |
 | `executor/gopprof/` | Go pprof endpoint |
 | `executor/java/` | Java attach 流水线、安全预检、库投放；`java/asyncprofiler/` 内嵌官方 tarball，`java/jfr/` 是 JFR 预检与转换（转换子进程的入口） |
-| `executor/procfs/` | 目标进程身份（starttime、euid、NStgid、SIGQUIT）与 `/proc/<pid>/root` 下的安全访问，容器场景通用 |
+| `executor/procfs/` | 目标进程身份（starttime、euid、NStgid、mount namespace、SIGQUIT）、映射文件（`map_files`）与 `/proc/<pid>/root` 下的安全访问，容器场景通用 |
 | `executor/internal/executortest/` | 测试辅助：假资源探针、任务配置构造 |
 
 依赖是单向的：各采集方式子包依赖共享内核与 `procfs`，共享内核不依赖任何子包，按采集方式分发
@@ -623,7 +623,15 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   模块占比极低，且其符号通常已由 perf 自己的 `sym` 字段解出，属于已知的次要偏差。
 - `Location.Address` 的语义随 perf 版本不同（legacy 是文件偏移，dsoff 模式是 raw ip）。
   实际无害：pprof 的 Mapping 没有设 Start/Limit/Offset/BuildID，下游无法据此重新符号化。
-- 目标进程在容器内时，DSO 路径是容器内路径，宿主上的符号化会失败；当前不做容器路径映射。
+- 目标进程在容器内（与 Beat 不在同一个 mount namespace）时，perf 输出的 DSO 是容器内路径，
+  宿主上的同名文件未必是同一个文件。内联符号化与 ELF 兜底解析因此改为打开
+  `/proc/<pid>/map_files` 下该进程实际映射的文件，同一 namespace 内的同一路径只打开一次；
+  与 Beat 同一 namespace 的进程仍按 perf 输出的路径打开。目标的 namespace 在录制之前记下。
+  容器进程在转换时已经退出的，perf 只能按宿主上的同名路径解析，实测会给出宿主库的函数名，
+  因此这些帧既不用 Beat 符号化、也不采信 perf 的符号，记为未知；同一 namespace 里还有存活
+  进程映射着同一文件时，借用它的文件符号化。容器进程存活但 Beat 没有 `CAP_SYS_ADMIN` 时，
+  只保留 perf 自己解析的符号，没有内联展开。录制期间新建、转换时已经退出的子进程读不到
+  namespace：目标都与 Beat 同一 namespace 时按宿主进程处理，否则同样记为未知。
 - 外部符号化工具解析畸形或恶意 ELF/DWARF 时，其自身瞬时内存无法由 Beat 的 Go 缓存上限
   约束。正式开启默认 `auto` 前需用目标发行版工具做畸形文件和大 DWARF 压测。
 - 未增加 Beat 自身 RSS/堆的硬上限。perf 与 Go 的转换在 Beat 进程内完成，内存随唯一样本数

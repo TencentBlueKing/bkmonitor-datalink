@@ -63,6 +63,10 @@ func TestQueryTs_ToPromExpr_TableIDConditionsOnlyRoute(t *testing.T) {
 		expr, err := newQueryTs(single).ToPromExprFor(context.Background(), "a", &PromExprOption{})
 		require.NoError(t, err)
 		require.Equal(t, `count_over_time(a[5m])`, expr.String())
+		// 命名输出路径在选项的副本上工作：副本保留调用方给的互转开关。
+		expr, err = newQueryTs(single).ToPromExprFor(context.Background(), "a", &PromExprOption{KeepTableIDConditions: true})
+		require.NoError(t, err)
+		require.Equal(t, `count_over_time(a{__bk_query_label_selector_apm_application_name="shop"}[5m])`, expr.String())
 	})
 
 	t.Run("struct to promql keeps the condition", func(t *testing.T) {

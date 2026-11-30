@@ -31,8 +31,15 @@ func TestRequestTsDBMapOnlyForFieldMap(t *testing.T) {
 	public.POST("/query/ts/info/field_keys", HandlerFieldKeys)
 	public.POST("/query/ts/info/field_map", HandlerFieldMap)
 	public.POST("/test/tsdb-map/proxy", proxy.HandleProxy)
-	metadata.AddHandler("/test/tsdb-map/field_keys", HandlerFieldKeys)
-	metadata.AddHandler("/test/tsdb-map/field_map", HandlerFieldMap)
+	for path, handler := range map[string]gin.HandlerFunc{
+		"/test/tsdb-map/field_keys": HandlerFieldKeys,
+		"/test/tsdb-map/field_map":  HandlerFieldMap,
+	} {
+		// handler 表是全局追加的，-count=N 重跑时不能重复登记
+		if _, ok := metadata.GetHandler(path); !ok {
+			metadata.AddHandler(path, handler)
+		}
+	}
 	prebuildRequestOutcomes(engine)
 
 	es := `{"a":[{"source_type":"bklog","storage_type":"elasticsearch","storage_id":"3","db":"demo_*"}]}`

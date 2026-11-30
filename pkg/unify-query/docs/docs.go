@@ -2456,7 +2456,7 @@ const docTemplate = `{
                     "example": "Asia/Shanghai"
                 },
                 "tsdb_map": {
-                    "description": "TsDBMap 已不再支持：HTTP 请求携带时报错，仅保留给内部调用指定存储 key:reference_name",
+                    "description": "TsDBMap 已不再支持：HTTP 请求不能再用它指定存储，仅保留给内部调用 key:reference_name",
                     "type": "object",
                     "additionalProperties": {
                         "type": "array",

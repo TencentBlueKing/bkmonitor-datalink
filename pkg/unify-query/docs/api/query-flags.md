@@ -29,7 +29,7 @@ query:
 
 ## 物理表路由
 
-在 Redis 的 result_table_detail 或 storage_cluster_records 上配置。请求体 tsdb_map 不接受 physical_tables：
+在 Redis 的 result_table_detail 或 storage_cluster_records 上配置，不能通过请求体 tsdb_map 指定：
 
 ```json
 {

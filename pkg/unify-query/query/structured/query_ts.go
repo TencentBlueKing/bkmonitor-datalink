@@ -49,7 +49,7 @@ type QueryOutput struct {
 }
 
 type QueryTs struct {
-	// TsDBMap 已不再支持：HTTP 请求携带时报错，仅保留给内部调用指定存储 key:reference_name
+	// TsDBMap 已不再支持：HTTP 请求不能再用它指定存储，仅保留给内部调用 key:reference_name
 	TsDBMap map[string]TsDBs `json:"tsdb_map,omitempty"`
 	// SpaceUid 空间ID
 	SpaceUid string `json:"space_uid,omitempty"`

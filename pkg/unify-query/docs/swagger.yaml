@@ -761,7 +761,7 @@ definitions:
           items:
             $ref: '#/definitions/query.TsDBV2'
           type: array
-        description: TsDBMap 已不再支持：HTTP 请求不能再用它指定存储，仅保留给内部调用 key:reference_name
+        description: TsDBMap 仅供内部调用指定存储。cluster_metrics 和 struct_to_promql 忽略此字段，其他结构体查询接口收到此字段时返回 400。
         type: object
     type: object
   github_com_TencentBlueKing_bkmonitor-datalink_pkg_unify-query_query_structured.TimeAggregation:
@@ -1093,7 +1093,7 @@ definitions:
           items:
             $ref: '#/definitions/query.TsDBV2'
           type: array
-        description: TsDBMap 已计划下线：仅 /query/ts/info/field_map 接受且不支持 physical_tables，其他接口携带时报错
+        description: TsDBMap 仅供 field_map 在迁移期指定存储，当前及历史路由均禁止提供 physical_tables。time_series 忽略此字段，其他元数据查询接口收到此字段时返回 400。
         type: object
     type: object
   service_http.PromData:

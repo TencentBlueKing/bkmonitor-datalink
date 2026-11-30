@@ -30,24 +30,6 @@ func IsStrictQueryFailures(ctx context.Context) bool {
 	return strict
 }
 
-type requestTsDBMapKey struct{}
-
-// RequestTsDBMap 记录 HTTP 入口对请求体 tsdb_map 的放行策略；tsdb_map 会跳过空间路由直接指定存储。
-type RequestTsDBMap struct {
-	Path    string
-	Allowed bool
-}
-
-// WithRequestTsDBMap 由 HTTP 入口设置；未设置时视为内部调用，不限制 tsdb_map。
-func WithRequestTsDBMap(ctx context.Context, path string, allowed bool) context.Context {
-	return context.WithValue(ctx, requestTsDBMapKey{}, RequestTsDBMap{Path: path, Allowed: allowed})
-}
-
-func GetRequestTsDBMap(ctx context.Context) (RequestTsDBMap, bool) {
-	policy, ok := ctx.Value(requestTsDBMapKey{}).(RequestTsDBMap)
-	return policy, ok
-}
-
 type exactTimeGridKey struct{}
 
 // WithExactTimeGrid 要求查询严格保留评估网格，禁止查询层或后端缓存重新对齐。

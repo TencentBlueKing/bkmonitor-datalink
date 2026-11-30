@@ -84,8 +84,7 @@ func HandlerFieldKeys(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-filed-keys")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -166,8 +165,7 @@ func HandlerTagKeys(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-tag-keys")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -247,8 +245,7 @@ func HandlerTagValues(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-tag-values")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -355,8 +352,7 @@ func HandlerTimeSeries(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-time-series")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, ignoreTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -403,8 +399,7 @@ func HandlerSeries(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-series")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -645,9 +640,6 @@ func HandlerFieldMap(c *gin.Context) {
 		err error
 	)
 
-	// 日志平台索引集取字段仍依赖请求体 tsdb_map，迁移完成前只有该入口放行
-	policy, _ := metadata.GetRequestTsDBMap(ctx)
-	ctx = metadata.WithRequestTsDBMap(ctx, policy.Path, true)
 	ctx, span := trace.NewSpan(ctx, "handler-field-map")
 	defer func() {
 		span.End(&err)
@@ -656,8 +648,7 @@ func HandlerFieldMap(c *gin.Context) {
 		}
 	}()
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, allowTsDBMap)
 	if err != nil {
 		return
 	}

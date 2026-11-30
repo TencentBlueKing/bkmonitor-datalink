@@ -41,8 +41,6 @@ func MetaData(p *Params) gin.HandlerFunc {
 		)
 
 		ctx = metadata.InitHashID(ctx)
-		// 公共入口默认不接受请求体 tsdb_map，需要放行的 handler 自行覆盖
-		ctx = metadata.WithRequestTsDBMap(ctx, c.Request.URL.Path, false)
 		c.Request = c.Request.WithContext(ctx)
 
 		ctx, span := trace.NewSpan(ctx, "http-api-metadata")

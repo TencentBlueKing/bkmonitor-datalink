@@ -10,92 +10,185 @@
 package http
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/stretchr/testify/assert"
+	elastic "github.com/olivere/elastic/v7"
+	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/proxy"
+	tsdbService "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/tsdb"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 )
 
 func TestRequestTsDBMapOnlyForFieldMap(t *testing.T) {
-	mock.Init()
-	gin.SetMode(gin.TestMode)
+	var output scrollCleanupLogBuffer
+	log.SetOutput(&output)
+	log.InitTestLogger()
+	t.Cleanup(func() {
+		log.SetOutput(nil)
+		log.InitTestLogger()
+	})
+	metadata.InitMetadata()
+
+	const (
+		ts            = "/query/ts"
+		scroll        = "/query/ts/raw_with_scroll"
+		fields        = "/query/ts/info/field_map"
+		timeSeries    = "/query/ts/info/time_series"
+		fieldKeys     = "/test/tsdb-map/field_keys"
+		proxiedFields = "/test/tsdb-map/field_map"
+		proxyPath     = "/test/tsdb-map/proxy"
+	)
 	engine, public, _ := newEngine()
-	public.POST("/query/ts", HandlerQueryTs)
-	public.POST("/query/ts/info/field_keys", HandlerFieldKeys)
-	public.POST("/query/ts/info/field_map", HandlerFieldMap)
-	public.POST("/test/tsdb-map/proxy", proxy.HandleProxy)
-	for path, handler := range map[string]gin.HandlerFunc{
-		"/test/tsdb-map/field_keys": HandlerFieldKeys,
-		"/test/tsdb-map/field_map":  HandlerFieldMap,
-	} {
-		// handler 表是全局追加的，-count=N 重跑时不能重复登记
+	public.POST(ts, HandlerQueryTs)
+	public.POST(scroll, HandlerQueryRawWithScroll)
+	public.POST(fields, HandlerFieldMap)
+	public.POST(timeSeries, HandlerTimeSeries)
+	public.POST(proxyPath, proxy.HandleProxy)
+	// 代理表按路径追加，重复运行测试时复用同一组处理函数。
+	for path, handler := range map[string]gin.HandlerFunc{fieldKeys: HandlerFieldKeys, proxiedFields: HandlerFieldMap} {
 		if _, ok := metadata.GetHandler(path); !ok {
 			metadata.AddHandler(path, handler)
 		}
 	}
 	prebuildRequestOutcomes(engine)
 
-	es := `{"a":[{"source_type":"bklog","storage_type":"elasticsearch","storage_id":"3","db":"demo_*"}]}`
-	doris := `{"a":[{"storage_type":"doris","storage_id":"3","physical_tables":{"main":"logs.events"}}]}`
-	dorisRecord := `{"a":[{"storage_type":"elasticsearch","storage_id":"3","db":"demo_*","storage_cluster_records":[{"storage_id":"3","physical_tables":{"main":"logs.events"}}]}]}`
-	info := `"data_source":"bklog","table_id":"demo.log","start_time":"1700000000","end_time":"1700000300"`
+	// 创建下载会话的第一步会解析窗口；收到 tsdb_map 时应在此之前返回字段错误。
+	previousWindow := ScrollWindowTimeout
+	ScrollWindowTimeout = "invalid-session-window"
+	t.Cleanup(func() { ScrollWindowTimeout = previousWindow })
 
-	for name, c := range map[string]struct {
-		path, body, err string
-	}{
-		"query_ts rejects empty tsdb_map": {
-			path: "/query/ts",
-			body: `{"tsdb_map":{},"query_list":[{"reference_name":"a","table_id":"demo.log","field_name":"x"}],"metric_merge":"a","start_time":"1700000000","end_time":"1700000300"}`,
-			err:  "tsdb_map 已不再支持: /query/ts",
+	type requestCase struct {
+		name, path, body string
+		viaProxy         bool
+		wantErr          string
+		decision         string
+	}
+	post := func(t *testing.T, tc requestCase) []byte {
+		t.Helper()
+		path, body := tc.path, tc.body
+		if tc.viaProxy {
+			path, body = proxyPath, fmt.Sprintf(`{"path":%q,"data":%s}`, tc.path, body)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(metadata.BkQuerySourceHeader, "bklog")
+		req.Header.Set(metadata.SpaceUIDHeader, "bkcc__2")
+		rec := httptest.NewRecorder()
+		before := len(output.String())
+		engine.ServeHTTP(rec, req)
+		if tc.wantErr != "" {
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), tc.wantErr)
+		} else {
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		}
+		logs := output.String()[before:]
+		const message = "[query_router] 请求体携带 tsdb_map"
+		require.Equal(t, 1, strings.Count(logs, message))
+		wantLog := fmt.Sprintf("%s, path: %s, decision: %s, source: bklog, space_uid: bkcc__2", message, tc.path, tc.decision)
+		require.Regexp(t, `\twarn\t[^\n]*`+regexp.QuoteMeta(wantLog), logs)
+		return rec.Body.Bytes()
+	}
+
+	for _, tc := range []requestCase{
+		{
+			name: "查询拒绝显式 null", path: ts, body: `{"tsdb_map":null}`,
+			wantErr: "tsdb_map 已不再支持: " + ts, decision: "rejected",
 		},
-		"field_keys rejects tsdb_map": {
-			path: "/query/ts/info/field_keys",
-			body: `{"tsdb_map":` + es + `,` + info + `}`,
-			err:  "tsdb_map 已不再支持: /query/ts/info/field_keys",
+		{
+			name: "清除下载进度前拒绝空映射", path: scroll, body: `{"tsdb_map":{},"clear_cache":true}`,
+			wantErr: "tsdb_map 已不再支持: " + scroll, decision: "rejected",
 		},
-		"field_map rejects physical_tables": {
-			path: "/query/ts/info/field_map",
-			body: `{"tsdb_map":` + doris + `,` + info + `}`,
-			err:  "tsdb_map 不支持 physical_tables",
+		{
+			name: "代理的错误和日志使用目标路径", path: fieldKeys, viaProxy: true, body: `{"tsdb_map":{}}`,
+			wantErr: "tsdb_map 已不再支持: " + fieldKeys, decision: "rejected",
 		},
-		"field_map rejects physical_tables in storage_cluster_records": {
-			path: "/query/ts/info/field_map",
-			body: `{"tsdb_map":` + dorisRecord + `,` + info + `}`,
-			err:  "tsdb_map 不支持 physical_tables",
+		{
+			name: "当前存储显式声明物理表", path: fields, body: `{"tsdb_map":{"a":[{"physical_tables":null}]}}`,
+			wantErr: "tsdb_map 不支持 physical_tables", decision: "rejected",
 		},
-		"field_map keeps the log platform payload": {
-			path: "/query/ts/info/field_map",
-			body: `{"tsdb_map":` + es + `,` + info + `}`,
+		{
+			name: "历史存储带有物理表", path: fields,
+			body:    `{"tsdb_map":{"a":[{"storage_cluster_records":[{"physical_tables":{"main":"logs.events"}}]}]}}`,
+			wantErr: "tsdb_map 不支持 physical_tables", decision: "rejected",
 		},
-		"proxy rejects by the proxied path": {
-			path: "/test/tsdb-map/proxy",
-			body: `{"path":"/test/tsdb-map/field_keys","data":{"tsdb_map":` + es + `,` + info + `}}`,
-			err:  "tsdb_map 已不再支持: /test/tsdb-map/field_keys",
-		},
-		"proxy keeps field_map": {
-			path: "/test/tsdb-map/proxy",
-			body: `{"path":"/test/tsdb-map/field_map","data":{"tsdb_map":` + es + `,` + info + `}}`,
+		{
+			name: "时间序列接口忽略存储映射并记录来源", path: timeSeries,
+			body: `{"tsdb_map":{"a":[{"storage_type":"elasticsearch","db":"demo_*"}]}}`, decision: "ignored",
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, c.path, strings.NewReader(c.body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			engine.ServeHTTP(rec, req)
-
-			if c.err == "" {
-				assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-				return
-			}
-			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-			assert.Contains(t, rec.Body.String(), c.err)
+		t.Run(tc.name, func(t *testing.T) {
+			post(t, tc)
 		})
 	}
+
+	t.Run("日志平台读取索引字段", func(t *testing.T) {
+		address := os.Getenv("BKMONITOR_TEST_ES_URL")
+		if address == "" {
+			t.Skip("设置 BKMONITOR_TEST_ES_URL 后验证真实索引映射")
+		}
+		// 使用实际 HTTP 连接，独立于同包其他测试配置的默认传输器。
+		previousClient := http.DefaultClient
+		transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+		http.DefaultClient = &http.Client{Transport: transport, Timeout: 10 * time.Second}
+		t.Cleanup(func() {
+			http.DefaultClient = previousClient
+			transport.CloseIdleConnections()
+		})
+		username, password := os.Getenv("BKMONITOR_TEST_ES_USERNAME"), os.Getenv("BKMONITOR_TEST_ES_PASSWORD")
+		client, err := elastic.NewClient(elastic.SetURL(address), elastic.SetBasicAuth(username, password), elastic.SetSniff(false), elastic.SetHealthcheck(false))
+		require.NoError(t, err)
+		t.Cleanup(client.Stop)
+		index := fmt.Sprintf("uq_tsdb_map_%d", time.Now().UnixNano())
+		_, err = client.CreateIndex(index).BodyString(`{"settings":{"number_of_shards":1,"number_of_replicas":0},"mappings":{"properties":{"index_marker":{"type":"keyword"}}}}`).Do(t.Context())
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := client.DeleteIndex(index).Do(context.Background())
+			require.NoError(t, err)
+		})
+		const storageID = "test-tsdb-map-field-map"
+		tsdb.SetStorage(storageID, &tsdb.Storage{Type: metadata.ElasticsearchStorageType, Address: address, Username: username, Password: password})
+		previousTimeout := tsdbService.EsTimeout
+		tsdbService.EsTimeout = 10 * time.Second
+		t.Cleanup(func() { tsdbService.EsTimeout = previousTimeout })
+		// 新建索引集时尚无 table_id，目标索引只能来自请求中的 tsdb_map。
+		body := fmt.Sprintf(`{"tsdb_map":{"a":[{"source_type":"bklog","storage_type":"elasticsearch","storage_id":%q,"db":%q}]}}`, storageID, index+"*")
+		for _, tc := range []requestCase{
+			{name: "直接请求", path: fields, body: body, decision: "allowed"},
+			{name: "网关代理", path: proxiedFields, viaProxy: true, body: body, decision: "allowed"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				data := post(t, tc)
+				if tc.viaProxy {
+					var envelope struct {
+						Result bool
+						Data   json.RawMessage
+					}
+					require.NoError(t, json.Unmarshal(data, &envelope))
+					require.True(t, envelope.Result)
+					data = envelope.Data
+				}
+				var response struct{ Data []metadata.FieldOption }
+				require.NoError(t, json.Unmarshal(data, &response))
+				types := make(map[string]string, len(response.Data))
+				for _, field := range response.Data {
+					types[field.FieldName] = field.FieldType
+				}
+				require.Equal(t, "keyword", types["index_marker"], "ES 返回的字段映射: %v", types)
+			})
+		}
+	})
 }

@@ -2238,11 +2238,16 @@ func getSpaceRouteBizID(sp space.Space) (int, error) {
 	return -sp.Id, nil
 }
 
-// ComposeEsTableIds 组装关联的ES结果表
+// ComposeEsTableIds 组装关联的 ES 结果表。保留方法调用，供错误路径测试替换。
+//
+//go:noinline
 func (s *SpacePusher) ComposeEsTableIds(spaceType, spaceId string) (map[string]map[string]any, error) {
 	return s.composeLogTableIDs(spaceType, spaceId, models.StorageTypeES, UsageComposeEsTableIds)
 }
 
+// ComposeDorisTableIds 组装关联的 Doris 结果表。保留方法调用，供错误路径测试替换。
+//
+//go:noinline
 func (s *SpacePusher) ComposeDorisTableIds(spaceType, spaceId string) (map[string]map[string]any, error) {
 	return s.composeLogTableIDs(spaceType, spaceId, models.StorageTypeDoris, UsageComposeDorisTableIds)
 }

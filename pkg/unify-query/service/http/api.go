@@ -645,6 +645,9 @@ func HandlerFieldMap(c *gin.Context) {
 		err error
 	)
 
+	// 日志平台索引集取字段仍依赖请求体 tsdb_map，迁移完成前只有该入口放行
+	policy, _ := metadata.GetRequestTsDBMap(ctx)
+	ctx = metadata.WithRequestTsDBMap(ctx, policy.Path, true)
 	ctx, span := trace.NewSpan(ctx, "handler-field-map")
 	defer func() {
 		span.End(&err)

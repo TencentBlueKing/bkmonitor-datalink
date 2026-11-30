@@ -28,6 +28,7 @@ const (
 
 // Params
 type Params struct {
+	// TsDBMap 已计划下线：仅 /query/ts/info/field_map 接受且不支持 physical_tables，其他接口携带时报错
 	TsDBMap    map[string]structured.TsDBs `json:"tsdb_map,omitempty"`
 	DataSource string                      `json:"data_source"`
 	TableID    structured.TableID          `json:"table_id"`

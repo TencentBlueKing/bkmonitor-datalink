@@ -49,7 +49,7 @@ type QueryOutput struct {
 }
 
 type QueryTs struct {
-	// TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name
+	// TsDBMap 已不再支持：HTTP 请求携带时报错，仅保留给内部调用指定存储 key:reference_name
 	TsDBMap map[string]TsDBs `json:"tsdb_map,omitempty"`
 	// SpaceUid 空间ID
 	SpaceUid string `json:"space_uid,omitempty"`
@@ -264,8 +264,47 @@ func (q *QueryTs) ToQueryReference(ctx context.Context) (metadata.QueryReference
 	return plan.Queries, err
 }
 
+// checkRequestTsDBMap 限制 HTTP 请求体里的 tsdb_map：只有入口显式放行时可用，且不得携带 physical_tables。
+func checkRequestTsDBMap(ctx context.Context, tsDBMap map[string]TsDBs) error {
+	policy, ok := metadata.GetRequestTsDBMap(ctx)
+	if !ok || tsDBMap == nil {
+		return nil
+	}
+
+	user := metadata.GetUser(ctx)
+	metadata.NewMessage(
+		metadata.MsgQueryRouter,
+		"请求体携带 tsdb_map, path: %s, allowed: %t, source: %s, space_uid: %s",
+		policy.Path, policy.Allowed, user.Key, user.SpaceUID,
+	).Warn(ctx)
+
+	if !policy.Allowed {
+		return errors.Errorf("tsdb_map 已不再支持: %s", policy.Path)
+	}
+	for _, tsDBs := range tsDBMap {
+		for _, tsDB := range tsDBs {
+			if tsDB == nil {
+				continue
+			}
+			if tsDB.PhysicalTables != nil {
+				return errors.New("tsdb_map 不支持 physical_tables")
+			}
+			for _, record := range tsDB.StorageClusterRecords {
+				if record.PhysicalTables != nil {
+					return errors.New("tsdb_map 不支持 physical_tables")
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // toQueryPlan 继承请求参数，汇总各逻辑查询的执行列表、历史路由和规划统计。
 func (q *QueryTs) toQueryPlan(ctx context.Context, mode queryMode) (QueryPlan, error) {
+	if err := checkRequestTsDBMap(ctx, q.TsDBMap); err != nil {
+		return QueryPlan{}, err
+	}
+
 	// 优先解析 queryTs 里面的时间元素
 	err := q.ToTime(ctx)
 	if err != nil {

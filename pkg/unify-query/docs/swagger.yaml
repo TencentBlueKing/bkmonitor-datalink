@@ -761,7 +761,7 @@ definitions:
           items:
             $ref: '#/definitions/query.TsDBV2'
           type: array
-        description: TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name
+        description: TsDBMap 已不再支持：HTTP 请求携带时报错，仅保留给内部调用指定存储 key:reference_name
         type: object
     type: object
   github_com_TencentBlueKing_bkmonitor-datalink_pkg_unify-query_query_structured.TimeAggregation:
@@ -1093,6 +1093,7 @@ definitions:
           items:
             $ref: '#/definitions/query.TsDBV2'
           type: array
+        description: TsDBMap 已计划下线：仅 /query/ts/info/field_map 接受且不支持 physical_tables，其他接口携带时报错
         type: object
     type: object
   service_http.PromData:

@@ -102,6 +102,8 @@ func HandleProxy(c *gin.Context) {
 		return
 	}
 	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, query.Data)
+	// 请求体 tsdb_map 按被代理的接口判断放行和记录日志
+	c.Request = c.Request.WithContext(metadata.WithRequestTsDBMap(c.Request.Context(), query.Path, false))
 	c.Request.Body = io.NopCloser(bytes.NewReader(query.Data))
 	for _, h := range handlers {
 		h(c)

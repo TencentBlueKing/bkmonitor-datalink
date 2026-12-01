@@ -63,12 +63,11 @@ func HandlerCheckQueryTs(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "check-query-ts")
 	defer span.End(&err)
 
-	queryTs := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}

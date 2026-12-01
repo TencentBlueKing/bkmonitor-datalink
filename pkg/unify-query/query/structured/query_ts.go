@@ -49,7 +49,7 @@ type QueryOutput struct {
 }
 
 type QueryTs struct {
-	// TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name
+	// TsDBMap 仅供内部调用指定存储。cluster_metrics 和 struct_to_promql 忽略此字段，其他结构体查询接口收到此字段时返回 400。
 	TsDBMap map[string]TsDBs `json:"tsdb_map,omitempty"`
 	// SpaceUid 空间ID
 	SpaceUid string `json:"space_uid,omitempty"`
@@ -434,12 +434,17 @@ type PromExprOption struct {
 	ReferenceNameLabelMatcher   map[string][]*labels.Matcher
 	FunctionReplace             map[string]string
 	IgnoreTimeAggregationEnable bool
+	// KeepTableIDConditions 为 true 时，TableIDConditions 写成 __bk_query_label_selector_<维度> 留在表达式里，
+	// 只用于结构体与 PromQL 互转（ToPromQL）。执行和预览只用它选表：这段 matcher 不是序列上的标签，
+	// 写进存储语句会让语句不合法，即使语法能过也匹配不到数据。
+	KeepTableIDConditions bool
 }
 
 func (q *QueryTs) ToPromQL(ctx context.Context) (promQLString string, checkErr error) {
 	promExprOpt := &PromExprOption{
 		ReferenceNameMetric:       make(map[string]string),
 		ReferenceNameLabelMatcher: make(map[string][]*labels.Matcher),
+		KeepTableIDConditions:     true,
 	}
 	for _, ql := range q.QueryList {
 		if len(q.AddDimensions) > 0 {
@@ -554,6 +559,20 @@ func (q *QueryTs) toPromExpr(
 	return result, nil
 }
 
+// ValidateTableIDConditions 给选表之前就有副作用的入口用（query_raw_with_scroll 先建会话再选表）：
+// 只校验之后会经 DataList 选表的查询，范围与 ToQueryMetric 一致——bkdata 不选表，预先给了 tsdb_map 的引用不选表。
+func (q *QueryTs) ValidateTableIDConditions(ctx context.Context) error {
+	for _, query := range q.QueryList {
+		if query == nil || query.DataSource == BkData || len(q.TsDBMap[query.ReferenceName]) > 0 {
+			continue
+		}
+		if err := ValidateTableIDConditions(ctx, query.TableID, query.TableIDConditions); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func cloneQueryForPromExpr(source *Query) *Query {
 	query := *source
 	query.AggregateMethodList = append(AggregateMethodList(nil), source.AggregateMethodList...)
@@ -581,6 +600,7 @@ func clonePromExprOption(source *PromExprOption) *PromExprOption {
 		ReferenceNameLabelMatcher:   make(map[string][]*labels.Matcher, len(source.ReferenceNameLabelMatcher)),
 		FunctionReplace:             make(map[string]string, len(source.FunctionReplace)),
 		IgnoreTimeAggregationEnable: source.IgnoreTimeAggregationEnable,
+		KeepTableIDConditions:       source.KeepTableIDConditions,
 	}
 	for key, value := range source.ReferenceNameMetric {
 		option.ReferenceNameMetric[key] = value
@@ -1174,11 +1194,30 @@ func queryCostDuration(value string) time.Duration {
 	return time.Duration(duration)
 }
 
+// ConditionRenderErrors 是条件渲染成 InfluxQL 条件和 VM 选择器时遇到的不支持算子。两种渲染对所有存储都会做，
+// 错误只在查询最终落到对应存储时返回（buildStorageQuery），ES、Doris、BkSql 等存储不受影响。
+type ConditionRenderErrors struct {
+	InfluxDB error
+	VM       error
+}
+
+// ForStorage 返回 storageType 对应渲染路径上的错误。
+func (e ConditionRenderErrors) ForStorage(storageType string) error {
+	switch storageType {
+	case metadata.VictoriaMetricsStorageType:
+		return e.VM
+	case metadata.InfluxDBStorageType:
+		return e.InfluxDB
+	default:
+		return nil
+	}
+}
+
 func (q *Query) BuildMetadataQuery(
 	ctx context.Context,
 	tsDB *queryMod.TsDBV2,
 	queryConditions [][]ConditionField,
-) *metadata.Query {
+) (*metadata.Query, ConditionRenderErrors) {
 	var (
 		field        string
 		fields       []string
@@ -1195,6 +1234,7 @@ func (q *Query) BuildMetadataQuery(
 			},
 		}
 		allCondition AllConditions
+		renderErrs   ConditionRenderErrors
 		err          error
 	)
 
@@ -1216,14 +1256,15 @@ func (q *Query) BuildMetadataQuery(
 				"offset %s 格式异常 %s",
 				q.Offset, err.Error(),
 			).Warn(ctx)
-			return nil
+			return nil, renderErrs
 		}
 		query.OffsetInfo.OffSet = time.Duration(dTmp)
 	}
 
 	if len(queryConditions) > 0 {
 		// influxdb 查询特殊处理逻辑
-		influxdbConditions := ConvertToPromBuffer(queryConditions)
+		influxdbConditions, influxErr := ConvertToPromBuffer(queryConditions)
+		renderErrs.InfluxDB = influxErr
 		if len(influxdbConditions) > 0 {
 			whereList.Append(
 				promql.AndOperator,
@@ -1305,11 +1346,16 @@ func (q *Query) BuildMetadataQuery(
 	}
 
 	if len(filterConditions) > 0 {
+		// 空间过滤条件都是 eq，渲染不会失败
+		filterBuffer, filterErr := ConvertToPromBuffer(filterConditions)
+		if renderErrs.InfluxDB == nil {
+			renderErrs.InfluxDB = filterErr
+		}
 		whereList.Append(
 			promql.AndOperator,
 			promql.NewTextWhere(
 				promql.MakeOrExpression(
-					ConvertToPromBuffer(filterConditions),
+					filterBuffer,
 				),
 			),
 		)
@@ -1354,7 +1400,7 @@ func (q *Query) BuildMetadataQuery(
 
 	query.AllConditions = allCondition.MetaDataAllConditions()
 	query.Condition = whereList.String()
-	query.VmCondition, query.VmConditionNum = allCondition.VMString(query.VmRt, vmMetric, q.IsRegexp)
+	query.VmCondition, query.VmConditionNum, renderErrs.VM = allCondition.VMString(query.VmRt, vmMetric, q.IsRegexp)
 
 	// 写入 ES / Doris 所需内容
 	query.SQL = q.SQL
@@ -1379,7 +1425,7 @@ func (q *Query) BuildMetadataQuery(
 	jsonString, _ := json.Marshal(query)
 	span.Set("query-json", jsonString)
 
-	return query
+	return query, renderErrs
 }
 
 func (q *Query) ToPromExpr(ctx context.Context, promExprOpt *PromExprOption) (parser.Expr, error) {
@@ -1492,11 +1538,18 @@ func (q *Query) ToPromExpr(ctx context.Context, promExprOpt *PromExprOption) (pa
 		metricName = ""
 	}
 
-	routeMs, err := q.TableIDConditions.ToPromMatchers(ctx, encodeFunc)
-	if err != nil {
-		return nil, err
+	// 表标签条件只在结构体与 PromQL 互转时写回表达式；执行路径已在 ToQueryReference 里用它选过表。
+	if promExprOpt != nil && promExprOpt.KeepTableIDConditions {
+		// 互转与执行用同一个校验：畸形条件不能被改写成别的匹配（contains 写成 =、空算子写成 =）再写回。
+		if err := ValidateTableIDConditions(ctx, q.TableID, q.TableIDConditions); err != nil {
+			return nil, err
+		}
+		routeMs, err := q.TableIDConditions.ToPromMatchers(ctx, encodeFunc)
+		if err != nil {
+			return nil, err
+		}
+		matchers = append(matchers, routeMs...)
 	}
-	matchers = append(matchers, routeMs...)
 
 	result = &parser.VectorSelector{
 		Name:          metricName,

@@ -36,7 +36,7 @@ func TestLookupDoesNotHoldCanceledQuery(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := api.tenantAdmin(ctx, "tenant")
+		_, err := api.queryUsername(ctx, "tenant", AdminUserName)
 		done <- err
 	}()
 	<-started
@@ -48,7 +48,7 @@ func TestLookupDoesNotHoldCanceledQuery(t *testing.T) {
 		t.Fatal("canceled caller waited for the shared HTTP lookup")
 	}
 	unblock()
-	username, err := api.tenantAdmin(context.Background(), "tenant")
+	username, err := api.queryUsername(context.Background(), "tenant", AdminUserName)
 	require.NoError(t, err)
 	require.Equal(t, "virtual", username)
 	require.EqualValues(t, 1, calls.Load())
@@ -137,7 +137,10 @@ func TestLegacyBKUserGateway(t *testing.T) {
 	require.Equal(t, "https://example.test/gateway/api/bk-user/prod/", userAPIBaseURL("https://example.test/gateway/api/bk-base", "other-stage/resource"))
 	require.Empty(t, userAPIBaseURL("https://dedicated.example.test", "prod/v3/queryengine"))
 	require.Empty(t, userAPIBaseURL("", "api/bk-base/prod/v3/queryengine"))
-	api := &BkDataAPI{bkAPI: &BkAPI{}, adminLogin: "login"}
-	_, err := api.tenantAdmin(context.Background(), "tenant")
+	api := &BkDataAPI{
+		bkAPI: &BkAPI{}, adminLogin: "login",
+		authConfig: map[string]string{BkDataAuthenticationMethodKey: "user"},
+	}
+	_, _, err := QueryAuth(context.Background(), api, "tenant", nil)
 	require.ErrorContains(t, err, "BKAPP_USER_API_BASE_URL or BK_COMPONENT_API_URL")
 }

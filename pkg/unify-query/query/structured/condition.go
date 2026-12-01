@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
 )
 
@@ -161,7 +162,11 @@ func (c *Conditions) ToProm() ([]*labels.Matcher, [][]ConditionField, error) {
 		}
 
 		// 否则，就先构建对应的labelMatcher信息
-		if label, err = labels.NewMatcher(c.ToPromOperator(), c.DimensionName, c.Value[0]); err != nil {
+		op, opErr := c.ToPromOperator(ConditionStoragePromQL)
+		if opErr != nil {
+			return nil, nil, reportUnsupportedConditionOperator(context.TODO(), opErr)
+		}
+		if label, err = labels.NewMatcher(op, c.DimensionName, c.Value[0]); err != nil {
 			err = metadata.NewMessage(
 				metadata.MsgParserPromQL,
 				"创建标签匹配器失败",
@@ -266,7 +271,9 @@ func (c AllConditions) BkSql() string {
 	return strings.Join(conditionsString, fmt.Sprintf(" %s ", promql.OrOperator))
 }
 
-func (c AllConditions) VMString(vmRt, metric string, isRegexp bool) (metadata.VmCondition, int) {
+// VMString 渲染 VM 的标签选择器。条件里有 VM 渲染不了的算子时返回 *UnsupportedConditionOperatorError，
+// 不计数：这里对所有存储都会渲染，只有查询最终落到 VM 时才由 buildStorageQuery 返回并计数。
+func (c AllConditions) VMString(vmRt, metric string, isRegexp bool) (metadata.VmCondition, int, error) {
 	var (
 		defaultLabels = make([]string, 0)
 		and           = ", "
@@ -286,7 +293,7 @@ func (c AllConditions) VMString(vmRt, metric string, isRegexp bool) (metadata.Vm
 	}
 
 	if len(c) == 0 {
-		return metadata.VmCondition(strings.Join(defaultLabels, and)), len(defaultLabels)
+		return metadata.VmCondition(strings.Join(defaultLabels, and)), len(defaultLabels), nil
 	}
 
 	num := 0
@@ -300,7 +307,11 @@ func (c AllConditions) VMString(vmRt, metric string, isRegexp bool) (metadata.Vm
 				continue
 			}
 
-			lbl = append(lbl, fmt.Sprintf("%s%s%s", nf.DimensionName, nf.ToPromOperator(), vmStringLiteral(nf.Value[0])))
+			op, err := nf.ToPromOperator(ConditionStorageVM)
+			if err != nil {
+				return "", 0, err
+			}
+			lbl = append(lbl, fmt.Sprintf("%s%s%s", nf.DimensionName, op, vmStringLiteral(nf.Value[0])))
 		}
 		for _, dl := range defaultLabels {
 			lbl = append(lbl, dl)
@@ -310,7 +321,7 @@ func (c AllConditions) VMString(vmRt, metric string, isRegexp bool) (metadata.Vm
 		vmLabels = append(vmLabels, strings.Join(lbl, and))
 	}
 
-	return metadata.VmCondition(strings.Join(vmLabels, or)), num
+	return metadata.VmCondition(strings.Join(vmLabels, or)), num, nil
 }
 
 // vmStringLiteral 把值写成 MetricsQL 的双引号字符串字面量。MetricsQL 用 strconv.Unquote
@@ -418,7 +429,12 @@ func (c AllConditions) MayMatchLabel(key, value string) (bool, error) {
 			originalOperator := field.Operator
 			originalValues := field.Value
 			field.ContainsToPromReg()
-			matcher, err := labels.NewMatcher(field.ToPromOperator(), key, field.Value[0])
+			op, opErr := field.ToPromOperator(ConditionStorageVM)
+			if opErr != nil {
+				// 上面已按白名单放行，不会走到这里；保持「未知操作不排除」
+				continue
+			}
+			matcher, err := labels.NewMatcher(op, key, field.Value[0])
 			if err != nil {
 				return false, err
 			}
@@ -519,6 +535,63 @@ func matchResultTableLabelField(field ConditionField, labels map[string]string) 
 	}
 }
 
+// ValidateTableIDConditions 在按结果表 Labels 选表之前校验表标签条件，畸形输入具名报错（400），不再静默选错表；
+// 被拒绝的查询按原因计数（unify_query_table_id_conditions_rejected_total）。互转（ToPromQL）写回条件前也调用它。
+//   - 任何空组都拒绝：空组匹配所有表。只有 `[]` 表示不过滤，`[[]]` 也拒绝（它还会跳过容器默认过滤和入参完整性检查）；
+//   - field_name 不能为空，值列表不能为空：ne、nreq 遇到表上没有该标签就判满足，会把结果扩成全表；eq、req 配空值会静默选不到表；
+//   - 算子只认 eq、ne、req、nreq，其余一律拒绝（matchResultTableLabelField 的 default 分支会把它们静默判为不满足）；
+//   - req、nreq 的每个值都先编译正则，不看表上有没有这个标签（nreq 遇到缺失标签直接判满足，非法正则不会被编译到）。
+//
+// 只在未指定 table_id / data_label 时校验：指定了的话条件不参与选表（DataList）。分组下标从 1 开始。
+func ValidateTableIDConditions(ctx context.Context, tableID TableID, conditions AllConditions) error {
+	if db, _ := tableID.Split(); db != "" {
+		return nil
+	}
+	reason, err := checkTableIDConditions(conditions)
+	if err != nil {
+		metric.TableIDConditionsRejectedAdd(ctx, reason)
+	}
+	return err
+}
+
+func checkTableIDConditions(conditions AllConditions) (string, error) {
+	for index, group := range conditions {
+		number := index + 1
+		if len(group) == 0 {
+			return metric.TableIDConditionsEmptyGroup, fmt.Errorf(
+				"%w: group %d of %d is empty and would match every result table; send [] for no filter",
+				ErrInvalidTableIDConditions, number, len(conditions))
+		}
+		for _, field := range group {
+			if field.DimensionName == "" {
+				return metric.TableIDConditionsEmptyField, fmt.Errorf("%w: group %d: a condition has no field_name",
+					ErrInvalidTableIDConditions, number)
+			}
+			switch field.Operator {
+			case ConditionEqual, ConditionNotEqual, ConditionRegEqual, ConditionNotRegEqual:
+			default:
+				return metric.TableIDConditionsUnsupportedOp, fmt.Errorf(
+					"%w: group %d: field %q op %q is not supported, use eq, ne, req or nreq",
+					ErrInvalidTableIDConditions, number, field.DimensionName, field.Operator)
+			}
+			if len(field.Value) == 0 {
+				return metric.TableIDConditionsEmptyValue, fmt.Errorf("%w: group %d: field %q op %q has no value",
+					ErrInvalidTableIDConditions, number, field.DimensionName, field.Operator)
+			}
+			if field.Operator == ConditionRegEqual || field.Operator == ConditionNotRegEqual {
+				for _, value := range field.Value {
+					if _, err := regexp.Compile(value); err != nil {
+						return metric.TableIDConditionsInvalidRegexp, fmt.Errorf(
+							"%w: group %d: field %q op %q: invalid regexp %q: %s",
+							ErrInvalidTableIDConditions, number, field.DimensionName, field.Operator, value, err)
+					}
+				}
+			}
+		}
+	}
+	return "", nil
+}
+
 // MatchResultTableLabels 表标签匹配：AllConditions 形态，多组 OR（任一组内全部条件满足即通过）；空或 nil 视为不过滤（返回 true）。
 func (c AllConditions) MatchResultTableLabels(labels map[string]string) (bool, error) {
 	if len(c) == 0 {
@@ -586,7 +659,11 @@ func (c AllConditions) ToPromMatchers(ctx context.Context, encodeFunc func(strin
 			val = cf.Value[0]
 		}
 		name := encodeFunc(QueryBkLabelSelectorPrefix + cf.DimensionName)
-		m, err := labels.NewMatcher(cf.ToPromOperator(), name, val)
+		op, opErr := cf.ToPromOperator(ConditionStoragePromQL)
+		if opErr != nil {
+			return nil, reportUnsupportedConditionOperator(ctx, opErr)
+		}
+		m, err := labels.NewMatcher(op, name, val)
 		if err != nil {
 			return nil, metadata.NewMessage(
 				metadata.MsgParserPromQL,
@@ -598,8 +675,9 @@ func (c AllConditions) ToPromMatchers(ctx context.Context, encodeFunc func(strin
 	return out, nil
 }
 
-// ConvertToPromBuffer
-func ConvertToPromBuffer(totalBuffer [][]ConditionField) [][]promql.ConditionField {
+// ConvertToPromBuffer 把条件转成 InfluxQL 的 where 条件。条件里有 InfluxDB 渲染不了的算子时返回
+// *UnsupportedConditionOperatorError，不计数，理由同 VMString。
+func ConvertToPromBuffer(totalBuffer [][]ConditionField) ([][]promql.ConditionField, error) {
 	var promBuffer [][]promql.ConditionField
 	promBuffer = make([][]promql.ConditionField, 0, len(totalBuffer))
 	for _, buf := range totalBuffer {
@@ -611,6 +689,8 @@ func ConvertToPromBuffer(totalBuffer [][]ConditionField) [][]promql.ConditionFie
 				continue
 			}
 
+			// existed、nexisted 改写成 "k"!='' 和 "k"=''：InfluxDB 把缺失的 tag 当作空值
+			item.existenceToEmptyMatch()
 			// contain和notcontiain，对应将operator转为eq和neq就行了,实际的信息以value为准即可
 			if item.Operator == Contains {
 				item.Operator = "eq"
@@ -618,10 +698,14 @@ func ConvertToPromBuffer(totalBuffer [][]ConditionField) [][]promql.ConditionFie
 			if item.Operator == Ncontains {
 				item.Operator = "ne"
 			}
+			op, err := item.ToPromOperator(ConditionStorageInfluxDB)
+			if err != nil {
+				return nil, err
+			}
 			fieldList = append(
 				fieldList,
 				promql.ConditionField{
-					DimensionName: item.DimensionName, Value: item.Value, Operator: item.ToPromOperator().String(),
+					DimensionName: item.DimensionName, Value: item.Value, Operator: op.String(),
 				},
 			)
 		}
@@ -629,7 +713,7 @@ func ConvertToPromBuffer(totalBuffer [][]ConditionField) [][]promql.ConditionFie
 			promBuffer = append(promBuffer, fieldList)
 		}
 	}
-	return promBuffer
+	return promBuffer, nil
 }
 
 // GetRequiredFiled: 从conditions中过滤出bk_biz_id, bcs_cluster, project_id

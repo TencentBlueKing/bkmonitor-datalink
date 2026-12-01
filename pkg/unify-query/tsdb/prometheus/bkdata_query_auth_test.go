@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,7 +32,7 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 	const child = "UQ_TEST_BKDATA_IDENTITY"
 	scenario := os.Getenv(child)
 	if scenario == "" {
-		for _, name := range []string{"configured", "token", "unconfigured", "legacy-multitenant"} {
+		for _, name := range []string{"configured", "token", "unconfigured", "legacy-multitenant", "multitenant-without-user-api"} {
 			t.Run(name, func(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestBKDataQueryBackendIdentity$")
 				cmd.Env = append(os.Environ(), child+"="+name)
@@ -44,7 +45,8 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 	mock.Init()
 	httpmock.Deactivate()
 	method, login, username := "user", "  service-login  ", "virtual-identifier"
-	wantLogin, lookupTenant, queryPath := "service-login", "default", "/query_sync/"
+	wantLogin, lookupTenant := "service-login", "default"
+	var dataURI string
 	switch scenario {
 	case "token":
 		method, username = "token", "admin"
@@ -52,8 +54,13 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 		login, username = "   ", "admin"
 	case "legacy-multitenant":
 		login, wantLogin, lookupTenant = "", "bk_admin", "resource-tenant"
-		queryPath = "/api/bk-base/prod/v3/queryengine/query_sync/"
+		dataURI = "api/bk-base/prod/v3/queryengine"
+	case "multitenant-without-user-api":
+		login, username = "", "admin"
+		dataURI = "api/bkmonitor/prod/v3/queryengine"
 	}
+	multiTenant := dataURI != ""
+	queryPath := path.Join("/", dataURI, "query_sync") + "/"
 	ctx := metadata.InitHashID(context.Background())
 	var lookups, sqlRequests, vmRequests, esRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,9 +84,13 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 		tenant := r.Header.Get(metadata.TenantIDHeader)
 		wantUser := username
 		if scenario == "legacy-multitenant" {
-			assert.Contains(t, []string{"resource-sql", "resource-vm", "resource-es"}, tenant)
 			wantUser = "virtual-" + tenant
-		} else {
+		}
+		checkTenant := func(storage string) {
+			if multiTenant {
+				assert.Equal(t, "resource-"+storage, tenant)
+				return
+			}
 			assert.Equal(t, "resource-tenant", tenant)
 		}
 		assert.Equal(t, "ui:request-user", r.Header.Get(metadata.BkQuerySourceHeader))
@@ -100,13 +111,16 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 				assert.Equal(t, "original-token", body["bkdata_data_token"])
 			}
 			if body["prefer_storage"] == "vm" {
+				checkTenant("vm")
 				vmRequests.Add(1)
 				fmt.Fprint(w, `{"result":true,"code":"00","data":{"list":[{"status":"success","data":{"resultType":"vector","result":[]}}]}}`)
 			} else {
+				checkTenant("sql")
 				sqlRequests.Add(1)
 				fmt.Fprint(w, `{"result":true,"code":"00","data":{"list":[{"Column":"value","Type":"double"}]}}`)
 			}
 		case queryPath + "/es/_search/scroll/", queryPath + "es/_search/scroll/":
+			checkTenant("es")
 			esRequests.Add(1)
 			fmt.Fprint(w, `{"succeeded":true,"num_freed":1}`)
 		default:
@@ -120,19 +134,18 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 	viper.Set(bkapi.BkDataAuthenticationMethodConfigPath, method)
 	viper.Set(bkapi.BkDataTokenConfigPath, "original-token")
 	viper.Set(config.MultiTenantModeConfigPath, false)
-	if scenario == "legacy-multitenant" {
-		// These are the existing multi-tenant chart inputs; no new environment is required.
+	if multiTenant {
 		t.Setenv("BKAPP_USER_API_BASE_URL", "")
 		t.Setenv("BK_COMPONENT_API_URL", "")
 		viper.Set(bkapi.BkAPIAddressConfigPath, server.URL)
-		viper.Set(bkapi.BkDataUriPathConfigPath, "api/bk-base/prod/v3/queryengine")
+		viper.Set(bkapi.BkDataUriPathConfigPath, dataURI)
 		viper.Set(bkapi.BkDataAddressConfigPath, "")
 		viper.Set(config.MultiTenantModeConfigPath, true)
 	}
 	bkapi.LoadConfig()
 	setUser := func(storage string) {
 		tenant := "resource-tenant"
-		if scenario == "legacy-multitenant" {
+		if multiTenant {
 			tenant = "resource-" + storage
 		}
 		metadata.SetUser(ctx, &metadata.User{Key: "ui:request-user", TenantID: tenant, SpaceUID: "bkcc__sample"})
@@ -162,6 +175,8 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 	wantLookups := int32(1)
 	if scenario == "legacy-multitenant" {
 		wantLookups = 3
+	} else if scenario == "multitenant-without-user-api" {
+		wantLookups = 0
 	}
 	require.Equal(t, wantLookups, lookups.Load())
 
@@ -179,6 +194,9 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 	require.EqualValues(t, 1, sqlRequests.Load())
 	require.EqualValues(t, 1, vmRequests.Load())
 	require.EqualValues(t, 1, esRequests.Load())
+	if scenario == "multitenant-without-user-api" {
+		return
+	}
 	metadata.SetUser(ctx, &metadata.User{TenantID: "missing", Key: "ui:request-user"})
 	_, err = vm.DirectQuery(ctx, "sample", now)
 	require.ErrorContains(t, err, "404")

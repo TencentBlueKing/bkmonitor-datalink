@@ -128,7 +128,7 @@ func QueryAuth(ctx context.Context, api *BkDataAPI, tenantID string, headers map
 		if !settings.multiTenant {
 			tenantID = "default"
 		}
-		username, err := api.tenantAdmin(ctx, tenantID)
+		username, err := api.queryUsername(ctx, tenantID, auth[BkUserNameKey])
 		if err != nil {
 			return nil, nil, err
 		}

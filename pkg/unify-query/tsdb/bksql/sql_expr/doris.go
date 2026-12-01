@@ -679,11 +679,12 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 		if len(values) != 1 {
 			return "", "", fmt.Errorf("operator %s only support 1 value", o)
 		}
+		literal := comparisonLiteral(c.Value[0], d.valueTransform)
 		if d.isArray(c.DimensionName) {
-			val = fmt.Sprintf("ARRAY_MATCH_ANY(x -> x %s %s, %s)", o, values[0], key)
+			val = fmt.Sprintf("ARRAY_MATCH_ANY(x -> x %s %s, %s)", o, literal, key)
 			key = ""
 		} else {
-			val = values[0]
+			val = literal
 		}
 		return key, val, nil
 	}
@@ -746,11 +747,12 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 				op = "="
 			}
 
-			for _, v := range values {
+			for i, v := range values {
 				if c.IsWildcard {
 					v = d.likeValue(v)
 				} else if op == "LIKE" {
-					v = substringLikeValue(v)
+					// LIKE 的转义作用在原值上，再按字面量规则转义一次
+					v = d.valueTransform(substringLikeValue(c.Value[i]))
 				} else if key == metadata.Null {
 					// key 为 null 时，根据 IsPrefix/IsSuffix 转换值
 					if c.IsPrefix {
@@ -811,11 +813,12 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 				op = "!="
 			}
 
-			for _, v := range values {
+			for i, v := range values {
 				if c.IsWildcard {
 					v = d.likeValue(v)
 				} else if op == "NOT LIKE" {
-					v = substringLikeValue(v)
+					// LIKE 的转义作用在原值上，再按字面量规则转义一次
+					v = d.valueTransform(substringLikeValue(c.Value[i]))
 				}
 				filter = append(filter, fmt.Sprintf("%s %s '%s'", key, op, v))
 			}
@@ -888,7 +891,8 @@ func (d *DorisSQLExpr) isAnalyzed(k string) bool {
 }
 
 // 反斜杠先被 Doris 字符串字面量消费一次，再作为 LIKE 转义符，所以字面反斜杠要写 4 个
-var likeMetaEscaper = strings.NewReplacer(`\`, `\\\\`, "%", `\%`, "_", `\_`)
+// likeMetaEscaper 是 LIKE 模式这一层的转义，字面量那一层由 valueTransform 另做
+var likeMetaEscaper = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
 
 var (
 	numberLiteralPattern = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$`)
@@ -896,7 +900,8 @@ var (
 	minuteFieldPattern   = regexp.MustCompile(`MINUTE\d+`)
 )
 
-// substringLikeValue 把字面值包成 LIKE 子串模式，值里的 \、% 和 _ 按字面匹配
+// substringLikeValue 把原值包成 LIKE 子串模式，值里的 \、% 和 _ 按字面匹配；返回的是模式本身，
+// 写进 SQL 前还要经 valueTransform 转成字面量
 func substringLikeValue(s string) string {
 	return "%" + likeMetaEscaper.Replace(s) + "%"
 }
@@ -1076,9 +1081,7 @@ func normalizeDorisFieldName(s string) string {
 	return name
 }
 
+// valueTransform 是值在单引号字面量里的写法：Doris、TSpider 转义反斜杠（mysqlStringValue）。
 func (d *DorisSQLExpr) valueTransform(s string) string {
-	if strings.Contains(s, "'") {
-		s = strings.ReplaceAll(s, "'", "''")
-	}
-	return s
+	return mysqlStringValue(s)
 }

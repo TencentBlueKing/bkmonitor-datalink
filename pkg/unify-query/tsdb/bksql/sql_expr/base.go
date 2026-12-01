@@ -438,25 +438,25 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	case metadata.ConditionGte:
 		op = ">="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	case metadata.ConditionLt:
 		op = "<"
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	case metadata.ConditionLte:
 		op = "<="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	default:
 		return "", fmt.Errorf("unknown operator %s", c.Operator)
 	}
@@ -467,11 +467,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	return val, nil
 }
 
+// valueTransform 是值在单引号字面量里的写法：HDFS 和默认方言只翻倍单引号（ansiStringValue）。
 func (d *DefaultSQLExpr) valueTransform(s string) string {
-	if strings.Contains(s, "'") {
-		s = strings.ReplaceAll(s, "'", "''")
-	}
-	return s
+	return ansiStringValue(s)
 }
 
 func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {
@@ -481,6 +479,10 @@ func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {
 	fs := strings.Split(s, ".")
 	if len(fs) > 1 {
 		return "", fmt.Errorf("query is not support object with %s", s)
+	}
+	// 字段名写在反引号里，名字自己带反引号时写不成一个完整的标识符
+	if strings.Contains(s, "`") {
+		return "", fmt.Errorf("field name %q contains a backtick", s)
 	}
 
 	return fmt.Sprintf("`%s`", s), nil

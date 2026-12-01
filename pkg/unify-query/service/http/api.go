@@ -481,8 +481,8 @@ type seriesRoute struct {
 	rows []map[string]string
 }
 
-// mergeSeriesRoutes puts the routes' rows together in route order. The columns come from the first row: its keys, or
-// the requested keys it has. Only VM rows can carry the system label; there it is left out unless the request names it,
+// mergeSeriesRoutes puts the routes' rows together in route order. A request naming keys gets exactly those columns,
+// empty where a row has no value; without keys the columns are the first row's keys. Only VM rows can carry the system label; there it is left out unless the request names it,
 // so series that differ only by it are listed once. Other stores' rows are left as they are: a bk_salt there is the
 // user's own dimension. Rows with the same values are listed once.
 func mergeSeriesRoutes(routes []*seriesRoute, keys []string) *SeriesData {
@@ -497,26 +497,31 @@ func mergeSeriesRoutes(routes []*seriesRoute, keys []string) *SeriesData {
 	}
 	keySet := set.New[string]()
 	seriesSet := set.New[string]()
+	if named.Size() > 0 {
+		data.Keys = named.ToArray()
+		sort.Strings(data.Keys)
+	}
+	measured := false
 	for _, route := range routes {
 		hideSalt := route.vm && systemlabel.Hidden(systemlabel.Salt, named.Existed(systemlabel.Salt))
 		for _, r := range route.rows {
 			if hideSalt {
 				r = withoutLabel(r, systemlabel.Salt)
 			}
-			// 首先获取 series key，为了避免数据冲突，只获取一次
-			if keySet.Size() == 0 {
+			if named.Size() > 0 {
+				if !measured {
+					measured = true
+					if v, ok := r[labels.MetricName]; ok {
+						data.Measurement = v
+					}
+				}
+			} else if keySet.Size() == 0 {
+				// 首先获取 series key，为了避免数据冲突，只获取一次
 				for k := range r {
 					if k == labels.MetricName {
 						data.Measurement = r[k]
 					}
-					if named.Size() == 0 || named.Existed(k) {
-						keySet.Add(k)
-					}
-				}
-				// The switch on, a request naming the system label gets its column even when the first series has
-				// no value for it (written before the label started).
-				if systemlabel.Enabled() && named.Existed(systemlabel.Salt) {
-					keySet.Add(systemlabel.Salt)
+					keySet.Add(k)
 				}
 				data.Keys = keySet.ToArray()
 				sort.Strings(data.Keys)

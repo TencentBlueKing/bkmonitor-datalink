@@ -125,3 +125,16 @@ func TestSeriesRoutesAreMergedAfterAllAnswer(t *testing.T) {
 	assert.Equal(t, []string{"namespace", "pod"}, got.Keys)
 	assert.Equal(t, [][]string{{"default", "p1"}, {"default", "p2"}}, got.Series)
 }
+
+// A request naming keys gets exactly those columns, a row without a value has it empty. Before, the columns were the
+// requested keys the first row happened to have: a key missing there was dropped for every row.
+func TestSeriesColumnsAreTheRequestedKeys(t *testing.T) {
+	mock.Init()
+	influxSeriesRows(t,
+		map[string]string{"namespace": "a"},
+		map[string]string{"namespace": "b", "pod": "p"},
+	)
+	_, got := runSeries(t, &Params{TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info", Limit: 10, Keys: []string{"pod", "namespace"}})
+	assert.Equal(t, []string{"namespace", "pod"}, got.Keys)
+	assert.Equal(t, [][]string{{"a", ""}, {"b", "p"}}, got.Series)
+}

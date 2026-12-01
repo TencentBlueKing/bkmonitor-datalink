@@ -44,3 +44,43 @@ func TestNativeDorisSQLUsesPhysicalTables(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeDorisSQLRejectsExpressionSubquery(t *testing.T) {
+	mock.Init()
+	const (
+		scalar  = "SELECT (SELECT secret FROM other_db.other_table LIMIT 1) AS leaked, COUNT(*) AS total"
+		nested  = "SELECT COUNT(*) AS total FROM (SELECT (SELECT secret FROM other_db.other_table LIMIT 1) AS leaked FROM t) s"
+		fromSub = "SELECT COUNT(*) AS total FROM (SELECT log FROM other_db.other_table) s"
+	)
+	fields := metadata.FieldsMap{"dtEventTimeStamp": {FieldType: "BIGINT"}, "log": {FieldType: "TEXT", IsAnalyzed: true}, "secret": {FieldType: "TEXT"}}
+	build := func(userSQL string, direct bool) (string, error) {
+		q := &metadata.Query{DB: "1001_logical", Measurement: "doris", SQL: userSQL, Size: 10}
+		tableFields := TableFieldsMap{"`1001_logical`": fields}
+		if direct {
+			q.QueryBackend = "doris"
+			q.DirectTables = []metadata.PhysicalTable{{Database: "logs", Table: "events"}}
+			tableFields = TableFieldsMap{"`logs`.`events`": fields}
+		}
+		ctx := metadata.InitHashID(context.Background())
+		return NewQueryFactory(ctx, q).WithRangeTime(time.Unix(1700000000, 0), time.Unix(1700000060, 0)).WithFieldsMap(fields).WithTableFieldsMap(tableFields).SQL()
+	}
+
+	for name, userSQL := range map[string]string{"select list": scalar, "inside FROM subquery": nested} {
+		t.Run("direct rejects "+name, func(t *testing.T) {
+			sql, err := build(userSQL, true)
+			require.ErrorContains(t, err, "unsupported Doris SQL: SubqueryExpression: (SELECT secret FROM other_db.other_table")
+			require.Empty(t, sql)
+		})
+	}
+	t.Run("direct keeps FROM subquery on the authorized table", func(t *testing.T) {
+		sql, err := build(fromSub, true)
+		require.NoError(t, err)
+		require.Contains(t, sql, "`logs`.`events`")
+		require.NotContains(t, sql, "other_db")
+	})
+	t.Run("BKBase leaves authorization to BKBase", func(t *testing.T) {
+		sql, err := build(scalar, false)
+		require.NoError(t, err)
+		require.Contains(t, sql, "other_db.other_table")
+	})
+}

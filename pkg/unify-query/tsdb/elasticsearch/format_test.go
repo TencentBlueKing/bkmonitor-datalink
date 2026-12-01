@@ -1267,50 +1267,27 @@ func TestFormatFactory_RangeQueryAndAggregates(t *testing.T) {
 	timeFormat := function.Second
 
 	for name, c := range map[string]struct {
-		timeField    metadata.TimeField
-		aggregates   metadata.Aggregates
-		timeOffset   time.Duration
-		endExclusive bool
-		queryFormat  string
-		wantError    bool
-		expected     string
+		timeField   metadata.TimeField
+		aggregates  metadata.Aggregates
+		timeOffset  time.Duration
+		queryFormat string
+		wantError   bool
+		expected    string
 	}{
 		"无效时间字段返回错误": {
 			timeField: metadata.TimeField{Name: "time", Type: "keyword"},
 			wantError: true,
-		},
-		"切换路由排他上界保留纳秒精度": {
-			timeField:    metadata.TimeField{Name: "event_time", Type: TimeFieldTypeInt, Unit: function.Nanosecond},
-			timeOffset:   time.Nanosecond,
-			endExclusive: true,
-			expected:     `{"query":{"range":{"event_time":{"gte":1721024820000000001,"lt":1721046420000000001}}}}`,
 		},
 		"用户终点包含且保留纳秒精度": {
 			timeField:  metadata.TimeField{Name: "event_time", Type: TimeFieldTypeInt, Unit: function.Nanosecond},
 			timeOffset: time.Nanosecond,
 			expected:   `{"query":{"range":{"event_time":{"gte":1721024820000000001,"lte":1721046420000000001}}}}`,
 		},
-		"日期排他上界保留秒格式": {
-			timeField:    metadata.TimeField{Name: "time", Type: TimeFieldTypeTime, Unit: function.Second},
-			endExclusive: true,
-			expected:     `{"query":{"range":{"time":{"format":"epoch_second","gte":1721024820,"lt":1721046420}}}}`,
-		},
-		"日期排他上界保留毫秒格式": {
-			timeField:    metadata.TimeField{Name: "time", Type: TimeFieldTypeTime, Unit: function.Millisecond},
-			timeOffset:   time.Millisecond,
-			queryFormat:  function.Millisecond,
-			endExclusive: true,
-			expected:     `{"query":{"range":{"time":{"format":"epoch_millis","gte":1721024820001,"lt":1721046420001}}}}`,
-		},
-		"切换路由排他上界保留微秒精度": {
-			timeField: metadata.TimeField{
-				Name: "event_time",
-				Type: TimeFieldTypeInt,
-				Unit: function.Microsecond,
-			},
-			timeOffset:   time.Microsecond,
-			endExclusive: true,
-			expected:     `{"query":{"range":{"event_time":{"gte":1721024820000001,"lt":1721046420000001}}}}`,
+		"日期终点包含且保留毫秒格式": {
+			timeField:   metadata.TimeField{Name: "time", Type: TimeFieldTypeTime, Unit: function.Millisecond},
+			timeOffset:  time.Millisecond,
+			queryFormat: function.Millisecond,
+			expected:    `{"query":{"range":{"time":{"format":"epoch_millis","gte":1721024820001,"lte":1721046420001}}}}`,
 		},
 		"用户终点包含且保留微秒精度": {
 			timeField: metadata.TimeField{
@@ -1503,9 +1480,6 @@ func TestFormatFactory_RangeQueryAndAggregates(t *testing.T) {
 
 			ss := elastic.NewSearchSource()
 			rangeQuery, err := fact.RangeQuery()
-			if c.endExclusive {
-				rangeQuery, err = fact.rangeQuery(true)
-			}
 			if c.wantError {
 				assert.Error(t, err)
 				assert.Nil(t, rangeQuery)

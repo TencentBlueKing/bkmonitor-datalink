@@ -364,7 +364,7 @@ func buildESQuerySource(ctx context.Context, qb *metadata.Query, fact *FormatFac
 	}
 
 	// 查询时间生成 elastic.query
-	rangeQuery, err := fact.rangeQuery(qb.RangeEndExclusive)
+	rangeQuery, err := fact.RangeQuery()
 	if err != nil {
 		return nil, nil, "", err
 	}

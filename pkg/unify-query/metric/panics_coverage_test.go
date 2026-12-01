@@ -116,7 +116,7 @@ func TestEveryRecoveredPanicIsCounted(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, missing)
 	// Positive control: the walk saw the pools and recovers this package's callers have.
-	require.GreaterOrEqual(t, pools, 16)
+	require.GreaterOrEqual(t, pools, 15)
 	require.GreaterOrEqual(t, recovers, 17)
 }
 

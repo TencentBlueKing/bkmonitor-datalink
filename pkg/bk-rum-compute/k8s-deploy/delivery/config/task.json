@@ -1,0 +1,11 @@
+{
+    "kafka.bootstrap.servers": "kafka-broker:9092",
+    "kafka.topic": "rum-events",
+    "kafka.startup.mode": "latest",
+    "sink.type": "es",
+    "sink.es.hosts": "http://es-host:9200",
+    "sink.es.username": "elastic",
+    "sink.es.password": "replace-with-es-password",
+    "late.sink.type": "none",
+    "parallelism": "2"
+}

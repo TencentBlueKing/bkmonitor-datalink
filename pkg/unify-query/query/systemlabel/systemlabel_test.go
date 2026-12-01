@@ -270,3 +270,23 @@ func TestWithoutSalt(t *testing.T) {
 	assert.Equal(t, []string{"pod"}, WithoutSalt([]string{"pod"}))
 	assert.Empty(t, WithoutSalt(nil))
 }
+
+// BenchmarkRewrite rewrites the 37 oracle queries per op; parsing is outside the timer.
+func BenchmarkRewrite(b *testing.B) {
+	b.ReportAllocs()
+	exprs := make([]parser.Expr, len(oracleQueries))
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		for j, c := range oracleQueries {
+			e, err := parser.ParseExpr(c.q)
+			if err != nil {
+				b.Fatal(err)
+			}
+			exprs[j] = e
+		}
+		b.StartTimer()
+		for _, e := range exprs {
+			Rewrite(e)
+		}
+	}
+}

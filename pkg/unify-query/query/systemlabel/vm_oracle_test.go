@@ -736,6 +736,142 @@ func TestVMSwitchOverlap(t *testing.T) {
 	}
 }
 
+// scaledOracleData replicates the oracle rows n times without the label. Entity values get a replica suffix, so
+// joins such as on (bk_host_id, bk_target_ip) stay one to one inside each replica, and every value is shifted by
+// k*1e-4 so that topk, bottomk and the like have no ties to break differently between two runs.
+func scaledOracleData(n int) []oracleSeries {
+	entity := map[string]bool{"bk_host_id": true, "bk_target_ip": true, "cluster": true, "pod": true, "target": true}
+	out := make([]oracleSeries, 0, n*len(oracleData))
+	for k := 0; k < n; k++ {
+		for _, s := range oracleData {
+			ls := make(map[string]string, len(s.labels))
+			for name, v := range s.labels {
+				if entity[name] {
+					v = fmt.Sprintf("%s-%d", v, k)
+				}
+				ls[name] = v
+			}
+			out = append(out, oracleSeries{metric: s.metric, labels: ls, values: shiftNotation(s.values, float64(k)*1e-4)})
+		}
+	}
+	return out
+}
+
+// matrixDiff compares two VM results series by series and point by point, values within a relative 1e-9: VM sums
+// many series in parallel, so an aggregate over thousands of them can differ in the last digits between two runs.
+func matrixDiff(a, b promql.Matrix) string {
+	index := func(m promql.Matrix) map[string][]promql.Point {
+		out := make(map[string][]promql.Point, len(m))
+		for _, s := range m {
+			out[s.Metric.String()] = s.Points
+		}
+		return out
+	}
+	ia, ib := index(a), index(b)
+	if len(ia) != len(ib) {
+		return fmt.Sprintf("%d series against %d", len(ia), len(ib))
+	}
+	for name, pa := range ia {
+		pb, ok := ib[name]
+		if !ok || len(pa) != len(pb) {
+			return "series " + name + " missing or of another length"
+		}
+		for i := range pa {
+			x, y := pa[i].V, pb[i].V
+			if pa[i].T != pb[i].T || (x != y && math.Abs(x-y) > 1e-9*math.Max(math.Abs(x), math.Abs(y))) {
+				return fmt.Sprintf("series %s at %d: %v against %v", name, pa[i].T, x, y)
+			}
+		}
+	}
+	return ""
+}
+
+// shiftNotation adds d to the first value of a promql test notation such as "1+1x30" or "7x30".
+func shiftNotation(n string, d float64) string {
+	i := strings.IndexAny(n, "+x")
+	v, err := strconv.ParseFloat(n[:i], 64)
+	if err != nil {
+		panic(n)
+	}
+	return strconv.FormatFloat(v+d, 'f', -1, 64) + n[i:]
+}
+
+func median(ds []time.Duration) time.Duration {
+	c := append([]time.Duration(nil), ds...)
+	sort.Slice(c, func(i, j int) bool { return c[i] < c[j] })
+	return c[len(c)/2]
+}
+
+// TestVMRewriteCostOnUnsaltedData runs the oracle queries as written and as rewritten on data without the label,
+// alternating the two per round, and compares the medians: what the rewrite costs where it changes nothing.
+func TestVMRewriteCostOnUnsaltedData(t *testing.T) {
+	base := vmURL(t)
+	replicas := 1112 // 18 rows each: 20016 series
+	if v := os.Getenv("VM_COST_REPLICAS"); v != "" {
+		replicas, _ = strconv.Atoi(v)
+	}
+	rounds := 15
+	if v := os.Getenv("VM_COST_ROUNDS"); v != "" {
+		rounds, _ = strconv.Atoi(v)
+	}
+	t0 := time.Now().Truncate(time.Minute).Add(-3 * time.Hour)
+	data := scaledOracleData(replicas)
+	for i := 0; i < len(data); i += 2000 {
+		j := min(i+2000, len(data))
+		vmImport(t, base, "costplain", false, data[i:j], t0)
+	}
+	vmWaitFor(t, base, `count({ds="costplain"})`, t0.Add(10*time.Minute))
+	start, end := t0.Add(5*time.Minute), t0.Add(30*time.Minute)
+
+	type pair struct{ orig, rewritten string }
+	var qs []pair
+	for _, c := range oracleQueries {
+		expr, err := parser.ParseExpr(c.q)
+		require.NoError(t, err)
+		rewritten, _ := Rewrite(expr)
+		qs = append(qs, pair{inDataset(t, c.q, "costplain"), inDataset(t, rewritten.String(), "costplain")})
+	}
+	// one warm-up pass so the first round does not pay for cold index pages
+	for _, q := range qs {
+		vmQueryRange(t, base, q.orig, start, end)
+		vmQueryRange(t, base, q.rewritten, start, end)
+	}
+	origWall := make([][]time.Duration, len(qs))
+	rewWall := make([][]time.Duration, len(qs))
+	for r := 0; r < rounds; r++ {
+		for i, q := range qs {
+			first, second := q.orig, q.rewritten
+			if r%2 == 1 {
+				first, second = second, first
+			}
+			a := vmQueryRange(t, base, first, start, end)
+			b := vmQueryRange(t, base, second, start, end)
+			require.Empty(t, a.Err, first)
+			require.Empty(t, b.Err, second)
+			if r%2 == 1 {
+				a, b = b, a
+			}
+			require.Empty(t, matrixDiff(a.Matrix, b.Matrix), "results differ on unsalted data: %s", q.orig)
+			origWall[i] = append(origWall[i], a.Wall)
+			rewWall[i] = append(rewWall[i], b.Wall)
+		}
+	}
+	var origTotal, rewTotal time.Duration
+	maxRatio, maxAt := 0.0, ""
+	for i, c := range oracleQueries {
+		mo, mr := median(origWall[i]), median(rewWall[i])
+		origTotal += mo
+		rewTotal += mr
+		ratio := float64(mr) / float64(mo)
+		if ratio > maxRatio {
+			maxRatio, maxAt = ratio, c.q
+		}
+		t.Logf("cost %-100s orig %8s rewritten %8s ratio %.3f", c.q, mo, mr, ratio)
+	}
+	t.Logf("cost total series=%d rounds=%d queries=%d orig=%s rewritten=%s ratio=%.3f max=%.3f (%s)",
+		len(data), rounds, len(qs), origTotal, rewTotal, float64(rewTotal)/float64(origTotal), maxRatio, maxAt)
+}
+
 // TestVMCandidateFixCost compares what the candidate fix makes vmselect read on a large, fully salted metric.
 func TestVMCandidateFixCost(t *testing.T) {
 	base := vmURL(t)

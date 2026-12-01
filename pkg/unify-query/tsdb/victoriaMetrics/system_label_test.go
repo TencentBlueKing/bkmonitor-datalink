@@ -78,7 +78,7 @@ func TestMatrixFormatStripsAndMergesTheSystemLabel(t *testing.T) {
 	stripped, merged := systemLabelTotal(t, "stripped"), systemLabelTotal(t, "merged")
 	collided := systemLabelTotal(t, "salted_collision")
 
-	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, false)
+	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, promql.Matrix{
 		{Metric: labels.FromStrings("pod", "p1"), Points: []promql.Point{{T: 60000, V: 1}, {T: 120000, V: 2}, {T: 180000, V: 3}}},
@@ -89,7 +89,7 @@ func TestMatrixFormatStripsAndMergesTheSystemLabel(t *testing.T) {
 	assert.Equal(t, collided, systemLabelTotal(t, "salted_collision"), "the switch pair is not a collision")
 
 	// Kept when the expression uses the label: three series as VM returned them.
-	got, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, true)
+	got, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, true, false)
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	assert.Equal(t, "7", got[1].Metric.Get("bk_salt"))
@@ -98,7 +98,7 @@ func TestMatrixFormatStripsAndMergesTheSystemLabel(t *testing.T) {
 	// Data without the label: nothing stripped, nothing counted.
 	got, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, []Series{
 		{Metric: Metric{"pod": "p1"}, Values: []Value{{60, "1"}}},
-	}), span, false)
+	}), span, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, promql.Matrix{{Metric: labels.FromStrings("pod", "p1"), Points: []promql.Point{{T: 60000, V: 1}}}}, got)
 	assert.Equal(t, stripped+1, systemLabelTotal(t, "stripped"))
@@ -115,7 +115,7 @@ func TestVectorFormatStripsAndMergesTheSystemLabel(t *testing.T) {
 		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{180, "3"}},
 		{Metric: Metric{"pod": "p2", "bk_salt": "9"}, Value: Value{180, "5"}},
 	}
-	got, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, false)
+	got, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, false, false)
 	require.NoError(t, err)
 	sort.Slice(got, func(i, j int) bool { return labels.Compare(got[i].Metric, got[j].Metric) < 0 })
 	assert.Equal(t, promql.Vector{
@@ -125,7 +125,7 @@ func TestVectorFormatStripsAndMergesTheSystemLabel(t *testing.T) {
 	assert.Equal(t, stripped+1, systemLabelTotal(t, "stripped"))
 	assert.Equal(t, merged+1, systemLabelTotal(t, "merged"))
 
-	got, err = (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, true)
+	got, err = (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, true, false)
 	require.NoError(t, err)
 	assert.Len(t, got, 3)
 }
@@ -188,7 +188,7 @@ func TestSaltedCollisionIsCountedOnBothPaths(t *testing.T) {
 		{Metric: Metric{"pod": "p1", "bk_salt": "8"}, Values: []Value{{60, "2"}}},
 		{Metric: Metric{"pod": "p2", "bk_salt": "9"}, Values: []Value{{60, "3"}}},
 		{Metric: Metric{"pod": "p2", "bk_salt": "10"}, Values: []Value{{60, "4"}}},
-	}), span, false)
+	}), span, false, false)
 	require.NoError(t, err)
 	assert.Len(t, got, 4, "kept apart, not merged")
 	assert.Equal(t, collided+2, systemLabelTotal(t, "salted_collision"))
@@ -197,7 +197,7 @@ func TestSaltedCollisionIsCountedOnBothPaths(t *testing.T) {
 	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, []Series{
 		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{60, "1"}},
 		{Metric: Metric{"pod": "p1", "bk_salt": "8"}, Value: Value{60, "2"}},
-	}), span, false)
+	}), span, false, false)
 	require.NoError(t, err)
 	assert.Len(t, vec, 2)
 	assert.Equal(t, collided+3, systemLabelTotal(t, "salted_collision"))
@@ -206,7 +206,35 @@ func TestSaltedCollisionIsCountedOnBothPaths(t *testing.T) {
 	_, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, []Series{
 		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Values: []Value{{60, "1"}}},
 		{Metric: Metric{"pod": "p1", "bk_salt": "8"}, Values: []Value{{60, "2"}}},
-	}), span, true)
+	}), span, true, false)
 	require.NoError(t, err)
 	assert.Equal(t, collided+3, systemLabelTotal(t, "salted_collision"))
+}
+
+// When the expression rewrote labels itself, a collision of salted series is reported apart: it can be the
+// expression's doing (for example label_replace folding Pod names into a workload), not the ingestion's.
+func TestSaltedCollisionAfterRelabelIsReportedApart(t *testing.T) {
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-collision-relabel")
+	var spanErr error
+	defer span.End(&spanErr)
+
+	plain, relabel := systemLabelTotal(t, "salted_collision"), systemLabelTotal(t, "salted_collision_relabel")
+	series := []Series{
+		{Metric: Metric{"pod": "w", "bk_salt": "7"}, Values: []Value{{60, "1"}}},
+		{Metric: Metric{"pod": "w", "bk_salt": "8"}, Values: []Value{{60, "2"}}},
+	}
+	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, series), span, false, true)
+	require.NoError(t, err)
+	assert.Len(t, got, 2)
+	assert.Equal(t, relabel+1, systemLabelTotal(t, "salted_collision_relabel"))
+	assert.Equal(t, plain, systemLabelTotal(t, "salted_collision"))
+
+	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, []Series{
+		{Metric: Metric{"pod": "w", "bk_salt": "7"}, Value: Value{60, "1"}},
+		{Metric: Metric{"pod": "w", "bk_salt": "8"}, Value: Value{60, "2"}},
+	}), span, false, true)
+	require.NoError(t, err)
+	assert.Len(t, vec, 2)
+	assert.Equal(t, relabel+2, systemLabelTotal(t, "salted_collision_relabel"))
+	assert.Equal(t, plain, systemLabelTotal(t, "salted_collision"))
 }

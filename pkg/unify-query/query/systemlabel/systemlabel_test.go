@@ -23,9 +23,9 @@ import (
 // grouping or a vector-to-vector matching without on(...) gets the label; everything else is printed back unchanged.
 func TestRewrite(t *testing.T) {
 	cases := []struct {
-		name, in, want    string
-		without, ignoring int
-		explicit          bool
+		name, in, want     string
+		without, ignoring  int
+		explicit, relabels bool
 	}{
 		// aggregations
 		{name: "by keeps its grouping", in: `sum by (pod) (a)`, want: `sum by (pod) (a)`},
@@ -46,8 +46,9 @@ func TestRewrite(t *testing.T) {
 		{name: "ignoring list", in: `a / ignoring (pod) b`, want: `a / ignoring (pod, bk_salt) b`, ignoring: 1},
 		{name: "on untouched", in: `a / on (pod) b`, want: `a / on (pod) b`},
 		{name: "empty on untouched", in: `a / on () b`, want: `a / on () b`},
-		{name: "group_left with ignoring", in: `a * ignoring (pod) group_left (x) b`, want: `a * ignoring (pod, bk_salt) group_left (x) b`, ignoring: 1},
-		{name: "group_left with on", in: `a * on (pod) group_left (x) b`, want: `a * on (pod) group_left (x) b`},
+		{name: "group_left with ignoring", in: `a * ignoring (pod) group_left (x) b`, want: `a * ignoring (pod, bk_salt) group_left (x) b`, ignoring: 1, relabels: true},
+		{name: "group_left with on", in: `a * on (pod) group_left (x) b`, want: `a * on (pod) group_left (x) b`, relabels: true},
+		{name: "group_left carrying nothing", in: `a * on (pod) group_left b`, want: `a * on (pod) group_left () b`},
 		{name: "and", in: `a and b`, want: `a and ignoring (bk_salt) b`, ignoring: 1},
 		{name: "or", in: `a or b`, want: `a or ignoring (bk_salt) b`, ignoring: 1},
 		{name: "unless", in: `a unless b`, want: `a unless ignoring (bk_salt) b`, ignoring: 1},
@@ -60,8 +61,9 @@ func TestRewrite(t *testing.T) {
 		{name: "rate", in: `rate(a[5m])`, want: `rate(a[5m])`},
 		{name: "histogram_quantile", in: `histogram_quantile(0.9, rate(a[5m]))`, want: `histogram_quantile(0.9, rate(a[5m]))`},
 		{name: "histogram_quantile over by le", in: `histogram_quantile(0.9, sum by (le) (rate(a[5m])))`, want: `histogram_quantile(0.9, sum by (le) (rate(a[5m])))`},
-		{name: "label_replace on other labels", in: `sum without (pod) (label_replace(a, "x", "$1", "pod", "(.*)"))`, want: `sum without (pod, bk_salt) (label_replace(a, "x", "$1", "pod", "(.*)"))`, without: 1},
-		{name: "replacement text is not a label", in: `label_replace(a, "x", "bk_salt", "pod", "(.*)")`, want: `label_replace(a, "x", "bk_salt", "pod", "(.*)")`},
+		{name: "label_replace on other labels", in: `sum without (pod) (label_replace(a, "x", "$1", "pod", "(.*)"))`, want: `sum without (pod, bk_salt) (label_replace(a, "x", "$1", "pod", "(.*)"))`, without: 1, relabels: true},
+		{name: "label_join on other labels", in: `label_join(a, "x", "-", "pod", "container")`, want: `label_join(a, "x", "-", "pod", "container")`, relabels: true},
+		{name: "replacement text is not a label", in: `label_replace(a, "x", "bk_salt", "pod", "(.*)")`, want: `label_replace(a, "x", "bk_salt", "pod", "(.*)")`, relabels: true},
 		{name: "absent", in: `absent(a)`, want: `absent(a)`},
 		// nesting
 		{name: "subquery", in: `max_over_time(sum without (pod) (a)[10m:1m])`, want: `max_over_time(sum without (pod, bk_salt) (a)[10m:1m])`, without: 1},
@@ -82,7 +84,7 @@ func TestRewrite(t *testing.T) {
 			require.NoError(t, err)
 			out, res := Rewrite(expr)
 			assert.Equal(t, c.want, out.String())
-			assert.Equal(t, Result{Explicit: c.explicit, WithoutAdded: c.without, IgnoringAdded: c.ignoring}, res)
+			assert.Equal(t, Result{Explicit: c.explicit, WithoutAdded: c.without, IgnoringAdded: c.ignoring, Relabels: c.relabels}, res)
 
 			// The rewritten expression is valid PromQL and rewriting it again changes nothing.
 			reparsed, err := parser.ParseExpr(out.String())
@@ -92,8 +94,32 @@ func TestRewrite(t *testing.T) {
 			assert.Equal(t, 0, res2.WithoutAdded)
 			assert.Equal(t, 0, res2.IgnoringAdded)
 			assert.Equal(t, c.explicit, res2.Explicit)
+			assert.Equal(t, c.relabels, res2.Relabels)
 		})
 	}
+}
+
+// The parser and UQ may build a grouping or matching list whose backing array is longer than the list; the rewrite
+// must not write into the part another slice can see.
+func TestRewriteDoesNotWriteIntoSharedSlices(t *testing.T) {
+	backing := make([]string, 1, 4)
+	backing[0] = "pod"
+	shared := backing[:2]
+	agg := &parser.AggregateExpr{Op: parser.SUM, Expr: &parser.VectorSelector{Name: "a"}, Grouping: backing, Without: true}
+	Rewrite(agg)
+	assert.Equal(t, []string{"pod", Salt}, agg.Grouping)
+	assert.Equal(t, "", shared[1], "the grouping's backing array is untouched")
+
+	matching := make([]string, 1, 4)
+	matching[0] = "pod"
+	sharedMatching := matching[:2]
+	bin := &parser.BinaryExpr{
+		Op: parser.DIV, LHS: &parser.VectorSelector{Name: "a"}, RHS: &parser.VectorSelector{Name: "b"},
+		VectorMatching: &parser.VectorMatching{Card: parser.CardOneToOne, MatchingLabels: matching},
+	}
+	Rewrite(bin)
+	assert.Equal(t, []string{"pod", Salt}, bin.VectorMatching.MatchingLabels)
+	assert.Equal(t, "", sharedMatching[1], "the matching list's backing array is untouched")
 }
 
 func TestRewriteBuiltExpressions(t *testing.T) {

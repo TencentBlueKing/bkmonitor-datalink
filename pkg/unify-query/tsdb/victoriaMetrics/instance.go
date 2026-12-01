@@ -292,8 +292,9 @@ func spanSetVmQueryClusterIfPresent(span *trace.Span, prefix string, v *metadata
 }
 
 // vectorFormat converts an instant result. Unless keep is set, the system label is stripped from the series and
-// samples left with the same labels are merged (see systemlabel.MergeVector).
-func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep bool) (result promql.Vector, err error) {
+// samples left with the same labels are merged (see systemlabel.MergeVector); relabeled tells how to report a
+// collision of two salted samples.
+func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Vector, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-vectorFormat")
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
@@ -361,7 +362,7 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 			if vector, merged, collisions = systemlabel.MergeVector(vector, salted); merged {
 				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
 			}
-			metric.SystemLabelAddN(ctx, metric.SystemLabelSaltedCollision, collisions)
+			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
 		}
 		return vector, nil
 	}
@@ -370,8 +371,9 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 }
 
 // matrixFormat converts a range (or instant) result. Unless keep is set, the system label is stripped from the series
-// and series left with the same labels are merged (see systemlabel.MergeMatrix).
-func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep bool) (result promql.Matrix, partial bool, err error) {
+// and series left with the same labels are merged (see systemlabel.MergeMatrix); relabeled tells how to report a
+// collision of two salted series.
+func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Matrix, partial bool, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-matrixFormat")
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
@@ -459,12 +461,20 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 			if matrix, merged, collisions = systemlabel.MergeMatrix(matrix, salted); merged {
 				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
 			}
-			metric.SystemLabelAddN(ctx, metric.SystemLabelSaltedCollision, collisions)
+			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
 		}
 		return matrix, isPartial, nil
 	}
 
 	return nil, false, nil
+}
+
+// collisionAction names a salted-series collision by whether the expression rewrote labels itself.
+func collisionAction(relabeled bool) string {
+	if relabeled {
+		return metric.SystemLabelSaltedCollisionRelabel
+	}
+	return metric.SystemLabelSaltedCollision
 }
 
 // responseError 让即时查询和区间查询把同一种后端拒收归为同一类错误。
@@ -755,7 +765,7 @@ func (i *Instance) DirectQueryRange(
 		return nil, false, err
 	}
 
-	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels)
+	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
 
 	var responseVMClusterList []string
 	if vmResp != nil && vmResp.Data.VmQueryCluster != nil {
@@ -836,7 +846,7 @@ func (i *Instance) DirectQueryWithPartial(
 		return nil, false, err
 	}
 
-	result, err := i.vectorFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels)
+	result, err := i.vectorFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
 	isPartial := len(vmResp.Data.List) > 0 && vmResp.Data.List[0].IsPartial
 
 	var responseVMClusterList []string
@@ -1029,7 +1039,7 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 		err = i.vmQuery(ctx, string(sql), resp, span)
 		if err == nil {
 			// count(...) by (name): the only label is the requested one, the system label included when asked for.
-			series, _, err := i.matrixFormat(ctx, resp, span, true)
+			series, _, err := i.matrixFormat(ctx, resp, span, true, false)
 			if err == nil {
 				lbsMap := set.New[string]()
 				for _, s := range series {

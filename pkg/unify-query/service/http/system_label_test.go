@@ -80,6 +80,16 @@ func TestQueryPromQLHidesTheSystemLabel(t *testing.T) {
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "p1", "bk_salt": "7"}, Values: []victoriaMetrics.Value{{1741057200, "2"}}},
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "p2", "bk_salt": "9"}, Values: []victoriaMetrics.Value{{1741056600, "3"}}},
 		),
+		// Folding Pod names into the workload collapses two salted series: the expression's doing.
+		`label_replace(a, "pod", "$1", "pod", "(.*)-[^-]+")`: matrix(
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "3"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "4"}, Values: []victoriaMetrics.Value{{1741056600, "2"}}},
+		),
+		// The same collision in a plain selector: only the ingestion can have caused it.
+		`a`: matrix(
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "3"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "4"}, Values: []victoriaMetrics.Value{{1741056600, "2"}}},
+		),
 		`sum by (bk_salt) (a)`: matrix(
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"bk_salt": "3"}, Values: []victoriaMetrics.Value{{1741056600, "4"}}},
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"bk_salt": "7"}, Values: []victoriaMetrics.Value{{1741056600, "5"}}},
@@ -129,6 +139,20 @@ func TestQueryPromQLHidesTheSystemLabel(t *testing.T) {
 		assert.Len(t, got[0].Values, 2, "the pod's two series are one")
 		assert.Equal(t, []string{"pod"}, got[1].GroupKeys)
 		assert.Equal(t, before+1, systemLabelCount(t, "ignoring_added"))
+	})
+	t.Run("a collision after label_replace is the expression's", func(t *testing.T) {
+		plain, relabel := systemLabelCount(t, "salted_collision"), systemLabelCount(t, "salted_collision_relabel")
+		got := run(t, `label_replace(container_cpu_usage_seconds_total, "pod", "$1", "pod", "(.*)-[^-]+")`)
+		require.Len(t, got, 2, "both kept")
+		assert.Equal(t, relabel+1, systemLabelCount(t, "salted_collision_relabel"))
+		assert.Equal(t, plain, systemLabelCount(t, "salted_collision"))
+	})
+	t.Run("a collision in a plain selector is the ingestion's", func(t *testing.T) {
+		plain, relabel := systemLabelCount(t, "salted_collision"), systemLabelCount(t, "salted_collision_relabel")
+		got := run(t, `container_cpu_usage_seconds_total`)
+		require.Len(t, got, 2, "both kept")
+		assert.Equal(t, plain+1, systemLabelCount(t, "salted_collision"))
+		assert.Equal(t, relabel, systemLabelCount(t, "salted_collision_relabel"))
 	})
 	t.Run("grouping by the label keeps it", func(t *testing.T) {
 		before := systemLabelCount(t, "explicit")

@@ -38,6 +38,10 @@ type Result struct {
 	WithoutAdded int
 	// IgnoringAdded counts the vector matchings Salt was added to as an ignored label.
 	IgnoringAdded int
+	// Relabels is set when the expression rewrites other labels: label_replace, label_join, or group_left/group_right
+	// carrying labels over from the other side. Those can turn two series' labels, salt key included, into the same
+	// labels, so salted series colliding once Salt is stripped are then the expression's doing, not the ingestion's.
+	Relabels bool
 }
 
 // Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
@@ -56,10 +60,18 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 		switch n := node.(type) {
 		case *parser.AggregateExpr:
 			if n.Without && !slices.Contains(n.Grouping, Salt) {
-				n.Grouping = append(n.Grouping, Salt)
+				// Clip: the parser may share the slice's backing array; never write past its length.
+				n.Grouping = append(slices.Clip(n.Grouping), Salt)
 				res.WithoutAdded++
 			}
+		case *parser.Call:
+			if n.Func != nil && (n.Func.Name == "label_replace" || n.Func.Name == "label_join") {
+				res.Relabels = true
+			}
 		case *parser.BinaryExpr:
+			if n.VectorMatching != nil && len(n.VectorMatching.Include) > 0 {
+				res.Relabels = true
+			}
 			if n.LHS == nil || n.RHS == nil || n.LHS.Type() != parser.ValueTypeVector || n.RHS.Type() != parser.ValueTypeVector {
 				return nil
 			}
@@ -73,7 +85,7 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 			if n.VectorMatching.On || slices.Contains(n.VectorMatching.MatchingLabels, Salt) {
 				return nil
 			}
-			n.VectorMatching.MatchingLabels = append(n.VectorMatching.MatchingLabels, Salt)
+			n.VectorMatching.MatchingLabels = append(slices.Clip(n.VectorMatching.MatchingLabels), Salt)
 			res.IgnoringAdded++
 		}
 		return nil
@@ -168,7 +180,9 @@ func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
 // without saying so, and merging would pick one group's numbers silently. Series with distinct labels are untouched,
 // including entities whose rows never get the label. The order of first appearance is kept; merged reports whether
 // anything was merged. collisions counts the salted series whose labels equal an earlier salted series' once stripped
-// (k-1 for k such series): the label is derived from the series' own dimensions, so this is a defect upstream of UQ.
+// (k-1 for k such series). The label is derived from the series' own dimensions, so unless the expression rewrote
+// labels (Result.Relabels: label_replace, label_join, group_left/group_right include) this is a defect where the label
+// is written; the caller reports the two cases apart.
 func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged bool, collisions int) {
 	groups, collisions := pairUp(len(matrix), func(i int) labels.Labels { return matrix[i].Metric }, salted)
 	if len(groups) == len(matrix) {

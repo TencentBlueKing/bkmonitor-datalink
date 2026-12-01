@@ -380,3 +380,204 @@ func TestVMSaltFilterCost(t *testing.T) {
 		}
 	}
 }
+
+// switchMatrixSeries builds one entity across the switch: unsalted for minutes 0..119, salted from 120 to 240, sampled
+// every minute; the plain copy has the same values as one unsalted series.
+func switchMatrixLines(dataset string, salted bool, t0 time.Time) []vmImportLine {
+	const total, switchAt = 240, 120
+	counter := func(m int) float64 { return float64(60 * m) }
+	gauge := func(m int) float64 { return 100 + 10*math.Sin(float64(m)/7) }
+	wide := func(m int) float64 { return 50 + 5*math.Cos(float64(m)/5) }
+	series := func(name string, labels map[string]string, salt string, from, to int, f func(int) float64) vmImportLine {
+		m := map[string]string{"__name__": name, vmDataset: dataset}
+		for k, v := range labels {
+			m[k] = v
+		}
+		if salt != "" {
+			m[Salt] = salt
+		}
+		line := vmImportLine{Metric: m}
+		for i := from; i <= to; i++ {
+			line.Values = append(line.Values, f(i))
+			line.Timestamps = append(line.Timestamps, t0.Add(time.Duration(i)*time.Minute).UnixMilli())
+		}
+		return line
+	}
+	pod := map[string]string{"pod": "p"}
+	// A row with 64 dimensions never gets the label.
+	dims := map[string]string{}
+	for i := 0; i < 64; i++ {
+		dims[fmt.Sprintf("d%02d", i)] = fmt.Sprintf("v%02d", i)
+	}
+	lines := []vmImportLine{series("mw", dims, "", 0, total, wide)}
+	if !salted {
+		return append(lines, series("mc", pod, "", 0, total, counter), series("mg", pod, "", 0, total, gauge))
+	}
+	return append(lines,
+		series("mc", pod, "", 0, switchAt-1, counter), series("mc", pod, "9", switchAt, total, counter),
+		series("mg", pod, "", 0, switchAt-1, gauge), series("mg", pod, "9", switchAt, total, gauge))
+}
+
+func vmImportLines(t *testing.T, base string, lines []vmImportLine) {
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	for _, l := range lines {
+		require.NoError(t, enc.Encode(l))
+	}
+	resp, err := http.Post(base+"/api/v1/import", "application/json", &body)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Less(t, resp.StatusCode, 300)
+}
+
+type switchDeviation struct {
+	MinRatio, MaxRatio float64 // got/want over points where they differ (0 when none)
+	Minutes            int     // points at or after the switch that differ or are missing
+	First, Last        int     // minutes after the switch of the first and last differing point (-1 when none)
+}
+
+func compareAfterSwitch(want, got promql.Matrix, switchMs int64) switchDeviation {
+	d := switchDeviation{First: -1, Last: -1}
+	idx := map[string]map[int64]float64{}
+	for _, s := range got {
+		m := map[int64]float64{}
+		for _, p := range s.Points {
+			m[p.T] = p.V
+		}
+		idx[s.Metric.String()] = m
+	}
+	for _, s := range want {
+		g := idx[s.Metric.String()]
+		for _, p := range s.Points {
+			if p.T < switchMs {
+				continue
+			}
+			v, ok := g[p.T]
+			if ok && (p.V == v || (p.V != 0 && math.Abs(v-p.V)/math.Abs(p.V) < 1e-9)) {
+				continue
+			}
+			ratio := 0.0
+			if ok && p.V != 0 {
+				ratio = v / p.V
+			}
+			if d.Minutes == 0 || ratio < d.MinRatio {
+				d.MinRatio = ratio
+			}
+			if d.Minutes == 0 || ratio > d.MaxRatio {
+				d.MaxRatio = ratio
+			}
+			d.Minutes++
+			at := int((p.T - switchMs) / 60000)
+			if d.First < 0 {
+				d.First = at
+			}
+			d.Last = at
+		}
+	}
+	return d
+}
+
+// candidateFix rewrites fn(sel[w]) to prefer the salted series and fall back to the unsalted one; for an additive
+// function the two sides are added instead, since the old and the new series do not overlap in time.
+func candidateFix(fn, metric, w string) string {
+	salted := fmt.Sprintf(`%s(%s{bk_salt!=""}[%s])`, fn, metric, w)
+	plain := fmt.Sprintf(`%s(%s{bk_salt=""}[%s])`, fn, metric, w)
+	switch fn {
+	case "increase", "sum_over_time", "count_over_time":
+		return fmt.Sprintf(`(%s + ignoring (bk_salt) %s or ignoring (bk_salt) %s or ignoring (bk_salt) %s)`, salted, plain, salted, plain)
+	}
+	return fmt.Sprintf(`(%s or ignoring (bk_salt) %s)`, salted, plain)
+}
+
+// TestVMSwitchMatrix measures, per function and window, how far the result drifts from the unsalted copy after the
+// switch and for how long, without and with the candidate fix. It records; it asserts only that the data is there.
+func TestVMSwitchMatrix(t *testing.T) {
+	base := vmURL(t)
+	t0 := time.Now().Truncate(time.Hour).Add(-6 * time.Hour)
+	vmImportLines(t, base, switchMatrixLines("mxplain", false, t0))
+	vmImportLines(t, base, switchMatrixLines("mxsalted", true, t0))
+	vmWaitFor(t, base, `count({ds="mxsalted"})`, t0.Add(200*time.Minute))
+	switchAt := t0.Add(120 * time.Minute)
+	start, end := switchAt.Add(-10*time.Minute), switchAt.Add(118*time.Minute)
+
+	var out *os.File
+	if p := os.Getenv("VM_MATRIX_OUT"); p != "" {
+		f, err := os.Create(p)
+		require.NoError(t, err)
+		defer f.Close()
+		out = f
+	}
+	fns := []struct{ fn, metric string }{
+		{"rate", "mc"}, {"increase", "mc"}, {"avg_over_time", "mg"}, {"max_over_time", "mg"},
+		{"rate", "mw"}, {"increase", "mw"}, {"avg_over_time", "mw"}, {"max_over_time", "mw"},
+	}
+	for _, f := range fns {
+		for _, w := range []string{"1m", "5m", "1h"} {
+			for _, shape := range []string{"sum_by", "raw"} {
+				wrap := func(inner string) string {
+					if shape == "sum_by" {
+						return "sum by (pod) (" + inner + ")"
+					}
+					return inner
+				}
+				plainQ := wrap(fmt.Sprintf("%s(%s[%s])", f.fn, f.metric, w))
+				fixQ := wrap(candidateFix(f.fn, f.metric, w))
+				want := vmQueryRange(t, base, inDataset(t, plainQ, "mxplain"), start, end)
+				require.Empty(t, want.Err, plainQ)
+				require.NotEmpty(t, want.Matrix, plainQ)
+				nofix := vmQueryRange(t, base, inDataset(t, plainQ, "mxsalted"), start, end)
+				require.Empty(t, nofix.Err, plainQ)
+				fix := vmQueryRange(t, base, inDataset(t, fixQ, "mxsalted"), start, end)
+				require.Empty(t, fix.Err, fixQ)
+				w0, n0, f0 := dropDataset(want.Matrix), asQueryPath(dropDataset(nofix.Matrix), false), asQueryPath(dropDataset(fix.Matrix), false)
+				dn, df := compareAfterSwitch(w0, n0, switchAt.UnixMilli()), compareAfterSwitch(w0, f0, switchAt.UnixMilli())
+				row := map[string]any{
+					"metric": f.metric, "fn": f.fn, "window": w, "shape": shape,
+					"nofix": dn, "fix": df,
+					"nofix_series_fetched": nofix.SeriesFetched, "nofix_ms": nofix.ExecutionMillis,
+					"fix_series_fetched": fix.SeriesFetched, "fix_ms": fix.ExecutionMillis,
+				}
+				t.Logf("%s %s[%s] %s nofix=%+v fix=%+v fetched %d->%d", f.metric, f.fn, w, shape, dn, df, nofix.SeriesFetched, fix.SeriesFetched)
+				if out != nil {
+					b, _ := json.Marshal(row)
+					_, _ = out.Write(append(b, '\n'))
+				}
+			}
+		}
+	}
+}
+
+// TestVMCandidateFixCost compares what the candidate fix makes vmselect read on a large, fully salted metric.
+func TestVMCandidateFixCost(t *testing.T) {
+	base := vmURL(t)
+	const n = 20000
+	t0 := time.Now().Truncate(time.Minute).Add(-90 * time.Minute)
+	lines := make([]vmImportLine, 0, n)
+	for i := 0; i < n; i++ {
+		line := vmImportLine{Metric: map[string]string{"__name__": "bigc", "inst": fmt.Sprintf("i%05d", i), Salt: strconv.Itoa(i % 128)}}
+		for k := 0; k <= 30; k++ {
+			line.Values = append(line.Values, float64(60*k))
+			line.Timestamps = append(line.Timestamps, t0.Add(time.Duration(k)*time.Minute).UnixMilli())
+		}
+		lines = append(lines, line)
+	}
+	vmImportLines(t, base, lines)
+	vmWaitFor(t, base, `count(bigc)`, t0.Add(10*time.Minute))
+	start, end := t0.Add(5*time.Minute), t0.Add(30*time.Minute)
+	for _, c := range []struct{ name, q string }{
+		{"nofix", `sum(rate(bigc[5m]))`},
+		{"fix", `sum(` + candidateFix("rate", "bigc", "5m") + `)`},
+		{"nofix increase", `sum(increase(bigc[5m]))`},
+		{"fix increase", `sum(` + candidateFix("increase", "bigc", "5m") + `)`},
+	} {
+		var best vmQueryResult
+		for run := 0; run < 5; run++ {
+			r := vmQueryRange(t, base, c.q, start, end)
+			require.Empty(t, r.Err, c.q)
+			if run == 0 || r.Wall < best.Wall {
+				best = r
+			}
+		}
+		t.Logf("%-15s seriesFetched=%d executionTimeMsec=%d bestWall=%s", c.name, best.SeriesFetched, best.ExecutionMillis, best.Wall)
+	}
+}

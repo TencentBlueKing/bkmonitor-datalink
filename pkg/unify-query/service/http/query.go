@@ -1611,7 +1611,7 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 // records on the request whether the result keeps the label: only when the expression uses it itself.
 func hideSystemLabels(ctx context.Context, expr parser.Expr) parser.Expr {
 	expr, res := systemlabel.Rewrite(expr)
-	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit)
+	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit).SetSystemLabelRelabels(res.Relabels)
 	if res.Explicit {
 		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelExplicit)
 	}

@@ -18,7 +18,8 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/config"
 )
 
-// What the query path did about the system label, once per request and action. The values are fixed.
+// What the query path did about the system label. The values are fixed. The rewrite actions count once per expression,
+// the result actions once per VM response, with no per-request deduplication; the collision actions count series.
 const (
 	// SystemLabelWithoutAdded: a without grouping got the system label.
 	SystemLabelWithoutAdded = "without_added"
@@ -31,9 +32,12 @@ const (
 	// SystemLabelExplicit: the expression uses the system label itself and was left as written.
 	SystemLabelExplicit = "explicit"
 	// SystemLabelSaltedCollision: two series that both had the system label have the same labels once it is
-	// stripped. Counted per such series, not per request. The label is derived from the series' own dimensions, so
-	// this is a defect in the pipeline that writes it.
+	// stripped, and the expression rewrote no labels. The label is derived from the series' own dimensions, so this is
+	// a defect in the pipeline that writes it. Counted per such series (k-1 for k).
 	SystemLabelSaltedCollision = "salted_collision"
+	// SystemLabelSaltedCollisionRelabel: the same, in a result whose expression rewrote labels (label_replace,
+	// label_join, group_left/group_right include), which can collapse two series' salt keys by itself.
+	SystemLabelSaltedCollisionRelabel = "salted_collision_relabel"
 	// SystemLabelOther is an action outside the values above.
 	SystemLabelOther = "other"
 )
@@ -42,24 +46,24 @@ var systemLabelTotal = promauto.NewCounterVec(
 	prometheus.CounterOpts{
 		Namespace: "unify_query",
 		Name:      "system_label_total",
-		Help:      "requests whose expression or result the query path adjusted for the system label, by action; salted_collision counts series",
+		Help:      "system label handling by action: rewrites once per expression, result actions once per VM response, collisions per series",
 	},
 	[]string{"action", "version", "commit_id"},
 )
 
-// SystemLabelAdd counts one request for an action; actions outside the fixed values count as other.
+// SystemLabelAdd counts one occurrence of an action; actions outside the fixed values count as other.
 func SystemLabelAdd(ctx context.Context, action string) {
 	SystemLabelAddN(ctx, action, 1)
 }
 
-// SystemLabelAddN counts n occurrences of an action (salted_collision counts series, the others requests).
+// SystemLabelAddN counts n occurrences of an action (the collision actions count series).
 func SystemLabelAddN(ctx context.Context, action string, n int) {
 	if n <= 0 {
 		return
 	}
 	switch action {
 	case SystemLabelWithoutAdded, SystemLabelIgnoringAdded, SystemLabelStripped, SystemLabelMerged, SystemLabelExplicit,
-		SystemLabelSaltedCollision:
+		SystemLabelSaltedCollision, SystemLabelSaltedCollisionRelabel:
 	default:
 		action = SystemLabelOther
 	}

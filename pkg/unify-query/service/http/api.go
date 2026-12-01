@@ -481,7 +481,7 @@ func HandlerSeries(c *gin.Context) {
 
 						// The system label is listed only when the request names it; series that differ only by it
 						// then collapse into one below.
-						if k == systemlabel.Salt && !paramsSet.Existed(k) {
+						if systemlabel.Hidden(k, paramsSet.Existed(k)) {
 							continue
 						}
 						if paramsSet.Size() == 0 || paramsSet.Existed(k) {

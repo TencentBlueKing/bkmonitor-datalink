@@ -14,21 +14,27 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/memcache"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/victoriaMetrics"
 )
 
@@ -61,7 +67,11 @@ type systemLabelSeries struct {
 // The mocked VM answers only the statements the query path is expected to send, so an unrewritten statement finds no
 // data and the case fails.
 func TestQueryPromQLHidesTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
 	mock.Init()
+	// Only this test's answers: a statement another test left an answer for must not pass here.
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
 	ctx := metadata.InitHashID(context.Background())
 	influxdb.MockSpaceRouter(ctx)
 	promql.MockEngine()
@@ -165,7 +175,11 @@ func TestQueryPromQLHidesTheSystemLabel(t *testing.T) {
 }
 
 func TestInfoAPIsHideTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
 	mock.Init()
+	// Only this test's answers: a statement another test left an answer for must not pass here.
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
 	ctx := metadata.InitHashID(context.Background())
 	influxdb.MockSpaceRouter(ctx)
 
@@ -221,4 +235,285 @@ func TestInfoAPIsHideTheSystemLabel(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(got), &resp), got)
 		assert.Contains(t, resp.Keys, "bk_salt")
 	})
+}
+
+// switchSystemLabel sets the system label switch for one test and restores it afterwards.
+func switchSystemLabel(t *testing.T, on bool) {
+	t.Helper()
+	old := systemlabel.Enabled()
+	systemlabel.SetEnabled(on)
+	t.Cleanup(func() { systemlabel.SetEnabled(old) })
+}
+
+func allSystemLabelCounts(t *testing.T) map[string]float64 {
+	out := map[string]float64{}
+	for _, action := range []string{"without_added", "ignoring_added", "stripped", "merged", "explicit", "salted_collision", "salted_collision_relabel", "other"} {
+		out[action] = systemLabelCount(t, action)
+	}
+	return out
+}
+
+// Off (the default), the statements go to VM as written and a bk_salt label in the data, such as a customer's own
+// report carrying one, is an ordinary dimension: kept, not merged, not counted. The mocked VM answers only the
+// statements as written.
+func TestQueryPromQLSwitchOffSendsTheQueryAsWritten(t *testing.T) {
+	switchSystemLabel(t, false)
+	mock.Init()
+	// Only this test's answers: a statement another test left an answer for must not pass here.
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
+	ctx := metadata.InitHashID(context.Background())
+	influxdb.MockSpaceRouter(ctx)
+	promql.MockEngine()
+
+	start, end := time.Unix(1741056443, 0), time.Unix(1741060043, 0)
+	matrix := func(series ...victoriaMetrics.Series) victoriaMetrics.Data {
+		return victoriaMetrics.Data{ResultType: victoriaMetrics.MatrixType, Result: series}
+	}
+	answers := map[string]victoriaMetrics.Data{
+		`sum without (pod) (a)`: matrix(
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"namespace": "n1", "bk_salt": "1"}, Values: []victoriaMetrics.Value{{1741056600, "6"}}},
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"namespace": "n1", "bk_salt": "2"}, Values: []victoriaMetrics.Value{{1741056600, "4"}}},
+		),
+		`a / b`: matrix(
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "p1"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "p1", "bk_salt": "7"}, Values: []victoriaMetrics.Value{{1741057200, "2"}}},
+		),
+	}
+	set := map[string]any{}
+	for stmt, data := range answers {
+		for _, s := range []int64{start.Unix(), 1741056000} {
+			set[fmt.Sprintf("query_range:%d%d600%s", s, end.Unix(), stmt)] = data
+		}
+	}
+	mock.Vm.Set(set)
+	counts := allSystemLabelCounts(t)
+
+	run := func(t *testing.T, q string) []systemLabelSeries {
+		ctx = metadata.InitHashID(ctx)
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		body, _ := json.Marshal(&structured.QueryPromQL{
+			PromQL: q, Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()),
+			Step: "10m", Timezone: "Asia/Shanghai",
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "", bytes.NewReader(body))
+		w := &Writer{}
+		HandlerQueryPromQL(&gin.Context{Request: req, Writer: w})
+		var resp struct {
+			Series []systemLabelSeries `json:"series"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(w.body()), &resp), w.body())
+		// Off, the labels keep VM's map order as before, so the group keys come in no fixed order.
+		for _, s := range resp.Series {
+			sort.Strings(s.GroupKeys)
+		}
+		return resp.Series
+	}
+
+	got := run(t, `sum without (pod) (container_cpu_usage_seconds_total)`)
+	require.Len(t, got, 2, "split by the label as written")
+	assert.Equal(t, []string{"bk_salt", "namespace"}, got[0].GroupKeys)
+
+	got = run(t, `container_cpu_usage_seconds_total / kube_pod_info`)
+	require.Len(t, got, 2, "not merged")
+	assert.ElementsMatch(t, [][]string{{"pod"}, {"bk_salt", "pod"}}, [][]string{got[0].GroupKeys, got[1].GroupKeys})
+	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted while off")
+}
+
+func TestInfoAPIsSwitchOffListTheLabel(t *testing.T) {
+	switchSystemLabel(t, false)
+	mock.Init()
+	// Only this test's answers: a statement another test left an answer for must not pass here.
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
+	ctx := metadata.InitHashID(context.Background())
+	influxdb.MockSpaceRouter(ctx)
+
+	start, end := time.Unix(1729950000, 0), time.Unix(1729953600, 0)
+	selector := `{result_table_id="2_bcs_prom_computation_result_table", __name__="container_cpu_usage_seconds_total_value"}`
+	mock.Vm.Set(map[string]any{
+		fmt.Sprintf("labels:%d%d%s", start.Unix(), end.Unix(), selector): []string{"__name__", "bk_salt", "namespace"},
+		fmt.Sprintf("series:%d%d%s", start.Unix(), end.Unix(), selector): []map[string]string{
+			{"__name__": "container_cpu_usage_seconds_total_value", "namespace": "default", "bk_salt": "3"},
+			{"__name__": "container_cpu_usage_seconds_total_value", "namespace": "bkbase", "bk_salt": "4"},
+		},
+	})
+	run := func(handler func(*gin.Context)) string {
+		ctx = metadata.InitHashID(ctx)
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		body, _ := json.Marshal(&Params{
+			TableID: "result_table.vm", Metric: "container_cpu_usage_seconds_total",
+			Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()), Limit: 10,
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/", bytes.NewReader(body))
+		w := &Writer{}
+		handler(&gin.Context{Request: req, Writer: w})
+		return w.body()
+	}
+	assert.Equal(t, `["__name__","bk_salt","namespace"]`, run(HandlerTagKeys))
+	got := run(HandlerSeries)
+	var resp struct {
+		Keys []string `json:"keys"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got), &resp), got)
+	assert.Contains(t, resp.Keys, "bk_salt")
+}
+
+// Each storage path, switch off and on: only a statement bound for VM is rewritten, and only with the switch on. The
+// engine path (InfluxDB, Elasticsearch, Doris and BkSql) never is: those stores never carry the platform's label, and a
+// customer's own bk_salt there stays an ordinary dimension.
+func TestSystemLabelTouchesOnlyTheVMPath(t *testing.T) {
+	ctx := metadata.InitHashID(context.Background())
+	mock.Init()
+	promql.MockEngine()
+	// The router mock's own feature flags send result_table.vm, and only it, to VM.
+	influxdb.MockSpaceRouter(ctx)
+
+	query := func(ds, table, field string) *structured.QueryTs {
+		return &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: "1744662513", End: "1744684113", Step: "60s", MetricMerge: "a / b",
+			QueryList: []*structured.Query{
+				{DataSource: ds, TableID: structured.TableID(table), FieldName: field, ReferenceName: "a",
+					AggregateMethodList: structured.AggregateMethodList{{Method: "sum", Without: true, Dimensions: []string{"pod"}}}},
+				{DataSource: ds, TableID: structured.TableID(table), FieldName: field, ReferenceName: "b"},
+			}}
+	}
+	for _, c := range []struct {
+		name  string
+		query func() *structured.QueryTs
+		vm    bool
+	}{
+		{"vm", func() *structured.QueryTs {
+			return query(structured.BkMonitor, influxdb.ResultTableVM, "container_cpu_usage_seconds_total")
+		}, true},
+		{"influxdb", func() *structured.QueryTs {
+			return query(structured.BkMonitor, influxdb.ResultTableInfluxDB, "cpu_summary")
+		}, false},
+		{"elasticsearch", func() *structured.QueryTs { return query(structured.BkLog, influxdb.ResultTableEs, "gseIndex") }, false},
+		{"doris", func() *structured.QueryTs { return query(structured.BkLog, influxdb.ResultTableDoris, "gseIndex") }, false},
+		{"bk_sql", func() *structured.QueryTs { return query(structured.BkData, influxdb.ResultTableBkSQL, "value") }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stmts := map[bool]string{}
+			for _, on := range []bool{false, true} {
+				switchSystemLabel(t, on)
+				_, stmt, _, err := queryTsToInstanceAndStmt(metadata.InitHashID(ctx), c.query())
+				require.NoError(t, err)
+				stmts[on] = stmt
+			}
+			assert.NotContains(t, stmts[false], systemlabel.Salt, "off: as written")
+			if c.vm {
+				assert.Contains(t, stmts[true], "without (pod, bk_salt)")
+				assert.Contains(t, stmts[true], "ignoring (bk_salt)")
+				return
+			}
+			assert.Equal(t, stmts[false], stmts[true], "the engine path is left as written with the switch on")
+		})
+	}
+}
+
+// Named outputs bound for VM get the same rewrite as the main expression. The mocked VM answers only the rewritten
+// statements, so an output left as written reads no data.
+func TestNamedOutputsHideTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
+	mock.Init()
+	// Only this test's answers: a statement another test left an answer for must not pass here.
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
+	promql.MockEngine()
+	ctx := metadata.InitHashID(context.Background())
+	for key, value := range map[string]any{
+		memcache.RistrettoNumCountersPath: 1e7, memcache.RistrettoMaxCostPath: 1 << 30,
+		memcache.RistrettoBufferItemsPath: 64, memcache.RistrettoExpiredTimePath: 60,
+		memcache.RistrettoExpiredTimeFluxValuePath: 20,
+	} {
+		old := viper.Get(key)
+		viper.Set(key, value)
+		t.Cleanup(func() { viper.Set(key, old) })
+	}
+	influxdb.MockSpaceRouter(ctx)
+
+	start, end := time.Unix(1741160443, 0), time.Unix(1741164043, 0)
+	data := victoriaMetrics.Data{ResultType: victoriaMetrics.MatrixType, Result: []victoriaMetrics.Series{
+		{Metric: victoriaMetrics.Metric{"pod": "p1"}, Values: []victoriaMetrics.Value{{1741160400, "1"}}},
+	}}
+	set := map[string]any{}
+	for _, stmt := range []string{`a / ignoring (bk_salt) b`, `a`} {
+		for _, s := range []int64{start.Unix(), start.Unix() - start.Unix()%600} {
+			set[fmt.Sprintf("query_range:%d%d600%s", s, end.Unix(), stmt)] = data
+		}
+	}
+	mock.Vm.Set(set)
+
+	metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+	q := &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()), Step: "10m",
+		MetricMerge: "a / b", QueryList: []*structured.Query{
+			{TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total", ReferenceName: "a"},
+			{TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "kube_pod_info", ReferenceName: "b"},
+		}}
+	q.ResponseContract = structured.NamedOutputsV1
+	q.LegacyOutputRef = "A"
+	q.OutputList = []structured.QueryOutput{{ReferenceName: "A", Expression: "a / b"}, {ReferenceName: "B", Expression: "a"}}
+	result, err := queryTsNamedOutputs(ctx, q)
+	require.NoError(t, err)
+	require.Len(t, result.Outputs, 2)
+	for _, output := range result.Outputs {
+		require.NotEmpty(t, output.Tables, "the mocked VM answers only the rewritten statement")
+	}
+}
+
+// GET /capabilities answers without authentication, like the health check, and follows the switch.
+func TestCapabilities(t *testing.T) {
+	setDefaultConfig()
+	oldJwt := JwtEnabled
+	JwtEnabled = true
+	t.Cleanup(func() { JwtEnabled = oldJwt })
+	engine, public, private := newEngine()
+	registerOtherHandlers(endpoint.NewRegisterHandler(context.Background(), private))
+	public.POST("/probe", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	t.Setenv("POD_NAME", "unify-query-0")
+	for _, on := range []bool{false, true} {
+		switchSystemLabel(t, on)
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, viper.GetString(CapabilitiesHandlePathConfigPath), nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var got map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), w.Body.String())
+		want := "disabled"
+		if on {
+			want = "enabled"
+		}
+		assert.Equal(t, map[string]any{
+			"capabilities": map[string]any{"bk_salt_system_label": want},
+			"instance":     "unify-query-0",
+			"version":      config.Version,
+			"commit_id":    config.CommitHash,
+		}, got)
+	}
+
+	// The same engine does authenticate: an unauthenticated call to a public route is refused.
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/probe", bytes.NewReader([]byte("{}"))))
+	assert.NotEqual(t, http.StatusOK, w.Code)
+}
+
+// The /check preview shows the statement the query path would send: as written while off, rewritten while on.
+func TestCheckPreviewFollowsTheSwitch(t *testing.T) {
+	ctx := vmCheckMetricqlTestCtx(t)
+	qr := metadata.QueryReference{
+		"a": {{QueryList: []*metadata.Query{{VmRt: "rt_a", VmCondition: `__name__="a_value", result_table_id="rt_a"`}}}},
+		"b": {{QueryList: []*metadata.Query{{VmRt: "rt_b", VmCondition: `__name__="b_value", result_table_id="rt_b"`}}}},
+	}
+	preview := func(on bool) string {
+		switchSystemLabel(t, on)
+		got, err := vmCheckMetricql(ctx, queryTsMinimalForVmCheck(t, ctx, `sum without (pod) (a) / b`, "a", "b"), qr)
+		require.NoError(t, err)
+		return got
+	}
+	off := preview(false)
+	assert.NotContains(t, off, systemlabel.Salt)
+	assert.Contains(t, off, "sum without (pod) (")
+	on := preview(true)
+	assert.Contains(t, on, "sum without (pod, bk_salt) (")
+	assert.Contains(t, on, "/ ignoring (bk_salt) ")
 }

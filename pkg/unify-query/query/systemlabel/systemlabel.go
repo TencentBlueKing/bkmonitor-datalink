@@ -46,10 +46,11 @@ type Result struct {
 
 // Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
 // does not match with on(...). It changes expr in place and returns it. An expression that uses Salt itself (see
-// Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once.
+// Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once. With the switch off
+// (Enabled) the expression is returned untouched with a zero Result.
 func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 	var res Result
-	if expr == nil {
+	if !Enabled() || expr == nil {
 		return expr, res
 	}
 	if usesSalt(expr) {
@@ -163,6 +164,16 @@ func stringArg(e parser.Node) string {
 // Labels builds sorted labels from a series' label map. Unless keep is set, Salt is left out and stripped reports
 // whether the map had it.
 func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
+	if !Enabled() {
+		// Off: the labels exactly as the VM result conversion built them before, Salt or not.
+		ls = make(labels.Labels, len(m))
+		i := 0
+		for name, value := range m {
+			ls[i] = labels.Label{Name: name, Value: value}
+			i++
+		}
+		return ls, false
+	}
 	ls = make(labels.Labels, 0, len(m))
 	for name, value := range m {
 		if name == Salt && !keep {
@@ -273,5 +284,14 @@ func pairUp(n int, labelsOf func(int) labels.Labels, salted []bool) (groups [][]
 
 // WithoutSalt drops Salt from a list of label names.
 func WithoutSalt(names []string) []string {
+	if !Enabled() {
+		return names
+	}
 	return slices.DeleteFunc(names, func(name string) bool { return name == Salt })
+}
+
+// Hidden tells whether a series listing leaves the label name out: Salt, unless the request names it. Always false with
+// the switch off.
+func Hidden(name string, named bool) bool {
+	return Enabled() && name == Salt && !named
 }

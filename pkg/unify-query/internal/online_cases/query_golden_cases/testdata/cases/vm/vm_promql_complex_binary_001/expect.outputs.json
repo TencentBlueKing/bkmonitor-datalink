@@ -12,7 +12,7 @@
         "influx_compatible": true,
         "use_native_or": true,
         "api_params": {
-          "query": "sum by (service) (rate(a[5m] offset -59s999ms)) / ignoring (bk_salt) sum by (service) (rate(b[5m] offset -59s999ms))",
+          "query": "sum by (service) (rate(a[5m] offset -59s999ms)) / sum by (service) (rate(b[5m] offset -59s999ms))",
           "start": 1784701740,
           "end": 1784702076,
           "step": 60,

@@ -1012,9 +1012,11 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 	if err != nil {
 		return instance, stmt, routeInfo, err
 	}
-	expr = hideSystemLabels(ctx, expr)
 
 	if directQuery {
+		// Only VM data carries the system label; the engine path (InfluxDB, Elasticsearch, Doris and BkSql, ...) is
+		// left as written even with the switch on.
+		expr = hideSystemLabels(ctx, expr)
 		var vmExpand *metadata.VmExpand
 		vmExpand, err = query.ToVmExpandForExpression(ctx, queryRef, expr)
 		if err != nil {
@@ -1227,10 +1229,10 @@ func queryTsNamedOutputs(ctx context.Context, queryTs *structured.QueryTs) (*Nam
 				if err != nil {
 					return expr, err
 				}
-				expr = hideSystemLabels(outputCtx, expr)
 				if executionMode != uqMetric.NamedOutputsModeDirect {
 					return expr, nil
 				}
+				expr = hideSystemLabels(outputCtx, expr)
 				vmExpand, err := query.ToVmExpandForExpression(outputCtx, queryRef, expr)
 				if err != nil {
 					return nil, err
@@ -1607,8 +1609,9 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 	return resp, nil
 }
 
-// hideSystemLabels rewrites the expression so the system label does not change its result (query/systemlabel) and
-// records on the request whether the result keeps the label: only when the expression uses it itself.
+// hideSystemLabels rewrites a VM-bound expression so the system label does not change its result (query/systemlabel)
+// and records on the request whether the result keeps the label: only when the expression uses it itself. With the
+// switch off Rewrite returns the expression untouched and a zero result, so nothing is recorded or counted.
 func hideSystemLabels(ctx context.Context, expr parser.Expr) parser.Expr {
 	expr, res := systemlabel.Rewrite(expr)
 	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit).SetSystemLabelRelabels(res.Relabels)

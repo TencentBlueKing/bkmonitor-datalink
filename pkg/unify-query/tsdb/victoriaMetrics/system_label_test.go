@@ -27,6 +27,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/curl"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
 
@@ -72,6 +73,7 @@ func switchSeries() []Series {
 }
 
 func TestMatrixFormatStripsAndMergesTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
 	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-matrix")
 	var spanErr error
 	defer span.End(&spanErr)
@@ -105,6 +107,7 @@ func TestMatrixFormatStripsAndMergesTheSystemLabel(t *testing.T) {
 }
 
 func TestVectorFormatStripsAndMergesTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
 	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-vector")
 	var spanErr error
 	defer span.End(&spanErr)
@@ -147,6 +150,7 @@ func serveVM(t *testing.T, name string, body any) (*Instance, *[]string) {
 }
 
 func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
 	instance, _ := serveVM(t, "names", map[string]any{"result": true, "code": OK, "data": map[string]any{
 		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
 	}})
@@ -157,6 +161,7 @@ func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
 }
 
 func TestQueryLabelValuesOfTheSystemLabel(t *testing.T) {
+	switchSystemLabel(t, true)
 	// count(...) by (bk_salt): asking for the label's values is an explicit use and gets them.
 	resp := map[string]any{"result": true, "code": OK, "data": map[string]any{"list": []any{map[string]any{"data": Data{
 		ResultType: MatrixType,
@@ -178,6 +183,7 @@ func TestQueryLabelValuesOfTheSystemLabel(t *testing.T) {
 // Two salted series that end up with the same labels: the label comes from the series' own dimensions, so this is a
 // defect where the label is written. Both are returned as they are and each such series is counted once.
 func TestSaltedCollisionIsCountedOnBothPaths(t *testing.T) {
+	switchSystemLabel(t, true)
 	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-collision")
 	var spanErr error
 	defer span.End(&spanErr)
@@ -214,6 +220,7 @@ func TestSaltedCollisionIsCountedOnBothPaths(t *testing.T) {
 // When the expression rewrote labels itself, a collision of salted series is reported apart: it can be the
 // expression's doing (for example label_replace folding Pod names into a workload), not the ingestion's.
 func TestSaltedCollisionAfterRelabelIsReportedApart(t *testing.T) {
+	switchSystemLabel(t, true)
 	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-collision-relabel")
 	var spanErr error
 	defer span.End(&spanErr)
@@ -237,4 +244,63 @@ func TestSaltedCollisionAfterRelabelIsReportedApart(t *testing.T) {
 	assert.Len(t, vec, 2)
 	assert.Equal(t, relabel+2, systemLabelTotal(t, "salted_collision_relabel"))
 	assert.Equal(t, plain, systemLabelTotal(t, "salted_collision"))
+}
+
+// switchSystemLabel sets the system label switch for one test and restores it afterwards.
+func switchSystemLabel(t *testing.T, on bool) {
+	t.Helper()
+	old := systemlabel.Enabled()
+	systemlabel.SetEnabled(on)
+	t.Cleanup(func() { systemlabel.SetEnabled(old) })
+}
+
+func allSystemLabelCounts(t *testing.T) map[string]float64 {
+	out := map[string]float64{}
+	for _, action := range []string{"without_added", "ignoring_added", "stripped", "merged", "explicit", "salted_collision", "salted_collision_relabel", "other"} {
+		out[action] = systemLabelTotal(t, action)
+	}
+	return out
+}
+
+// Off, a bk_salt label is an ordinary label (a customer's own report may carry one): every series comes back as VM
+// returned it, nothing is merged and nothing is counted, on both result paths and the label-name path.
+func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
+	switchSystemLabel(t, false)
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-off")
+	var spanErr error
+	defer span.End(&spanErr)
+	counts := allSystemLabelCounts(t)
+
+	for _, keep := range []bool{false, true} {
+		got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, keep, false)
+		require.NoError(t, err)
+		require.Len(t, got, 3, "keep=%v", keep)
+		for i, s := range switchSeries() {
+			assert.Equal(t, labels.FromMap(map[string]string(s.Metric)), labels.New(got[i].Metric...), "keep=%v", keep)
+			assert.Len(t, got[i].Points, len(s.Values))
+		}
+	}
+	series := []Series{
+		{Metric: Metric{"pod": "p1"}, Value: Value{180, "20"}},
+		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{180, "3"}},
+	}
+	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, false, false)
+	require.NoError(t, err)
+	require.Len(t, vec, 2)
+	assert.Equal(t, "7", labels.New(vec[1].Metric...).Get("bk_salt"))
+
+	// Two salted series with the same labels apart from bk_salt: not a collision while off.
+	_, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, []Series{
+		{Metric: Metric{"pod": "w", "bk_salt": "3"}, Values: []Value{{60, "1"}}},
+		{Metric: Metric{"pod": "w", "bk_salt": "4"}, Values: []Value{{60, "2"}}},
+	}), span, false, true)
+	require.NoError(t, err)
+	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted while off")
+
+	instance, _ := serveVM(t, "names-off", map[string]any{"result": true, "code": OK, "data": map[string]any{
+		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
+	}})
+	names, err := instance.QueryLabelNames(metadata.InitHashID(context.Background()), &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`}, time.Unix(0, 0), time.Unix(600, 0))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__", "bk_salt", "namespace"}, names)
 }

@@ -149,6 +149,10 @@ func registerOtherHandlers(registerHandler *endpoint.RegisterHandler) {
 	handlerPath = viper.GetString(RelationSchemaPrintHandlePathConfigPath)
 	registerHandler.Register(http.MethodGet, handlerPath, HandleRelationSchemaPrint)
 
+	// capabilities: unauthenticated like the health check, read by the side that turns ingestion features on
+	handlerPath = viper.GetString(CapabilitiesHandlePathConfigPath)
+	registerHandler.Register(http.MethodGet, handlerPath, HandlerCapabilities)
+
 	// HEAD
 	registerHandler.Register(http.MethodHead, "", HandlerHealth)
 

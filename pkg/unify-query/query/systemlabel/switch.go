@@ -21,6 +21,16 @@ import (
 // EnabledConfigPath turns the system label handling on. It is off by default: an environment whose ingestion does not
 // write Salt, or whose own data happens to carry a label of that name, keeps every query and result exactly as before.
 // Turn it on before the ingestion starts writing Salt. Environment variable: UNIFY-QUERY_QUERY_SYSTEM_LABEL_BK_SALT_ENABLED.
+//
+// Known issue, accepted with the switch (nothing here works around it): when a table starts getting Salt, or its salt
+// key changes, each entity's old series (without Salt, or with the old value) and its new series are written side by
+// side for a while, so the two overlap in time. Over that overlap a binary operation (matched ignoring Salt) or the
+// one side of group_left sees two series for one entity, and VM fails the query with "duplicate time series on the
+// left/right side of ...". VM merges such a pair as long as they share at most two points of the queried range, so a
+// range query fails as a whole once it covers more than two steps of the overlap, and succeeds again for ranges after
+// it. Measured on VictoriaMetrics v1.106.1 with a 1 minute step and the two series overlapping from 15 to 20 minutes:
+// 0-30m, 15-17m and 17-20m fail, 14-16m and 21-30m succeed; an old series ending before the new one starts merges and
+// never fails (query/systemlabel vm_matrix_test.go, TestVMSwitchOverlapMeasure).
 const EnabledConfigPath = "query.system_label.bk_salt.enabled"
 
 // Capability is the name under which the capabilities endpoint reports the switch, so that the side turning Salt on

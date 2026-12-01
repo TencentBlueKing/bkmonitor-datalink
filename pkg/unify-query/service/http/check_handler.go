@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/prometheus"
@@ -261,6 +262,8 @@ func vmCheckMetricql(ctx context.Context, q *structured.QueryTs, qr metadata.Que
 	if err != nil {
 		return "", err
 	}
+	// The preview shows what the query path sends, the system-label rewrite included.
+	expr, _ = systemlabel.Rewrite(expr)
 	out := expr.String()
 
 	// 按词边界把 ref 换成 {MetricFilterCondition[ref]}；ref 名按长度降序，避免 a 误替换 ab

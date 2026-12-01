@@ -80,7 +80,7 @@ func TestQueryTsVMCoverageUsesExecutedReferences(t *testing.T) {
 							a = `{__name__=~"a"}`
 							b = `{__name__=~"b"}`
 						}
-						mock.Vm.Set(map[string]any{key + "count_over_time(" + a + "[5m]) or count_over_time(" + b + "[5m])": raw, key + "count_over_time(" + a + "[5m])": raw})
+						mock.Vm.Set(map[string]any{key + "count_over_time(" + a + "[5m]) or ignoring (bk_salt) count_over_time(" + b + "[5m])": raw, key + "count_over_time(" + a + "[5m])": raw})
 						q := &structured.QueryTs{SpaceUid: "bkcc__2", Start: "1700000000", End: end, Step: "60s", Instant: instant, NotTimeAlign: true, MetricMerge: "a", QueryList: []*structured.Query{
 							{TableID: "coverage_a.__default__", FieldName: "up", IsRegexp: regexp, ReferenceName: "a", TimeAggregation: structured.TimeAggregation{Function: "count_over_time", Window: "5m"}},
 							{TableID: "coverage_b.__default__", FieldName: "up", IsRegexp: regexp, ReferenceName: "b", TimeAggregation: structured.TimeAggregation{Function: "count_over_time", Window: "5m"}},
@@ -161,7 +161,7 @@ func TestQueryTsVMCoverageUsesExecutedReferences(t *testing.T) {
 			}
 			raw := `{"result":true,"code":"00","data":{"vm_query_cluster":{"storage_cluster_list":["storage-a"]},"list":[{"status":"success","data":` + data + `}]}}`
 			// The unbound reference reads no data, so the gateway answers with a's series.
-			mock.Vm.Set(map[string]any{prefix + "a": raw, prefix + `a or {__name__=~"b"}`: raw})
+			mock.Vm.Set(map[string]any{prefix + "a": raw, prefix + `a or ignoring (bk_salt) {__name__=~"b"}`: raw})
 			q := &structured.QueryTs{SpaceUid: "bkcc__2", Start: "1700000000", End: end, Step: "60s", Instant: instant, NotTimeAlign: true, MetricMerge: "a or b", QueryList: []*structured.Query{
 				{TableID: "coverage_a.__default__", FieldName: "up", ReferenceName: "a"},
 				{TableID: "coverage_missing.__default__", FieldName: "up", ReferenceName: "b", IsRegexp: true},

@@ -83,6 +83,15 @@ type QueryParams struct {
 
 	IsReference bool
 	IsSkipK8s   bool
+
+	// KeepSystemLabels keeps the system label in result series: set when the expression itself uses it
+	// (query/systemlabel.Rewrite), otherwise the result paths strip it.
+	KeepSystemLabels bool
+}
+
+func (q *QueryParams) SetKeepSystemLabels(keep bool) *QueryParams {
+	q.KeepSystemLabels = keep
+	return q
 }
 
 func (q *QueryParams) SetIsSkipK8s(isSkipK8s bool) *QueryParams {

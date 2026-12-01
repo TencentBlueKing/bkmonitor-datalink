@@ -1,0 +1,174 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+package victoriaMetrics
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/jarcoal/httpmock"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/curl"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
+)
+
+func systemLabelTotal(t *testing.T, action string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	total := 0.0
+	for _, family := range families {
+		if family.GetName() != "unify_query_system_label_total" {
+			continue
+		}
+		for _, sample := range family.GetMetric() {
+			for _, label := range sample.GetLabel() {
+				if label.GetName() == "action" && label.GetValue() == action {
+					total += sample.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return total
+}
+
+func vmResponse(t *testing.T, resultType string, series []Series) *VmResponse {
+	t.Helper()
+	resp := &VmResponse{Result: true, Code: OK}
+	raw, err := json.Marshal(map[string]any{"result": true, "code": OK, "data": map[string]any{
+		"list": []any{map[string]any{"data": Data{ResultType: resultType, Result: series}}},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, resp))
+	return resp
+}
+
+// The same entity before and after the label started: pod p1 unsalted at t=60,120 and salted at t=120,180; pod p2
+// salted only. The query path returns p1 once, with the salted value where both have one.
+func switchSeries() []Series {
+	return []Series{
+		{Metric: Metric{"pod": "p1"}, Values: []Value{{60, "1"}, {120, "20"}}},
+		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Values: []Value{{120, "2"}, {180, "3"}}},
+		{Metric: Metric{"pod": "p2", "bk_salt": "9"}, Values: []Value{{60, "5"}}},
+	}
+}
+
+func TestMatrixFormatStripsAndMergesTheSystemLabel(t *testing.T) {
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-matrix")
+	var spanErr error
+	defer span.End(&spanErr)
+	stripped, merged := systemLabelTotal(t, "stripped"), systemLabelTotal(t, "merged")
+
+	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, false)
+	require.NoError(t, err)
+	assert.Equal(t, promql.Matrix{
+		{Metric: labels.FromStrings("pod", "p1"), Points: []promql.Point{{T: 60000, V: 1}, {T: 120000, V: 2}, {T: 180000, V: 3}}},
+		{Metric: labels.FromStrings("pod", "p2"), Points: []promql.Point{{T: 60000, V: 5}}},
+	}, got)
+	assert.Equal(t, stripped+1, systemLabelTotal(t, "stripped"))
+	assert.Equal(t, merged+1, systemLabelTotal(t, "merged"))
+
+	// Kept when the expression uses the label: three series as VM returned them.
+	got, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, true)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Equal(t, "7", got[1].Metric.Get("bk_salt"))
+	assert.Equal(t, stripped+1, systemLabelTotal(t, "stripped"))
+
+	// Data without the label: nothing stripped, nothing counted.
+	got, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, []Series{
+		{Metric: Metric{"pod": "p1"}, Values: []Value{{60, "1"}}},
+	}), span, false)
+	require.NoError(t, err)
+	assert.Equal(t, promql.Matrix{{Metric: labels.FromStrings("pod", "p1"), Points: []promql.Point{{T: 60000, V: 1}}}}, got)
+	assert.Equal(t, stripped+1, systemLabelTotal(t, "stripped"))
+}
+
+func TestVectorFormatStripsAndMergesTheSystemLabel(t *testing.T) {
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-vector")
+	var spanErr error
+	defer span.End(&spanErr)
+	stripped, merged := systemLabelTotal(t, "stripped"), systemLabelTotal(t, "merged")
+
+	series := []Series{
+		{Metric: Metric{"pod": "p1"}, Value: Value{180, "20"}},
+		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{180, "3"}},
+		{Metric: Metric{"pod": "p2", "bk_salt": "9"}, Value: Value{180, "5"}},
+	}
+	got, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, false)
+	require.NoError(t, err)
+	sort.Slice(got, func(i, j int) bool { return labels.Compare(got[i].Metric, got[j].Metric) < 0 })
+	assert.Equal(t, promql.Vector{
+		{Metric: labels.FromStrings("pod", "p1"), Point: promql.Point{T: 180000, V: 3}},
+		{Metric: labels.FromStrings("pod", "p2"), Point: promql.Point{T: 180000, V: 5}},
+	}, got)
+	assert.Equal(t, stripped+1, systemLabelTotal(t, "stripped"))
+	assert.Equal(t, merged+1, systemLabelTotal(t, "merged"))
+
+	got, err = (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, true)
+	require.NoError(t, err)
+	assert.Len(t, got, 3)
+}
+
+// serveVM answers every query_sync call on a URL of its own with body and records the request's sql parameter. The
+// package's tests run with httpmock active (mock.Init), so the answer is registered there.
+func serveVM(t *testing.T, name string, body any) (*Instance, *[]string) {
+	t.Helper()
+	mock.Init()
+	var sqls []string
+	target := "http://system-label-" + name + ".test/query_sync"
+	httpmock.RegisterResponder(http.MethodPost, target, func(r *http.Request) (*http.Response, error) {
+		var params map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&params)
+		sqls = append(sqls, params["sql"])
+		return httpmock.NewJsonResponse(http.StatusOK, body)
+	})
+	return &Instance{url: target, timeout: 5 * time.Second, curl: &curl.HttpCurl{}}, &sqls
+}
+
+func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
+	instance, _ := serveVM(t, "names", map[string]any{"result": true, "code": OK, "data": map[string]any{
+		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
+	}})
+	ctx := metadata.InitHashID(context.Background())
+	names, err := instance.QueryLabelNames(ctx, &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`}, time.Unix(0, 0), time.Unix(600, 0))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__", "namespace"}, names)
+}
+
+func TestQueryLabelValuesOfTheSystemLabel(t *testing.T) {
+	// count(...) by (bk_salt): asking for the label's values is an explicit use and gets them.
+	resp := map[string]any{"result": true, "code": OK, "data": map[string]any{"list": []any{map[string]any{"data": Data{
+		ResultType: MatrixType,
+		Result: []Series{
+			{Metric: Metric{"bk_salt": "3"}, Values: []Value{{60, "4"}}},
+			{Metric: Metric{"bk_salt": "7"}, Values: []Value{{60, "2"}}},
+		},
+	}}}}}
+	instance, sqls := serveVM(t, "values", resp)
+	ctx := metadata.InitHashID(context.Background())
+	values, err := instance.QueryLabelValues(ctx, &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`}, "bk_salt", time.Unix(0, 0), time.Unix(600, 0))
+	require.NoError(t, err)
+	sort.Strings(values)
+	assert.Equal(t, []string{"3", "7"}, values)
+	require.Len(t, *sqls, 1)
+	assert.Contains(t, (*sqls)[0], `by (bk_salt)`)
+}

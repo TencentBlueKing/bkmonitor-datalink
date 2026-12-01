@@ -9,7 +9,7 @@
         "api_params": {
           "end": 1700000220,
           "nocache": 0,
-          "query": "sum by (bcs_cluster_id, workload) (increase(a[2m] offset -59s999ms)) / sum by (bcs_cluster_id, workload) (increase(b[2m] offset -59s999ms)) * 100 or sum by (bcs_cluster_id, workload) (increase(c[2m] offset -59s999ms)) / sum by (bcs_cluster_id, workload) (increase(d[2m] offset -59s999ms)) * 100",
+          "query": "sum by (bcs_cluster_id, workload) (increase(a[2m] offset -59s999ms)) / ignoring (bk_salt) sum by (bcs_cluster_id, workload) (increase(b[2m] offset -59s999ms)) * 100 or ignoring (bk_salt) sum by (bcs_cluster_id, workload) (increase(c[2m] offset -59s999ms)) / ignoring (bk_salt) sum by (bcs_cluster_id, workload) (increase(d[2m] offset -59s999ms)) * 100",
           "start": 1700000040,
           "step": 60
         },

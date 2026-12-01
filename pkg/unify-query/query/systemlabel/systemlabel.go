@@ -1,0 +1,249 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+// Package systemlabel hides the system label Salt from queries that do not ask for it.
+//
+// The ingestion pipeline adds Salt to metric series: a bucket number derived from a subset of the series' own labels
+// (its salt key), so a series keeps one Salt value and the series count does not change. Salt only changes a query's
+// result where the query groups or matches on "all labels except some": there Salt becomes one more dimension, so a
+// group splits or two operands stop matching. Rewrite closes those two places on the expression; the result paths
+// strip Salt from the series they return. On data without Salt both are identities, so neither depends on whether an
+// environment writes Salt yet.
+package systemlabel
+
+import (
+	"slices"
+	"sort"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+)
+
+// Salt is the label the ingestion pipeline writes for bucketed consumption and sliced queries.
+const Salt = "bk_salt"
+
+// Result tells what Rewrite did to one expression.
+type Result struct {
+	// Explicit is set when the expression itself groups, matches or relabels on Salt. Such an expression is left as
+	// written and its result keeps Salt.
+	Explicit bool
+	// WithoutAdded counts the without groupings Salt was added to.
+	WithoutAdded int
+	// IgnoringAdded counts the vector matchings Salt was added to as an ignored label.
+	IgnoringAdded int
+}
+
+// Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
+// does not match with on(...). It changes expr in place and returns it. An expression that uses Salt itself (see
+// Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once.
+func Rewrite(expr parser.Expr) (parser.Expr, Result) {
+	var res Result
+	if expr == nil {
+		return expr, res
+	}
+	if usesSalt(expr) {
+		res.Explicit = true
+		return expr, res
+	}
+	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		switch n := node.(type) {
+		case *parser.AggregateExpr:
+			if n.Without && !slices.Contains(n.Grouping, Salt) {
+				n.Grouping = append(n.Grouping, Salt)
+				res.WithoutAdded++
+			}
+		case *parser.BinaryExpr:
+			if n.LHS == nil || n.RHS == nil || n.LHS.Type() != parser.ValueTypeVector || n.RHS.Type() != parser.ValueTypeVector {
+				return nil
+			}
+			if n.VectorMatching == nil {
+				card := parser.CardOneToOne
+				if n.Op.IsSetOperator() {
+					card = parser.CardManyToMany
+				}
+				n.VectorMatching = &parser.VectorMatching{Card: card}
+			}
+			if n.VectorMatching.On || slices.Contains(n.VectorMatching.MatchingLabels, Salt) {
+				return nil
+			}
+			n.VectorMatching.MatchingLabels = append(n.VectorMatching.MatchingLabels, Salt)
+			res.IgnoringAdded++
+		}
+		return nil
+	})
+	return expr, res
+}
+
+// usesSalt reports whether the expression puts Salt into its output on purpose: grouping by it, matching on it, carrying
+// it over in group_left/group_right, naming it in count_values, or reading or writing it in label_replace/label_join.
+// Excluding Salt (without, ignoring) is not a use: the output loses Salt either way.
+func usesSalt(expr parser.Expr) bool {
+	found := false
+	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		if found {
+			return nil
+		}
+		switch n := node.(type) {
+		case *parser.AggregateExpr:
+			if !n.Without && slices.Contains(n.Grouping, Salt) {
+				found = true
+			}
+			if n.Op == parser.COUNT_VALUES && stringArg(n.Param) == Salt {
+				found = true
+			}
+		case *parser.BinaryExpr:
+			if m := n.VectorMatching; m != nil {
+				if (m.On && slices.Contains(m.MatchingLabels, Salt)) || slices.Contains(m.Include, Salt) {
+					found = true
+				}
+			}
+		case *parser.Call:
+			if n.Func == nil {
+				return nil
+			}
+			// label_replace(v, dst, replacement, src, regex) and label_join(v, dst, separator, src...): the label
+			// arguments are dst and the sources, not the replacement or separator texts.
+			var names parser.Expressions
+			switch n.Func.Name {
+			case "label_replace":
+				if len(n.Args) == 5 {
+					names = parser.Expressions{n.Args[1], n.Args[3]}
+				}
+			case "label_join":
+				if len(n.Args) >= 3 {
+					names = append(parser.Expressions{n.Args[1]}, n.Args[3:]...)
+				}
+			}
+			for _, arg := range names {
+				if stringArg(arg) == Salt {
+					found = true
+				}
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+func stringArg(e parser.Node) string {
+	for {
+		p, ok := e.(*parser.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.Expr
+	}
+	if s, ok := e.(*parser.StringLiteral); ok {
+		return s.Val
+	}
+	return ""
+}
+
+// Labels builds sorted labels from a series' label map. Unless keep is set, Salt is left out and stripped reports
+// whether the map had it.
+func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
+	ls = make(labels.Labels, 0, len(m))
+	for name, value := range m {
+		if name == Salt && !keep {
+			stripped = true
+			continue
+		}
+		ls = append(ls, labels.Label{Name: name, Value: value})
+	}
+	sort.Sort(ls)
+	return ls, stripped
+}
+
+// MergeMatrix merges a series that had the label with one that did not and has the same labels once it is stripped:
+// the same entity before and after the label started being written. salted[i] tells whether matrix[i] had the label.
+// The merged series has the union of the timestamps; at a timestamp both have, the salted one wins. Two salted series
+// (or two unsalted ones) with the same labels are left apart: that only happens when an expression splits on the label
+// without saying so, and merging would pick one group's numbers silently. Series with distinct labels are untouched,
+// including entities whose rows never get the label. The order of first appearance is kept; merged reports whether
+// anything was merged.
+func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged bool) {
+	groups := pairUp(len(matrix), func(i int) labels.Labels { return matrix[i].Metric }, salted)
+	if len(groups) == len(matrix) {
+		return matrix, false
+	}
+	out = make(promql.Matrix, 0, len(groups))
+	for _, g := range groups {
+		if len(g) == 1 {
+			out = append(out, matrix[g[0]])
+			continue
+		}
+		plain, withLabel := g[0], g[1]
+		if salted[plain] {
+			plain, withLabel = withLabel, plain
+		}
+		points := make(map[int64]promql.Point, len(matrix[plain].Points)+len(matrix[withLabel].Points))
+		for _, p := range matrix[plain].Points {
+			points[p.T] = p
+		}
+		for _, p := range matrix[withLabel].Points {
+			points[p.T] = p
+		}
+		ps := make([]promql.Point, 0, len(points))
+		for _, p := range points {
+			ps = append(ps, p)
+		}
+		sort.Slice(ps, func(a, b int) bool { return ps[a].T < ps[b].T })
+		out = append(out, promql.Series{Metric: matrix[g[0]].Metric, Points: ps})
+	}
+	return out, true
+}
+
+// MergeVector is MergeMatrix for an instant result: of an unsalted and a salted sample with the same labels, the salted
+// one is kept.
+func MergeVector(vector promql.Vector, salted []bool) (out promql.Vector, merged bool) {
+	groups := pairUp(len(vector), func(i int) labels.Labels { return vector[i].Metric }, salted)
+	if len(groups) == len(vector) {
+		return vector, false
+	}
+	out = make(promql.Vector, 0, len(groups))
+	for _, g := range groups {
+		keep := g[0]
+		if len(g) == 2 && salted[g[1]] {
+			keep = g[1]
+		}
+		out = append(out, vector[keep])
+	}
+	return out, true
+}
+
+// pairUp groups indexes 0..n-1 in order of first appearance: an index joins an earlier group with the same labels that
+// holds one index of the other kind (salted or not) and nothing else; otherwise it starts its own group.
+func pairUp(n int, labelsOf func(int) labels.Labels, salted []bool) [][]int {
+	byHash := make(map[uint64][]int, n)
+	groups := make([][]int, 0, n)
+	for i := 0; i < n; i++ {
+		ls := labelsOf(i)
+		h := ls.Hash()
+		joined := false
+		for _, gi := range byHash[h] {
+			g := groups[gi]
+			if len(g) == 1 && salted[g[0]] != salted[i] && labels.Equal(labelsOf(g[0]), ls) {
+				groups[gi] = append(g, i)
+				joined = true
+				break
+			}
+		}
+		if !joined {
+			byHash[h] = append(byHash[h], len(groups))
+			groups = append(groups, []int{i})
+		}
+	}
+	return groups
+}
+
+// WithoutSalt drops Salt from a list of label names.
+func WithoutSalt(names []string) []string {
+	return slices.DeleteFunc(names, func(name string) bool { return name == Salt })
+}

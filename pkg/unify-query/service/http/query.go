@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	promPromql "github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/spf13/cast"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/downsample"
@@ -36,6 +37,7 @@ import (
 	uqMetric "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	redisUtil "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
@@ -1010,6 +1012,7 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 	if err != nil {
 		return instance, stmt, routeInfo, err
 	}
+	expr = hideSystemLabels(ctx, expr)
 
 	if directQuery {
 		var vmExpand *metadata.VmExpand
@@ -1221,8 +1224,12 @@ func queryTsNamedOutputs(ctx context.Context, queryTs *structured.QueryTs) (*Nam
 			outputCtx,
 			func() (fmt.Stringer, error) {
 				expr, err := queryTs.ToPromExprFor(outputCtx, output.Expression, promExprOption)
-				if err != nil || executionMode != uqMetric.NamedOutputsModeDirect {
+				if err != nil {
 					return expr, err
+				}
+				expr = hideSystemLabels(outputCtx, expr)
+				if executionMode != uqMetric.NamedOutputsModeDirect {
+					return expr, nil
 				}
 				vmExpand, err := query.ToVmExpandForExpression(outputCtx, queryRef, expr)
 				if err != nil {
@@ -1598,4 +1605,21 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 		return nil, err
 	}
 	return resp, nil
+}
+
+// hideSystemLabels rewrites the expression so the system label does not change its result (query/systemlabel) and
+// records on the request whether the result keeps the label: only when the expression uses it itself.
+func hideSystemLabels(ctx context.Context, expr parser.Expr) parser.Expr {
+	expr, res := systemlabel.Rewrite(expr)
+	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit)
+	if res.Explicit {
+		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelExplicit)
+	}
+	if res.WithoutAdded > 0 {
+		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelWithoutAdded)
+	}
+	if res.IgnoringAdded > 0 {
+		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelIgnoringAdded)
+	}
+	return expr
 }

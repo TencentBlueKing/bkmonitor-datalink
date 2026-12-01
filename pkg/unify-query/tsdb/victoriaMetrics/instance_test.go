@@ -582,7 +582,7 @@ func TestMatrixFormatRecordsBackendTimetaken(t *testing.T) {
 	resp := &VmResponse{Result: true, Code: OK}
 	resp.Data.Timetaken = 1.25
 	resp.Data.BksqlCallElapsedTime = 0
-	_, _, err := (&Instance{}).matrixFormat(ctx, resp, span)
+	_, _, err := (&Instance{}).matrixFormat(ctx, resp, span, false)
 	span.End(&err)
 	require.NoError(t, err)
 

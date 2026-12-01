@@ -28,6 +28,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	tsdbService "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/tsdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/prometheus"
@@ -478,6 +479,11 @@ func HandlerSeries(c *gin.Context) {
 							data.Measurement = r[k]
 						}
 
+						// The system label is listed only when the request names it; series that differ only by it
+						// then collapse into one below.
+						if k == systemlabel.Salt && !paramsSet.Existed(k) {
+							continue
+						}
 						if paramsSet.Size() == 0 || paramsSet.Existed(k) {
 							keySet.Add(k)
 						}

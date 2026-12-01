@@ -354,10 +354,14 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 		span.Set("resp-series-num", seriesNum)
 		if strippedAny {
 			metric.SystemLabelAdd(ctx, metric.SystemLabelStripped)
-			var merged bool
-			if vector, merged = systemlabel.MergeVector(vector, salted); merged {
+			var (
+				merged     bool
+				collisions int
+			)
+			if vector, merged, collisions = systemlabel.MergeVector(vector, salted); merged {
 				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
 			}
+			metric.SystemLabelAddN(ctx, metric.SystemLabelSaltedCollision, collisions)
 		}
 		return vector, nil
 	}
@@ -448,10 +452,14 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 		span.Set("resp-point-num", pointNum)
 		if strippedAny {
 			metric.SystemLabelAdd(ctx, metric.SystemLabelStripped)
-			var merged bool
-			if matrix, merged = systemlabel.MergeMatrix(matrix, salted); merged {
+			var (
+				merged     bool
+				collisions int
+			)
+			if matrix, merged, collisions = systemlabel.MergeMatrix(matrix, salted); merged {
 				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
 			}
+			metric.SystemLabelAddN(ctx, metric.SystemLabelSaltedCollision, collisions)
 		}
 		return matrix, isPartial, nil
 	}

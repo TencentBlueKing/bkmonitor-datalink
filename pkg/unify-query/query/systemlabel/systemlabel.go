@@ -167,11 +167,12 @@ func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
 // (or two unsalted ones) with the same labels are left apart: that only happens when an expression splits on the label
 // without saying so, and merging would pick one group's numbers silently. Series with distinct labels are untouched,
 // including entities whose rows never get the label. The order of first appearance is kept; merged reports whether
-// anything was merged.
-func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged bool) {
-	groups := pairUp(len(matrix), func(i int) labels.Labels { return matrix[i].Metric }, salted)
+// anything was merged. collisions counts the salted series whose labels equal an earlier salted series' once stripped
+// (k-1 for k such series): the label is derived from the series' own dimensions, so this is a defect upstream of UQ.
+func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged bool, collisions int) {
+	groups, collisions := pairUp(len(matrix), func(i int) labels.Labels { return matrix[i].Metric }, salted)
 	if len(groups) == len(matrix) {
-		return matrix, false
+		return matrix, false, collisions
 	}
 	out = make(promql.Matrix, 0, len(groups))
 	for _, g := range groups {
@@ -197,15 +198,15 @@ func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged
 		sort.Slice(ps, func(a, b int) bool { return ps[a].T < ps[b].T })
 		out = append(out, promql.Series{Metric: matrix[g[0]].Metric, Points: ps})
 	}
-	return out, true
+	return out, true, collisions
 }
 
 // MergeVector is MergeMatrix for an instant result: of an unsalted and a salted sample with the same labels, the salted
-// one is kept.
-func MergeVector(vector promql.Vector, salted []bool) (out promql.Vector, merged bool) {
-	groups := pairUp(len(vector), func(i int) labels.Labels { return vector[i].Metric }, salted)
+// one is kept. collisions is counted as in MergeMatrix.
+func MergeVector(vector promql.Vector, salted []bool) (out promql.Vector, merged bool, collisions int) {
+	groups, collisions := pairUp(len(vector), func(i int) labels.Labels { return vector[i].Metric }, salted)
 	if len(groups) == len(vector) {
-		return vector, false
+		return vector, false, collisions
 	}
 	out = make(promql.Vector, 0, len(groups))
 	for _, g := range groups {
@@ -215,17 +216,28 @@ func MergeVector(vector promql.Vector, salted []bool) (out promql.Vector, merged
 		}
 		out = append(out, vector[keep])
 	}
-	return out, true
+	return out, true, collisions
 }
 
 // pairUp groups indexes 0..n-1 in order of first appearance: an index joins an earlier group with the same labels that
-// holds one index of the other kind (salted or not) and nothing else; otherwise it starts its own group.
-func pairUp(n int, labelsOf func(int) labels.Labels, salted []bool) [][]int {
+// holds one index of the other kind (salted or not) and nothing else; otherwise it starts its own group. collisions
+// counts the salted indexes whose labels equal an earlier salted index's.
+func pairUp(n int, labelsOf func(int) labels.Labels, salted []bool) (groups [][]int, collisions int) {
 	byHash := make(map[uint64][]int, n)
-	groups := make([][]int, 0, n)
+	saltedByHash := make(map[uint64][]int, n)
+	groups = make([][]int, 0, n)
 	for i := 0; i < n; i++ {
 		ls := labelsOf(i)
 		h := ls.Hash()
+		if salted[i] {
+			for _, j := range saltedByHash[h] {
+				if labels.Equal(labelsOf(j), ls) {
+					collisions++
+					break
+				}
+			}
+			saltedByHash[h] = append(saltedByHash[h], i)
+		}
 		joined := false
 		for _, gi := range byHash[h] {
 			g := groups[gi]
@@ -240,7 +252,7 @@ func pairUp(n int, labelsOf func(int) labels.Labels, salted []bool) [][]int {
 			groups = append(groups, []int{i})
 		}
 	}
-	return groups
+	return groups, collisions
 }
 
 // WithoutSalt drops Salt from a list of label names.

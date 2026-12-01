@@ -139,8 +139,9 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: other, Points: []promql.Point{{T: 1, V: 9}}},
 		{Metric: entity, Points: []promql.Point{{T: 3, V: 3}, {T: 4, V: 4}, {T: 5, V: 5}}},
 	}
-	out, merged := MergeMatrix(m, []bool{false, false, true})
+	out, merged, collisions := MergeMatrix(m, []bool{false, false, true})
 	require.True(t, merged)
+	assert.Equal(t, 0, collisions, "an unsalted series and a salted one are the switch, not a collision")
 	assert.Equal(t, promql.Matrix{
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}, {T: 2, V: 2}, {T: 3, V: 3}, {T: 4, V: 4}, {T: 5, V: 5}}},
 		{Metric: other, Points: []promql.Point{{T: 1, V: 9}}},
@@ -151,8 +152,9 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 3, V: 3}}},
 		{Metric: entity, Points: []promql.Point{{T: 3, V: 30}}},
 	}
-	out, merged = MergeMatrix(m, []bool{true, false})
+	out, merged, collisions = MergeMatrix(m, []bool{true, false})
 	require.True(t, merged)
+	assert.Equal(t, 0, collisions)
 	assert.Equal(t, []promql.Point{{T: 3, V: 3}}, out[0].Points)
 
 	// Two salted series with the same labels (an expression that split on the label without saying so) stay apart.
@@ -160,8 +162,21 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}}},
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 2}}},
 	}
-	out, merged = MergeMatrix(m, []bool{true, true})
+	out, merged, collisions = MergeMatrix(m, []bool{true, true})
 	assert.False(t, merged)
+	assert.Equal(t, 1, collisions, "two salted series with the same labels are counted")
+	assert.Equal(t, m, out)
+
+	// Two such pairs count two.
+	m = promql.Matrix{
+		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}}},
+		{Metric: other, Points: []promql.Point{{T: 1, V: 1}}},
+		{Metric: entity, Points: []promql.Point{{T: 1, V: 2}}},
+		{Metric: other, Points: []promql.Point{{T: 1, V: 2}}},
+	}
+	out, merged, collisions = MergeMatrix(m, []bool{true, true, true, true})
+	assert.False(t, merged)
+	assert.Equal(t, 2, collisions)
 	assert.Equal(t, m, out)
 
 	// An unsalted series pairs with one salted series only; a second salted one stays apart.
@@ -170,8 +185,9 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 2, V: 2}}},
 		{Metric: entity, Points: []promql.Point{{T: 2, V: 3}}},
 	}
-	out, merged = MergeMatrix(m, []bool{false, true, true})
+	out, merged, collisions = MergeMatrix(m, []bool{false, true, true})
 	require.True(t, merged)
+	assert.Equal(t, 1, collisions)
 	assert.Equal(t, promql.Matrix{
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}, {T: 2, V: 2}}},
 		{Metric: entity, Points: []promql.Point{{T: 2, V: 3}}},
@@ -182,8 +198,9 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}}},
 		{Metric: other, Points: []promql.Point{{T: 1, V: 2}}},
 	}
-	out, merged = MergeMatrix(m, []bool{true, false})
+	out, merged, collisions = MergeMatrix(m, []bool{true, false})
 	assert.False(t, merged)
+	assert.Equal(t, 0, collisions)
 	assert.Equal(t, m, out)
 }
 
@@ -195,8 +212,9 @@ func TestMergeVector(t *testing.T) {
 		{Metric: other, Point: promql.Point{T: 5, V: 9}},
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 	}
-	out, merged := MergeVector(v, []bool{false, false, true})
+	out, merged, collisions := MergeVector(v, []bool{false, false, true})
 	require.True(t, merged)
+	assert.Equal(t, 0, collisions)
 	assert.Equal(t, promql.Vector{
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 		{Metric: other, Point: promql.Point{T: 5, V: 9}},
@@ -206,16 +224,18 @@ func TestMergeVector(t *testing.T) {
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 		{Metric: other, Point: promql.Point{T: 5, V: 9}},
 	}
-	out, merged = MergeVector(v, []bool{true, false})
+	out, merged, collisions = MergeVector(v, []bool{true, false})
 	assert.False(t, merged)
+	assert.Equal(t, 0, collisions)
 	assert.Equal(t, v, out)
 
 	v = promql.Vector{
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 		{Metric: entity, Point: promql.Point{T: 5, V: 4}},
 	}
-	out, merged = MergeVector(v, []bool{true, true})
+	out, merged, collisions = MergeVector(v, []bool{true, true})
 	assert.False(t, merged)
+	assert.Equal(t, 1, collisions)
 	assert.Equal(t, v, out)
 }
 

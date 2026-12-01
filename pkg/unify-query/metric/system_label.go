@@ -30,6 +30,10 @@ const (
 	SystemLabelMerged = "merged"
 	// SystemLabelExplicit: the expression uses the system label itself and was left as written.
 	SystemLabelExplicit = "explicit"
+	// SystemLabelSaltedCollision: two series that both had the system label have the same labels once it is
+	// stripped. Counted per such series, not per request. The label is derived from the series' own dimensions, so
+	// this is a defect in the pipeline that writes it.
+	SystemLabelSaltedCollision = "salted_collision"
 	// SystemLabelOther is an action outside the values above.
 	SystemLabelOther = "other"
 )
@@ -38,18 +42,27 @@ var systemLabelTotal = promauto.NewCounterVec(
 	prometheus.CounterOpts{
 		Namespace: "unify_query",
 		Name:      "system_label_total",
-		Help:      "requests whose expression or result the query path adjusted for the system label, by action",
+		Help:      "requests whose expression or result the query path adjusted for the system label, by action; salted_collision counts series",
 	},
 	[]string{"action", "version", "commit_id"},
 )
 
 // SystemLabelAdd counts one request for an action; actions outside the fixed values count as other.
 func SystemLabelAdd(ctx context.Context, action string) {
+	SystemLabelAddN(ctx, action, 1)
+}
+
+// SystemLabelAddN counts n occurrences of an action (salted_collision counts series, the others requests).
+func SystemLabelAddN(ctx context.Context, action string, n int) {
+	if n <= 0 {
+		return
+	}
 	switch action {
-	case SystemLabelWithoutAdded, SystemLabelIgnoringAdded, SystemLabelStripped, SystemLabelMerged, SystemLabelExplicit:
+	case SystemLabelWithoutAdded, SystemLabelIgnoringAdded, SystemLabelStripped, SystemLabelMerged, SystemLabelExplicit,
+		SystemLabelSaltedCollision:
 	default:
 		action = SystemLabelOther
 	}
 	metric, _ := systemLabelTotal.GetMetricWithLabelValues(action, config.Version, config.CommitHash)
-	counterAdd(ctx, metric, 1)
+	counterAdd(ctx, metric, float64(n))
 }

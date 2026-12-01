@@ -48,12 +48,17 @@ func userAPIBaseURL(apiAddress, dataURI string) string {
 	return (&url.URL{Scheme: gateway.Scheme, Host: gateway.Host, Path: root + "/api/bk-user/prod/"}).String()
 }
 
-func (i *BkDataAPI) tenantAdmin(ctx context.Context, tenantID string) (string, error) {
+func (i *BkDataAPI) queryUsername(ctx context.Context, tenantID, legacyUsername string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if tenantID == "" {
-		return "", errors.New("BKUser admin lookup requires a tenant ID")
+		return "", errors.New("BKBase user authentication requires a tenant ID")
+	}
+	// Older deployments without a BKUser route keep their existing BKBase identity.
+	// An explicitly requested login must still be resolved through BKUser.
+	if i.userAPIURL == "" && i.adminLogin == "" {
+		return legacyUsername, nil
 	}
 	if username, ok := i.adminUsers.Load(tenantID); ok {
 		return username.(string), nil

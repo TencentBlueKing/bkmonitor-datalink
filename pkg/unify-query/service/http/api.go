@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	ants "github.com/panjf2000/ants/v2"
@@ -427,32 +428,23 @@ func HandlerSeries(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg   sync.WaitGroup
-		data = &SeriesData{
-			Measurement: "",
-			Keys:        make([]string, 0),
-			Series:      make([][]string, 0),
-		}
-
-		keySet    = set.New[string]()
-		seriesSet = set.New[string]()
-
-		paramsSet = set.New[string]()
+		wg        sync.WaitGroup
+		routes    []*seriesRoute
+		collected atomic.Int64
 	)
-
-	for _, k := range params.Keys {
-		paramsSet.Add(k)
-	}
-
 	qb := metadata.GetQueryParams(ctx)
 
+	// Each route's rows are kept on their own and put together after all have answered, in route order.
 	queryRef.Range("", func(qry *metadata.Query) {
+		route := &seriesRoute{}
+		routes = append(routes, route)
 		wg.Add(1)
 		_ = p.Submit(func() {
 			defer wg.Done()
 
 			seriesQuery := *qry
-			if params.Limit > 0 && len(data.Series) > params.Limit {
+			// The limit is checked before a route is asked, against the rows the routes have returned so far.
+			if params.Limit > 0 && collected.Load() > int64(params.Limit) {
 				return
 			}
 
@@ -470,64 +462,86 @@ func HandlerSeries(c *gin.Context) {
 			if err != nil {
 				return
 			}
-
-			// Only VM rows can carry the system label; there it is listed only when the request names it, and series
-			// that differ only by it collapse into one below. Other stores' rows are left as they are: a bk_salt there is
-			// the user's own dimension.
-			hideSalt := instance.InstanceType() == metadata.VictoriaMetricsStorageType &&
-				systemlabel.Hidden(systemlabel.Salt, paramsSet.Existed(systemlabel.Salt))
-
-			for _, r := range res {
-				if hideSalt {
-					r = withoutLabel(r, systemlabel.Salt)
-				}
-				// 首先获取 series key，为了避免数据冲突，只获取一次
-				if keySet.Size() == 0 {
-					for k := range r {
-						if k == labels.MetricName {
-							data.Measurement = r[k]
-						}
-
-						if paramsSet.Size() == 0 || paramsSet.Existed(k) {
-							keySet.Add(k)
-						}
-					}
-					// The switch on, a request naming the system label gets its column even when the first series has
-					// no value for it (written before the label started).
-					if systemlabel.Enabled() && paramsSet.Existed(systemlabel.Salt) {
-						keySet.Add(systemlabel.Salt)
-					}
-
-					data.Keys = keySet.ToArray()
-					sort.Strings(data.Keys)
-				}
-
-				var (
-					series = make([]string, 0, len(data.Keys))
-					buf    = strings.Builder{}
-				)
-				for _, k := range data.Keys {
-					v, ok := r[k]
-					if !ok {
-						v = ""
-					}
-					series = append(series, v)
-					buf.WriteString(v)
-				}
-
-				if !seriesSet.Existed(buf.String()) {
-					seriesSet.Add(buf.String())
-					data.Series = append(data.Series, series)
-				}
-
-			}
+			route.vm = instance.InstanceType() == metadata.VictoriaMetricsStorageType
+			route.rows = res
+			collected.Add(int64(len(res)))
 		})
 	})
 
 	wg.Wait()
+	data := mergeSeriesRoutes(routes, params.Keys)
 	data.TraceID = span.TraceID()
 
 	resp.success(ctx, data)
+}
+
+// seriesRoute is one route's answer to a series listing.
+type seriesRoute struct {
+	vm   bool
+	rows []map[string]string
+}
+
+// mergeSeriesRoutes puts the routes' rows together in route order. The columns come from the first row: its keys, or
+// the requested keys it has. Only VM rows can carry the system label; there it is left out unless the request names it,
+// so series that differ only by it are listed once. Other stores' rows are left as they are: a bk_salt there is the
+// user's own dimension. Rows with the same values are listed once.
+func mergeSeriesRoutes(routes []*seriesRoute, keys []string) *SeriesData {
+	data := &SeriesData{
+		Measurement: "",
+		Keys:        make([]string, 0),
+		Series:      make([][]string, 0),
+	}
+	named := set.New[string]()
+	for _, k := range keys {
+		named.Add(k)
+	}
+	keySet := set.New[string]()
+	seriesSet := set.New[string]()
+	for _, route := range routes {
+		hideSalt := route.vm && systemlabel.Hidden(systemlabel.Salt, named.Existed(systemlabel.Salt))
+		for _, r := range route.rows {
+			if hideSalt {
+				r = withoutLabel(r, systemlabel.Salt)
+			}
+			// 首先获取 series key，为了避免数据冲突，只获取一次
+			if keySet.Size() == 0 {
+				for k := range r {
+					if k == labels.MetricName {
+						data.Measurement = r[k]
+					}
+					if named.Size() == 0 || named.Existed(k) {
+						keySet.Add(k)
+					}
+				}
+				// The switch on, a request naming the system label gets its column even when the first series has
+				// no value for it (written before the label started).
+				if systemlabel.Enabled() && named.Existed(systemlabel.Salt) {
+					keySet.Add(systemlabel.Salt)
+				}
+				data.Keys = keySet.ToArray()
+				sort.Strings(data.Keys)
+			}
+
+			var (
+				series = make([]string, 0, len(data.Keys))
+				buf    = strings.Builder{}
+			)
+			for _, k := range data.Keys {
+				v, ok := r[k]
+				if !ok {
+					v = ""
+				}
+				series = append(series, v)
+				buf.WriteString(v)
+			}
+
+			if !seriesSet.Existed(buf.String()) {
+				seriesSet.Add(buf.String())
+				data.Series = append(data.Series, series)
+			}
+		}
+	}
+	return data
 }
 
 // HandlerLabelValues

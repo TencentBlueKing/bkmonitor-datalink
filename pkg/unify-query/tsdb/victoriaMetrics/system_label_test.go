@@ -246,9 +246,12 @@ func TestSaltedCollisionAfterRelabelIsReportedApart(t *testing.T) {
 	assert.Equal(t, plain, systemLabelTotal(t, "salted_collision"))
 }
 
-// switchSystemLabel sets the system label switch for one test and restores it afterwards.
+// switchSystemLabel sets the system label switch for one test and restores it afterwards. The package mock is
+// initialised first: its one-time configuration load sets the switch from the configuration (off), and would undo a
+// switch set before it.
 func switchSystemLabel(t *testing.T, on bool) {
 	t.Helper()
+	mock.Init()
 	old := systemlabel.Enabled()
 	systemlabel.SetEnabled(on)
 	t.Cleanup(func() { systemlabel.SetEnabled(old) })

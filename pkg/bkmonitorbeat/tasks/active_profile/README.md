@@ -470,7 +470,7 @@ Beat 进程内完成，实测内存放大为最终 pprof 的 38~49 倍（perf）
 
 - 内存低水位不低于 Beat 的保留余量 `max(64MB, cgroup 内存上限的 20%)`，没有 cgroup 上限时取
   64MB；`min_mem_level` 更高时以它为准，配成 0 也不关闭这项保护。可用内存的口径不变。
-- 启动时在低水位之上还要求 perf 128MB、Golang 32MB、Java 64MB 的余量，不够直接拒绝。Java
+- 启动时在低水位之上还要求 perf 128MB、Golang 32MB、Java 256MB 的余量，不够直接拒绝。Java
   的转换不在 Beat 进程内，由子进程自己的 `RLIMIT_AS` 约束，开关关闭时同样生效，见「Java 采集」。
 - perf 转换在每秒复查之外，每新增 1024 个唯一样本同步复查一次，触发时与定时复查同样取消。
 - Golang 在 `ParseData` 之前按剩余内存限长解压，并在进程级账本里占住

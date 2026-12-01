@@ -422,4 +422,8 @@ func TestResourceGuardPolicyFromConfigProtectsBeat(t *testing.T) {
 	if policy := ResourceGuardPolicyFromConfig(conf, "/run"); policy.StartHeadroomBytes != goStartHeadroomBytes {
 		t.Fatalf("golang policy = %+v", policy)
 	}
+	conf.CollectionMethod = configs.ActiveProfileMethodJava
+	if policy := ResourceGuardPolicyFromConfig(conf, "/run"); policy.StartHeadroomBytes != javaStartHeadroomBytes {
+		t.Fatalf("java policy = %+v", policy)
+	}
 }

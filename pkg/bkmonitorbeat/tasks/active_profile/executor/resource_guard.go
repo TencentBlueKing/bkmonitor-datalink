@@ -41,11 +41,12 @@ const (
 
 // 启动采集时在保留余量之上还要求的可用内存。perf 路径要同时容纳 perf record、perf script
 // 与符号化工具的启动开销，Go 路径只有一次 HTTP 拉取和解析的固定开销。Java 路径的 asprof
-// 很轻，余量主要留给 JFR 转换子进程，长时间录制时它要一两百 MB。
+// 很轻，余量留给默认时长下的 JFR 转换子进程。长时间录制的转换可能超出余量：超出时由运行期
+// 复查取消本次执行，子进程也是内核 OOM 的首选，不会挤掉 Beat。
 const (
 	perfStartHeadroomBytes = 128 * BytesPerMB
 	goStartHeadroomBytes   = 32 * BytesPerMB
-	javaStartHeadroomBytes = 256 * BytesPerMB
+	javaStartHeadroomBytes = 128 * BytesPerMB
 )
 
 // ResourceGuardPolicy 是平台下发的资源保护策略。两项保护相互独立：内存是宿主

@@ -10,7 +10,9 @@
 package sql_expr
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -22,17 +24,67 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 )
 
-// literalDialects 是 BkSql 的四种方言。它们的 SQL 都经计算平台执行，字面量按 MySQL 规则解析。
-func literalDialects() map[string]SQLExpr {
+// literalDialect 是一种方言和它的存储解析字符串字面量的规则。计算平台的查询引擎不处理反斜杠转义，字面量原样交给存储：
+// Doris、TSpider 按 MySQL 规则（反斜杠转义）；HDFS 经 Trino 按 ANSI 规则（反斜杠是普通字符），默认方言同样写法。
+type literalDialect struct {
+	expr SQLExpr
+	ansi bool
+}
+
+// literalDialects 是 BkSql 的四种方言。
+func literalDialects() map[string]literalDialect {
 	fields := metadata.FieldsMap{
 		"f": {FieldType: DorisTypeString},
 	}
-	return map[string]SQLExpr{
-		Doris:     NewSQLExpr(Doris).WithFieldsMap(fields),
-		TSpider:   NewSQLExpr(TSpider).WithFieldsMap(fields),
-		"default": NewSQLExpr("default"),
-		HDFS:      NewSQLExpr(HDFS),
+	return map[string]literalDialect{
+		Doris:     {expr: NewSQLExpr(Doris).WithFieldsMap(fields)},
+		TSpider:   {expr: NewSQLExpr(TSpider).WithFieldsMap(fields)},
+		"default": {expr: NewSQLExpr("default"), ansi: true},
+		HDFS:      {expr: NewSQLExpr(HDFS), ansi: true},
 	}
+}
+
+// splitANSI 按 ANSI 规则切出 SQL 里的单引号字面量：两个单引号表示一个，反斜杠是普通字符。shape 是字面量之外的原文，
+// 字面量处记作 <string>；literals 是还原后的值，按出现顺序。
+func splitANSI(t *testing.T, sql string) (shape []string, literals []string) {
+	t.Helper()
+	runes := []rune(sql)
+	var outside strings.Builder
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '\'' {
+			outside.WriteRune(runes[i])
+			continue
+		}
+		var literal strings.Builder
+		closed := false
+		for i++; i < len(runes); i++ {
+			if runes[i] == '\'' {
+				if i+1 < len(runes) && runes[i+1] == '\'' {
+					literal.WriteRune('\'')
+					i++
+					continue
+				}
+				closed = true
+				break
+			}
+			literal.WriteRune(runes[i])
+		}
+		require.True(t, closed, "unterminated literal in %s", sql)
+		shape = append(shape, outside.String(), "<string>")
+		outside.Reset()
+		literals = append(literals, literal.String())
+	}
+	return append(shape, outside.String()), literals
+}
+
+// splitLiterals 按方言的规则切出 SQL 的形状和字符串字面量还原后的值。
+func splitLiterals(t *testing.T, d literalDialect, sql string) (shape []string, literals []string) {
+	t.Helper()
+	if d.ansi {
+		return splitANSI(t, sql)
+	}
+	tokens := lexSQL(t, sql)
+	return shapeOf(tokens), literalsOf(t, tokens)
 }
 
 // stringValues 是写进字符串字面量的值：单引号、反斜杠、以反斜杠结尾、反斜杠接单引号、空格和关键字、LIKE 元字符、多字节字符。
@@ -167,7 +219,7 @@ func unescapeLikePattern(t *testing.T, pattern string) string {
 
 // 每种方言、每个带值的算子：值只出现在一个完整的字符串字面量里，SQL 的形状和普通值相同，字面量还原后就是写进去的值。
 func TestStringValuesStayInsideOneLiteral(t *testing.T) {
-	for name, expr := range literalDialects() {
+	for name, d := range literalDialects() {
 		for _, operator := range []string{
 			metadata.ConditionEqual, metadata.ConditionNotEqual, metadata.ConditionContains, metadata.ConditionNotContains,
 			metadata.ConditionRegEqual, metadata.ConditionNotRegEqual,
@@ -177,17 +229,16 @@ func TestStringValuesStayInsideOneLiteral(t *testing.T) {
 				if multi {
 					plain = []string{"v", "w"}
 				}
-				wantShape := shapeOf(lexSQL(t, renderCondition(t, expr, operator, plain)))
+				wantShape, _ := splitLiterals(t, d, renderCondition(t, d.expr, operator, plain))
 				for _, value := range stringValues {
 					values := []string{value}
 					if multi {
 						values = []string{value, "w"}
 					}
 					t.Run(fmt.Sprintf("%s %s %q", name, operator, values), func(t *testing.T) {
-						sql := renderCondition(t, expr, operator, values)
-						tokens := lexSQL(t, sql)
-						assert.Equal(t, wantShape, shapeOf(tokens), "SQL %s", sql)
-						literals := literalsOf(t, tokens)
+						sql := renderCondition(t, d.expr, operator, values)
+						shape, literals := splitLiterals(t, d, sql)
+						assert.Equal(t, wantShape, shape, "SQL %s", sql)
 						switch {
 						case operator == metadata.ConditionRegEqual || operator == metadata.ConditionNotRegEqual:
 							assert.Equal(t, []string{strings.Join(values, "|")}, literals, "SQL %s", sql)
@@ -213,9 +264,28 @@ func TestComparisonValuesAreNumbersOrOneStringLiteral(t *testing.T) {
 	strs := append([]string{"NaN", "Inf", "-Inf", "0x10", "", "1e999", "1_000", " 1", "1 ", "1e", "--1", "1.2.3",
 		"2026-11-27 00:00:00", "abc"}, stringValues...)
 	numberKinds := map[int]bool{gen.DorisLexerINTEGER_VALUE: true, gen.DorisLexerDECIMAL_VALUE: true, gen.DorisLexerEXPONENT_VALUE: true}
-	for name, expr := range literalDialects() {
+	for name, d := range literalDialects() {
+		expr := d.expr
 		for _, operator := range []string{metadata.ConditionGt, metadata.ConditionGte, metadata.ConditionLt, metadata.ConditionLte} {
 			fieldTokens := 1 // `f`
+			prefix := "`f` " + sqlComparison(operator) + " "
+			if d.ansi {
+				for _, value := range numbers {
+					t.Run(fmt.Sprintf("%s %s number %q", name, operator, value), func(t *testing.T) {
+						sql := renderCondition(t, expr, operator, []string{value})
+						assert.Equal(t, prefix+value, sql)
+					})
+				}
+				for _, value := range strs {
+					t.Run(fmt.Sprintf("%s %s string %q", name, operator, value), func(t *testing.T) {
+						sql := renderCondition(t, expr, operator, []string{value})
+						shape, literals := splitANSI(t, sql)
+						assert.Equal(t, []string{prefix, "<string>", ""}, shape, "SQL %s", sql)
+						assert.Equal(t, []string{value}, literals, "SQL %s", sql)
+					})
+				}
+				continue
+			}
 			for _, value := range numbers {
 				t.Run(fmt.Sprintf("%s %s number %q", name, operator, value), func(t *testing.T) {
 					sql := renderCondition(t, expr, operator, []string{value})
@@ -227,7 +297,7 @@ func TestComparisonValuesAreNumbersOrOneStringLiteral(t *testing.T) {
 					require.Len(t, rest, 1, "SQL %s", sql)
 					assert.True(t, numberKinds[rest[0].kind], "SQL %s", sql)
 					assert.Empty(t, literalsOf(t, tokens), "SQL %s", sql)
-					assert.Equal(t, strings.TrimPrefix(value, "+"), strings.TrimPrefix(strings.TrimPrefix(sql, "`f` "+sqlComparison(operator)+" "), "+"))
+					assert.Equal(t, strings.TrimPrefix(value, "+"), strings.TrimPrefix(strings.TrimPrefix(sql, prefix), "+"))
 				})
 			}
 			for _, value := range strs {
@@ -247,6 +317,103 @@ func sqlComparison(operator string) string {
 	return map[string]string{
 		metadata.ConditionGt: ">", metadata.ConditionGte: ">=", metadata.ConditionLt: "<", metadata.ConditionLte: "<=",
 	}[operator]
+}
+
+// 应与修改前一致的写法逐字节对照：HDFS、默认方言的全部带引号写法（值里带反斜杠、单引号和 LIKE 元字符，覆盖等值、IN、
+// LIKE、正则六个算子，单值多值，通配开关），以及四种方言的数字比较值。期望是修改前的提交在同一组输入上的实际输出
+// （testdata/base_literals.json）。
+func TestLiteralsMatchBase(t *testing.T) {
+	raw, err := os.ReadFile("testdata/base_literals.json")
+	require.NoError(t, err)
+	var cases []struct {
+		Dialect  string   `json:"dialect"`
+		Operator string   `json:"operator"`
+		Wildcard bool     `json:"wildcard"`
+		Values   []string `json:"values"`
+		SQL      string   `json:"sql"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &cases))
+	require.NotEmpty(t, cases)
+	dialects := literalDialects()
+	for _, c := range cases {
+		d, ok := dialects[c.Dialect]
+		require.True(t, ok, c.Dialect)
+		t.Run(fmt.Sprintf("%s %s wildcard=%v %q", c.Dialect, c.Operator, c.Wildcard, c.Values), func(t *testing.T) {
+			got, err := d.expr.ParserAllConditions(metadata.AllConditions{{{
+				DimensionName: "f", Operator: c.Operator, Value: c.Values, IsWildcard: c.Wildcard,
+			}}})
+			require.NoError(t, err)
+			assert.Equal(t, c.SQL, got)
+		})
+	}
+}
+
+// 每种方言渲染出的 SQL 原文，期望按存储的字面量规则手写：Doris、TSpider 按 MySQL 规则（反斜杠写成两个、单引号翻倍，
+// LIKE 子串模式先做 LIKE 转义再做字面量转义）；HDFS（Trino）和默认方言按 ANSI 规则（只翻倍单引号）；比较值是数字时原样写。
+func TestDialectLiteralRendering(t *testing.T) {
+	type kase struct {
+		operator string
+		wildcard bool
+		values   []string
+		want     string
+	}
+	cases := map[string][]kase{
+		Doris: {
+			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\\\b'"},
+			{metadata.ConditionEqual, false, []string{`a\`, `it's`}, "`f` IN ('a\\\\', 'it''s')"},
+			{metadata.ConditionNotEqual, false, []string{`\'`}, "`f` != '\\\\'''"},
+			{metadata.ConditionNotEqual, false, []string{`a\b`, "w"}, "`f` NOT IN ('a\\\\b', 'w')"},
+			{metadata.ConditionContains, false, []string{`50%_\`}, "`f` LIKE '%50\\\\%\\\\_\\\\\\\\%'"},
+			{metadata.ConditionNotContains, false, []string{`a'b`}, "`f` NOT LIKE '%a''b%'"},
+			{metadata.ConditionRegEqual, false, []string{`^\d+$`, "x"}, "`f` REGEXP '^\\\\d+$|x'"},
+			{metadata.ConditionNotRegEqual, false, []string{`a\b`}, "`f` NOT REGEXP 'a\\\\b'"},
+			{metadata.ConditionGt, false, []string{"1.5"}, "`f` > 1.5"},
+			{metadata.ConditionGte, false, []string{`abc\`}, "`f` >= 'abc\\\\'"},
+			{metadata.ConditionLte, false, []string{"2026-12-01"}, "`f` <= '2026-12-01'"},
+		},
+		TSpider: {
+			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\\\b'"},
+			{metadata.ConditionContains, false, []string{`a\b`, "w"}, "(`f` = 'a\\\\b' OR `f` = 'w')"},
+			{metadata.ConditionNotContains, false, []string{`it's`}, "`f` != 'it''s'"},
+			{metadata.ConditionNotEqual, false, []string{`a\`, "w"}, "`f` NOT IN ('a\\\\', 'w')"},
+			{metadata.ConditionRegEqual, false, []string{`^\d+$`}, "`f` REGEXP '^\\\\d+$'"},
+			{metadata.ConditionLt, false, []string{"-2"}, "`f` < -2"},
+			{metadata.ConditionGt, false, []string{`it's`}, "`f` > 'it''s'"},
+		},
+		HDFS: {
+			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\b'"},
+			{metadata.ConditionEqual, false, []string{`a\`, `it's`}, "`f` IN ('a\\', 'it''s')"},
+			{metadata.ConditionNotEqual, false, []string{`\'`}, "`f` != '\\'''"},
+			{metadata.ConditionContains, true, []string{`a\b`}, "`f` LIKE '%a\\b%'"},
+			{metadata.ConditionRegEqual, false, []string{`^\d+$`, "x"}, "regexp_like(CAST(`f` AS VARCHAR), '^\\d+$|x')"},
+			{metadata.ConditionNotRegEqual, false, []string{`a\b`}, "NOT regexp_like(CAST(`f` AS VARCHAR), 'a\\b')"},
+			{metadata.ConditionGt, false, []string{"1.5"}, "`f` > 1.5"},
+			{metadata.ConditionGte, false, []string{`abc\`}, "`f` >= 'abc\\'"},
+			{metadata.ConditionLte, false, []string{`it's`}, "`f` <= 'it''s'"},
+		},
+		"default": {
+			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\b'"},
+			{metadata.ConditionNotEqual, false, []string{`a\`, "w"}, "`f` NOT IN ('a\\', 'w')"},
+			{metadata.ConditionNotContains, true, []string{`it's`}, "`f` NOT LIKE '%it''s%'"},
+			{metadata.ConditionRegEqual, false, []string{`^\d+$`}, "`f` REGEXP '^\\d+$'"},
+			{metadata.ConditionNotRegEqual, false, []string{`a\b`, "x"}, "`f` NOT REGEXP 'a\\b|x'"},
+			{metadata.ConditionLt, false, []string{"007"}, "`f` < 007"},
+			{metadata.ConditionGt, false, []string{`a\`}, "`f` > 'a\\'"},
+		},
+	}
+	dialects := literalDialects()
+	for name, list := range cases {
+		d := dialects[name]
+		for _, c := range list {
+			t.Run(fmt.Sprintf("%s %s %q", name, c.operator, c.values), func(t *testing.T) {
+				got, err := d.expr.ParserAllConditions(metadata.AllConditions{{{
+					DimensionName: "f", Operator: c.operator, Value: c.values, IsWildcard: c.wildcard,
+				}}})
+				require.NoError(t, err)
+				assert.Equal(t, c.want, got)
+			})
+		}
+	}
 }
 
 // 默认方言的字段名写在反引号里：名字带反引号时具名报错，不渲染。

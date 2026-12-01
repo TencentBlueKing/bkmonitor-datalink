@@ -438,25 +438,25 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0])
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	case metadata.ConditionGte:
 		op = ">="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0])
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	case metadata.ConditionLt:
 		op = "<"
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0])
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	case metadata.ConditionLte:
 		op = "<="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0])
+		val = comparisonLiteral(c.Value[0], d.valueTransform)
 	default:
 		return "", fmt.Errorf("unknown operator %s", c.Operator)
 	}
@@ -467,9 +467,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	return val, nil
 }
 
-// valueTransform 是值在单引号字面量里的写法（sqlStringValue）。
+// valueTransform 是值在单引号字面量里的写法：HDFS 和默认方言只翻倍单引号（ansiStringValue）。
 func (d *DefaultSQLExpr) valueTransform(s string) string {
-	return sqlStringValue(s)
+	return ansiStringValue(s)
 }
 
 func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {

@@ -15,31 +15,29 @@ import (
 	"strings"
 )
 
-// sqlStringEscaper 把值写进单引号字符串字面量。所有方言的 SQL 都经计算平台的 query_sync 执行，
-// 字面量按 MySQL 规则解析，反斜杠是转义符：
-//   - bk-monitor 直连计算平台时用 pymysql 的 escape_string 转义字符串值；
-//   - Doris 表上，写进字面量的一个反斜杠会被字面量规则消费掉。
-//
-// 所以先把反斜杠写成两个，再把单引号翻倍。只翻倍单引号时，以反斜杠结尾的值会把收尾的引号当成字面字符。
-var sqlStringEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
+// 计算平台的查询引擎解析 SQL 时不处理反斜杠转义，字符串字面量原样交给存储，由存储按自己的规则解析：
+//   - Doris、TSpider 按 MySQL 规则，反斜杠是转义符（bk-monitor 直连计算平台时也用 pymysql 的 escape_string），
+//     所以先把反斜杠写成两个，再把单引号翻倍。只翻倍单引号时，以反斜杠结尾的值会把收尾的引号当成字面字符。
+//   - HDFS 经 Trino 执行，按 ANSI 规则，反斜杠是普通字符，只翻倍单引号；默认方言的存储不确定，保持同样的写法。
+var mysqlStringEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
 
-// sqlStringValue 是值在单引号字面量里的写法，不含两侧引号。
-func sqlStringValue(s string) string {
-	return sqlStringEscaper.Replace(s)
+// mysqlStringValue 是值在 Doris、TSpider 单引号字面量里的写法，不含两侧引号。
+func mysqlStringValue(s string) string {
+	return mysqlStringEscaper.Replace(s)
 }
 
-// sqlStringLiteral 是值的单引号字符串字面量。
-func sqlStringLiteral(s string) string {
-	return "'" + sqlStringValue(s) + "'"
+// ansiStringValue 是值在 HDFS 和默认方言单引号字面量里的写法，不含两侧引号。
+func ansiStringValue(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
 }
 
 // comparisonLiteral 是 gt、gte、lt、lte 右侧的字面量：值能严格解析成有限数字（可带符号、小数、指数）时
-// 按数字字面量原样写，否则按字符串字面量写，字符串和日期的比较照常可用。
-func comparisonLiteral(s string) string {
+// 按数字字面量原样写，否则用方言的 value 写成字符串字面量，字符串和日期的比较照常可用。
+func comparisonLiteral(s string, value func(string) string) string {
 	if isFiniteNumber(s) {
 		return s
 	}
-	return sqlStringLiteral(s)
+	return "'" + value(s) + "'"
 }
 
 // isFiniteNumber 判断 s 是不是十进制有限数字：不接受空串、NaN、Inf、十六进制、下划线分隔和超出 float64 范围的指数。

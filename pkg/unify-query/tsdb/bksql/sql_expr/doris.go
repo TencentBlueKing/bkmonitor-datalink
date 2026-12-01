@@ -679,7 +679,7 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 		if len(values) != 1 {
 			return "", "", fmt.Errorf("operator %s only support 1 value", o)
 		}
-		literal := comparisonLiteral(c.Value[0])
+		literal := comparisonLiteral(c.Value[0], d.valueTransform)
 		if d.isArray(c.DimensionName) {
 			val = fmt.Sprintf("ARRAY_MATCH_ANY(x -> x %s %s, %s)", o, literal, key)
 			key = ""
@@ -1081,7 +1081,7 @@ func normalizeDorisFieldName(s string) string {
 	return name
 }
 
-// valueTransform 是值在单引号字面量里的写法（sqlStringValue）。
+// valueTransform 是值在单引号字面量里的写法：Doris、TSpider 转义反斜杠（mysqlStringValue）。
 func (d *DorisSQLExpr) valueTransform(s string) string {
-	return sqlStringValue(s)
+	return mysqlStringValue(s)
 }

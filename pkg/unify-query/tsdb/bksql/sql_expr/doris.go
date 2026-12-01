@@ -190,6 +190,7 @@ func (d *DorisSQLExpr) parserSQL(ctx context.Context, q string, tables []string,
 		Where:                where,
 		TableFieldsMap:       tableFieldsMap,
 		RejectSelectAllUnion: rejectSelectAllUnion,
+		RejectSubquery:       d.nativeDoris,
 		Offset:               offset,
 		Limit:                limit,
 	}

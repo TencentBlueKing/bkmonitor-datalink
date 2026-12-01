@@ -624,7 +624,7 @@ func TestVMSwitchMatrix(t *testing.T) {
 // overlapLines builds a counter oc and a gauge og sampled every interval, where a restarted consumer re-reads the last
 // 60 s: the unsalted series stops at the switch, and the salted one starts 60 s earlier with the same timestamps and
 // values, so the two overlap for 60 s. The plain copy holds the same values once, unsalted.
-func overlapLines(dataset string, salted bool, switchAt time.Time, interval time.Duration) []vmImportLine {
+func overlapLines(dataset string, salted bool, switchAt time.Time, interval, overlap time.Duration) []vmImportLine {
 	from, to := switchAt.Add(-3*time.Hour), switchAt.Add(3*time.Hour)
 	counter := func(t time.Time) float64 { return float64(t.Sub(from) / time.Second) }
 	gauge := func(t time.Time) float64 { return 100 + 10*math.Sin(float64(t.Sub(from)/time.Minute)/7) }
@@ -649,7 +649,7 @@ func overlapLines(dataset string, salted bool, switchAt time.Time, interval time
 			lines = append(lines, series(x.name, "", from, to, x.f))
 			continue
 		}
-		lines = append(lines, series(x.name, "", from, switchAt, x.f), series(x.name, "9", switchAt.Add(-60*time.Second), to, x.f))
+		lines = append(lines, series(x.name, "", from, switchAt, x.f), series(x.name, "9", switchAt.Add(-overlap), to, x.f))
 	}
 	return lines
 }
@@ -686,12 +686,17 @@ func TestVMSwitchOverlap(t *testing.T) {
 		defer f.Close()
 		out = f
 	}
-	for _, iv := range []time.Duration{60 * time.Second, 15 * time.Second} {
-		plainDS, saltedDS := fmt.Sprintf("ovplain%d", iv/time.Second), fmt.Sprintf("ovsalted%d", iv/time.Second)
-		vmImportLines(t, base, overlapLines(plainDS, false, switchAt, iv))
-		vmImportLines(t, base, overlapLines(saltedDS, true, switchAt, iv))
+	for _, v := range []struct{ iv, overlap time.Duration }{
+		{60 * time.Second, 60 * time.Second}, {15 * time.Second, 60 * time.Second},
+		{60 * time.Second, 0}, {15 * time.Second, 0},
+	} {
+		iv := v.iv
+		plainDS := fmt.Sprintf("ovplain%d_%d", iv/time.Second, v.overlap/time.Second)
+		saltedDS := fmt.Sprintf("ovsalted%d_%d", iv/time.Second, v.overlap/time.Second)
+		vmImportLines(t, base, overlapLines(plainDS, false, switchAt, iv, v.overlap))
+		vmImportLines(t, base, overlapLines(saltedDS, true, switchAt, iv, v.overlap))
 		vmWaitFor(t, base, fmt.Sprintf(`count({ds=%q})`, saltedDS), switchAt.Add(time.Hour))
-		ref := switchAt.Add(-60 * time.Second)
+		ref := switchAt.Add(-v.overlap)
 		start, end := ref.Add(-10*time.Minute), ref.Add(130*time.Minute)
 		for _, c := range []struct{ fn, metric string }{{"rate", "oc"}, {"increase", "oc"}, {"sum_over_time", "og"}} {
 			for _, w := range []string{"1m", "5m", "1h"} {
@@ -711,7 +716,7 @@ func TestVMSwitchOverlap(t *testing.T) {
 					if c.fn == "increase" {
 						forms = append(forms, "lastprev")
 					}
-					row := map[string]any{"interval_s": int(iv / time.Second), "fn": c.fn, "window": w, "shape": shape, "query": plainQ}
+					row := map[string]any{"interval_s": int(iv / time.Second), "overlap_s": int(v.overlap / time.Second), "fn": c.fn, "window": w, "shape": shape, "query": plainQ}
 					for _, form := range forms {
 						q := wrap(overlapTerm(form, c.fn, c.metric, w))
 						got := vmQueryRangeStep(t, base, inDataset(t, q, saltedDS), start, end, 60)
@@ -755,6 +760,7 @@ func TestVMCandidateFixCost(t *testing.T) {
 		{"fix increase", `sum(` + switchTerm("increase", "bigc", "5m", "", true) + `)`},
 		{"nofix offset 10m", `sum(rate(bigc[5m] offset 10m))`},
 		{"fix offset 10m", `sum(` + switchTerm("rate", "bigc", "5m", "10m", true) + `)`},
+		{"fix lastprev", `sum(` + overlapTerm("lastprev", "increase", "bigc", "5m") + `)`},
 	} {
 		var best vmQueryResult
 		for run := 0; run < 5; run++ {

@@ -12,6 +12,7 @@ package http
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -137,4 +138,71 @@ func TestSeriesColumnsAreTheRequestedKeys(t *testing.T) {
 	_, got := runSeries(t, &Params{TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info", Limit: 10, Keys: []string{"pod", "namespace"}})
 	assert.Equal(t, []string{"namespace", "pod"}, got.Keys)
 	assert.Equal(t, [][]string{{"a", ""}, {"b", "p"}}, got.Series)
+}
+
+// Rows are told apart by their values, not by the values written one after another: ["a", "bc"] and ["ab", "c"] are
+// two rows.
+func TestSeriesRowsWithTheSameConcatenationAreTwo(t *testing.T) {
+	mock.Init()
+	influxSeriesRows(t,
+		map[string]string{"x": "a", "y": "bc"},
+		map[string]string{"x": "ab", "y": "c"},
+	)
+	_, got := runSeries(t, &Params{TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info", Limit: 10})
+	assert.Equal(t, []string{"__name__", "x", "y"}, got.Keys)
+	assert.Equal(t, [][]string{{"kube_pod_info", "a", "bc"}, {"kube_pod_info", "ab", "c"}}, got.Series)
+}
+
+// Outside those cases the listing is what it was, byte for byte, switch off: the expected bodies are the base's own
+// answers to the same requests.
+func TestSeriesUnchangedOutsideTheFixedCases(t *testing.T) {
+	mock.Init()
+	switchSystemLabel(t, false)
+	cases := []struct {
+		name   string
+		tags   []map[string]string
+		params Params
+		want   string
+	}{
+		{
+			name:   "keys from the first row",
+			tags:   []map[string]string{{"namespace": "a", "pod": "p1"}, {"namespace": "a", "pod": "p2"}, {"namespace": "a", "pod": "p1"}},
+			params: Params{TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info", Limit: 10},
+			want:   seriesGolden["keys from the first row"],
+		},
+		{
+			name:   "requested keys the first row has",
+			tags:   []map[string]string{{"namespace": "a", "pod": "p1", "bk_salt": "3"}, {"namespace": "b", "pod": "p2", "bk_salt": "4"}},
+			params: Params{TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info", Limit: 10, Keys: []string{"pod", "namespace", "bk_salt"}},
+			want:   seriesGolden["requested keys the first row has"],
+		},
+		{
+			name:   "a user label named bk_salt",
+			tags:   []map[string]string{{"namespace": "a", "bk_salt": "A"}, {"namespace": "a", "bk_salt": "B"}},
+			params: Params{TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info", Limit: 10},
+			want:   seriesGolden["a user label named bk_salt"],
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			influxSeriesRows(t, c.tags...)
+			params := c.params
+			body, _ := runSeries(t, &params)
+			// The trace id differs per request; it is not part of the comparison.
+			var resp map[string]any
+			require.NoError(t, json.Unmarshal([]byte(body), &resp))
+			delete(resp, "trace_id")
+			normalized, err := stdjson.Marshal(resp)
+			require.NoError(t, err)
+			t.Logf("golden %q: %s", c.name, normalized)
+			assert.Equal(t, c.want, string(normalized))
+		})
+	}
+}
+
+// seriesGolden holds the base's answers (switch off) to the requests above, recorded from the code before these fixes.
+var seriesGolden = map[string]string{
+	"keys from the first row":          `{"keys":["__name__","namespace","pod"],"measurement":"kube_pod_info","series":[["kube_pod_info","a","p1"],["kube_pod_info","a","p2"]]}`,
+	"requested keys the first row has": `{"keys":["bk_salt","namespace","pod"],"measurement":"kube_pod_info","series":[["3","a","p1"],["4","b","p2"]]}`,
+	"a user label named bk_salt":       `{"keys":["__name__","bk_salt","namespace"],"measurement":"kube_pod_info","series":[["kube_pod_info","A","a"],["kube_pod_info","B","a"]]}`,
 }

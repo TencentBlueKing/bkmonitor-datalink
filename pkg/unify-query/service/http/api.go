@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -537,6 +538,9 @@ func mergeSeriesRoutes(routes []*seriesRoute, keys []string) *SeriesData {
 					v = ""
 				}
 				series = append(series, v)
+				// Each value with its length in front: ["a", "bc"] and ["ab", "c"] are two rows.
+				buf.WriteString(strconv.Itoa(len(v)))
+				buf.WriteByte(0)
 				buf.WriteString(v)
 			}
 

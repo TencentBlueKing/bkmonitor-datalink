@@ -107,7 +107,6 @@ func TestQueryStringWildcardAndRegexpValuesReachTheirOperatorsAsWritten(t *testi
 	}{
 		`f:a\\b*`:     {pattern: `a\\b%`, matches: []string{`a\b`, `a\bc`}, doesntMatch: []string{`ab`, `a\\b`}},
 		`f:C\:\\win*`: {pattern: `C\:\\win%`, matches: []string{`C:\win`, `C:\windows`}, doesntMatch: []string{`C:win`, `C\:\win`}},
-		`f:it\'s*`:    {pattern: `it\'s%`, matches: []string{`it's`, `it'sx`}, doesntMatch: []string{`it\'s`, `its`}},
 		`f:a*b`:       {pattern: `a%b`, matches: []string{`ab`, `axyb`}, doesntMatch: []string{`ba`}},
 		`f:/a\.b/`:    {pattern: `a\.b`},
 		`f:/\d+/`:     {pattern: `\d+`},
@@ -128,6 +127,42 @@ func TestQueryStringWildcardAndRegexpValuesReachTheirOperatorsAsWritten(t *testi
 			for _, s := range c.doesntMatch {
 				assert.False(t, likeMatches(literals[0], s), "%s should not match %q", literals[0], s)
 			}
+		})
+	}
+}
+
+// 写进 SQL 字面量的值里有反斜杠紧跟单引号时，渲染 SQL 具名报错：这类值经计算平台查询引擎重新输出后不能保持原值。
+// 通配、正则保留写法里的反斜杠，词项、短语、范围的值先去掉 query_string 的转义再检查。ES 的 DSL 路径不渲染 SQL，不受影响。
+func TestQueryStringSQLRejectsBackslashQuoteValues(t *testing.T) {
+	ctx := metadata.InitHashID(context.Background())
+	fields := metadata.FieldsMap{"f": {FieldType: "keyword"}}
+	for _, q := range []string{
+		`f:it\'s*`,        // 通配：值是 it\'s*
+		`f:/a\'b/`,        // 正则：值是 a\'b
+		`f:a\\\'b`,        // 词项：去掉转义后是 a\'b
+		`f:[a\\\'b TO z]`, // 范围的起点
+	} {
+		t.Run(q, func(t *testing.T) {
+			node := ParseLuceneWithVisitor(ctx, q, Option{FieldsMap: fields})
+			require.NoError(t, node.Error(), "the query itself parses; only SQL rendering refuses the value")
+			sql := node.String()
+			err := node.Error()
+			require.Error(t, err, "SQL %s", sql)
+			assert.Contains(t, err.Error(), "backslash followed by a single quote")
+			assert.Contains(t, err.Error(), "field f ")
+
+			// ES 的 DSL 路径照常
+			esNode := ParseLuceneWithVisitor(ctx, q, Option{FieldsMap: fields})
+			require.NoError(t, esNode.Error())
+			must, should, mustNot := esNode.DSL()
+			assert.NotEmpty(t, append(append(must, should...), mustNot...))
+		})
+	}
+	for _, q := range []string{`f:it\\s*`, `f:/a\\b/`, `f:it's`, `f:/it's/`} {
+		t.Run("accepted "+q, func(t *testing.T) {
+			node := ParseLuceneWithVisitor(ctx, q, Option{FieldsMap: fields})
+			sql := node.String()
+			require.NoError(t, node.Error(), "SQL %s", sql)
 		})
 	}
 }

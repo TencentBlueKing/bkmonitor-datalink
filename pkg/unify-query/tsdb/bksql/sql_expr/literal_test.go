@@ -189,6 +189,28 @@ func shapeOf(tokens []sqlToken) []string {
 	return shape
 }
 
+// rejectedValue 说明值里有反斜杠紧跟单引号：这类值经计算平台查询引擎重新输出后不能保持原值，UQ 具名报错、不渲染。
+func rejectedValue(values ...string) bool {
+	for _, v := range values {
+		if strings.Contains(v, `\'`) {
+			return true
+		}
+	}
+	return false
+}
+
+// assertRejected 断言渲染被拒绝，报错带字段名。
+func assertRejected(t *testing.T, err error, field string) {
+	t.Helper()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "backslash followed by a single quote")
+	assert.Contains(t, err.Error(), "field "+field+" ")
+}
+
+func renderConditionErr(expr SQLExpr, operator string, values []string) (string, error) {
+	return expr.ParserAllConditions(metadata.AllConditions{{{DimensionName: "f", Operator: operator, Value: values}}})
+}
+
 func renderCondition(t *testing.T, expr SQLExpr, operator string, values []string) string {
 	t.Helper()
 	sql, err := expr.ParserAllConditions(metadata.AllConditions{{{DimensionName: "f", Operator: operator, Value: values}}})
@@ -236,6 +258,11 @@ func TestStringValuesStayInsideOneLiteral(t *testing.T) {
 						values = []string{value, "w"}
 					}
 					t.Run(fmt.Sprintf("%s %s %q", name, operator, values), func(t *testing.T) {
+						if rejectedValue(values...) {
+							_, err := renderConditionErr(d.expr, operator, values)
+							assertRejected(t, err, "f")
+							return
+						}
 						sql := renderCondition(t, d.expr, operator, values)
 						shape, literals := splitLiterals(t, d, sql)
 						assert.Equal(t, wantShape, shape, "SQL %s", sql)
@@ -278,6 +305,11 @@ func TestComparisonValuesAreNumbersOrOneStringLiteral(t *testing.T) {
 				}
 				for _, value := range strs {
 					t.Run(fmt.Sprintf("%s %s string %q", name, operator, value), func(t *testing.T) {
+						if rejectedValue(value) {
+							_, err := renderConditionErr(expr, operator, []string{value})
+							assertRejected(t, err, "f")
+							return
+						}
 						sql := renderCondition(t, expr, operator, []string{value})
 						shape, literals := splitANSI(t, sql)
 						assert.Equal(t, []string{prefix, "<string>", ""}, shape, "SQL %s", sql)
@@ -302,6 +334,11 @@ func TestComparisonValuesAreNumbersOrOneStringLiteral(t *testing.T) {
 			}
 			for _, value := range strs {
 				t.Run(fmt.Sprintf("%s %s string %q", name, operator, value), func(t *testing.T) {
+					if rejectedValue(value) {
+						_, err := renderConditionErr(expr, operator, []string{value})
+						assertRejected(t, err, "f")
+						return
+					}
 					sql := renderCondition(t, expr, operator, []string{value})
 					tokens := lexSQL(t, sql)
 					require.Len(t, tokens, fieldTokens+2, "SQL %s", sql)
@@ -342,6 +379,11 @@ func TestLiteralsMatchBase(t *testing.T) {
 			got, err := d.expr.ParserAllConditions(metadata.AllConditions{{{
 				DimensionName: "f", Operator: c.Operator, Value: c.Values, IsWildcard: c.Wildcard,
 			}}})
+			if rejectedValue(c.Values...) {
+				// 修改前会渲染，现在具名报错
+				assertRejected(t, err, "f")
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, c.SQL, got)
 		})
@@ -361,7 +403,7 @@ func TestDialectLiteralRendering(t *testing.T) {
 		Doris: {
 			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\\\b'"},
 			{metadata.ConditionEqual, false, []string{`a\`, `it's`}, "`f` IN ('a\\\\', 'it''s')"},
-			{metadata.ConditionNotEqual, false, []string{`\'`}, "`f` != '\\\\'''"},
+			{metadata.ConditionNotEqual, false, []string{`\`}, "`f` != '\\\\'"},
 			{metadata.ConditionNotEqual, false, []string{`a\b`, "w"}, "`f` NOT IN ('a\\\\b', 'w')"},
 			{metadata.ConditionContains, false, []string{`50%_\`}, "`f` LIKE '%50\\\\%\\\\_\\\\\\\\%'"},
 			{metadata.ConditionNotContains, false, []string{`a'b`}, "`f` NOT LIKE '%a''b%'"},
@@ -383,7 +425,7 @@ func TestDialectLiteralRendering(t *testing.T) {
 		HDFS: {
 			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\b'"},
 			{metadata.ConditionEqual, false, []string{`a\`, `it's`}, "`f` IN ('a\\', 'it''s')"},
-			{metadata.ConditionNotEqual, false, []string{`\'`}, "`f` != '\\'''"},
+			{metadata.ConditionNotEqual, false, []string{`\`}, "`f` != '\\'"},
 			{metadata.ConditionContains, true, []string{`a\b`}, "`f` LIKE '%a\\b%'"},
 			{metadata.ConditionRegEqual, false, []string{`^\d+$`, "x"}, "regexp_like(CAST(`f` AS VARCHAR), '^\\d+$|x')"},
 			{metadata.ConditionNotRegEqual, false, []string{`a\b`}, "NOT regexp_like(CAST(`f` AS VARCHAR), 'a\\b')"},

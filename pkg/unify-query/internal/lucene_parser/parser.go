@@ -23,6 +23,8 @@ import (
 
 type Option struct {
 	reverseFieldAlias map[string]string
+	// sqlErr 记下 String() 渲染 SQL 时遇到的第一个错误，所有节点共用，由根节点的 Error() 返回
+	sqlErr *error
 
 	FieldsMap       metadata.FieldsMap
 	FieldEncodeFunc func(string) string
@@ -40,6 +42,7 @@ func ParseLuceneWithVisitor(ctx context.Context, q string, opt Option) Node {
 	}()
 
 	opt.reverseFieldAlias = make(map[string]string)
+	opt.sqlErr = new(error)
 	for k, v := range opt.FieldsMap {
 		if v.AliasName != "" {
 			opt.reverseFieldAlias[v.AliasName] = k

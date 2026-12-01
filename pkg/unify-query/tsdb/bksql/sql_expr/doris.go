@@ -165,7 +165,9 @@ func (d *DorisSQLExpr) ParserQueryString(ctx context.Context, qs string) (string
 	}
 
 	node := lucene_parser.ParseLuceneWithVisitor(ctx, qs, opt)
-	return node.String(), node.Error()
+	// 先渲染再取错误：渲染时写进字面量的值不合规会记在根节点的 Error() 里
+	sql := node.String()
+	return sql, node.Error()
 }
 
 func (d *DorisSQLExpr) DescribeTableSQL(table string) string {
@@ -521,7 +523,7 @@ func (d *DorisSQLExpr) parseSearchAfterFields(orders metadata.Orders, values []a
 			if values[idx] == nil {
 				field.isNull = true
 			} else {
-				literal, err := d.searchAfterLiteral(values[idx], fieldOption.FieldType)
+				literal, err := d.searchAfterLiteral(order.Name, values[idx], fieldOption.FieldType)
 				if err != nil {
 					return nil, fmt.Errorf("invalid search_after value for field %s: %w", order.Name, err)
 				}
@@ -534,7 +536,7 @@ func (d *DorisSQLExpr) parseSearchAfterFields(orders metadata.Orders, values []a
 	return fields, nil
 }
 
-func (d *DorisSQLExpr) searchAfterLiteral(value any, fieldType string) (string, error) {
+func (d *DorisSQLExpr) searchAfterLiteral(field string, value any, fieldType string) (string, error) {
 	if value == nil {
 		return "", fmt.Errorf("null value is unsupported")
 	}
@@ -610,7 +612,11 @@ func (d *DorisSQLExpr) searchAfterLiteral(value any, fieldType string) (string, 
 		if !ok {
 			return "", fmt.Errorf("value type %T is incompatible with field type %s", value, fieldType)
 		}
-		return fmt.Sprintf("'%s'", d.valueTransform(valueString)), nil
+		content, err := d.valueTransform(field, valueString)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("'%s'", content), nil
 	}
 
 	return "", fmt.Errorf("field type %s is unsupported", fieldType)
@@ -671,7 +677,9 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 	// 对值进行转义处理。不要改写 c.Value，它可能与上游 Query 被多个并发路由共享。
 	values := make([]string, len(c.Value))
 	for i, v := range c.Value {
-		values[i] = d.valueTransform(v)
+		if values[i], err = d.valueTransform(oldKey, v); err != nil {
+			return "", err
+		}
 	}
 
 	// doris 里面 array<int> 类型需要特殊处理
@@ -679,7 +687,10 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 		if len(values) != 1 {
 			return "", "", fmt.Errorf("operator %s only support 1 value", o)
 		}
-		literal := comparisonLiteral(c.Value[0], d.valueTransform)
+		literal, err := comparisonLiteral(oldKey, c.Value[0], d.valueTransform)
+		if err != nil {
+			return "", "", err
+		}
 		if d.isArray(c.DimensionName) {
 			val = fmt.Sprintf("ARRAY_MATCH_ANY(x -> x %s %s, %s)", o, literal, key)
 			key = ""
@@ -752,7 +763,9 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 					v = d.likeValue(v)
 				} else if op == "LIKE" {
 					// LIKE 的转义作用在原值上，再按字面量规则转义一次
-					v = d.valueTransform(substringLikeValue(c.Value[i]))
+					if v, err = d.valueTransform(oldKey, substringLikeValue(c.Value[i])); err != nil {
+						return "", err
+					}
 				} else if key == metadata.Null {
 					// key 为 null 时，根据 IsPrefix/IsSuffix 转换值
 					if c.IsPrefix {
@@ -818,7 +831,9 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 					v = d.likeValue(v)
 				} else if op == "NOT LIKE" {
 					// LIKE 的转义作用在原值上，再按字面量规则转义一次
-					v = d.valueTransform(substringLikeValue(c.Value[i]))
+					if v, err = d.valueTransform(oldKey, substringLikeValue(c.Value[i])); err != nil {
+						return "", err
+					}
 				}
 				filter = append(filter, fmt.Sprintf("%s %s '%s'", key, op, v))
 			}
@@ -1081,7 +1096,7 @@ func normalizeDorisFieldName(s string) string {
 	return name
 }
 
-// valueTransform 是值在单引号字面量里的写法：Doris、TSpider 转义反斜杠（mysqlStringValue）。
-func (d *DorisSQLExpr) valueTransform(s string) string {
-	return mysqlStringValue(s)
+// valueTransform 是值在单引号字面量里的写法：Doris、TSpider 转义反斜杠（mysqlLiteralContent）。
+func (d *DorisSQLExpr) valueTransform(field, s string) (string, error) {
+	return mysqlLiteralContent(field, s)
 }

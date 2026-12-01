@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -23,7 +24,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	metavalidation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -798,14 +801,41 @@ func (s *BkLogSidecar) matchLabel(matchSelector metav1.LabelSelector, matchLabel
 
 func (s *BkLogSidecar) matchAnnotation(matchSelector metav1.LabelSelector, matchAnnotations map[string]string) bool {
 	s.log.V(2).Info(fmt.Sprintf("selector: %v, annotations %v", matchSelector, matchAnnotations))
-	selector, err := metav1.LabelSelectorAsSelector(&matchSelector)
-	if utils.NotNil(err) {
-		s.log.Error(err, "selector to label selector failed")
-		return false
+	// Annotation values are arbitrary strings, including literal '*' characters.
+	for key, expected := range matchSelector.MatchLabels {
+		if errs := metavalidation.ValidateLabelName(key, field.NewPath("matchLabels")); len(errs) != 0 {
+			s.log.Error(errs.ToAggregate(), "invalid annotation selector key")
+			return false
+		}
+		if actual, present := matchAnnotations[key]; !present || actual != expected {
+			return false
+		}
 	}
-	annotationSet := labels.Set(matchAnnotations)
-	if !selector.Matches(annotationSet) {
-		return false
+	for i, expr := range matchSelector.MatchExpressions {
+		opts := metavalidation.LabelSelectorValidationOptions{AllowInvalidLabelValueInSelector: true}
+		if errs := metavalidation.ValidateLabelSelectorRequirement(expr, opts, field.NewPath("matchExpressions").Index(i)); len(errs) != 0 {
+			s.log.Error(errs.ToAggregate(), "invalid annotation selector expression")
+			return false
+		}
+		value, present := matchAnnotations[expr.Key]
+		switch expr.Operator {
+		case metav1.LabelSelectorOpIn:
+			if !present || !slices.Contains(expr.Values, value) {
+				return false
+			}
+		case metav1.LabelSelectorOpNotIn:
+			if present && slices.Contains(expr.Values, value) {
+				return false
+			}
+		case metav1.LabelSelectorOpExists:
+			if !present {
+				return false
+			}
+		case metav1.LabelSelectorOpDoesNotExist:
+			if present {
+				return false
+			}
+		}
 	}
 	s.log.V(2).Info(fmt.Sprintf("annotation match success %v", matchSelector))
 	return true

@@ -130,11 +130,15 @@ type vmQueryResult struct {
 }
 
 func vmQueryRange(t *testing.T, base, qs string, start, end time.Time) vmQueryResult {
+	return vmQueryRangeStep(t, base, qs, start, end, 60)
+}
+
+func vmQueryRangeStep(t *testing.T, base, qs string, start, end time.Time, stepSec int64) vmQueryResult {
 	v := url.Values{}
 	v.Set("query", qs)
 	v.Set("start", strconv.FormatInt(start.Unix(), 10))
 	v.Set("end", strconv.FormatInt(end.Unix(), 10))
-	v.Set("step", "60")
+	v.Set("step", strconv.FormatInt(stepSec, 10))
 	v.Set("nocache", "1")
 	began := time.Now()
 	resp, err := http.Get(base + "/api/v1/query_range?" + v.Encode())
@@ -381,10 +385,12 @@ func TestVMSaltFilterCost(t *testing.T) {
 	}
 }
 
-// switchMatrixSeries builds one entity across the switch: unsalted for minutes 0..119, salted from 120 to 240, sampled
-// every minute; the plain copy has the same values as one unsalted series.
+// switchMatrixLines builds one entity across the switch, sampled every minute from three hours before it to seven
+// days and three hours after it (so day-over-day and week-over-week reads cross it too): a counter mc, a gauge mg, and
+// a 64-dimension gauge mw that never gets the label. The plain copy holds the same values as single unsalted series.
 func switchMatrixLines(dataset string, salted bool, t0 time.Time) []vmImportLine {
-	const total, switchAt = 240, 120
+	const before = 180
+	const total = before + 7*1440 + 180
 	counter := func(m int) float64 { return float64(60 * m) }
 	gauge := func(m int) float64 { return 100 + 10*math.Sin(float64(m)/7) }
 	wide := func(m int) float64 { return 50 + 5*math.Cos(float64(m)/5) }
@@ -404,7 +410,6 @@ func switchMatrixLines(dataset string, salted bool, t0 time.Time) []vmImportLine
 		return line
 	}
 	pod := map[string]string{"pod": "p"}
-	// A row with 64 dimensions never gets the label.
 	dims := map[string]string{}
 	for i := 0; i < 64; i++ {
 		dims[fmt.Sprintf("d%02d", i)] = fmt.Sprintf("v%02d", i)
@@ -414,8 +419,8 @@ func switchMatrixLines(dataset string, salted bool, t0 time.Time) []vmImportLine
 		return append(lines, series("mc", pod, "", 0, total, counter), series("mg", pod, "", 0, total, gauge))
 	}
 	return append(lines,
-		series("mc", pod, "", 0, switchAt-1, counter), series("mc", pod, "9", switchAt, total, counter),
-		series("mg", pod, "", 0, switchAt-1, gauge), series("mg", pod, "9", switchAt, total, gauge))
+		series("mc", pod, "", 0, before-1, counter), series("mc", pod, "9", before, total, counter),
+		series("mg", pod, "", 0, before-1, gauge), series("mg", pod, "9", before, total, gauge))
 }
 
 func vmImportLines(t *testing.T, base string, lines []vmImportLine) {
@@ -431,12 +436,12 @@ func vmImportLines(t *testing.T, base string, lines []vmImportLine) {
 }
 
 type switchDeviation struct {
-	MinRatio, MaxRatio float64 // got/want over points where they differ (0 when none)
-	Minutes            int     // points at or after the switch that differ or are missing
-	First, Last        int     // minutes after the switch of the first and last differing point (-1 when none)
+	MinRatio, MaxRatio float64 // got/want over the differing points (0 for a missing point)
+	Points             int     // differing or missing points from the reference time on
+	First, Last        int     // minutes after the reference time of the first and last differing point (-1: none)
 }
 
-func compareAfterSwitch(want, got promql.Matrix, switchMs int64) switchDeviation {
+func compareFrom(want, got promql.Matrix, refMs int64) switchDeviation {
 	d := switchDeviation{First: -1, Last: -1}
 	idx := map[string]map[int64]float64{}
 	for _, s := range got {
@@ -449,7 +454,7 @@ func compareAfterSwitch(want, got promql.Matrix, switchMs int64) switchDeviation
 	for _, s := range want {
 		g := idx[s.Metric.String()]
 		for _, p := range s.Points {
-			if p.T < switchMs {
+			if p.T < refMs {
 				continue
 			}
 			v, ok := g[p.T]
@@ -460,14 +465,14 @@ func compareAfterSwitch(want, got promql.Matrix, switchMs int64) switchDeviation
 			if ok && p.V != 0 {
 				ratio = v / p.V
 			}
-			if d.Minutes == 0 || ratio < d.MinRatio {
+			if d.Points == 0 || ratio < d.MinRatio {
 				d.MinRatio = ratio
 			}
-			if d.Minutes == 0 || ratio > d.MaxRatio {
+			if d.Points == 0 || ratio > d.MaxRatio {
 				d.MaxRatio = ratio
 			}
-			d.Minutes++
-			at := int((p.T - switchMs) / 60000)
+			d.Points++
+			at := int((p.T - refMs) / 60000)
 			if d.First < 0 {
 				d.First = at
 			}
@@ -477,28 +482,103 @@ func compareAfterSwitch(want, got promql.Matrix, switchMs int64) switchDeviation
 	return d
 }
 
-// candidateFix rewrites fn(sel[w]) to prefer the salted series and fall back to the unsalted one; for an additive
-// function the two sides are added instead, since the old and the new series do not overlap in time.
-func candidateFix(fn, metric, w string) string {
-	salted := fmt.Sprintf(`%s(%s{bk_salt!=""}[%s])`, fn, metric, w)
-	plain := fmt.Sprintf(`%s(%s{bk_salt=""}[%s])`, fn, metric, w)
-	switch fn {
-	case "increase", "sum_over_time", "count_over_time":
+var additiveRollups = map[string]bool{"increase": true, "sum_over_time": true, "count_over_time": true}
+
+// switchTerm renders one function over one selector, as written (fix=false) or with the candidate fix: prefer the
+// salted series and fall back to the unsalted one, the same offset on both sides; additive rollups add the two sides
+// instead (the old and the new series do not overlap in time). fn "" is a bare instant selector.
+func switchTerm(fn, metric, w, offset string, fix bool) string {
+	off := ""
+	if offset != "" {
+		off = " offset " + offset
+	}
+	sel := func(m string) string {
+		if fn == "" {
+			return m + off
+		}
+		return fmt.Sprintf("%s(%s[%s]%s)", fn, m, w, off)
+	}
+	if !fix {
+		return sel(metric)
+	}
+	salted, plain := sel(metric+`{bk_salt!=""}`), sel(metric+`{bk_salt=""}`)
+	if additiveRollups[fn] {
 		return fmt.Sprintf(`(%s + ignoring (bk_salt) %s or ignoring (bk_salt) %s or ignoring (bk_salt) %s)`, salted, plain, salted, plain)
 	}
 	return fmt.Sprintf(`(%s or ignoring (bk_salt) %s)`, salted, plain)
 }
 
-// TestVMSwitchMatrix measures, per function and window, how far the result drifts from the unsalted copy after the
-// switch and for how long, without and with the candidate fix. It records; it asserts only that the data is there.
+type switchCase struct {
+	Group, Fn, Metric, Window, Offset, Shape string
+	StepSec                                  int64
+	Ref                                      time.Duration // reference time after the switch: the offset
+	From, To                                 time.Duration // query range around the reference time
+}
+
+func switchCases() []switchCase {
+	var cs []switchCase
+	add := func(c switchCase) { cs = append(cs, c) }
+	// The function x window matrix, both as a group sum and as raw series through the query path's merge.
+	for _, f := range []struct{ fn, metric string }{
+		{"rate", "mc"}, {"increase", "mc"}, {"avg_over_time", "mg"}, {"max_over_time", "mg"},
+		{"rate", "mw"}, {"avg_over_time", "mw"},
+	} {
+		for _, w := range []string{"1m", "5m", "1h"} {
+			for _, shape := range []string{"sum_by", "raw"} {
+				add(switchCase{Group: "matrix", Fn: f.fn, Metric: f.metric, Window: w, Shape: shape, StepSec: 60,
+					From: -10 * time.Minute, To: 130 * time.Minute})
+			}
+		}
+	}
+	// History reads whose window crosses the switch: day over day (1d, 7d), the previous period (window = period),
+	// and the host-restart reads 10 and 25 minutes back.
+	for _, o := range []struct {
+		offset string
+		d      time.Duration
+	}{{"1d", 24 * time.Hour}, {"7d", 7 * 24 * time.Hour}} {
+		for _, f := range []struct{ fn, metric string }{{"rate", "mc"}, {"increase", "mc"}, {"avg_over_time", "mg"}, {"max_over_time", "mg"}} {
+			for _, w := range []string{"5m", "1h"} {
+				add(switchCase{Group: "offset", Fn: f.fn, Metric: f.metric, Window: w, Offset: o.offset, Shape: "sum_by",
+					StepSec: 60, Ref: o.d, From: -10 * time.Minute, To: 130 * time.Minute})
+			}
+		}
+	}
+	for _, f := range []struct{ fn, metric string }{{"rate", "mc"}, {"increase", "mc"}, {"avg_over_time", "mg"}} {
+		add(switchCase{Group: "offset", Fn: f.fn, Metric: f.metric, Window: "1h", Offset: "1h", Shape: "sum_by",
+			StepSec: 60, Ref: time.Hour, From: -10 * time.Minute, To: 130 * time.Minute})
+	}
+	for _, o := range []struct {
+		offset string
+		d      time.Duration
+	}{{"10m", 10 * time.Minute}, {"25m", 25 * time.Minute}} {
+		add(switchCase{Group: "offset", Fn: "", Metric: "mg", Offset: o.offset, Shape: "sum_by", StepSec: 60, Ref: o.d,
+			From: -10 * time.Minute, To: 130 * time.Minute})
+		add(switchCase{Group: "offset", Fn: "rate", Metric: "mc", Window: "5m", Offset: o.offset, Shape: "sum_by",
+			StepSec: 60, Ref: o.d, From: -10 * time.Minute, To: 130 * time.Minute})
+	}
+	// Dashboards: range queries whose step and window both cross the switch.
+	for _, step := range []int64{60, 300, 3600} {
+		for _, w := range []string{"1m", "5m", "1h"} {
+			for _, f := range []struct{ fn, metric string }{{"rate", "mc"}, {"avg_over_time", "mg"}} {
+				add(switchCase{Group: "dashboard", Fn: f.fn, Metric: f.metric, Window: w, Shape: "sum_by", StepSec: step,
+					From: -2 * time.Hour, To: 4 * time.Hour})
+			}
+		}
+	}
+	// The bare instant gauge, as before.
+	add(switchCase{Group: "matrix", Fn: "", Metric: "mg", Shape: "sum_by", StepSec: 60, From: -10 * time.Minute, To: 130 * time.Minute})
+	return cs
+}
+
+// TestVMSwitchMatrix records, per function, window, offset and step, how far the result drifts from the unsalted copy
+// once the switch is in the read window and for how long, without and with the candidate fix, and what vmselect read.
 func TestVMSwitchMatrix(t *testing.T) {
 	base := vmURL(t)
-	t0 := time.Now().Truncate(time.Hour).Add(-6 * time.Hour)
+	switchAt := time.Now().Add(-7*24*time.Hour - 3*time.Hour - 30*time.Minute).Truncate(time.Hour)
+	t0 := switchAt.Add(-180 * time.Minute)
 	vmImportLines(t, base, switchMatrixLines("mxplain", false, t0))
 	vmImportLines(t, base, switchMatrixLines("mxsalted", true, t0))
-	vmWaitFor(t, base, `count({ds="mxsalted"})`, t0.Add(200*time.Minute))
-	switchAt := t0.Add(120 * time.Minute)
-	start, end := switchAt.Add(-10*time.Minute), switchAt.Add(118*time.Minute)
+	vmWaitFor(t, base, `count({ds="mxsalted"})`, switchAt.Add(time.Hour))
 
 	var out *os.File
 	if p := os.Getenv("VM_MATRIX_OUT"); p != "" {
@@ -507,42 +587,36 @@ func TestVMSwitchMatrix(t *testing.T) {
 		defer f.Close()
 		out = f
 	}
-	fns := []struct{ fn, metric string }{
-		{"rate", "mc"}, {"increase", "mc"}, {"avg_over_time", "mg"}, {"max_over_time", "mg"},
-		{"rate", "mw"}, {"increase", "mw"}, {"avg_over_time", "mw"}, {"max_over_time", "mw"},
-	}
-	for _, f := range fns {
-		for _, w := range []string{"1m", "5m", "1h"} {
-			for _, shape := range []string{"sum_by", "raw"} {
-				wrap := func(inner string) string {
-					if shape == "sum_by" {
-						return "sum by (pod) (" + inner + ")"
-					}
-					return inner
-				}
-				plainQ := wrap(fmt.Sprintf("%s(%s[%s])", f.fn, f.metric, w))
-				fixQ := wrap(candidateFix(f.fn, f.metric, w))
-				want := vmQueryRange(t, base, inDataset(t, plainQ, "mxplain"), start, end)
-				require.Empty(t, want.Err, plainQ)
-				require.NotEmpty(t, want.Matrix, plainQ)
-				nofix := vmQueryRange(t, base, inDataset(t, plainQ, "mxsalted"), start, end)
-				require.Empty(t, nofix.Err, plainQ)
-				fix := vmQueryRange(t, base, inDataset(t, fixQ, "mxsalted"), start, end)
-				require.Empty(t, fix.Err, fixQ)
-				w0, n0, f0 := dropDataset(want.Matrix), asQueryPath(dropDataset(nofix.Matrix), false), asQueryPath(dropDataset(fix.Matrix), false)
-				dn, df := compareAfterSwitch(w0, n0, switchAt.UnixMilli()), compareAfterSwitch(w0, f0, switchAt.UnixMilli())
-				row := map[string]any{
-					"metric": f.metric, "fn": f.fn, "window": w, "shape": shape,
-					"nofix": dn, "fix": df,
-					"nofix_series_fetched": nofix.SeriesFetched, "nofix_ms": nofix.ExecutionMillis,
-					"fix_series_fetched": fix.SeriesFetched, "fix_ms": fix.ExecutionMillis,
-				}
-				t.Logf("%s %s[%s] %s nofix=%+v fix=%+v fetched %d->%d", f.metric, f.fn, w, shape, dn, df, nofix.SeriesFetched, fix.SeriesFetched)
-				if out != nil {
-					b, _ := json.Marshal(row)
-					_, _ = out.Write(append(b, '\n'))
-				}
+	for _, c := range switchCases() {
+		wrap := func(inner string) string {
+			if c.Shape == "sum_by" {
+				return "sum by (pod) (" + inner + ")"
 			}
+			return inner
+		}
+		plainQ := wrap(switchTerm(c.Fn, c.Metric, c.Window, c.Offset, false))
+		fixQ := wrap(switchTerm(c.Fn, c.Metric, c.Window, c.Offset, true))
+		ref := switchAt.Add(c.Ref)
+		start, end := ref.Add(c.From), ref.Add(c.To)
+		want := vmQueryRangeStep(t, base, inDataset(t, plainQ, "mxplain"), start, end, c.StepSec)
+		require.Empty(t, want.Err, plainQ)
+		require.NotEmpty(t, want.Matrix, plainQ)
+		nofix := vmQueryRangeStep(t, base, inDataset(t, plainQ, "mxsalted"), start, end, c.StepSec)
+		require.Empty(t, nofix.Err, plainQ)
+		fix := vmQueryRangeStep(t, base, inDataset(t, fixQ, "mxsalted"), start, end, c.StepSec)
+		require.Empty(t, fix.Err, fixQ)
+		w0 := dropDataset(want.Matrix)
+		dn := compareFrom(w0, asQueryPath(dropDataset(nofix.Matrix), false), ref.UnixMilli())
+		df := compareFrom(w0, asQueryPath(dropDataset(fix.Matrix), false), ref.UnixMilli())
+		t.Logf("%s %s step=%ds nofix=%+v fix=%+v fetched %d->%d ms %d->%d", c.Group, plainQ, c.StepSec, dn, df,
+			nofix.SeriesFetched, fix.SeriesFetched, nofix.ExecutionMillis, fix.ExecutionMillis)
+		if out != nil {
+			b, _ := json.Marshal(map[string]any{
+				"case": c, "query": plainQ, "nofix": dn, "fix": df,
+				"nofix_series_fetched": nofix.SeriesFetched, "nofix_ms": nofix.ExecutionMillis,
+				"fix_series_fetched": fix.SeriesFetched, "fix_ms": fix.ExecutionMillis,
+			})
+			_, _ = out.Write(append(b, '\n'))
 		}
 	}
 }
@@ -566,9 +640,11 @@ func TestVMCandidateFixCost(t *testing.T) {
 	start, end := t0.Add(5*time.Minute), t0.Add(30*time.Minute)
 	for _, c := range []struct{ name, q string }{
 		{"nofix", `sum(rate(bigc[5m]))`},
-		{"fix", `sum(` + candidateFix("rate", "bigc", "5m") + `)`},
+		{"fix", `sum(` + switchTerm("rate", "bigc", "5m", "", true) + `)`},
 		{"nofix increase", `sum(increase(bigc[5m]))`},
-		{"fix increase", `sum(` + candidateFix("increase", "bigc", "5m") + `)`},
+		{"fix increase", `sum(` + switchTerm("increase", "bigc", "5m", "", true) + `)`},
+		{"nofix offset 10m", `sum(rate(bigc[5m] offset 10m))`},
+		{"fix offset 10m", `sum(` + switchTerm("rate", "bigc", "5m", "10m", true) + `)`},
 	} {
 		var best vmQueryResult
 		for run := 0; run < 5; run++ {

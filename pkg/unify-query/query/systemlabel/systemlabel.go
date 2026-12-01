@@ -60,7 +60,9 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 		switch n := node.(type) {
 		case *parser.AggregateExpr:
 			if n.Without && !slices.Contains(n.Grouping, Salt) {
-				// Clip: the parser may share the slice's backing array; never write past its length.
+				// Clip: the structured entry hands its Dimensions slice over as Grouping (structured/method.go), so
+				// the backing array can belong to the caller; never write past its length. Slices the parser builds
+				// are not shared.
 				n.Grouping = append(slices.Clip(n.Grouping), Salt)
 				res.WithoutAdded++
 			}

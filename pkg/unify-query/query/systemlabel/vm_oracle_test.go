@@ -621,6 +621,116 @@ func TestVMSwitchMatrix(t *testing.T) {
 	}
 }
 
+// overlapLines builds a counter oc and a gauge og sampled every interval, where a restarted consumer re-reads the last
+// 60 s: the unsalted series stops at the switch, and the salted one starts 60 s earlier with the same timestamps and
+// values, so the two overlap for 60 s. The plain copy holds the same values once, unsalted.
+func overlapLines(dataset string, salted bool, switchAt time.Time, interval time.Duration) []vmImportLine {
+	from, to := switchAt.Add(-3*time.Hour), switchAt.Add(3*time.Hour)
+	counter := func(t time.Time) float64 { return float64(t.Sub(from) / time.Second) }
+	gauge := func(t time.Time) float64 { return 100 + 10*math.Sin(float64(t.Sub(from)/time.Minute)/7) }
+	series := func(name, salt string, a, b time.Time, f func(time.Time) float64) vmImportLine {
+		m := map[string]string{"__name__": name, vmDataset: dataset, "pod": "p"}
+		if salt != "" {
+			m[Salt] = salt
+		}
+		line := vmImportLine{Metric: m}
+		for t := a; t.Before(b); t = t.Add(interval) {
+			line.Values = append(line.Values, f(t))
+			line.Timestamps = append(line.Timestamps, t.UnixMilli())
+		}
+		return line
+	}
+	var lines []vmImportLine
+	for _, x := range []struct {
+		name string
+		f    func(time.Time) float64
+	}{{"oc", counter}, {"og", gauge}} {
+		if !salted {
+			lines = append(lines, series(x.name, "", from, to, x.f))
+			continue
+		}
+		lines = append(lines, series(x.name, "", from, switchAt, x.f), series(x.name, "9", switchAt.Add(-60*time.Second), to, x.f))
+	}
+	return lines
+}
+
+// overlapTerm renders fn over metric[w] in one of the forms under test.
+func overlapTerm(form, fn, metric, w string) string {
+	salted, plain := metric+`{bk_salt!=""}`, metric+`{bk_salt=""}`
+	f := func(sel string) string { return fmt.Sprintf("%s(%s[%s])", fn, sel, w) }
+	switch form {
+	case "nofix":
+		return f(metric)
+	case "prefer":
+		return fmt.Sprintf(`(%s or ignoring (bk_salt) %s)`, f(salted), f(plain))
+	case "add":
+		return fmt.Sprintf(`(%s + ignoring (bk_salt) %s or ignoring (bk_salt) %s or ignoring (bk_salt) %s)`, f(salted), f(plain), f(salted), f(plain))
+	case "lastprev":
+		// the last salted sample minus the last unsalted sample before the window, while the window still holds
+		// unsalted samples; otherwise whichever side the window holds
+		return fmt.Sprintf(`((last_over_time(%s[%s]) - ignoring (bk_salt) last_over_time(%s[%s] offset %s) and ignoring (bk_salt) count_over_time(%s[%s])) or ignoring (bk_salt) %s or ignoring (bk_salt) %s)`,
+			salted, w, plain, w, w, plain, w, f(salted), f(plain))
+	}
+	panic(form)
+}
+
+// TestVMSwitchOverlap records the drift when the unsalted and the salted series overlap for 60 s with identical
+// timestamps (a restarted consumer re-reading), per function, window, sample interval and fix form.
+func TestVMSwitchOverlap(t *testing.T) {
+	base := vmURL(t)
+	switchAt := time.Now().Add(-4 * time.Hour).Truncate(time.Hour)
+	var out *os.File
+	if p := os.Getenv("VM_OVERLAP_OUT"); p != "" {
+		f, err := os.Create(p)
+		require.NoError(t, err)
+		defer f.Close()
+		out = f
+	}
+	for _, iv := range []time.Duration{60 * time.Second, 15 * time.Second} {
+		plainDS, saltedDS := fmt.Sprintf("ovplain%d", iv/time.Second), fmt.Sprintf("ovsalted%d", iv/time.Second)
+		vmImportLines(t, base, overlapLines(plainDS, false, switchAt, iv))
+		vmImportLines(t, base, overlapLines(saltedDS, true, switchAt, iv))
+		vmWaitFor(t, base, fmt.Sprintf(`count({ds=%q})`, saltedDS), switchAt.Add(time.Hour))
+		ref := switchAt.Add(-60 * time.Second)
+		start, end := ref.Add(-10*time.Minute), ref.Add(130*time.Minute)
+		for _, c := range []struct{ fn, metric string }{{"rate", "oc"}, {"increase", "oc"}, {"sum_over_time", "og"}} {
+			for _, w := range []string{"1m", "5m", "1h"} {
+				for _, shape := range []string{"sum_by", "raw"} {
+					wrap := func(inner string) string {
+						if shape == "sum_by" {
+							return "sum by (pod) (" + inner + ")"
+						}
+						return inner
+					}
+					plainQ := wrap(overlapTerm("nofix", c.fn, c.metric, w))
+					want := vmQueryRangeStep(t, base, inDataset(t, plainQ, plainDS), start, end, 60)
+					require.Empty(t, want.Err, plainQ)
+					require.NotEmpty(t, want.Matrix, plainQ)
+					w0 := dropDataset(want.Matrix)
+					forms := []string{"nofix", "prefer", "add"}
+					if c.fn == "increase" {
+						forms = append(forms, "lastprev")
+					}
+					row := map[string]any{"interval_s": int(iv / time.Second), "fn": c.fn, "window": w, "shape": shape, "query": plainQ}
+					for _, form := range forms {
+						q := wrap(overlapTerm(form, c.fn, c.metric, w))
+						got := vmQueryRangeStep(t, base, inDataset(t, q, saltedDS), start, end, 60)
+						require.Empty(t, got.Err, q)
+						d := compareFrom(w0, asQueryPath(dropDataset(got.Matrix), false), ref.UnixMilli())
+						t.Logf("overlap iv=%s %s form=%s %+v fetched %d ms %d", iv, plainQ, form, d, got.SeriesFetched, got.ExecutionMillis)
+						row[form] = d
+						row[form+"_series_fetched"] = got.SeriesFetched
+					}
+					if out != nil {
+						b, _ := json.Marshal(row)
+						_, _ = out.Write(append(b, '\n'))
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestVMCandidateFixCost compares what the candidate fix makes vmselect read on a large, fully salted metric.
 func TestVMCandidateFixCost(t *testing.T) {
 	base := vmURL(t)

@@ -27,6 +27,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb/decoder"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/memcache"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -327,7 +328,7 @@ func TestQueryPromQLSwitchOffSendsTheQueryAsWritten(t *testing.T) {
 			Series []systemLabelSeries `json:"series"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(w.body()), &resp), w.body())
-		// Off, the labels keep VM's map order as before, so the group keys come in no fixed order.
+		// The group keys of a series listing come sorted either way; sort them anyway, the assertion is about the set.
 		for _, s := range resp.Series {
 			sort.Strings(s.GroupKeys)
 		}
@@ -344,6 +345,58 @@ func TestQueryPromQLSwitchOffSendsTheQueryAsWritten(t *testing.T) {
 	got = run(t, `label_replace(container_cpu_usage_seconds_total, "pod", "w", "", "")`)
 	require.Len(t, got, 2, "as VM returned them")
 	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted while off")
+}
+
+// A series listing from another store leaves a bk_salt there alone, switch on or off: it is the user's own dimension.
+// Two series that differ only by it stay two rows.
+func TestSeriesOfOtherStoresKeepTheirLabels(t *testing.T) {
+	mock.Init()
+	ctx := metadata.InitHashID(context.Background())
+	influxdb.MockSpaceRouter(ctx)
+	start, end := time.Unix(1729950000, 0), time.Unix(1729953600, 0)
+	row := func(salt string) *decoder.Row {
+		return &decoder.Row{
+			Name:    "influxdb",
+			Tags:    map[string]string{"namespace": "default", "bk_salt": salt},
+			Columns: []string{influxdb.TimeColumnName, influxdb.ResultColumnName},
+			Values:  [][]any{{start.Add(time.Minute).UnixNano(), 1}},
+		}
+	}
+	answer := &decoder.Response{Results: []decoder.Result{{Series: []*decoder.Row{row("A"), row("B")}}}}
+	var asked []string
+	mock.InfluxDB.SetFallback(func(q string) (any, bool) {
+		asked = append(asked, q)
+		return answer, true
+	})
+	t.Cleanup(func() { mock.InfluxDB.SetFallback(nil) })
+
+	run := func(keys ...string) string {
+		c := metadata.InitHashID(ctx)
+		metadata.SetUser(c, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		body, _ := json.Marshal(&Params{
+			TableID: influxdb.ResultTableInfluxDB, Metric: "kube_pod_info",
+			Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()), Limit: 10, Keys: keys,
+		})
+		req, _ := http.NewRequestWithContext(c, http.MethodPost, "http://127.0.0.1/", bytes.NewReader(body))
+		w := &Writer{}
+		HandlerSeries(&gin.Context{Request: req, Writer: w})
+		return w.body()
+	}
+	for _, keys := range [][]string{nil, {"namespace"}, {"namespace", "bk_salt"}} {
+		switchSystemLabel(t, false)
+		off := run(keys...)
+		switchSystemLabel(t, true)
+		on := run(keys...)
+		assert.Equal(t, off, on, "keys %v", keys)
+		if len(keys) != 1 {
+			var resp struct {
+				Series [][]string `json:"series"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(on), &resp), on)
+			assert.Len(t, resp.Series, 2, "keys %v: two rows", keys)
+		}
+	}
+	require.NotEmpty(t, asked, "the store was asked")
 }
 
 func TestInfoAPIsSwitchOffListTheLabel(t *testing.T) {

@@ -471,7 +471,16 @@ func HandlerSeries(c *gin.Context) {
 				return
 			}
 
+			// Only VM rows can carry the system label; there it is listed only when the request names it, and series
+			// that differ only by it collapse into one below. Other stores' rows are left as they are: a bk_salt there is
+			// the user's own dimension.
+			hideSalt := instance.InstanceType() == metadata.VictoriaMetricsStorageType &&
+				systemlabel.Hidden(systemlabel.Salt, paramsSet.Existed(systemlabel.Salt))
+
 			for _, r := range res {
+				if hideSalt {
+					r = withoutLabel(r, systemlabel.Salt)
+				}
 				// 首先获取 series key，为了避免数据冲突，只获取一次
 				if keySet.Size() == 0 {
 					for k := range r {
@@ -479,14 +488,14 @@ func HandlerSeries(c *gin.Context) {
 							data.Measurement = r[k]
 						}
 
-						// The system label is listed only when the request names it; series that differ only by it
-						// then collapse into one below.
-						if systemlabel.Hidden(k, paramsSet.Existed(k)) {
-							continue
-						}
 						if paramsSet.Size() == 0 || paramsSet.Existed(k) {
 							keySet.Add(k)
 						}
+					}
+					// The switch on, a request naming the system label gets its column even when the first series has
+					// no value for it (written before the label started).
+					if systemlabel.Enabled() && paramsSet.Existed(systemlabel.Salt) {
+						keySet.Add(systemlabel.Salt)
 					}
 
 					data.Keys = keySet.ToArray()
@@ -772,4 +781,18 @@ func infoParamsToQueryRef(ctx context.Context, params *Params) (queryRef metadat
 	// 与 query/raw、raw_with_scroll 一致：db/dbs 都为空的 ES 结果表没有可读的索引，跳过并告警，
 	// 不让同一 data_label 下的其他结果表因它报错。
 	return excludeElasticsearchIndexPrefixMissingQueries(ctx, queryRef, metadata.MsgQueryInfo, nil), nil
+}
+
+// withoutLabel returns the series without the label, copying it only when it has the label.
+func withoutLabel(series map[string]string, name string) map[string]string {
+	if _, ok := series[name]; !ok {
+		return series
+	}
+	out := make(map[string]string, len(series)-1)
+	for k, v := range series {
+		if k != name {
+			out[k] = v
+		}
+	}
+	return out
 }

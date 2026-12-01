@@ -292,8 +292,9 @@ func spanSetVmQueryClusterIfPresent(span *trace.Span, prefix string, v *metadata
 }
 
 // vectorFormat converts an instant result. Unless keep is set, the system label is stripped from the series and
-// samples left with the same labels are merged (see systemlabel.MergeVector); relabeled tells how to report a
-// collision of two salted samples.
+// samples left with the same labels are merged (see systemlabel.MergeVector). relabeled (Result.Relabels) means equal
+// labels may belong to different entities: nothing is merged then, and a collision of two salted samples is reported
+// as the expression's.
 func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Vector, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-vectorFormat")
 	defer formatSpan.End(&err)
@@ -359,7 +360,7 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 				merged     bool
 				collisions int
 			)
-			if vector, merged, collisions = systemlabel.MergeVector(vector, salted); merged {
+			if vector, merged, collisions = systemlabel.MergeVector(vector, salted, !relabeled); merged {
 				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
 			}
 			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
@@ -371,8 +372,9 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 }
 
 // matrixFormat converts a range (or instant) result. Unless keep is set, the system label is stripped from the series
-// and series left with the same labels are merged (see systemlabel.MergeMatrix); relabeled tells how to report a
-// collision of two salted series.
+// and series left with the same labels are merged (see systemlabel.MergeMatrix). relabeled (Result.Relabels) means
+// equal labels may belong to different entities: nothing is merged then, and a collision of two salted series is
+// reported as the expression's.
 func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Matrix, partial bool, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-matrixFormat")
 	defer formatSpan.End(&err)
@@ -458,7 +460,7 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 				merged     bool
 				collisions int
 			)
-			if matrix, merged, collisions = systemlabel.MergeMatrix(matrix, salted); merged {
+			if matrix, merged, collisions = systemlabel.MergeMatrix(matrix, salted, !relabeled); merged {
 				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
 			}
 			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)

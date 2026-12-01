@@ -159,7 +159,7 @@ func asQueryPath(m promql.Matrix, keep bool) promql.Matrix {
 		out = append(out, promql.Series{Metric: ls, Points: s.Points})
 		salted = append(salted, stripped)
 	}
-	out, _, _ = MergeMatrix(out, salted)
+	out, _, _ = MergeMatrix(out, salted, true)
 	return out
 }
 

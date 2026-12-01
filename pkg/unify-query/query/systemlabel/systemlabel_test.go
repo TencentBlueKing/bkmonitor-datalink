@@ -23,9 +23,9 @@ import (
 // grouping or a vector-to-vector matching without on(...) gets the label; everything else is printed back unchanged.
 func TestRewrite(t *testing.T) {
 	cases := []struct {
-		name, in, want     string
-		without, ignoring  int
-		explicit, relabels bool
+		name, in, want             string
+		without, ignoring, wrapped int
+		explicit, relabels         bool
 	}{
 		// aggregations
 		{name: "by keeps its grouping", in: `sum by (pod) (a)`, want: `sum by (pod) (a)`},
@@ -59,7 +59,7 @@ func TestRewrite(t *testing.T) {
 		{name: "vector function", in: `vector(1) + a`, want: `vector(1) + ignoring (bk_salt) a`, ignoring: 1},
 		// functions
 		{name: "rate", in: `rate(a[5m])`, want: `rate(a[5m])`},
-		{name: "histogram_quantile", in: `histogram_quantile(0.9, rate(a[5m]))`, want: `histogram_quantile(0.9, rate(a[5m]))`},
+		{name: "histogram_quantile", in: `histogram_quantile(0.9, rate(a[5m]))`, want: `histogram_quantile(0.9, sum without (bk_salt) (rate(a[5m])))`, wrapped: 1},
 		{name: "histogram_quantile over by le", in: `histogram_quantile(0.9, sum by (le) (rate(a[5m])))`, want: `histogram_quantile(0.9, sum by (le) (rate(a[5m])))`},
 		{name: "label_replace on other labels", in: `sum without (pod) (label_replace(a, "x", "$1", "pod", "(.*)"))`, want: `sum without (pod, bk_salt) (label_replace(a, "x", "$1", "pod", "(.*)"))`, without: 1, relabels: true},
 		{name: "label_join on other labels", in: `label_join(a, "x", "-", "pod", "container")`, want: `label_join(a, "x", "-", "pod", "container")`, relabels: true},
@@ -84,7 +84,7 @@ func TestRewrite(t *testing.T) {
 			require.NoError(t, err)
 			out, res := Rewrite(expr)
 			assert.Equal(t, c.want, out.String())
-			assert.Equal(t, Result{Explicit: c.explicit, WithoutAdded: c.without, IgnoringAdded: c.ignoring, Relabels: c.relabels}, res)
+			assert.Equal(t, Result{Explicit: c.explicit, WithoutAdded: c.without, IgnoringAdded: c.ignoring, HistogramWrapped: c.wrapped, Relabels: c.relabels}, res)
 
 			// The rewritten expression is valid PromQL and rewriting it again changes nothing.
 			reparsed, err := parser.ParseExpr(out.String())
@@ -93,6 +93,7 @@ func TestRewrite(t *testing.T) {
 			assert.Equal(t, c.want, again.String())
 			assert.Equal(t, 0, res2.WithoutAdded)
 			assert.Equal(t, 0, res2.IgnoringAdded)
+			assert.Equal(t, 0, res2.HistogramWrapped)
 			assert.Equal(t, c.explicit, res2.Explicit)
 			assert.Equal(t, c.relabels, res2.Relabels)
 		})
@@ -165,7 +166,7 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: other, Points: []promql.Point{{T: 1, V: 9}}},
 		{Metric: entity, Points: []promql.Point{{T: 3, V: 3}, {T: 4, V: 4}, {T: 5, V: 5}}},
 	}
-	out, merged, collisions := MergeMatrix(m, []bool{false, false, true})
+	out, merged, collisions := MergeMatrix(m, []bool{false, false, true}, true)
 	require.True(t, merged)
 	assert.Equal(t, 0, collisions, "an unsalted series and a salted one are the switch, not a collision")
 	assert.Equal(t, promql.Matrix{
@@ -178,7 +179,7 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 3, V: 3}}},
 		{Metric: entity, Points: []promql.Point{{T: 3, V: 30}}},
 	}
-	out, merged, collisions = MergeMatrix(m, []bool{true, false})
+	out, merged, collisions = MergeMatrix(m, []bool{true, false}, true)
 	require.True(t, merged)
 	assert.Equal(t, 0, collisions)
 	assert.Equal(t, []promql.Point{{T: 3, V: 3}}, out[0].Points)
@@ -188,7 +189,7 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}}},
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 2}}},
 	}
-	out, merged, collisions = MergeMatrix(m, []bool{true, true})
+	out, merged, collisions = MergeMatrix(m, []bool{true, true}, true)
 	assert.False(t, merged)
 	assert.Equal(t, 1, collisions, "two salted series with the same labels are counted")
 	assert.Equal(t, m, out)
@@ -200,7 +201,7 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 2}}},
 		{Metric: other, Points: []promql.Point{{T: 1, V: 2}}},
 	}
-	out, merged, collisions = MergeMatrix(m, []bool{true, true, true, true})
+	out, merged, collisions = MergeMatrix(m, []bool{true, true, true, true}, true)
 	assert.False(t, merged)
 	assert.Equal(t, 2, collisions)
 	assert.Equal(t, m, out)
@@ -211,7 +212,7 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 2, V: 2}}},
 		{Metric: entity, Points: []promql.Point{{T: 2, V: 3}}},
 	}
-	out, merged, collisions = MergeMatrix(m, []bool{false, true, true})
+	out, merged, collisions = MergeMatrix(m, []bool{false, true, true}, true)
 	require.True(t, merged)
 	assert.Equal(t, 1, collisions)
 	assert.Equal(t, promql.Matrix{
@@ -224,7 +225,7 @@ func TestMergeMatrix(t *testing.T) {
 		{Metric: entity, Points: []promql.Point{{T: 1, V: 1}}},
 		{Metric: other, Points: []promql.Point{{T: 1, V: 2}}},
 	}
-	out, merged, collisions = MergeMatrix(m, []bool{true, false})
+	out, merged, collisions = MergeMatrix(m, []bool{true, false}, true)
 	assert.False(t, merged)
 	assert.Equal(t, 0, collisions)
 	assert.Equal(t, m, out)
@@ -238,7 +239,7 @@ func TestMergeVector(t *testing.T) {
 		{Metric: other, Point: promql.Point{T: 5, V: 9}},
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 	}
-	out, merged, collisions := MergeVector(v, []bool{false, false, true})
+	out, merged, collisions := MergeVector(v, []bool{false, false, true}, true)
 	require.True(t, merged)
 	assert.Equal(t, 0, collisions)
 	assert.Equal(t, promql.Vector{
@@ -250,7 +251,7 @@ func TestMergeVector(t *testing.T) {
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 		{Metric: other, Point: promql.Point{T: 5, V: 9}},
 	}
-	out, merged, collisions = MergeVector(v, []bool{true, false})
+	out, merged, collisions = MergeVector(v, []bool{true, false}, true)
 	assert.False(t, merged)
 	assert.Equal(t, 0, collisions)
 	assert.Equal(t, v, out)
@@ -259,7 +260,7 @@ func TestMergeVector(t *testing.T) {
 		{Metric: entity, Point: promql.Point{T: 5, V: 3}},
 		{Metric: entity, Point: promql.Point{T: 5, V: 4}},
 	}
-	out, merged, collisions = MergeVector(v, []bool{true, true})
+	out, merged, collisions = MergeVector(v, []bool{true, true}, true)
 	assert.False(t, merged)
 	assert.Equal(t, 1, collisions)
 	assert.Equal(t, v, out)
@@ -288,5 +289,129 @@ func BenchmarkRewrite(b *testing.B) {
 		for _, e := range exprs {
 			Rewrite(e)
 		}
+	}
+}
+
+// histogram_quantile groups its buckets by every label but le: a bucket argument that can carry the label is summed
+// without it first; one shown to be free of it is left alone.
+func TestRewriteHistogramQuantile(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		wrapped  int
+	}{
+		{`histogram_quantile(0.5, h)`, `histogram_quantile(0.5, sum without (bk_salt) (h))`, 1},
+		{`histogram_quantile(0.5, rate(h[5m]))`, `histogram_quantile(0.5, sum without (bk_salt) (rate(h[5m])))`, 1},
+		{`histogram_quantile(0.5, sum by (le) (rate(h[5m])))`, `histogram_quantile(0.5, sum by (le) (rate(h[5m])))`, 0},
+		{`histogram_quantile(0.5, sum without (target) (rate(h[5m])))`, `histogram_quantile(0.5, sum without (target, bk_salt) (rate(h[5m])))`, 0},
+		{`histogram_quantile(0.5, h{le!="+Inf"} or sum by (target, le) (h{le="+Inf"}))`,
+			`histogram_quantile(0.5, sum without (bk_salt) (h{le!="+Inf"} or ignoring (bk_salt) sum by (target, le) (h{le="+Inf"})))`, 1},
+		{`histogram_quantile(0.5, sum by (le) (h) or sum by (le) (g))`, `histogram_quantile(0.5, sum by (le) (h) or ignoring (bk_salt) sum by (le) (g))`, 0},
+		{`histogram_quantile(0.5, h * on (target) group_left g)`, `histogram_quantile(0.5, sum without (bk_salt) (h * on (target) group_left () g))`, 1},
+		{`histogram_quantile(0.5, sum by (le) (h) * 2)`, `histogram_quantile(0.5, sum by (le) (h) * 2)`, 0},
+		{`histogram_quantile(0.5, h / g)`, `histogram_quantile(0.5, h / ignoring (bk_salt) g)`, 0},
+		{`histogram_quantile(0.5, h / on (target, le) g)`, `histogram_quantile(0.5, h / on (target, le) g)`, 0},
+		{`histogram_quantile(0.5, h and g)`, `histogram_quantile(0.5, sum without (bk_salt) (h and ignoring (bk_salt) g))`, 1},
+		{`histogram_quantile(0.5, sum by (le) (h) unless g)`, `histogram_quantile(0.5, sum by (le) (h) unless ignoring (bk_salt) g)`, 0},
+		{`histogram_quantile(0.5, topk(3, h))`, `histogram_quantile(0.5, sum without (bk_salt) (topk(3, h)))`, 1},
+		{`histogram_quantile(0.5, topk(3, sum by (le) (h)))`, `histogram_quantile(0.5, topk(3, sum by (le) (h)))`, 0},
+		{`histogram_quantile(0.5, label_replace(sum by (le) (h), "a", "b", "", ""))`, `histogram_quantile(0.5, label_replace(sum by (le) (h), "a", "b", "", ""))`, 0},
+		{`histogram_quantile(0.5, max_over_time(sum by (le) (h)[5m:1m]))`, `histogram_quantile(0.5, max_over_time(sum by (le) (h)[5m:1m]))`, 0},
+		{`histogram_quantile(0.5, max_over_time(h[5m]))`, `histogram_quantile(0.5, sum without (bk_salt) (max_over_time(h[5m])))`, 1},
+		{`histogram_quantile(0.5, absent(h))`, `histogram_quantile(0.5, absent(h))`, 0},
+		{`histogram_quantile(0.5, absent(h{bk_salt="3"}))`, `histogram_quantile(0.5, sum without (bk_salt) (absent(h{bk_salt="3"})))`, 1},
+		{`histogram_quantile(0.5, vector(1))`, `histogram_quantile(0.5, vector(1))`, 0},
+		{`histogram_quantile(0.5, -h)`, `histogram_quantile(0.5, sum without (bk_salt) (-h))`, 1},
+		{`histogram_quantile(0.5, (sum by (le) (h)))`, `histogram_quantile(0.5, (sum by (le) (h)))`, 0},
+		{`histogram_quantile(0.5, g * on (target) group_right h)`, `histogram_quantile(0.5, sum without (bk_salt) (g * on (target) group_right () h))`, 1},
+		{`histogram_quantile(0.5, sum by (le) (h) * on (le) group_left (x) g)`, `histogram_quantile(0.5, sum by (le) (h) * on (le) group_left (x) g)`, 0},
+		{`histogram_quantile(scalar(sum(x)), h)`, `histogram_quantile(scalar(sum(x)), sum without (bk_salt) (h))`, 1},
+		{`histogram_quantile(0.5, histogram_quantile(0.5, h))`, `histogram_quantile(0.5, histogram_quantile(0.5, sum without (bk_salt) (h)))`, 1},
+	} {
+		expr, err := parser.ParseExpr(c.in)
+		require.NoError(t, err, c.in)
+		got, res := Rewrite(expr)
+		assert.Equal(t, c.want, got.String(), c.in)
+		assert.Equal(t, c.wrapped, res.HistogramWrapped, c.in)
+
+		// Idempotent: a second rewrite changes nothing more.
+		again, err := parser.ParseExpr(got.String())
+		require.NoError(t, err)
+		twice, res2 := Rewrite(again)
+		assert.Equal(t, c.want, twice.String(), "twice: %s", c.in)
+		assert.Zero(t, res2.HistogramWrapped, "twice: %s", c.in)
+	}
+
+	// Explicit: left as written, nothing wrapped.
+	expr, err := parser.ParseExpr(`histogram_quantile(0.5, sum by (le, bk_salt) (h))`)
+	require.NoError(t, err)
+	got, res := Rewrite(expr)
+	assert.Equal(t, `histogram_quantile(0.5, sum by (le, bk_salt) (h))`, got.String())
+	assert.True(t, res.Explicit)
+	assert.Zero(t, res.HistogramWrapped)
+}
+
+// Relabels: whatever can make the labels of different entities equal.
+func TestRewriteRelabels(t *testing.T) {
+	for _, c := range []struct {
+		q        string
+		relabels bool
+	}{
+		{`rate(a[5m])`, false},
+		{`{__name__="a", pod="p"}`, false},
+		{`rate({__name__=~"a|b"}[5m])`, true},
+		{`{__name__!="a", pod="p"}`, true},
+		{`{pod="p"}`, true},
+		{`label_replace(a, "pod", "w", "", "")`, true},
+		{`label_join(a, "x", "-", "pod")`, true},
+		{`a * on (pod) group_left (node) b`, true},
+		{`a * on (pod) group_left b`, false},
+		{`sum by (pod) (a)`, false},
+	} {
+		expr, err := parser.ParseExpr(c.q)
+		require.NoError(t, err, c.q)
+		_, res := Rewrite(expr)
+		assert.Equal(t, c.relabels, res.Relabels, c.q)
+	}
+}
+
+func TestSpansMetrics(t *testing.T) {
+	assert.False(t, SpansMetrics(map[string]string{"a": `__name__="a_value", result_table_id="rt"`}))
+	assert.True(t, SpansMetrics(map[string]string{"a": `__name__="a_value"`, "b": `result_table_id="rt", __name__=~"b_.*"`}))
+	assert.True(t, SpansMetrics(map[string]string{"a": `__name__!~"x"`}))
+	assert.True(t, SpansMetrics(map[string]string{"a": `__name__!="x"`}))
+	assert.False(t, SpansMetrics(nil))
+}
+
+// Labels the expression may have made equal for different entities stay apart: the merge is only for one entity
+// before and after the label started.
+func TestMergeLeavesUnknownEntitiesApart(t *testing.T) {
+	w := labels.FromStrings("pod", "w")
+	m := promql.Matrix{
+		{Metric: w, Points: []promql.Point{{T: 1, V: 1}}},
+		{Metric: w, Points: []promql.Point{{T: 1, V: 2}}},
+	}
+	out, merged, collisions := MergeMatrix(m, []bool{false, true}, false)
+	assert.False(t, merged)
+	assert.Zero(t, collisions)
+	assert.Equal(t, m, out)
+
+	v := promql.Vector{{Metric: w, Point: promql.Point{T: 1, V: 1}}, {Metric: w, Point: promql.Point{T: 1, V: 2}}}
+	outV, merged, _ := MergeVector(v, []bool{false, true}, false)
+	assert.False(t, merged)
+	assert.Equal(t, v, outV)
+
+	// Two salted series colliding are still counted.
+	_, _, collisions = MergeMatrix(promql.Matrix{{Metric: w}, {Metric: w}}, []bool{true, true}, false)
+	assert.Equal(t, 1, collisions)
+}
+
+// Off, the labels come sorted too: the sort only fixes the order the map gave at random.
+func TestLabelsSortedWithTheSwitchOff(t *testing.T) {
+	switchOff(t)
+	m := map[string]string{"pod": "p1", Salt: "7", "namespace": "n", "a": "1", "z": "2"}
+	for i := 0; i < 20; i++ {
+		ls, stripped := Labels(m, false)
+		assert.False(t, stripped)
+		assert.Equal(t, labels.FromMap(m), ls)
 	}
 }

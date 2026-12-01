@@ -12,14 +12,17 @@
 // The ingestion pipeline adds Salt to metric series: a bucket number derived from a subset of the series' own labels
 // (its salt key), so a series keeps one Salt value and the series count does not change. Salt only changes a query's
 // result where the query groups or matches on "all labels except some": there Salt becomes one more dimension, so a
-// group splits or two operands stop matching. Rewrite closes those two places on the expression; the result paths
-// strip Salt from the series they return. On data without Salt both are identities, so neither depends on whether an
-// environment writes Salt yet.
+// group splits or two operands stop matching. histogram_quantile is the third such place: it groups its buckets by all
+// labels except le, so a vector mixing salted and unsalted buckets of one histogram splits it. Rewrite closes those
+// places on the expression; the result paths strip Salt from the series they return. On data without Salt both are
+// identities, so neither depends on whether an environment writes Salt yet. Where the package cannot tell that two
+// series are one entity, it keeps the behaviour from before Salt existed rather than guess.
 package systemlabel
 
 import (
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -38,14 +41,19 @@ type Result struct {
 	WithoutAdded int
 	// IgnoringAdded counts the vector matchings Salt was added to as an ignored label.
 	IgnoringAdded int
-	// Relabels is set when the expression rewrites other labels: label_replace, label_join, or group_left/group_right
-	// carrying labels over from the other side. Those can turn two series' labels, salt key included, into the same
-	// labels, so salted series colliding once Salt is stripped are then the expression's doing, not the ingestion's.
+	// HistogramWrapped counts the histogram_quantile arguments wrapped in sum without (Salt): arguments the rewrite
+	// cannot show to be free of Salt.
+	HistogramWrapped int
+	// Relabels is set when the expression can make the labels of two different entities equal: label_replace,
+	// label_join, group_left/group_right carrying labels over from the other side, or a selector that does not name a
+	// single metric (two metrics meet once a function drops the name). Series with equal labels once Salt is stripped
+	// are then not known to be one entity, so the result paths keep them apart, as before Salt existed.
 	Relabels bool
 }
 
 // Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
-// does not match with on(...). It changes expr in place and returns it. An expression that uses Salt itself (see
+// does not match with on(...), and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is
+// free of Salt already (saltFree). It changes expr in place and returns it. An expression that uses Salt itself (see
 // Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once. With the switch off
 // (Enabled) the expression is returned untouched with a zero Result.
 func Rewrite(expr parser.Expr) (parser.Expr, Result) {
@@ -57,8 +65,13 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 		res.Explicit = true
 		return expr, res
 	}
+	var histograms []*parser.Call
 	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
 		switch n := node.(type) {
+		case *parser.VectorSelector:
+			if !namesOneMetric(n) {
+				res.Relabels = true
+			}
 		case *parser.AggregateExpr:
 			if n.Without && !slices.Contains(n.Grouping, Salt) {
 				// Clip: the structured entry hands its Dimensions slice over as Grouping (structured/method.go), so
@@ -70,6 +83,9 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 		case *parser.Call:
 			if n.Func != nil && (n.Func.Name == "label_replace" || n.Func.Name == "label_join") {
 				res.Relabels = true
+			}
+			if n.Func != nil && n.Func.Name == "histogram_quantile" && len(n.Args) == 2 {
+				histograms = append(histograms, n)
 			}
 		case *parser.BinaryExpr:
 			if n.VectorMatching != nil && len(n.VectorMatching.Include) > 0 {
@@ -93,7 +109,126 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 		}
 		return nil
 	})
+	// After the walk: saltFree reads the without groupings and ignored labels the walk has just added. Innermost first
+	// (the walk lists a call before the calls inside it), so an outer call sees its inner one already wrapped.
+	for i := len(histograms) - 1; i >= 0; i-- {
+		call := histograms[i]
+		if saltFree(call.Args[1]) {
+			continue
+		}
+		call.Args[1] = &parser.AggregateExpr{Op: parser.SUM, Expr: call.Args[1], Grouping: []string{Salt}, Without: true}
+		res.HistogramWrapped++
+	}
 	return expr, res
+}
+
+// namesOneMetric reports whether a selector names exactly one metric: by name or by an equality on __name__.
+func namesOneMetric(vs *parser.VectorSelector) bool {
+	if vs.Name != "" {
+		return true
+	}
+	for _, m := range vs.LabelMatchers {
+		if m.Name == labels.MetricName && m.Type == labels.MatchEqual {
+			return true
+		}
+	}
+	return false
+}
+
+// saltFree reports whether no series of the expression's result can carry Salt, read on the rewritten expression. It
+// answers false whenever it cannot tell: a false only costs histogram_quantile an aggregation that is an identity on
+// data without Salt.
+func saltFree(e parser.Expr) bool {
+	switch n := e.(type) {
+	case *parser.NumberLiteral, *parser.StringLiteral:
+		return true
+	case *parser.ParenExpr:
+		return saltFree(n.Expr)
+	case *parser.UnaryExpr:
+		return saltFree(n.Expr)
+	case *parser.StepInvariantExpr:
+		return saltFree(n.Expr)
+	case *parser.SubqueryExpr:
+		return saltFree(n.Expr)
+	case *parser.AggregateExpr:
+		switch n.Op {
+		case parser.TOPK, parser.BOTTOMK:
+			// They pick series and keep the input's labels.
+			return saltFree(n.Expr)
+		}
+		if n.Without {
+			return slices.Contains(n.Grouping, Salt)
+		}
+		return !slices.Contains(n.Grouping, Salt)
+	case *parser.BinaryExpr:
+		lv, rv := n.LHS.Type() == parser.ValueTypeVector, n.RHS.Type() == parser.ValueTypeVector
+		switch {
+		case !lv && !rv:
+			return true
+		case !rv:
+			return saltFree(n.LHS)
+		case !lv:
+			return saltFree(n.RHS)
+		}
+		m := n.VectorMatching
+		if m == nil {
+			return false
+		}
+		switch n.Op {
+		case parser.LAND, parser.LUNLESS:
+			return saltFree(n.LHS)
+		case parser.LOR:
+			return saltFree(n.LHS) && saltFree(n.RHS)
+		}
+		switch m.Card {
+		case parser.CardOneToOne:
+			// The result keeps only the on labels, or drops the ignored ones.
+			if m.On {
+				return !slices.Contains(m.MatchingLabels, Salt)
+			}
+			return slices.Contains(m.MatchingLabels, Salt) || saltFree(n.LHS)
+		case parser.CardManyToOne:
+			return saltFree(n.LHS) && !slices.Contains(m.Include, Salt)
+		case parser.CardOneToMany:
+			return saltFree(n.RHS) && !slices.Contains(m.Include, Salt)
+		}
+		return false
+	case *parser.Call:
+		if n.Func == nil {
+			return false
+		}
+		switch n.Func.Name {
+		case "absent", "absent_over_time":
+			// The result's labels are the selector's equality matchers.
+			for _, arg := range n.Args {
+				found := false
+				parser.Inspect(arg, func(node parser.Node, _ []parser.Node) error {
+					if vs, ok := node.(*parser.VectorSelector); ok {
+						for _, m := range vs.LabelMatchers {
+							if m.Name == Salt {
+								found = true
+							}
+						}
+					}
+					return nil
+				})
+				if found {
+					return false
+				}
+			}
+			return true
+		}
+		for _, arg := range n.Args {
+			switch arg.Type() {
+			case parser.ValueTypeVector, parser.ValueTypeMatrix:
+				if !saltFree(arg) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // usesSalt reports whether the expression puts Salt into its output on purpose: grouping by it, matching on it, carrying
@@ -161,22 +296,14 @@ func stringArg(e parser.Node) string {
 	return ""
 }
 
-// Labels builds sorted labels from a series' label map. Unless keep is set, Salt is left out and stripped reports
-// whether the map had it.
+// Labels builds sorted labels from a series' label map. With the switch on and keep unset, Salt is left out and
+// stripped reports whether the map had it. Off, every label is kept; the sort only fixes the order, which the map gave
+// at random before.
 func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
-	if !Enabled() {
-		// Off: the labels exactly as the VM result conversion built them before, Salt or not.
-		ls = make(labels.Labels, len(m))
-		i := 0
-		for name, value := range m {
-			ls[i] = labels.Label{Name: name, Value: value}
-			i++
-		}
-		return ls, false
-	}
+	strip := Enabled() && !keep
 	ls = make(labels.Labels, 0, len(m))
 	for name, value := range m {
-		if name == Salt && !keep {
+		if strip && name == Salt {
 			stripped = true
 			continue
 		}
@@ -195,10 +322,11 @@ func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
 // anything was merged. collisions counts the salted series whose labels equal an earlier salted series' once stripped
 // (k-1 for k such series). The label is derived from the series' own dimensions, so unless the expression rewrote
 // labels (Result.Relabels: label_replace, label_join, group_left/group_right include) this is a defect where the label
-// is written; the caller reports the two cases apart.
-func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged bool, collisions int) {
+// is written; the caller reports the two cases apart. With sameEntity unset (Result.Relabels), equal labels do not
+// show one entity: nothing is merged, only the collisions are counted.
+func MergeMatrix(matrix promql.Matrix, salted []bool, sameEntity bool) (out promql.Matrix, merged bool, collisions int) {
 	groups, collisions := pairUp(len(matrix), func(i int) labels.Labels { return matrix[i].Metric }, salted)
-	if len(groups) == len(matrix) {
+	if !sameEntity || len(groups) == len(matrix) {
 		return matrix, false, collisions
 	}
 	out = make(promql.Matrix, 0, len(groups))
@@ -229,10 +357,10 @@ func MergeMatrix(matrix promql.Matrix, salted []bool) (out promql.Matrix, merged
 }
 
 // MergeVector is MergeMatrix for an instant result: of an unsalted and a salted sample with the same labels, the salted
-// one is kept. collisions is counted as in MergeMatrix.
-func MergeVector(vector promql.Vector, salted []bool) (out promql.Vector, merged bool, collisions int) {
+// one is kept. collisions and sameEntity are as in MergeMatrix.
+func MergeVector(vector promql.Vector, salted []bool, sameEntity bool) (out promql.Vector, merged bool, collisions int) {
 	groups, collisions := pairUp(len(vector), func(i int) labels.Labels { return vector[i].Metric }, salted)
-	if len(groups) == len(vector) {
+	if !sameEntity || len(groups) == len(vector) {
 		return vector, false, collisions
 	}
 	out = make(promql.Vector, 0, len(groups))
@@ -288,6 +416,19 @@ func WithoutSalt(names []string) []string {
 		return names
 	}
 	return slices.DeleteFunc(names, func(name string) bool { return name == Salt })
+}
+
+// SpansMetrics reports whether a VM metric filter condition can select more than one metric: a regular expression or a
+// negative match on the metric name. Such a reference makes Result.Relabels true, as a selector without a single metric
+// name does.
+func SpansMetrics(conditions map[string]string) bool {
+	for _, c := range conditions {
+		if strings.Contains(c, labels.MetricName+"=~") || strings.Contains(c, labels.MetricName+"!~") ||
+			strings.Contains(c, labels.MetricName+"!=") {
+			return true
+		}
+	}
+	return false
 }
 
 // Hidden tells whether a series listing leaves the label name out: Salt, unless the request names it. Always false with

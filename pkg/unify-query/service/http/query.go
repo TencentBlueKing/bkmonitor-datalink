@@ -1022,6 +1022,7 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 		if err != nil {
 			return instance, stmt, routeInfo, err
 		}
+		systemLabelsSpanMetrics(ctx, vmExpand)
 		metadata.SetExpand(ctx, vmExpand)
 		instance = prometheus.GetTsDbInstance(ctx, &metadata.Query{
 			// 兼容 storage 结构体，用于单元测试
@@ -1237,6 +1238,7 @@ func queryTsNamedOutputs(ctx context.Context, queryTs *structured.QueryTs) (*Nam
 				if err != nil {
 					return nil, err
 				}
+				systemLabelsSpanMetrics(outputCtx, vmExpand)
 				metadata.SetExpand(outputCtx, vmExpand)
 				return expr, nil
 			},
@@ -1625,4 +1627,13 @@ func hideSystemLabels(ctx context.Context, expr parser.Expr) parser.Expr {
 		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelIgnoringAdded)
 	}
 	return expr
+}
+
+// systemLabelsSpanMetrics marks the request when a reference's VM condition can select more than one metric: series of
+// two metrics can meet once a function drops the name, so the result path must not merge them as one entity.
+func systemLabelsSpanMetrics(ctx context.Context, vmExpand *metadata.VmExpand) {
+	if !systemlabel.Enabled() || vmExpand == nil || !systemlabel.SpansMetrics(vmExpand.MetricFilterCondition) {
+		return
+	}
+	metadata.GetQueryParams(ctx).SetSystemLabelRelabels(true)
 }

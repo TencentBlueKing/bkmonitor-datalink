@@ -304,3 +304,44 @@ func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"__name__", "bk_salt", "namespace"}, names)
 }
+
+// An expression that can make the labels of different entities equal (label_replace folding two pods into one name)
+// keeps every series: an unsalted and a salted series left with equal labels are not taken for one entity. Off, VM's
+// two series come back as two too.
+func TestRelabeledResultIsNotMerged(t *testing.T) {
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-relabeled")
+	var spanErr error
+	defer span.End(&spanErr)
+	matrix := []Series{
+		{Metric: Metric{"pod": "w"}, Values: []Value{{60, "1"}}},
+		{Metric: Metric{"pod": "w", "bk_salt": "5"}, Values: []Value{{60, "2"}}},
+	}
+	vector := []Series{
+		{Metric: Metric{"pod": "w"}, Value: Value{60, "1"}},
+		{Metric: Metric{"pod": "w", "bk_salt": "5"}, Value: Value{60, "2"}},
+	}
+	values := func(m promql.Matrix) []float64 {
+		var out []float64
+		for _, s := range m {
+			for _, p := range s.Points {
+				out = append(out, p.V)
+			}
+		}
+		return out
+	}
+	for _, on := range []bool{false, true} {
+		switchSystemLabel(t, on)
+		got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, matrix), span, false, true)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []float64{1, 2}, values(got), "on=%v: both kept", on)
+		vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, vector), span, false, true)
+		require.NoError(t, err)
+		assert.Len(t, vec, 2, "on=%v: both kept", on)
+	}
+
+	// The same two series from an expression that rewrites no labels are one entity before and after the switch.
+	switchSystemLabel(t, true)
+	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, matrix), span, false, false)
+	require.NoError(t, err)
+	assert.Equal(t, []float64{2}, values(got))
+}

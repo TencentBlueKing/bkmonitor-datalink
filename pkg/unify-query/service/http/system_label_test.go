@@ -100,6 +100,11 @@ func TestQueryPromQLHidesTheSystemLabel(t *testing.T) {
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "3"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "4"}, Values: []victoriaMetrics.Value{{1741056600, "2"}}},
 		),
+		// Every pod folded into one name: one pod's series written before the label started, the other's after.
+		`label_replace(a, "pod", "w", "", "")`: matrix(
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "5"}, Values: []victoriaMetrics.Value{{1741056600, "2"}}},
+		),
 		`sum by (bk_salt) (a)`: matrix(
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"bk_salt": "3"}, Values: []victoriaMetrics.Value{{1741056600, "4"}}},
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"bk_salt": "7"}, Values: []victoriaMetrics.Value{{1741056600, "5"}}},
@@ -163,6 +168,18 @@ func TestQueryPromQLHidesTheSystemLabel(t *testing.T) {
 		require.Len(t, got, 2, "both kept")
 		assert.Equal(t, plain+1, systemLabelCount(t, "salted_collision"))
 		assert.Equal(t, relabel, systemLabelCount(t, "salted_collision_relabel"))
+	})
+	t.Run("label_replace folding two pods keeps both", func(t *testing.T) {
+		got := run(t, `label_replace(container_cpu_usage_seconds_total, "pod", "w", "", "")`)
+		require.Len(t, got, 2, "two pods, not one entity")
+		var values []any
+		for _, s := range got {
+			assert.Equal(t, []string{"pod"}, s.GroupKeys)
+			for _, v := range s.Values {
+				values = append(values, v[1])
+			}
+		}
+		assert.ElementsMatch(t, []any{float64(1), float64(2)}, values)
 	})
 	t.Run("grouping by the label keeps it", func(t *testing.T) {
 		before := systemLabelCount(t, "explicit")
@@ -279,6 +296,10 @@ func TestQueryPromQLSwitchOffSendsTheQueryAsWritten(t *testing.T) {
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "p1"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
 			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "p1", "bk_salt": "7"}, Values: []victoriaMetrics.Value{{1741057200, "2"}}},
 		),
+		`label_replace(a, "pod", "w", "", "")`: matrix(
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w"}, Values: []victoriaMetrics.Value{{1741056600, "1"}}},
+			victoriaMetrics.Series{Metric: victoriaMetrics.Metric{"pod": "w", "bk_salt": "5"}, Values: []victoriaMetrics.Value{{1741056600, "2"}}},
+		),
 	}
 	set := map[string]any{}
 	for stmt, data := range answers {
@@ -317,6 +338,8 @@ func TestQueryPromQLSwitchOffSendsTheQueryAsWritten(t *testing.T) {
 	got = run(t, `container_cpu_usage_seconds_total / kube_pod_info`)
 	require.Len(t, got, 2, "not merged")
 	assert.ElementsMatch(t, [][]string{{"pod"}, {"bk_salt", "pod"}}, [][]string{got[0].GroupKeys, got[1].GroupKeys})
+	got = run(t, `label_replace(container_cpu_usage_seconds_total, "pod", "w", "", "")`)
+	require.Len(t, got, 2, "as VM returned them")
 	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted while off")
 }
 

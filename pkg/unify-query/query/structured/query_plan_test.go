@@ -177,6 +177,38 @@ func TestEventAggregateQueryPlanScope(t *testing.T) {
 	}
 }
 
+func TestEventHistogramGroupDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		value, bucket, extra, want []string
+	}{
+		{"value", []string{"zone", "app"}, nil, nil, []string{"zone", "app"}},
+		{"histogram", nil, []string{"zone", "app"}, nil, []string{"zone", "app"}},
+		{"add_dimensions", nil, nil, []string{"app"}, []string{"app"}},
+		{"overlap", []string{"zone", "app"}, []string{"team", "app"}, nil, []string{"zone", "app", "team"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, q, _ := rawPlanFixture()
+			q.Reference = true
+			q.AddDimensions = tc.extra
+			item := q.QueryList[0]
+			item.NotPromFunc = true
+			item.AggregateMethodList = AggregateMethodList{
+				{Method: "avg", Dimensions: tc.value},
+				{Method: "date_histogram", Window: "1m", Dimensions: tc.bucket},
+			}
+			ref, err := q.ToQueryReference(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 2, ref.Count())
+			ref.Range("", func(target *metadata.Query) {
+				require.Equal(t, tc.want, target.Aggregates[0].Dimensions)
+				require.Empty(t, target.Aggregates[1].Dimensions)
+				require.Equal(t, time.Minute, target.Aggregates[1].Window)
+			})
+		})
+	}
+}
+
 func TestRawQueryPlanDistinguishesEffectiveStorageTargets(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -157,3 +157,74 @@ func TestReferenceAcrossStorageRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestReferenceMissingStorageInstances(t *testing.T) {
+	mock.Init()
+	promql.MockEngine()
+	const esURL = "http://reference-available.example.test"
+	const index = "route_availability"
+	const base int64 = 1700000000000
+	available := query.Record{StorageID: "reference-available", EnableTime: base/1000 - 3600}
+	missing := query.Record{StorageID: "reference-missing", EnableTime: base/1000 + 4}
+	tsdb.SetStorage(available.StorageID, &tsdb.Storage{Type: metadata.ElasticsearchStorageType, Address: esURL})
+	registerRawESBatchMappingResponder(t, esURL, index)
+	httpmock.RegisterResponder(http.MethodPost, esURL+"/"+index+"/_search", httpmock.NewStringResponder(http.StatusOK,
+		`{"_shards":{"total":1,"successful":1,"failed":0},"aggregations":{"_value":{"value":2}}}`))
+	for _, tc := range []struct {
+		name, source           string
+		routes                 query.StorageClusterRecords
+		from, to               int64
+		wantPartial, wantError bool
+	}{
+		{"日志一侧缺实例", "bklog", query.StorageClusterRecords{available, missing}, 0, 7000, true, false},
+		{"APM 重叠候选缺实例", "bkapm", query.StorageClusterRecords{available, missing}, 0, 999, true, false},
+		{"监控有效分段缺实例", "bkmonitor", query.StorageClusterRecords{available, missing}, 0, 7000, true, false},
+		{"监控未生效分段缺实例", "bkmonitor", query.StorageClusterRecords{available, missing}, 0, 999, false, false},
+		{"日志全部实例缺失", "bklog", query.StorageClusterRecords{missing}, 4000, 7000, false, true},
+		{"完整的日志计数", "bklog", query.StorageClusterRecords{available}, 0, 7000, false, false},
+	} {
+		for _, allowPartialShards := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/partial_shards=%t", tc.name, allowPartialShards), func(t *testing.T) {
+				q := rawESBatchIntegrationQuery(available.StorageID, "trace-a", rawESBatchIntegrationRoute{referenceName: "a", tableID: "logs.availability", index: index})
+				q.Start = strconv.FormatInt(base+tc.from, 10)
+				q.End = strconv.FormatInt(base+tc.to, 10)
+				q.Step = "1m"
+				q.Instant = true
+				q.MetricMerge = "a"
+				q.AllowPartialESResults = allowPartialShards
+				q.QueryList[0].DataSource = tc.source
+				q.QueryList[0].FieldName = "trace_id"
+				q.QueryList[0].AggregateMethodList = structured.AggregateMethodList{{Method: "count"}}
+				q.TsDBMap["a"][0].StorageClusterRecords = tc.routes
+				ctx := metadata.InitHashID(context.Background())
+				metadata.SetUser(ctx, &metadata.User{SpaceUID: q.SpaceUid})
+				body, err := json.Marshal(q)
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, "/query/ts/reference", bytes.NewReader(body)).WithContext(ctx)
+				resp := runCheckHandler(t, req, HandlerQueryReference)
+				if tc.wantError {
+					require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+					require.Contains(t, resp.Body.String(), missing.StorageID)
+					return
+				}
+				require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+				var data struct {
+					Series    []struct{ Values [][]float64 } `json:"series"`
+					IsPartial bool                           `json:"is_partial"`
+					Status    *metadata.Status
+				}
+				require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &data))
+				require.Len(t, data.Series, 1)
+				require.Equal(t, [][]float64{{float64(base + tc.from), 2}}, data.Series[0].Values)
+				require.Equal(t, tc.wantPartial, data.IsPartial)
+				if tc.wantPartial {
+					require.NotNil(t, data.Status)
+					require.Equal(t, metadata.QueryTsPartial, data.Status.Code)
+					require.Contains(t, data.Status.Message, missing.StorageID)
+				} else {
+					require.Nil(t, data.Status)
+				}
+			})
+		}
+	}
+}

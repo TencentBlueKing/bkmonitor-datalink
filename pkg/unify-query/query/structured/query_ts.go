@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
@@ -1037,7 +1038,13 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		canMergeEventAggregate(aggregates, pendingQueries) {
 		mode = eventAggregateQuery
 		for _, query := range pendingQueries {
-			query.Aggregates[0].MergeByTarget = true
+			aggs := query.Aggregates
+			aggs[0].MergeByTarget = true
+			if len(aggs) == 2 && len(aggs[1].Dimensions) > 0 {
+				// 物理目标按同一组维度聚合。保留值聚合的维度顺序，再追加外层时间桶独有的维度。
+				aggs[0].Dimensions = lo.Uniq(append(aggs[0].Dimensions, aggs[1].Dimensions...))
+				aggs[1].Dimensions = nil
+			}
 		}
 	}
 	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}

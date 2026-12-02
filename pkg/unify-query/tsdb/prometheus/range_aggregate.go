@@ -203,7 +203,7 @@ func (q *Querier) selectRangeAggregate(ctx context.Context, queries QueryList) s
 func (p rangeAggregateQuery) execute(ctx context.Context, average bool) (map[string]rangeAggregateValue, error) {
 	query := *p.query.qry
 	if p.query.instance == nil {
-		return nil, fmt.Errorf("query instance unavailable for storage type %q", query.StorageType)
+		return nil, fmt.Errorf("query instance unavailable for storage type %q, storage ID %q", query.StorageType, query.StorageID)
 	}
 	query.Aggregates = query.Aggregates.Copy()
 	query.IsRangeAggregation = true

@@ -115,7 +115,7 @@ func (q *Querier) getQueryListWithFailures(matchers []*labels.Matcher) (string, 
 				metadata.MsgQueryTs,
 				"查询实例为空",
 			).Warn(ctx)
-			if metadata.IsStrictQueryFailures(ctx) || (metadata.GetQueryParams(ctx).IsReference && qry.Aggregates.OuterAggName() == "cardinality") {
+			if metadata.GetQueryParams(ctx).IsReference || metadata.IsStrictQueryFailures(ctx) {
 				failedQueries = append(failedQueries, query)
 			}
 			return
@@ -208,7 +208,7 @@ func (q *Querier) selectFn(hints *storage.SelectHints, matchers ...*labels.Match
 	}
 	for _, failed := range failedQueries {
 		if _, relevant := failed.calcSelectStrategyWithMergeContext(startTime, endTime, mergeFunc); relevant {
-			recordQueryError(fmt.Errorf("query instance unavailable for storage type %q", failed.qry.StorageType))
+			recordQueryError(fmt.Errorf("query instance unavailable for storage type %q, storage ID %q", failed.qry.StorageType, failed.qry.StorageID))
 		}
 	}
 

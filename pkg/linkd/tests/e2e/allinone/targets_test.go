@@ -36,18 +36,14 @@ func TestAllInOneTargetShieldE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarness(t, root, binary, backend)
-			h.seedTargetFixtures()
-			h.checkDynamicTargets()
-			h.checkTopologyTargets()
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarness(t, root, binary)
+	h.seedTargetFixtures()
+	h.checkDynamicTargets()
+	h.checkTopologyTargets()
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 const targetModel = "cw-Host"

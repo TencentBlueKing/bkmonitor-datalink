@@ -6,12 +6,10 @@ package storage
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/policy"
 )
 
@@ -38,23 +36,6 @@ func mergeWorkValue(kind string, raw json.RawMessage) (bool, error) {
 	return value.Progress.Phase != "completed" || !value.Progress.WindowFinished, nil
 }
 
-// ensureMySQLMergeWork 为旧表补可空索引列；NULL 表示尚待后台补齐，不删除或重建业务数据。
-func (s *Store) ensureMySQLMergeWork(ctx context.Context, kind string) error {
-	var count int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name='work'", s.table(kind)).Scan(&count); err != nil {
-		return err
-	}
-	if count != 0 {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table(kind)+" ADD COLUMN work TINYINT NULL DEFAULT NULL, ADD KEY idx_merge_work(namespace,work,id)")
-	var mysqlErr *driver.MySQLError
-	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1060 {
-		return nil
-	} // 多个控制面同时启动时由先完成的实例创建。
-	return err
-}
-
 // ListMergeWork 只读取实际待办。旧记录的派生索引每轮补一页，失败/重启继续，不影响 Event 处理。
 func (s *Store) ListMergeWork(ctx context.Context, kind, after string, limit int) ([]json.RawMessage, error) {
 	maxPage := 16
@@ -63,23 +44,6 @@ func (s *Store) ListMergeWork(ctx context.Context, kind, after string, limit int
 	}
 	if err := s.backfillMergeWork(ctx, kind); err != nil {
 		return nil, err
-	}
-	if s.db != nil {
-		//nolint:gosec // G202: kind 限定为合并集合，值为绑定参数。
-		rows, err := s.db.QueryContext(ctx, "SELECT payload FROM "+s.table(kind)+" WHERE namespace=? AND work=1 AND id>? ORDER BY id LIMIT ?", s.namespace, after, limit)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = rows.Close() }()
-		out := []json.RawMessage{}
-		for rows.Next() {
-			var raw []byte
-			if err := rows.Scan(&raw); err != nil {
-				return nil, err
-			}
-			out = append(out, raw)
-		}
-		return out, rows.Err()
 	}
 	raw, _ := json.Marshal(map[string]any{"size": limit, "sort": []string{"id"}, "query": map[string]any{"bool": map[string]any{"filter": []any{map[string]any{"term": map[string]any{"work": true}}, map[string]any{"range": map[string]any{"id": map[string]any{"gt": after}}}}}}})
 	status, raw, err := s.request(ctx, http.MethodPost, "/"+s.table(kind)+"/_search", raw)
@@ -123,59 +87,6 @@ func (s *Store) backfillMergeWork(ctx context.Context, kind string) error {
 	}
 	if s.mergeWorkReady == nil {
 		s.mergeWorkReady = map[string]bool{}
-	}
-	if s.db != nil {
-		// 1. 只领取尚无派生标记的旧行；普通 Put 已同时保存 work。
-		//nolint:gosec // G202: kind 限定为合并集合，作用域使用绑定参数。
-		rows, err := s.db.QueryContext(ctx, "SELECT id,payload,version FROM "+s.table(kind)+" WHERE namespace=? AND work IS NULL ORDER BY id LIMIT 16", s.namespace)
-		if err != nil {
-			return err
-		}
-		type row struct {
-			id      string
-			raw     []byte
-			version int64
-		}
-		pending := []row{}
-		for rows.Next() {
-			var r row
-			if err := rows.Scan(&r.id, &r.raw, &r.version); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			pending = append(pending, r)
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return err
-		}
-		if len(pending) == 0 {
-			s.mergeWorkReady[kind] = true
-			return nil
-		}
-		// 2. 一次更新本页索引；版本条件避免覆盖并发业务变更，业务版本本身不递增。
-		var cases, pairs strings.Builder
-		args := []any{}
-		for _, r := range pending {
-			work, err := mergeWorkValue(kind, r.raw)
-			if err != nil {
-				return err
-			}
-			cases.WriteString(" WHEN ? THEN ?")
-			args = append(args, r.id, work)
-		}
-		args = append(args, s.namespace)
-		for _, r := range pending {
-			if pairs.Len() > 0 {
-				pairs.WriteByte(',')
-			}
-			pairs.WriteString("(?,?)")
-			args = append(args, r.id, r.version)
-		}
-		//nolint:gosec // G202: SQL 结构只按已读取的页长度构造，值为绑定参数。
-		_, err = s.db.ExecContext(ctx, "UPDATE "+s.table(kind)+" SET work=CASE id"+cases.String()+" END WHERE namespace=? AND work IS NULL AND (id,version) IN ("+pairs.String()+")", args...)
-		return err
 	}
 	// 1. 旧 ES 的 payload 不参与索引，按缺失 work 分页读取后补齐，不永久扫描全部历史。
 	raw := []byte(`{"size":16,"seq_no_primary_term":true,"query":{"bool":{"must_not":{"exists":{"field":"work"}}}}}`)

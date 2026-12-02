@@ -100,7 +100,7 @@ lifecycle:
 旧的 `max_operations`、`wait_milliseconds`、`max_concurrent_batches` YAML 键已删除，
 严格解析会拒绝它们；应移除这些键，只配置 `lifecycle.concurrency`。
 
-合并成员使用本进程内存批次池，默认 `control_plane.merge.member_batch_size: 128`、`concurrency: 8`。同组不同批次按空闲名额启动 goroutine 并行执行；`concurrency` 是在途批次数，成员准备/输出仍有独立执行名额。ES 与 MySQL 都显式提交已形成的批次，没有 ES 自动收集等待；ES 保留每项 seq_no/primary_term，MySQL 使用短事务批读版本和 UPDATE JOIN。成功成员独立确认，失败项保留待办重试；完成确认只更新意图字段。快照和引用的物理读写块为 128，Alert 仓储的数量/字节预算仍可能将较大的配置拆块。主流程 MySQL 使用直接快照条件写；其他控制操作保留已有 1ms SQL 合批。
+合并成员使用本进程内存批次池，默认 `control_plane.merge.member_batch_size: 128`、`concurrency: 8`。同组不同批次按空闲名额启动 goroutine 并行执行；`concurrency` 是在途批次数，成员准备/输出仍有独立执行名额。ES 显式提交已形成的批次，没有自动收集等待，并保留每项 seq_no/primary_term。成功成员独立确认，失败项保留待办重试；完成确认只更新意图字段。快照和引用的物理读写块为 128，Alert 仓储的数量/字节预算仍可能将较大的配置拆块。
 
 筛选关闭仅配置单次请求的内部并发：
 
@@ -469,7 +469,7 @@ plugins:
 ```
 
 `alarm_event_index` 必须填写目标 KAC 原 alias，不能从蓝鲸应用凭据或 Linkd Repository 索引前缀推导。
-ES 连接独立于 `storage.repository`，所以 Linkd 使用 MySQL 时也可维护 KAC 原 ES 索引。
+ES 连接独立于 `storage.repository`，可独立指向目标 KAC Elasticsearch 集群。
 ES 认证可选 `api_key` 或 `basic_auth`，不能同时配置。
 
 | 配置 | 行为 |
@@ -607,11 +607,11 @@ Signal 仅在 Handler 安全完成后确认。Redis 按消息 ID 独立确认，
 不新增凑批等待，通道空闲立即发送。确认成功后才释放在途名额，失败保持原批重试；
 已发送或等待重试的批次不再扩大。Kafka 的连续 offset 前缀确认不受影响。
 
-选择 Elasticsearch Repository 时，Lifecycle 还会从 Mailbox prefix 派生
+Lifecycle 从 Mailbox prefix 派生
 `<key_prefix>:recent-alert` namespace，保存最近 Alert 写入。缓存 TTL 没有独立配置项，始终等于
 Active Alert `refresh_interval + 5s`，默认为 10 秒。Redis 读写错误不会回落到可能尚未 refresh 的
 Elasticsearch，而是保留 Event 重试。生产 Redis 应使用 `noeviction`，避免 current/ended key 被提前
-淘汰。MySQL Repository 不创建这些 key。
+淘汰。
 
 Helm 默认通过 `configuration.lifecycle.mailbox.backpressure` 配置高水位 2048、低水位 1024，开启 Cleaner 的下游背压。各来源 Signal Consumer Group 的 `lag + pending` 达到高水位时暂停该来源的新消息消费，降到低水位恢复；已接收消息与 Lifecycle 继续处理。可覆盖 values 调整水位；显式设置两者为 0 关闭控制。直接使用程序 YAML 且不配置水位时仍为 0/0。无论是否开启控制，Cleaner 都按 `cache_ttl_seconds` 懒采样并上报积压，Admin 使用同一指标显示；查询失败或 lag 未知保留未知语义，不显示为零。任务自己的未确认消息计数和字节软水位仍生效，Mailbox `max_pending` 默认 0。
 
@@ -850,7 +850,7 @@ Helm 中每个 worker 组可以通过 `LINKD_WORKER_LABELS` 注入 JSON 字符�
 `worker.labels`；变量未设置时保留 YAML 标签，`{}` 清空标签。输入限制为 16384 字节，继续遵守
 最多 32 个标签、键最多 128 字节、值最多 256 字节的校验。
 
-来源运行配置以 ES/MySQL 中的 Record/Release 为准。文件中的 `event_sources` 只供显式导入和本地模拟器使用，常驻进程不会自动导入。
+来源运行配置以 Elasticsearch 中的 Record/Release 为准。文件中的 `event_sources` 只供显式导入和本地模拟器使用，常驻进程不会自动导入。
 
 ```yaml
 dispatch:

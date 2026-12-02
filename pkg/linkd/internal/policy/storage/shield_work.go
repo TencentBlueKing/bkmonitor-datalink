@@ -33,12 +33,6 @@ func (s *Store) countControlRequests(ctx context.Context, kind, prefix string, l
 	if !hasRequestWork(kind) || prefix == "" || len(prefix) > 256 || limit < 1 || limit > 1024 {
 		return 0, policy.ErrInvalid
 	}
-	if s.db != nil {
-		var n int
-		// kind 限制为固定请求集合白名单，业务输入使用参数。
-		err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT id FROM "+s.table(kind)+" WHERE namespace=? AND work=1 AND id>=? AND id<? LIMIT ?) AS pending", s.namespace, prefix, prefix+string([]byte{255}), limit).Scan(&n)
-		return n, err
-	}
 	query := map[string]any{"size": 0, "track_total_hits": limit, "query": map[string]any{"bool": map[string]any{"filter": []any{map[string]any{"term": map[string]any{"work": true}}, map[string]any{"prefix": map[string]any{"id": prefix}}}}}}
 	raw, _ := json.Marshal(query)
 	code, raw, err := s.request(ctx, http.MethodPost, "/"+s.table(kind)+"/_search", raw)
@@ -82,26 +76,6 @@ func (s *Store) ListSuppressionCheckRequests(ctx context.Context, prefix, after 
 func (s *Store) listControlRequests(ctx context.Context, kind, prefix, after string, limit int) ([]json.RawMessage, error) {
 	if !hasRequestWork(kind) || len(prefix) > 256 || len(after) > 256 || limit < 1 || limit > 16 {
 		return nil, policy.ErrInvalid
-	}
-	if s.db != nil {
-		//nolint:gosec // G202: kind 限制为固定请求集合白名单，业务输入使用参数。
-		rows, err := s.db.QueryContext(ctx, "SELECT payload FROM "+s.table(kind)+" WHERE namespace=? AND work=1 AND id>? AND id>=? AND id<? ORDER BY id LIMIT ?", s.namespace, after, prefix, prefix+string([]byte{255}), limit)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = rows.Close() }()
-		out := []json.RawMessage{}
-		for rows.Next() {
-			var raw []byte
-			if err := rows.Scan(&raw); err != nil {
-				return nil, err
-			}
-			if len(raw) > controlRecordLimit(kind) {
-				return nil, fmt.Errorf("oversized control request")
-			}
-			out = append(out, raw)
-		}
-		return out, rows.Err()
 	}
 	query := map[string]any{"size": limit, "sort": []string{"id"}, "query": map[string]any{"bool": map[string]any{"filter": []any{map[string]any{"term": map[string]any{"work": true}}, map[string]any{"prefix": map[string]any{"id": prefix}}, map[string]any{"range": map[string]any{"id": map[string]any{"gt": after}}}}}}}
 	raw, _ := json.Marshal(query)

@@ -141,7 +141,7 @@ func TestSnapshotEventRejectsInvalidIdentityTransitionBudgetAndCancellation(t *t
 			case "entity":
 				current.Event.EventID = "other"
 			case "token":
-				current.Version = store.NewVersionToken("mysql:10")
+				current.Version = store.NewVersionToken("invalid:10")
 			case "state":
 				current.Processing.State = domain.EventProcessStateRejected
 			case "budget":

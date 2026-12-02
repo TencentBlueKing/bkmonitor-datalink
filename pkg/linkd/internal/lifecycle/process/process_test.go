@@ -119,8 +119,8 @@ func TestValidateConfigRequiresLifecycleDependencies(t *testing.T) {
 			config: config.Config{
 				Lifecycle: validLifecycleConfig(),
 				Storage: &config.StorageConfig{
-					Repository: config.RepositoryTypeMySQL,
-					MySQL:      validMySQLConfig(),
+					Repository:    config.RepositoryTypeElasticsearch,
+					Elasticsearch: validElasticsearchConfig(),
 				},
 			},
 			wantError: "storage.redis is required",
@@ -172,9 +172,9 @@ func validLifecycleConfig() *config.LifecycleConfig {
 	return &value
 }
 
-func validMySQLConfig() *config.MySQLConfig {
-	return &config.MySQLConfig{
-		Address: "mysql.example.com:3306", Database: "linkd", Username: "linkd",
+func validElasticsearchConfig() *config.ElasticsearchConfig {
+	return &config.ElasticsearchConfig{
+		Addresses: []string{"http://elasticsearch.example.com:9200"},
 	}
 }
 
@@ -222,7 +222,7 @@ func TestReleaseEnrichRoutesAreIndependent(t *testing.T) {
 }
 
 func TestValidateConfigDoesNotLoadYAMLSourceRoutes(t *testing.T) {
-	cfg := config.Config{Lifecycle: validLifecycleConfig(), Storage: &config.StorageConfig{Repository: config.RepositoryTypeMySQL, MySQL: validMySQLConfig(), Redis: validRedisConfig()}, EventSources: []config.EventSource{{EventSourceID: "yaml-only", Enrich: config.EnrichConfig{Processors: []config.EnrichProcessorConfig{{Type: "unknown"}}}}}}
+	cfg := config.Config{Lifecycle: validLifecycleConfig(), Storage: &config.StorageConfig{Repository: config.RepositoryTypeElasticsearch, Elasticsearch: validElasticsearchConfig(), Redis: validRedisConfig()}, EventSources: []config.EventSource{{EventSourceID: "yaml-only", Enrich: config.EnrichConfig{Processors: []config.EnrichProcessorConfig{{Type: "unknown"}}}}}}
 	if err := ValidateConfig(cfg); err != nil {
 		t.Fatalf("startup used YAML source route: %v", err)
 	}

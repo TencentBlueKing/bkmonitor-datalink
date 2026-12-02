@@ -34,9 +34,8 @@ MySQL 不提供默认等级：沿用 YAML 的 default_severity；若该名称被
 ## 最后有效快照
 
 每个来源绑定仅保留一份最后有效配置，不保存历史配置链，也不按事件版本回放配置。
-快照存放在 Linkd `storage.repository` 指定的 MySQL 或 Elasticsearch：
+快照存放在 Linkd `storage.repository` 指定的 Elasticsearch：
 
-- MySQL：`linkd_dynamic_config_snapshots`。
 - Elasticsearch：`<index_prefix>_dynamic_config_snapshots`。
 
 ID 由 deployment、配置项、非敏感来源身份散列生成。来源身份包含实例、数据库、表或 Redis 前缀、租户和绑定 key，

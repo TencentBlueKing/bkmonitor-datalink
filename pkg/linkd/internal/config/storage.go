@@ -24,8 +24,6 @@ import (
 const (
 	redactedSecret = "******"
 
-	// RepositoryTypeMySQL 使用 MySQL 保存 Event、Alert 和 AlertLog。
-	RepositoryTypeMySQL = "mysql"
 	// RepositoryTypeElasticsearch 使用 Elasticsearch 保存 Event、Alert 和 AlertLog。
 	RepositoryTypeElasticsearch = "elasticsearch"
 	// ElasticsearchTranslogDurabilityRequest 在每次写请求返回前同步 translog。
@@ -55,12 +53,11 @@ var elasticsearchIndexPrefixPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,
 // 连接是否实际启用由对应职责命令的进程组装决定；配置存在不表示 cleaner 已建立连接。
 type StorageConfig struct {
 	Repository    string               `yaml:"repository,omitempty"`
-	MySQL         *MySQLConfig         `yaml:"mysql,omitempty"`
 	Elasticsearch *ElasticsearchConfig `yaml:"elasticsearch,omitempty"`
 	Redis         *RedisConfig         `yaml:"redis,omitempty"`
 }
 
-// MySQLConfig 描述 MySQL Repository 的结构化连接参数。
+// MySQLConfig 描述外部只读 MySQL 连接的结构化参数（供动态配置来源和公共资源复用）。
 type MySQLConfig struct {
 	Address  string `yaml:"address"`
 	Database string `yaml:"database"`
@@ -229,31 +226,21 @@ func (c ElasticsearchConfig) ActiveAlertRefreshInterval() time.Duration {
 // Validate 校验已经声明的存储连接和可选权威 Repository 选择。
 func (c StorageConfig) Validate() error {
 	c = c.WithDefaults()
-	if c.MySQL == nil && c.Elasticsearch == nil && c.Redis == nil {
+	if c.Elasticsearch == nil && c.Redis == nil {
 		return fmt.Errorf("storage must configure at least one backend")
 	}
 	switch c.Repository {
 	case "":
-	case RepositoryTypeMySQL:
-		if c.MySQL == nil {
-			return fmt.Errorf("storage.mysql is required when storage.repository is %q", c.Repository)
-		}
 	case RepositoryTypeElasticsearch:
 		if c.Elasticsearch == nil {
 			return fmt.Errorf("storage.elasticsearch is required when storage.repository is %q", c.Repository)
 		}
 	default:
 		return fmt.Errorf(
-			"storage.repository must be one of %q, %q: %q",
-			RepositoryTypeMySQL,
+			"storage.repository must be %q: %q",
 			RepositoryTypeElasticsearch,
 			c.Repository,
 		)
-	}
-	if c.MySQL != nil {
-		if err := c.MySQL.Validate(); err != nil {
-			return fmt.Errorf("storage.mysql.%w", err)
-		}
 	}
 	if c.Elasticsearch != nil {
 		if err := c.Elasticsearch.Validate(); err != nil {
@@ -271,11 +258,6 @@ func (c StorageConfig) Validate() error {
 // Redacted 返回隐藏认证信息且不共享 slice 和嵌套认证对象的副本。
 func (c StorageConfig) Redacted() StorageConfig {
 	redacted := c.clone()
-	if redacted.MySQL != nil {
-		if redacted.MySQL.Password != "" {
-			redacted.MySQL.Password = redactedSecret
-		}
-	}
 	if redacted.Elasticsearch != nil {
 		if redacted.Elasticsearch.APIKey != "" {
 			redacted.Elasticsearch.APIKey = redactedSecret
@@ -299,10 +281,6 @@ func (c StorageConfig) Redacted() StorageConfig {
 
 func (c StorageConfig) clone() StorageConfig {
 	cloned := c
-	if c.MySQL != nil {
-		mysql := *c.MySQL
-		cloned.MySQL = &mysql
-	}
 	if c.Elasticsearch != nil {
 		elasticsearch := *c.Elasticsearch
 		elasticsearch.Addresses = append([]string(nil), c.Elasticsearch.Addresses...)

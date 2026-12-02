@@ -25,4 +25,4 @@ export LINKD_E2E_MYSQL_PASSWORD="${LINKD_E2E_MYSQL_PASSWORD:-test123456}"
 export GOCACHE="${GOCACHE:-/tmp/linkd-e2e-go-cache}"
 
 cd "${repo_root}"
-exec go test -count=1 -run '^TestAllInOne(Elasticsearch|MySQL)E2E$' -v ./tests/e2e/allinone
+exec go test -count=1 -run '^TestAllInOneElasticsearchE2E$' -v ./tests/e2e/allinone

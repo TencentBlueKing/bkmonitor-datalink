@@ -7,213 +7,114 @@ package datasources
 
 import (
 	"context"
-	"database/sql/driver"
 	"errors"
-	"strings"
+	"reflect"
 	"testing"
 
+	redis "github.com/redis/go-redis/v9"
 	"linkd/internal/enrich"
+	"linkd/internal/enrich/models"
 )
 
-func TestAPMApplicationClientMatchesStoredApplicationNames(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name        string
-		queryName   string
-		rows        [][]driver.Value
-		wantCount   int
-		wantInvalid bool
-	}{
-		{name: "namespace", queryName: "cross-bank-trade", rows: [][]driver.Value{{"system", int64(49), "cross-bank-trade", "cross_bank_trade", "跨应用-银行交易系统", int64(2)}}, wantCount: 1},
-		{name: "normalized name from alarmd", queryName: "cross_bank_trade", rows: [][]driver.Value{{"system", int64(49), "cross-bank-trade", "cross_bank_trade", "跨应用-银行交易系统", int64(2)}}, wantCount: 1},
-		{name: "legacy empty normalized name", queryName: "demo", rows: [][]driver.Value{{"system", int64(49), "demo", "", "Demo", int64(2)}}, wantCount: 1},
-		{name: "not found", queryName: "missing"},
-		{name: "different tenant", queryName: "cross_bank_trade", rows: [][]driver.Value{{"other", int64(49), "cross-bank-trade", "cross_bank_trade", "Other", int64(2)}}, wantInvalid: true},
-		{name: "different business", queryName: "cross_bank_trade", rows: [][]driver.Value{{"system", int64(49), "cross-bank-trade", "cross_bank_trade", "Other", int64(3)}}, wantInvalid: true},
-		{name: "nonexact normalized name", queryName: "CROSS_BANK_TRADE", rows: [][]driver.Value{{"system", int64(49), "cross-bank-trade", "cross_bank_trade", "Other", int64(2)}}, wantInvalid: true},
-		{name: "unrelated application", queryName: "missing", rows: [][]driver.Value{{"system", int64(49), "cross-bank-trade", "cross_bank_trade", "Other", int64(2)}}, wantInvalid: true},
-		{name: "invalid application ID", queryName: "cross_bank_trade", rows: [][]driver.Value{{"system", int64(0), "cross-bank-trade", "cross_bank_trade", "Other", int64(2)}}, wantInvalid: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			database := openReaderTestDB(t, func(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-				if !strings.Contains(query, "bk_tenant_id = ? AND bk_biz_id = ? AND (namespace = ? OR normalized_name = ?) AND is_deleted = ?") {
-					t.Fatalf("application names must stay inside tenant/business scope: %s", query)
-				}
-				want := []driver.Value{"system", int64(2), test.queryName, test.queryName, false}
-				if len(args) != len(want) {
-					t.Fatalf("args=%v", args)
-				}
-				for i := range want {
-					if args[i].Value != want[i] {
-						t.Fatalf("args[%d]=%v want=%v", i, args[i].Value, want[i])
-					}
-				}
-				return &readerTestRows{columns: []string{"bk_tenant_id", "namespace_id", "namespace", "normalized_name", "namespace_alias", "bk_biz_id"}, values: test.rows}, nil
-			})
-			client, err := NewAPMApplicationClient(APMApplicationClientConfig{DB: database})
-			if err != nil {
-				t.Fatal(err)
-			}
-			apps, err := client.FindAPMApplications(context.Background(), "system", 2, test.queryName, false)
-			if test.wantInvalid {
-				if !errors.Is(err, enrich.ErrInvalidDataSourceResponse) || len(apps) != 0 {
-					t.Fatalf("apps=%#v err=%v", apps, err)
-				}
-				return
-			}
-			if err != nil || len(apps) != test.wantCount {
-				t.Fatalf("apps=%#v err=%v", apps, err)
-			}
-			if len(apps) > 0 && (apps[0].Name != test.queryName || apps[0].ID != 49 || apps[0].Alias == "") {
-				t.Fatalf("matched query name and application identity must be preserved: %#v", apps)
-			}
-		})
-	}
+type apmApplicationCacheStub func(context.Context, string) *redis.StringCmd
+
+func (f apmApplicationCacheStub) Get(ctx context.Context, key string) *redis.StringCmd {
+	return f(ctx, key)
 }
 
-func TestAPMApplicationClientScopesQueryByTenantBusinessAndName(t *testing.T) {
+func TestAPMApplicationClientUsesKingeyeCacheKeys(t *testing.T) {
 	t.Parallel()
-	database := openReaderTestDB(t, func(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-		for _, fragment := range []string{"`kapm_namespace`", "bk_tenant_id = ?", "bk_biz_id = ?", "namespace = ?", "is_deleted = ?"} {
-			if !strings.Contains(query, fragment) {
-				t.Fatalf("query %q does not contain %q", query, fragment)
-			}
-		}
-		want := []driver.Value{"system", int64(10), "example-app", "example-app", false}
-		if len(args) != len(want) {
-			t.Fatalf("args=%v", args)
-		}
-		for index := range want {
-			if args[index].Value != want[index] {
-				t.Fatalf("args[%d]=%v want=%v", index, args[index].Value, want[index])
-			}
-		}
-		return &readerTestRows{
-			columns: []string{"bk_tenant_id", "namespace_id", "namespace", "namespace_alias", "bk_biz_id"},
-			values:  [][]driver.Value{{"system", int64(29), "example-app", "Example App", int64(10)}},
-		}, nil
-	})
-	client, err := NewAPMApplicationClient(APMApplicationClientConfig{DB: database})
-	if err != nil {
-		t.Fatal(err)
-	}
-	apps, err := client.FindAPMApplications(context.Background(), "system", 10, "example-app", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(apps) != 1 || apps[0].TenantID != "system" || apps[0].BKBizID != 10 || apps[0].ID != 29 || apps[0].Name != "example-app" || apps[0].Alias != "Example App" {
-		t.Fatalf("apps=%#v", apps)
-	}
-}
-
-func TestAPMApplicationClientPreservesQueryError(t *testing.T) {
-	t.Parallel()
-	for _, queryErr := range []error{errors.New("database unavailable"), context.Canceled} {
-		t.Run(queryErr.Error(), func(t *testing.T) {
-			database := openReaderTestDB(t, func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return nil, queryErr
-			})
-			client, err := NewAPMApplicationClient(APMApplicationClientConfig{DB: database})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if apps, err := client.FindAPMApplications(context.Background(), "system", 2, "cross_bank_trade", false); !errors.Is(err, queryErr) || len(apps) != 0 {
-				t.Fatalf("apps=%#v err=%v", apps, err)
-			}
-		})
-	}
-}
-
-func TestAPMApplicationClientRejectsInvalidRequestsWithoutQuery(t *testing.T) {
-	t.Parallel()
-	database := openReaderTestDB(t, func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-		t.Fatal("unexpected database query")
-		return nil, nil
-	})
-	client, err := NewAPMApplicationClient(APMApplicationClientConfig{DB: database})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, test := range []struct {
-		name     string
-		ctx      context.Context
-		tenantID string
-		bizID    int64
-		appName  string
-	}{
-		{name: "nil context", tenantID: "system", bizID: 10, appName: "example-app"},
-		{name: "empty tenant", ctx: context.Background(), bizID: 10, appName: "example-app"},
-		{name: "zero business", ctx: context.Background(), tenantID: "system", appName: "example-app"},
-		{name: "empty name", ctx: context.Background(), tenantID: "system", bizID: 10},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if _, err := client.FindAPMApplications(test.ctx, test.tenantID, test.bizID, test.appName, false); err == nil {
-				t.Fatal("invalid request accepted")
-			}
-		})
-	}
-}
-
-func TestAPMApplicationClientRejectsMismatchedResponseIdentity(t *testing.T) {
-	t.Parallel()
-	database := openReaderTestDB(t, func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-		return &readerTestRows{
-			columns: []string{"bk_tenant_id", "namespace_id", "namespace", "namespace_alias", "bk_biz_id"},
-			values:  [][]driver.Value{{"other", int64(29), "example-app", "Example App", int64(10)}},
-		}, nil
-	})
-	client, err := NewAPMApplicationClient(APMApplicationClientConfig{DB: database})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.FindAPMApplications(context.Background(), "system", 10, "example-app", false); !errors.Is(err, enrich.ErrInvalidDataSourceResponse) {
-		t.Fatalf("err=%v", err)
-	}
-}
-
-func TestAPMApplicationClientGlobalBusinessScope(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		rows      [][]driver.Value
-		wantCount int
-		invalid   bool
+		label, tenant, name, key, value string
+		global                          bool
+		want                            models.APMApplication
 	}{
-		{name: "application in real business", rows: [][]driver.Value{{"system", int64(54), "example-app", "example_app", "Kingeye", int64(2)}}, wantCount: 1},
-		{name: "missing"},
-		{name: "ambiguous across businesses", rows: [][]driver.Value{{"system", int64(54), "example-app", "example_app", "Kingeye", int64(2)}, {"system", int64(55), "example-app", "example_app", "Kingeye", int64(3)}}, invalid: true},
-		{name: "other tenant", rows: [][]driver.Value{{"other", int64(54), "example-app", "example_app", "Kingeye", int64(2)}}, invalid: true},
-		{name: "invalid resource business", rows: [][]driver.Value{{"system", int64(54), "example-app", "example_app", "Kingeye", int64(0)}}, invalid: true},
+		{
+			label:  "stored name",
+			tenant: "system", name: "Order-API",
+			key:   "kapm:linkd:application:v1:system:biz:42:Order-API",
+			value: `{"application_id":17,"bk_biz_id":42,"application_alias":"订单中心","bk_tenant_id":"system"}`,
+			want:  models.APMApplication{TenantID: "system", ID: 17, Name: "Order-API", Alias: "订单中心", BKBizID: 42},
+		},
+		{
+			label:  "global normalized name returns actual business and allows empty alias",
+			tenant: "system", name: "order_api", global: true,
+			key:   "kapm:linkd:application:v1:system:global:order_api",
+			value: `{"application_id":17,"bk_biz_id":70,"application_alias":"","bk_tenant_id":"system"}`,
+			want:  models.APMApplication{TenantID: "system", ID: 17, Name: "order_api", BKBizID: 70},
+		},
+		{
+			label:  "UTF-8 and delimiters use the publisher's encoding",
+			tenant: "tenant:乙", name: "aZ09-._~:/+% 中",
+			key:   "kapm:linkd:application:v1:tenant%3A%E4%B9%99:biz:42:aZ09-._~%3A%2F%2B%25%20%E4%B8%AD",
+			value: `{"application_id":17,"bk_biz_id":42,"application_alias":"","bk_tenant_id":"tenant:乙"}`,
+			want:  models.APMApplication{TenantID: "tenant:乙", ID: 17, Name: "aZ09-._~:/+% 中", BKBizID: 42},
+		},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			calls := 0
+			client := NewAPMApplicationClient(apmApplicationCacheStub(func(_ context.Context, key string) *redis.StringCmd {
+				calls++
+				if key != tc.key {
+					t.Fatalf("GET %q, want %q", key, tc.key)
+				}
+				return redis.NewStringResult(tc.value, nil)
+			}))
+			got, err := client.FindAPMApplications(t.Context(), tc.tenant, 42, tc.name, tc.global)
+			if err != nil || !reflect.DeepEqual(got, []models.APMApplication{tc.want}) || calls != 1 {
+				t.Fatalf("applications=%#v, error=%v, GET calls=%d", got, err, calls)
+			}
+		})
+	}
+}
+
+func TestAPMApplicationClientClassifiesEmptyAndInvalidResults(t *testing.T) {
+	t.Parallel()
+	redisErr := context.DeadlineExceeded
+	for _, tc := range []struct {
+		name, value string
+		global      bool
+		getErr      error
+		wantErr     error
+	}{
+		{name: "missing", getErr: redis.Nil},
+		{name: "redis timeout", getErr: redisErr, wantErr: redisErr},
+		{name: "global ambiguity", value: `{"status":"ambiguous"}`, global: true, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "invalid match", value: `{"status":"invalid_match"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "unknown status", value: `{"status":"unknown"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "invalid JSON", value: `{"application_id":`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "different tenant", value: `{"application_id":17,"bk_biz_id":42,"application_alias":"","bk_tenant_id":"other"}`, global: true, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "different business", value: `{"application_id":17,"bk_biz_id":70,"application_alias":"","bk_tenant_id":"system"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "missing application ID", value: `{"bk_biz_id":42,"application_alias":"","bk_tenant_id":"system"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "string application ID", value: `{"application_id":"17","bk_biz_id":42,"application_alias":"","bk_tenant_id":"system"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "nonpositive business", value: `{"application_id":17,"bk_biz_id":0,"application_alias":"","bk_tenant_id":"system"}`, global: true, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "missing alias", value: `{"application_id":17,"bk_biz_id":42,"bk_tenant_id":"system"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
+		{name: "null alias", value: `{"application_id":17,"bk_biz_id":42,"application_alias":null,"bk_tenant_id":"system"}`, wantErr: enrich.ErrInvalidDataSourceResponse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := openReaderTestDB(t, func(_ context.Context, sql string, args []driver.NamedValue) (driver.Rows, error) {
-				if strings.Contains(sql, "bk_biz_id =") || !strings.Contains(sql, "bk_tenant_id = ?") || !strings.Contains(sql, "is_deleted = ?") || !strings.Contains(sql, "LIMIT ?") {
-					t.Fatalf("invalid global query: %s", sql)
-				}
-				want := []driver.Value{"system", "example-app", "example-app", false, int64(2)}
-				if len(args) != len(want) {
-					t.Fatalf("args=%v", args)
-				}
-				for i, v := range want {
-					if args[i].Value != v {
-						t.Fatalf("args[%d]=%v, want %v", i, args[i].Value, v)
-					}
-				}
-				return &readerTestRows{columns: []string{"bk_tenant_id", "namespace_id", "namespace", "normalized_name", "namespace_alias", "bk_biz_id"}, values: tc.rows}, nil
-			})
-			client, err := NewAPMApplicationClient(APMApplicationClientConfig{DB: db})
-			if err != nil {
-				t.Fatal(err)
-			}
-			apps, err := client.FindAPMApplications(t.Context(), "system", 524, "example-app", true)
-			if tc.invalid {
-				if !errors.Is(err, enrich.ErrInvalidDataSourceResponse) || len(apps) != 0 {
-					t.Fatalf("apps=%v error=%v", apps, err)
-				}
-			} else if err != nil || len(apps) != tc.wantCount {
-				t.Fatalf("apps=%v error=%v", apps, err)
-			} else if len(apps) > 0 && apps[0].BKBizID != 2 {
-				t.Fatalf("application business=%d", apps[0].BKBizID)
+			client := NewAPMApplicationClient(apmApplicationCacheStub(func(_ context.Context, _ string) *redis.StringCmd {
+				return redis.NewStringResult(tc.value, tc.getErr)
+			}))
+			apps, err := client.FindAPMApplications(t.Context(), "system", 42, "order_api", tc.global)
+			if len(apps) != 0 || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("applications=%#v, error=%v, want no applications and %v", apps, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestAPMApplicationClientPropagatesCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := NewAPMApplicationClient(apmApplicationCacheStub(func(gotCtx context.Context, _ string) *redis.StringCmd {
+		if gotCtx != ctx {
+			t.Fatal("GET did not receive the caller's context")
+		}
+		cancel()
+		return redis.NewStringResult("", redis.Nil)
+	}))
+	if apps, err := client.FindAPMApplications(ctx, "system", 42, "order_api", false); len(apps) != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("applications=%#v, error=%v, want cancellation", apps, err)
 	}
 }

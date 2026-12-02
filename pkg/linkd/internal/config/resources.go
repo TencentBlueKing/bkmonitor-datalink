@@ -22,7 +22,7 @@ type ResourcesConfig struct {
 	Alarmd *AlarmdResource `yaml:"alarmd,omitempty" json:"alarmd,omitempty"`
 	// CMDB 直连蓝鲸，只读服务实例及主机拓扑回源，不进入任何来源或策略发布。
 	CMDB *CMDBResource `yaml:"cmdb,omitempty" json:"cmdb,omitempty"`
-	// KingeyeDisplay 提供展示转换所需的 Redis 缓存。
+	// KingeyeDisplay 提供展示转换与 APM 应用查询共用的 Kingeye Redis 连接。
 	KingeyeDisplay *DisplayResource `yaml:"kingeye_display,omitempty" json:"kingeye_display,omitempty"`
 	// DynamicGroup 将 Kingeye 无租户后缀的投影 keyspace 显式绑定到租户。
 	DynamicGroup *DynamicGroupResource `yaml:"dynamic_group,omitempty" json:"dynamic_group,omitempty"`

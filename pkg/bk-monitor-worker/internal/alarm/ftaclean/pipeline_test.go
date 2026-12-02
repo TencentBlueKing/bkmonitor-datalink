@@ -267,3 +267,54 @@ func TestInvalidInputMetrics(t *testing.T) {
 	require.NoError(t, slotsUsed.Write(&used))
 	require.Zero(t, used.GetGauge().GetValue())
 }
+
+func TestInlinePanicReleasesSlot(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		s := make(slots, limit)
+		wait := slotWait.WithLabelValues("test")
+		require.Panics(t, func() {
+			s.run(context.Background(), limit, 1, wait, func(_, end int) {
+				if end == limit {
+					panic("inline")
+				}
+			})
+		})
+		require.Empty(t, s)
+		var used dto.Metric
+		require.NoError(t, slotsUsed.Write(&used))
+		require.Zero(t, used.GetGauge().GetValue())
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := s.run(ctx, limit, 1, wait, func(int, int) {})
+		cancel()
+		require.NoError(t, err)
+	}
+}
+
+func TestNewBatchGetsFullWaitAfterSlowWrite(t *testing.T) {
+	const wait = 20 * time.Millisecond
+	for _, mode := range []string{"0", "1"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("GODEBUG", "asynctimerchan="+mode)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			input := make(chan *sarama.ConsumerMessage, 3)
+			for i := 0; i < 3; i++ {
+				input <- &sarama.ConsumerMessage{Offset: int64(i)}
+			}
+			var firstDone time.Time
+			var interval time.Duration
+			err := consumeBatches(ctx, input, 2, 100, wait, func(batch []*sarama.ConsumerMessage) error {
+				if batch[0].Offset == 0 {
+					time.Sleep(2 * wait)
+					firstDone = time.Now()
+				} else {
+					interval = time.Since(firstDone)
+					close(input)
+				}
+				return nil
+			}, func(*sarama.ConsumerMessage) {})
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, interval, wait)
+		})
+	}
+}

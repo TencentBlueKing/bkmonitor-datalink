@@ -54,6 +54,15 @@ func (s *FTARuleSuite) TestInit() {
 	s.NoError(err)
 }
 
+func (s *FTARuleSuite) TestSearchErrorIncludesKey() {
+	rule := fta.Rule{Key: "length(event.name)", Method: "eq", Value: []string{"1"}}
+	s.Require().NoError(rule.Init())
+	_, err := rule.IsMatch(map[string]interface{}{"private": "event-body"})
+	s.Require().Error(err)
+	s.Contains(err.Error(), rule.Key)
+	s.NotContains(err.Error(), "event-body")
+}
+
 func (s *FTARuleSuite) TestMatch() {
 	triggerCfg := `
 		{

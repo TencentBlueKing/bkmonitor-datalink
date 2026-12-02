@@ -22,8 +22,12 @@ import (
 func consumeBatches(ctx context.Context, messages <-chan *sarama.ConsumerMessage, maxCount, maxBytes int, wait time.Duration, process func([]*sarama.ConsumerMessage) error, mark func(*sarama.ConsumerMessage)) error {
 	var pending []*sarama.ConsumerMessage
 	var size int
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	var deadline <-chan time.Time
 	flush := func(reason string) error {
 		if len(pending) == 0 {
@@ -31,6 +35,10 @@ func consumeBatches(ctx context.Context, messages <-chan *sarama.ConsumerMessage
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// 本协程是唯一接收方。超时分支已经取走 tick，其他分支先停止并清空旧计时器，再处理批次。
+		if reason != "timeout" && !timer.Stop() {
+			<-timer.C
 		}
 		flushes.WithLabelValues(reason).Inc()
 		batchSize.Observe(float64(len(pending)))
@@ -61,7 +69,11 @@ func consumeBatches(ctx context.Context, messages <-chan *sarama.ConsumerMessage
 				return flush("closed")
 			}
 			if len(pending) == 0 {
-				timer.Reset(wait)
+				if timer == nil {
+					timer = time.NewTimer(wait)
+				} else {
+					timer.Reset(wait)
+				}
 				deadline = timer.C
 			}
 			pending = append(pending, msg)
@@ -84,24 +96,33 @@ type slots chan struct{}
 
 func (s slots) run(ctx context.Context, n, chunk int, wait prometheus.Observer, fn func(int, int)) error {
 	var wg sync.WaitGroup
+	// 同步执行的分块发生 panic 时，也要等已启动的分块结束后再退出。
+	defer wg.Wait()
+	runChunk := func(start, end int) {
+		defer func() {
+			slotsUsed.Dec()
+			<-s
+		}()
+		fn(start, end)
+	}
 	for start := 0; start < n; start += chunk {
 		end := min(start+chunk, n)
 		started := time.Now()
 		select {
 		case <-ctx.Done():
-			wg.Wait()
 			return ctx.Err()
 		case s <- struct{}{}:
 		}
 		wait.Observe(time.Since(started).Seconds())
 		slotsUsed.Inc()
 		if end == n || cap(s) == 1 {
-			fn(start, end)
-			slotsUsed.Dec()
-			<-s
+			runChunk(start, end)
 		} else {
 			wg.Add(1)
-			go func() { defer wg.Done(); defer func() { slotsUsed.Dec(); <-s }(); fn(start, end) }()
+			go func() {
+				defer wg.Done()
+				runChunk(start, end)
+			}()
 		}
 	}
 	wg.Wait()

@@ -213,7 +213,7 @@ func (r *Rule) Init() error {
 func (r *Rule) IsMatch(actual interface{}) (bool, error) {
 	search, err := r.searcher.Search(actual)
 	if err != nil {
-		return false, errors.WithMessage(err, "search rule field failed")
+		return false, errors.WithMessagef(err, "search rule field %q failed", r.Key)
 	}
 	return r.matcher.IsMatch(search)
 }

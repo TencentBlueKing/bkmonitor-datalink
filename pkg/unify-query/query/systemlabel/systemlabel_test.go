@@ -245,6 +245,58 @@ func TestMergeMatrix(t *testing.T) {
 	assert.Equal(t, m, out)
 }
 
+// Series left with equal labels that the pairing does not cover join the way VM joins such series: at most two shared
+// timestamps, not both of two points or fewer, the newer series winning a shared timestamp.
+func TestMergeMatrixJoinsWhereVMWould(t *testing.T) {
+	entity := labels.FromStrings("pod", "p1")
+	other := labels.FromStrings("pod", "p2")
+	run := func(from, to int64, v float64) []promql.Point {
+		var ps []promql.Point
+		for ts := from; ts <= to; ts++ {
+			ps = append(ps, promql.Point{T: ts, V: v})
+		}
+		return ps
+	}
+
+	// The salt key changed at t=5: the old key's series ends there, the new key's starts there. One entity.
+	m := promql.Matrix{
+		{Metric: entity, Points: run(5, 9, 2)},
+		{Metric: other, Points: run(1, 9, 9)},
+		{Metric: entity, Points: run(1, 5, 1)},
+	}
+	out, merged, collisions := MergeMatrix(m, []bool{true, true, true}, true)
+	require.True(t, merged)
+	assert.Equal(t, 1, collisions, "still counted")
+	assert.Equal(t, promql.Matrix{
+		{Metric: entity, Points: append(run(1, 4, 1), run(5, 9, 2)...)},
+		{Metric: other, Points: run(1, 9, 9)},
+	}, out)
+
+	// Side by side (an expression that split on the label without saying so): apart.
+	m = promql.Matrix{{Metric: entity, Points: run(1, 9, 1)}, {Metric: entity, Points: run(1, 9, 2)}}
+	out, merged, collisions = MergeMatrix(m, []bool{true, true}, true)
+	assert.False(t, merged)
+	assert.Equal(t, 1, collisions)
+	assert.Equal(t, m, out)
+
+	// An expression that rewrote labels: the switch's two series join when they share at most two timestamps, the
+	// salted one winning them; three shared timestamps keep them apart.
+	m = promql.Matrix{{Metric: entity, Points: run(1, 5, 1)}, {Metric: entity, Points: run(4, 9, 2)}}
+	out, merged, _ = MergeMatrix(m, []bool{false, true}, false)
+	require.True(t, merged)
+	assert.Equal(t, promql.Matrix{{Metric: entity, Points: append(run(1, 3, 1), run(4, 9, 2)...)}}, out)
+	m = promql.Matrix{{Metric: entity, Points: run(1, 6, 1)}, {Metric: entity, Points: run(4, 9, 2)}}
+	out, merged, _ = MergeMatrix(m, []bool{false, true}, false)
+	assert.False(t, merged)
+	assert.Equal(t, m, out)
+
+	// Series the label was not stripped from are VM's own: left as they are.
+	m = promql.Matrix{{Metric: entity, Points: run(1, 5, 1)}, {Metric: entity, Points: run(6, 9, 2)}, {Metric: other, Points: run(1, 2, 3)}}
+	out, merged, _ = MergeMatrix(m, []bool{false, false, true}, false)
+	assert.False(t, merged)
+	assert.Equal(t, m, out)
+}
+
 func TestMergeVector(t *testing.T) {
 	entity := labels.FromStrings("pod", "p1")
 	other := labels.FromStrings("pod", "p2")

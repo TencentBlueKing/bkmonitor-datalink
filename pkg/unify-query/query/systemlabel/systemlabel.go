@@ -16,7 +16,7 @@
 // labels except le, so a vector mixing salted and unsalted buckets of one histogram splits it. Rewrite closes those
 // places on the expression; the result paths strip Salt from the series they return. On data without Salt both are
 // identities, so neither depends on whether an environment writes Salt yet. Where the package cannot tell that two
-// series are one entity, it keeps the behaviour from before Salt existed rather than guess.
+// series are one entity, it joins them only the way VM joins series with equal labels, rather than guess.
 package systemlabel
 
 import (
@@ -47,7 +47,8 @@ type Result struct {
 	// Relabels is set when the expression can make the labels of two different entities equal: label_replace,
 	// label_join, group_left/group_right carrying labels over from the other side, or a selector that does not name a
 	// single metric (two metrics meet once a function drops the name). Series with equal labels once Salt is stripped
-	// are then not known to be one entity, so the result paths keep them apart, as before Salt existed.
+	// are then not known to be one entity, so the result paths join them only where they do not overlap in time
+	// (MergeMatrix).
 	Relabels bool
 }
 
@@ -390,45 +391,136 @@ func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
 
 // MergeMatrix merges a series that had the label with one that did not and has the same labels once it is stripped:
 // the same entity before and after the label started being written. salted[i] tells whether matrix[i] had the label.
-// The merged series has the union of the timestamps; at a timestamp both have, the salted one wins. Two salted series
-// (or two unsalted ones) with the same labels are left apart: that only happens when an expression splits on the label
-// without saying so, and merging would pick one group's numbers silently. Series with distinct labels are untouched,
-// including entities whose rows never get the label. The order of first appearance is kept; merged reports whether
-// anything was merged. collisions counts the salted series whose labels equal an earlier salted series' once stripped
-// (k-1 for k such series). The label is derived from the series' own dimensions, so unless the expression rewrote
-// labels (Result.Relabels: label_replace, label_join, group_left/group_right include) this is a defect where the label
-// is written; the caller reports the two cases apart. With sameEntity unset (Result.Relabels), equal labels do not
-// show one entity: nothing is merged, only the collisions are counted.
+// The merged series has the union of the timestamps; at a timestamp both have, the salted one wins. With sameEntity
+// unset (Result.Relabels) equal labels do not show one entity, and this pairing is skipped. Any series still sharing
+// labels with a salted one are then joined only where VM joins series with equal labels itself (joinNonOverlapping):
+// that rejoins one entity cut in two by a change of salt key, or by the switch when the expression rewrote labels, and
+// keeps series that run side by side apart (an expression that split on the label without saying so: merging would
+// pick one group's numbers silently). Series with distinct labels are untouched, including entities whose rows never
+// get the label. The order of first appearance is kept; merged reports whether anything was merged. collisions counts
+// the salted series whose labels equal an earlier salted series' once stripped (k-1 for k such series). The label is
+// derived from the series' own dimensions, so unless the expression rewrote labels (Result.Relabels: label_replace,
+// label_join, group_left/group_right include) this is a defect where the label is written, or a change of salt key;
+// the caller reports the two cases apart.
 func MergeMatrix(matrix promql.Matrix, salted []bool, sameEntity bool) (out promql.Matrix, merged bool, collisions int) {
 	groups, collisions := pairUp(len(matrix), func(i int) labels.Labels { return matrix[i].Metric }, salted)
-	if !sameEntity || len(groups) == len(matrix) {
-		return matrix, false, collisions
+	if sameEntity && len(groups) < len(matrix) {
+		paired := make(promql.Matrix, 0, len(groups))
+		pairedSalted := make([]bool, 0, len(groups))
+		for _, g := range groups {
+			paired = append(paired, mergeSeries(matrix, g, salted))
+			pairedSalted = append(pairedSalted, slices.ContainsFunc(g, func(i int) bool { return salted[i] }))
+		}
+		matrix, salted, merged = paired, pairedSalted, true
 	}
-	out = make(promql.Matrix, 0, len(groups))
-	for _, g := range groups {
-		if len(g) == 1 {
-			out = append(out, matrix[g[0]])
+	matrix, joined := joinNonOverlapping(matrix, salted)
+	return matrix, merged || joined, collisions
+}
+
+// joinNonOverlapping joins series with equal labels, at least one of them salted, the way VM joins series that end up
+// with equal labels (app/vmselect/promql/binary_op.go, mergeNonOverlappingTimeseries): a series joins only if it
+// shares at most two timestamps with the ones joined so far (staleness adds a few at a series' end) and they are not
+// both two points or fewer (an instant result cannot show it). The unsalted series go first and the salted ones by
+// their last timestamp, so at a shared timestamp the newer series wins. A series that cannot join stays as it is.
+func joinNonOverlapping(matrix promql.Matrix, salted []bool) (promql.Matrix, bool) {
+	groups := make([][]int, 0, len(matrix))
+	byHash := make(map[uint64][]int, len(matrix))
+	for i, s := range matrix {
+		h := s.Metric.Hash()
+		gi := slices.IndexFunc(byHash[h], func(gi int) bool { return labels.Equal(matrix[groups[gi][0]].Metric, s.Metric) })
+		if gi < 0 {
+			byHash[h] = append(byHash[h], len(groups))
+			groups = append(groups, []int{i})
 			continue
 		}
-		plain, withLabel := g[0], g[1]
-		if salted[plain] {
-			plain, withLabel = withLabel, plain
-		}
-		points := make(map[int64]promql.Point, len(matrix[plain].Points)+len(matrix[withLabel].Points))
-		for _, p := range matrix[plain].Points {
-			points[p.T] = p
-		}
-		for _, p := range matrix[withLabel].Points {
-			points[p.T] = p
-		}
-		ps := make([]promql.Point, 0, len(points))
-		for _, p := range points {
-			ps = append(ps, p)
-		}
-		sort.Slice(ps, func(a, b int) bool { return ps[a].T < ps[b].T })
-		out = append(out, promql.Series{Metric: matrix[g[0]].Metric, Points: ps})
+		groups[byHash[h][gi]] = append(groups[byHash[h][gi]], i)
 	}
-	return out, true, collisions
+	if len(groups) == len(matrix) {
+		return matrix, false
+	}
+	last := func(i int) int64 {
+		if ps := matrix[i].Points; len(ps) > 0 {
+			return ps[len(ps)-1].T
+		}
+		return 0
+	}
+	into := make(map[int][]int, len(groups)) // first index of a joined set -> the indexes joined into it
+	for _, g := range groups {
+		if len(g) == 1 || !slices.ContainsFunc(g, func(i int) bool { return salted[i] }) {
+			continue
+		}
+		g = slices.Clone(g)
+		sort.SliceStable(g, func(a, b int) bool {
+			if salted[g[a]] != salted[g[b]] {
+				return !salted[g[a]]
+			}
+			return last(g[a]) < last(g[b])
+		})
+		set, seen := g[:1], make(map[int64]bool, len(matrix[g[0]].Points))
+		for _, p := range matrix[g[0]].Points {
+			seen[p.T] = true
+		}
+		for _, i := range g[1:] {
+			shared := 0
+			for _, p := range matrix[i].Points {
+				if seen[p.T] {
+					shared++
+				}
+			}
+			if shared > 2 || (len(matrix[i].Points) <= 2 && len(seen) <= 2) {
+				continue
+			}
+			set = append(set, i)
+			for _, p := range matrix[i].Points {
+				seen[p.T] = true
+			}
+		}
+		if len(set) > 1 {
+			into[slices.Min(set)] = set
+		}
+	}
+	if len(into) == 0 {
+		return matrix, false
+	}
+	joined := make(map[int]bool)
+	for _, set := range into {
+		for _, i := range set {
+			joined[i] = true
+		}
+	}
+	out := make(promql.Matrix, 0, len(matrix))
+	for i, s := range matrix {
+		if set, ok := into[i]; ok {
+			out = append(out, mergeSeries(matrix, set, nil))
+		} else if !joined[i] {
+			out = append(out, s)
+		}
+	}
+	return out, true
+}
+
+// mergeSeries puts the series g together under the first one's labels: the union of their timestamps, where a later
+// series in g wins a shared timestamp; with salted given, a salted series wins over an unsalted one.
+func mergeSeries(matrix promql.Matrix, g []int, salted []bool) promql.Series {
+	if len(g) == 1 {
+		return matrix[g[0]]
+	}
+	order := slices.Clone(g)
+	if salted != nil {
+		sort.SliceStable(order, func(a, b int) bool { return !salted[order[a]] && salted[order[b]] })
+	}
+	points := make(map[int64]promql.Point)
+	for _, i := range order {
+		for _, p := range matrix[i].Points {
+			points[p.T] = p
+		}
+	}
+	ps := make([]promql.Point, 0, len(points))
+	for _, p := range points {
+		ps = append(ps, p)
+	}
+	sort.Slice(ps, func(a, b int) bool { return ps[a].T < ps[b].T })
+	return promql.Series{Metric: matrix[slices.Min(g)].Metric, Points: ps}
 }
 
 // MergeVector is MergeMatrix for an instant result: of an unsalted and a salted sample with the same labels, the salted

@@ -309,8 +309,9 @@ func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
 }
 
 // An expression that can make the labels of different entities equal (label_replace folding two pods into one name)
-// keeps every series: an unsalted and a salted series left with equal labels are not taken for one entity. Off, VM's
-// two series come back as two too.
+// keeps every series: an unsalted and a salted series left with equal labels are not taken for one entity, and a
+// single point each is too little to join them the way VM would (systemlabel TestMergeMatrixJoinsWhereVMWould). Off,
+// VM's two series come back as two too.
 func TestRelabeledResultIsNotMerged(t *testing.T) {
 	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-relabeled")
 	var spanErr error

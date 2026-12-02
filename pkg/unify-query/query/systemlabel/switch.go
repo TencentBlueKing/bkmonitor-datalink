@@ -30,7 +30,9 @@ import (
 // range query fails as a whole once it covers more than two steps of the overlap, and succeeds again for ranges after
 // it. Measured on VictoriaMetrics v1.106.1 with a 1 minute step and the two series overlapping from 15 to 20 minutes:
 // 0-30m, 15-17m and 17-20m fail, 14-16m and 21-30m succeed; an old series ending before the new one starts merges and
-// never fails (query/systemlabel vm_matrix_test.go, TestVMSwitchOverlapMeasure).
+// never fails (query/systemlabel vm_matrix_test.go, TestVMSwitchOverlapMeasure). Without an error, an aggregation
+// such as sum or count over entities still counts both series while the old one is within the lookback window: one
+// step for a gauge, a window length for rate and *_over_time (TestVMSwitchMoment, TestVMSwitchMatrix).
 const EnabledConfigPath = "query.system_label.bk_salt.enabled"
 
 // Capability is the name under which the capabilities endpoint reports the switch, so that the side turning Salt on

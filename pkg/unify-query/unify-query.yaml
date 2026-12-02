@@ -67,7 +67,8 @@ http:
         max_concurrent_searches: 4
 query:
   # bk_salt 系统标签，默认关。开盐（或改盐值键）时新旧序列在时间上重叠的那段，二元运算和 group_left 一侧会被 VM 报重复序列，
-  # 跨过重叠段的区间查询整段失败、过后恢复；这是已接受的已知问题，详见 query/systemlabel/switch.go。
+  # 跨过重叠段的区间查询整段失败、过后恢复；旧序列仍在回看窗口内时 sum、count 等聚合偏大。
+  # 这些是已接受的已知问题，详见 query/systemlabel/switch.go。
   system_label:
     bk_salt:
       enabled: false

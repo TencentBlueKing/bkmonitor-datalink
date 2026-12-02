@@ -52,7 +52,7 @@ type Result struct {
 }
 
 // Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
-// does not match with on(...), and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is
+// does not match with on(...) and has no side free of labels (labelsWithin), and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is
 // free of Salt already (saltFree). It changes expr in place and returns it. An expression that uses Salt itself (see
 // Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once. With the switch off
 // (Enabled) the expression is returned untouched with a zero Result.
@@ -94,6 +94,11 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 			if n.LHS == nil || n.RHS == nil || n.LHS.Type() != parser.ValueTypeVector || n.RHS.Type() != parser.ValueTypeVector {
 				return nil
 			}
+			// VM takes a side without labels as a scalar, but only when the operation has no on/ignoring/group
+			// modifier (app/vmselect/promql/binary_op.go, isScalar): ignoring would make a / sum(b) match nothing.
+			if labelsWithin(n.LHS) || labelsWithin(n.RHS) {
+				return nil
+			}
 			if n.VectorMatching == nil {
 				card := parser.CardOneToOne
 				if n.Op.IsSetOperator() {
@@ -131,6 +136,64 @@ func namesOneMetric(vs *parser.VectorSelector) bool {
 		if m.Name == labels.MetricName && m.Type == labels.MatchEqual {
 			return true
 		}
+	}
+	return false
+}
+
+// labelsWithin reports whether every label of the expression's result is one of names; with no names, whether the
+// result has no labels at all. It answers false whenever it cannot tell.
+func labelsWithin(e parser.Expr, names ...string) bool {
+	switch n := e.(type) {
+	case *parser.ParenExpr:
+		return labelsWithin(n.Expr, names...)
+	case *parser.UnaryExpr:
+		return labelsWithin(n.Expr, names...)
+	case *parser.StepInvariantExpr:
+		return labelsWithin(n.Expr, names...)
+	case *parser.SubqueryExpr:
+		return labelsWithin(n.Expr, names...)
+	case *parser.AggregateExpr:
+		switch n.Op {
+		case parser.TOPK, parser.BOTTOMK:
+			return labelsWithin(n.Expr, names...)
+		case parser.COUNT_VALUES:
+			return false
+		}
+		if n.Without {
+			return false
+		}
+		for _, g := range n.Grouping {
+			if !slices.Contains(names, g) {
+				return false
+			}
+		}
+		return true
+	case *parser.BinaryExpr:
+		// Whatever the matching, the result's labels come from the two sides.
+		return (n.LHS.Type() != parser.ValueTypeVector || labelsWithin(n.LHS, names...)) &&
+			(n.RHS.Type() != parser.ValueTypeVector || labelsWithin(n.RHS, names...))
+	case *parser.Call:
+		if n.Func == nil {
+			return false
+		}
+		switch n.Func.Name {
+		case "vector":
+			return true
+		case "histogram_quantile":
+			return len(n.Args) == 2 && labelsWithin(n.Args[1], append(slices.Clip(names), labels.BucketLabel)...)
+		case "label_replace", "label_join", "absent", "absent_over_time":
+			return false
+		}
+		// Every other function keeps (a subset of) its argument's labels.
+		for _, arg := range n.Args {
+			switch arg.Type() {
+			case parser.ValueTypeVector, parser.ValueTypeMatrix:
+				if !labelsWithin(arg, names...) {
+					return false
+				}
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -182,11 +245,12 @@ func saltFree(e parser.Expr) bool {
 		}
 		switch m.Card {
 		case parser.CardOneToOne:
-			// The result keeps only the on labels, or drops the ignored ones.
+			// The result keeps only the on labels, or drops the ignored ones. Without Salt ignored, one side is free of
+			// labels (Rewrite) and VM gives the result the other side's labels.
 			if m.On {
 				return !slices.Contains(m.MatchingLabels, Salt)
 			}
-			return slices.Contains(m.MatchingLabels, Salt) || saltFree(n.LHS)
+			return slices.Contains(m.MatchingLabels, Salt) || (saltFree(n.LHS) && saltFree(n.RHS))
 		case parser.CardManyToOne:
 			return saltFree(n.LHS) && !slices.Contains(m.Include, Salt)
 		case parser.CardOneToMany:

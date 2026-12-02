@@ -192,6 +192,9 @@ func binaries() []Construct {
 	add("scalar/bool", "A > bool 1")
 	add("scalar/scalar-fn", "scalar(sum(B)) * A")
 	add("scalar/scalar-scalar", "1 + 2")
+	// A side without labels: VM takes it as a scalar, which the embedded engine does not.
+	add("label-free/vector", "vector(1) + A")
+	add("label-free/sum", "A / sum(B)")
 	add("unary/minus", "-A")
 	add("aggregated/one-side", "B / ignoring (node) sum without (node) (C)")
 	return out

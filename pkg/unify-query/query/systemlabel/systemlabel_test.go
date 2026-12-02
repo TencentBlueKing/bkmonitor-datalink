@@ -56,7 +56,12 @@ func TestRewrite(t *testing.T) {
 		{name: "scalar left", in: `2 * a`, want: `2 * a`},
 		{name: "scalar function", in: `a / scalar(b)`, want: `a / scalar(b)`},
 		{name: "two scalars", in: `scalar(a) + 1`, want: `scalar(a) + 1`},
-		{name: "vector function", in: `vector(1) + a`, want: `vector(1) + ignoring (bk_salt) a`, ignoring: 1},
+		// a side without labels: VM takes it as a scalar only without a matching modifier
+		{name: "vector function", in: `vector(1) + a`, want: `vector(1) + a`},
+		{name: "aggregation without grouping", in: `a / sum(b)`, want: `a / sum(b)`},
+		{name: "label-free composition", in: `a / (sum(b) or vector(0)) > topk(1, max_over_time(sum(b)[5m:1m]) * 2)`, want: `a / (sum(b) or vector(0)) > topk(1, max_over_time(sum(b)[5m:1m]) * 2)`},
+		{name: "quantile over by le", in: `a > histogram_quantile(0.9, sum by (le) (rate(b[5m])))`, want: `a > histogram_quantile(0.9, sum by (le) (rate(b[5m])))`},
+		{name: "aggregation by a label", in: `a / sum by (pod) (b)`, want: `a / ignoring (bk_salt) sum by (pod) (b)`, ignoring: 1},
 		// functions
 		{name: "rate", in: `rate(a[5m])`, want: `rate(a[5m])`},
 		{name: "histogram_quantile", in: `histogram_quantile(0.9, rate(a[5m]))`, want: `histogram_quantile(0.9, sum without (bk_salt) (rate(a[5m])))`, wrapped: 1},

@@ -13,10 +13,8 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	ants "github.com/panjf2000/ants/v2"
@@ -30,7 +28,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	tsdbService "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/tsdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/prometheus"
@@ -429,23 +426,32 @@ func HandlerSeries(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg        sync.WaitGroup
-		routes    []*seriesRoute
-		collected atomic.Int64
+		wg   sync.WaitGroup
+		data = &SeriesData{
+			Measurement: "",
+			Keys:        make([]string, 0),
+			Series:      make([][]string, 0),
+		}
+
+		keySet    = set.New[string]()
+		seriesSet = set.New[string]()
+
+		paramsSet = set.New[string]()
 	)
+
+	for _, k := range params.Keys {
+		paramsSet.Add(k)
+	}
+
 	qb := metadata.GetQueryParams(ctx)
 
-	// Each route's rows are kept on their own and put together after all have answered, in route order.
 	queryRef.Range("", func(qry *metadata.Query) {
-		route := &seriesRoute{}
-		routes = append(routes, route)
 		wg.Add(1)
 		_ = p.Submit(func() {
 			defer wg.Done()
 
 			seriesQuery := *qry
-			// The limit is checked before a route is asked, against the rows the routes have returned so far.
-			if params.Limit > 0 && collected.Load() > int64(params.Limit) {
+			if params.Limit > 0 && len(data.Series) > params.Limit {
 				return
 			}
 
@@ -463,94 +469,50 @@ func HandlerSeries(c *gin.Context) {
 			if err != nil {
 				return
 			}
-			route.vm = instance.InstanceType() == metadata.VictoriaMetricsStorageType
-			route.rows = res
-			collected.Add(int64(len(res)))
+
+			for _, r := range res {
+				// 首先获取 series key，为了避免数据冲突，只获取一次
+				if keySet.Size() == 0 {
+					for k := range r {
+						if k == labels.MetricName {
+							data.Measurement = r[k]
+						}
+
+						if paramsSet.Size() == 0 || paramsSet.Existed(k) {
+							keySet.Add(k)
+						}
+					}
+
+					data.Keys = keySet.ToArray()
+					sort.Strings(data.Keys)
+				}
+
+				var (
+					series = make([]string, 0, len(data.Keys))
+					buf    = strings.Builder{}
+				)
+				for _, k := range data.Keys {
+					v, ok := r[k]
+					if !ok {
+						v = ""
+					}
+					series = append(series, v)
+					buf.WriteString(v)
+				}
+
+				if !seriesSet.Existed(buf.String()) {
+					seriesSet.Add(buf.String())
+					data.Series = append(data.Series, series)
+				}
+
+			}
 		})
 	})
 
 	wg.Wait()
-	data := mergeSeriesRoutes(routes, params.Keys)
 	data.TraceID = span.TraceID()
 
 	resp.success(ctx, data)
-}
-
-// seriesRoute is one route's answer to a series listing.
-type seriesRoute struct {
-	vm   bool
-	rows []map[string]string
-}
-
-// mergeSeriesRoutes puts the routes' rows together in route order. A request naming keys gets exactly those columns,
-// empty where a row has no value; without keys the columns are the first row's keys. Only VM rows can carry the system label; there it is left out unless the request names it,
-// so series that differ only by it are listed once. Other stores' rows are left as they are: a bk_salt there is the
-// user's own dimension. Rows with the same values are listed once.
-func mergeSeriesRoutes(routes []*seriesRoute, keys []string) *SeriesData {
-	data := &SeriesData{
-		Measurement: "",
-		Keys:        make([]string, 0),
-		Series:      make([][]string, 0),
-	}
-	named := set.New[string]()
-	for _, k := range keys {
-		named.Add(k)
-	}
-	keySet := set.New[string]()
-	seriesSet := set.New[string]()
-	if named.Size() > 0 {
-		data.Keys = named.ToArray()
-		sort.Strings(data.Keys)
-	}
-	measured := false
-	for _, route := range routes {
-		hideSalt := route.vm && systemlabel.Hidden(systemlabel.Salt, named.Existed(systemlabel.Salt))
-		for _, r := range route.rows {
-			if hideSalt {
-				r = withoutLabel(r, systemlabel.Salt)
-			}
-			if named.Size() > 0 {
-				if !measured {
-					measured = true
-					if v, ok := r[labels.MetricName]; ok {
-						data.Measurement = v
-					}
-				}
-			} else if keySet.Size() == 0 {
-				// 首先获取 series key，为了避免数据冲突，只获取一次
-				for k := range r {
-					if k == labels.MetricName {
-						data.Measurement = r[k]
-					}
-					keySet.Add(k)
-				}
-				data.Keys = keySet.ToArray()
-				sort.Strings(data.Keys)
-			}
-
-			var (
-				series = make([]string, 0, len(data.Keys))
-				buf    = strings.Builder{}
-			)
-			for _, k := range data.Keys {
-				v, ok := r[k]
-				if !ok {
-					v = ""
-				}
-				series = append(series, v)
-				// Each value with its length in front: ["a", "bc"] and ["ab", "c"] are two rows.
-				buf.WriteString(strconv.Itoa(len(v)))
-				buf.WriteByte(0)
-				buf.WriteString(v)
-			}
-
-			if !seriesSet.Existed(buf.String()) {
-				seriesSet.Add(buf.String())
-				data.Series = append(data.Series, series)
-			}
-		}
-	}
-	return data
 }
 
 // HandlerLabelValues
@@ -804,18 +766,4 @@ func infoParamsToQueryRef(ctx context.Context, params *Params) (queryRef metadat
 	// 与 query/raw、raw_with_scroll 一致：db/dbs 都为空的 ES 结果表没有可读的索引，跳过并告警，
 	// 不让同一 data_label 下的其他结果表因它报错。
 	return excludeElasticsearchIndexPrefixMissingQueries(ctx, queryRef, metadata.MsgQueryInfo, nil), nil
-}
-
-// withoutLabel returns the series without the label, copying it only when it has the label.
-func withoutLabel(series map[string]string, name string) map[string]string {
-	if _, ok := series[name]; !ok {
-		return series
-	}
-	out := make(map[string]string, len(series)-1)
-	for k, v := range series {
-		if k != name {
-			out[k] = v
-		}
-	}
-	return out
 }

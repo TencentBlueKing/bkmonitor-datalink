@@ -12,6 +12,7 @@ package victoriaMetrics
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -913,6 +914,12 @@ func (i *Instance) QuerySeries(ctx context.Context, query *metadata.Query, start
 	}
 
 	series, err = i.seriesFormat(ctx, resp, span)
+	// The system label is listed only when the request names it (query.Source carries the requested keys).
+	if systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
+		for _, s := range series {
+			delete(s, systemlabel.Salt)
+		}
+	}
 	return series, err
 }
 

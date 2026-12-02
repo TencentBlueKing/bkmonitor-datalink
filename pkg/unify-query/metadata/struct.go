@@ -142,6 +142,9 @@ type TimeField struct {
 
 // Aggregate 聚合方法
 type Aggregate struct {
+	// MergeByTarget 标记日志和 APM reference 按物理存储合并的值聚合。
+	MergeByTarget bool `json:"-"`
+
 	Name  string `json:"name,omitempty"`
 	Field string `json:"field,omitempty"`
 
@@ -674,6 +677,14 @@ func (vs VmCondition) ToMatch() string {
 	return fmt.Sprintf("{%s}", vs)
 }
 
+// TargetMethod 是各物理存储之间使用的值聚合，外层可以还有时间桶。
+func (a Aggregates) TargetMethod() string {
+	if len(a) > 0 && a[0].MergeByTarget {
+		return a[0].Name
+	}
+	return ""
+}
+
 // InnerAggName 获取最内层聚合函数；Aggregates 按内到外排序。
 func (a Aggregates) InnerAggName() string {
 	if len(a) == 0 {
@@ -696,6 +707,7 @@ func (a Aggregates) Copy() Aggregates {
 	aggs := make(Aggregates, len(a))
 	for i, agg := range a {
 		aggs[i] = Aggregate{
+			MergeByTarget:  agg.MergeByTarget,
 			Name:           agg.Name,
 			Field:          agg.Field,
 			Dimensions:     append([]string{}, agg.Dimensions...),

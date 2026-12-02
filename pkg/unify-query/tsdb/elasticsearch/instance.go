@@ -23,7 +23,6 @@ import (
 	elastic "github.com/olivere/elastic/v7"
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
@@ -598,7 +597,7 @@ func (i *Instance) queryWithAgg(ctx context.Context, qo *queryOption, fact *Form
 	span.Set("time-series-length", len(qr.Timeseries))
 	recordPartialShardResult(ctx, sr)
 
-	return remote.FromQueryResult(true, qr)
+	return fact.averageParts.SeriesSet(qr)
 }
 
 func (i *Instance) getAlias(ctx context.Context, query *metadata.Query, start, end time.Time) ([]string, error) {
@@ -929,6 +928,9 @@ func (i *Instance) QuerySeriesSet(
 	}
 
 	fact := newSeriesFormatFactory(ctx, query, fieldMap, qo.start, qo.end, unit, size)
+	if query.Aggregates.TargetMethod() == function.Avg {
+		fact.averageParts = make(function.AverageParts)
+	}
 
 	if len(query.Aggregates) == 0 {
 		return storage.ErrSeriesSet(fmt.Errorf("aggregates is empty"))

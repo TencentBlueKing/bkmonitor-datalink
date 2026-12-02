@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 )
@@ -1237,6 +1238,23 @@ func TestDorisSQLExpr_ParserAggregatesAndOrders_ValueFieldIgnore(t *testing.T) {
 		}
 		assert.Equal(t, "COUNT(`log`) AS `"+Value+"`", valueExpr)
 	})
+}
+
+func TestDorisEventAverageProjectionAndOrder(t *testing.T) {
+	expr := NewSQLExpr(Doris).(*DorisSQLExpr).
+		WithInternalFields("ts", "tokens").
+		WithFieldsMap(metadata.FieldsMap{
+			"tokens":           {FieldType: DorisTypeBigInt},
+			"__bk_avg_count__": {FieldType: DorisTypeString},
+		}).
+		WithEncode(func(s string) string { return s })
+	agg := metadata.Aggregate{Name: "avg", MergeByTarget: true, Dimensions: []string{"__bk_avg_count__"}}
+	fields, _, order, _, _, err := expr.ParserAggregatesAndOrders(nil, metadata.Aggregates{agg}, metadata.Orders{{Name: FieldValue}})
+	require.NoError(t, err)
+	assert.Contains(t, fields, "`__bk_avg_count__`")
+	assert.Contains(t, fields, "COUNT(`tokens`) AS `__bk_avg_count___`")
+	assert.Contains(t, fields, "SUM(`tokens`) AS `_value_`")
+	assert.Equal(t, []string{"AVG(`tokens`) DESC"}, order)
 }
 
 func TestDorisSQLExpr_ParserAggregatesAndOrders_ShardKeyTimeBucketFallback(t *testing.T) {

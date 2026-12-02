@@ -75,14 +75,19 @@ func TestQueryReferenceESPartialAverageAcrossRoutes(t *testing.T) {
 						return nil, err
 					}
 					assert.Equal(t, map[string]int64{"gte": start.UnixMilli(), "lte": end.UnixMilli()}, body.Query.Bool.Filter.Range["event_time"])
-					assert.Contains(t, string(body.Aggregations), `"avg":{"field":"value"}`)
+					assert.Contains(t, string(body.Aggregations), `"stats":{"field":"value"}`)
 					shards := rawESHealthyShards
 					if partial {
 						shards = rawESPartialShards
 					}
-					aggregations := `{"_value":{"value":10}}`
+					// 两个目标的有效样本数不同；单独对两个均值取平均会得到 20。
+					stats := `{"sum":30,"count":3}`
+					if route == 1 {
+						stats = `{"sum":30,"count":1}`
+					}
+					aggregations := fmt.Sprintf(`{"_value":%s}`, stats)
 					if tc.grouped {
-						aggregations = `{"service":{"buckets":[{"key":"api","doc_count":2,"_value":{"value":10}}]}}`
+						aggregations = fmt.Sprintf(`{"service":{"buckets":[{"key":"api","doc_count":5,"_value":%s}]}}`, stats)
 					}
 					return httpmock.NewStringResponse(http.StatusOK, fmt.Sprintf(`{"_shards":%s,"aggregations":%s}`, shards, aggregations)), nil
 				})
@@ -107,6 +112,7 @@ func TestQueryReferenceESPartialAverageAcrossRoutes(t *testing.T) {
 				MetricMerge:           "a",
 				AllowPartialESResults: tc.enabled,
 				QueryList: []*structured.Query{{
+					DataSource:          structured.BkLog,
 					TableID:             "average.routes",
 					FieldName:           "value",
 					ReferenceName:       "a",
@@ -149,7 +155,11 @@ func TestQueryReferenceESPartialAverageAcrossRoutes(t *testing.T) {
 			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 			require.Len(t, response.Series, 1)
 			require.NotEmpty(t, response.Series[0].Values)
-			assert.Equal(t, float64(10), response.Series[0].Values[0][1])
+			want := 15.0
+			if tc.singleRoute {
+				want = 30
+			}
+			assert.Equal(t, want, response.Series[0].Values[0][1])
 			if tc.grouped {
 				assert.Equal(t, []string{"api"}, response.Series[0].GroupValues)
 			}

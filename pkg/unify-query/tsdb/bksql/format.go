@@ -67,8 +67,9 @@ func checkInternalDimension(key string) bool {
 }
 
 type QueryFactory struct {
-	ctx  context.Context
-	lock sync.RWMutex
+	averageParts function.AverageParts
+	ctx          context.Context
+	lock         sync.RWMutex
 
 	query *metadata.Query
 
@@ -316,7 +317,13 @@ func (f *QueryFactory) FormatDataToQueryResult(
 	tsTimeMap := make(map[string]map[int64]float64)
 
 	// 判断是否补零
-	isAddZero := f.timeAggregate.Window > 0 && f.expr.Type() == sql_expr.Doris
+	method := f.query.Aggregates.TargetMethod()
+	var countColumn string
+	if f.averageParts != nil {
+		countColumn = sql_expr.AverageCountColumn(f.query.Aggregates[0])
+	}
+	needsValue := method == function.Min || method == function.Max || method == function.Avg
+	isAddZero := !needsValue && f.timeAggregate.Window > 0 && f.expr.Type() == sql_expr.Doris
 
 	// 先获取维度的 key 保证顺序一致
 	var keys []string
@@ -337,8 +344,19 @@ func (f *QueryFactory) FormatDataToQueryResult(
 		}
 
 		nd := f.ReloadListData(d, true)
+		if method != "" {
+			// SQL NULL 分组与 ES terms 的缺值桶对齐，首行缺值也要保留该分组键。
+			for k, v := range d {
+				if v == nil && f.dimensionSet.Existed(k) {
+					nd[k] = " "
+				}
+			}
+		}
 		if len(keys) == 0 {
 			for k := range nd {
+				if f.averageParts != nil && k == countColumn {
+					continue
+				}
 				// 如果维度使用了该字段，则无需跳过
 				if !f.dimensionSet.Existed(f.query.Field) && k == f.query.Field {
 					continue
@@ -385,6 +403,9 @@ func (f *QueryFactory) FormatDataToQueryResult(
 			}
 		}
 
+		if needsValue && vvDouble == nil {
+			continue
+		}
 		if vtLong == nil {
 			vtLong = f.start.UnixMilli()
 		}
@@ -412,6 +433,12 @@ func (f *QueryFactory) FormatDataToQueryResult(
 			}
 		}
 
+		if f.averageParts != nil {
+			if count := cast.ToFloat64(nd[countColumn]); count > 0 {
+				f.averageParts.Append(tsMap[key], vt, vv, count)
+			}
+			continue
+		}
 		// 如果是时间聚合需要进行补零，否则直接返回
 		if isAddZero {
 			if _, ok := tsTimeMap[key]; !ok {
@@ -444,7 +471,7 @@ func (f *QueryFactory) FormatDataToQueryResult(
 		end = f.end
 
 		for key, ts := range tsMap {
-			for i := start; end.Sub(i) > 0; i = i.Add(f.timeAggregate.Window) {
+			for i := start; i.Before(end) || method != "" && i.Equal(end); i = i.Add(f.timeAggregate.Window) {
 				sample := prompb.Sample{
 					Timestamp: i.UnixMilli(),
 					Value:     0,
@@ -458,6 +485,9 @@ func (f *QueryFactory) FormatDataToQueryResult(
 		}
 	} else {
 		for _, ts := range tsMap {
+			if needsValue && f.timeAggregate.Window > 0 {
+				sort.Slice(ts.Samples, func(i, j int) bool { return ts.Samples[i].Timestamp < ts.Samples[j].Timestamp })
+			}
 			res.Timeseries = append(res.Timeseries, ts)
 		}
 	}

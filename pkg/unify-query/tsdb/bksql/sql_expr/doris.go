@@ -256,7 +256,7 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 		// date_histogram 不支持无需进行函数聚合
 		case "date_histogram":
 		default:
-			selectFields = append(selectFields, fmt.Sprintf("%s(%s) AS `%s`", strings.ToUpper(agg.Name), valueField, Value))
+			selectFields = append(selectFields, metricValueFields(agg, valueField)...)
 			valueProjected = true
 		}
 
@@ -360,9 +360,13 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 			orderField = order.Name
 		}
 
-		orderField = d.orderFieldTransform(orderField)
-		if orderField == "" {
-			continue
+		if order.Name == FieldValue && aggregates.TargetMethod() == "avg" {
+			orderField = fmt.Sprintf("AVG(%s)", valueField)
+		} else {
+			orderField = d.orderFieldTransform(orderField)
+			if orderField == "" {
+				continue
+			}
 		}
 
 		// 移除重复的排序字段

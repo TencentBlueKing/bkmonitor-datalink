@@ -141,7 +141,7 @@ func TestRawQueryPlanPreservesRouteWindowsAndTimeSeries(t *testing.T) {
 	assert.Equal(t, plan.Routes, seriesReference)
 }
 
-func TestLogCountQueryPlanScope(t *testing.T) {
+func TestEventAggregateQueryPlanScope(t *testing.T) {
 	count := AggregateMethodList{{Method: "count"}}
 	for _, tc := range []struct {
 		name      string
@@ -154,10 +154,14 @@ func TestLogCountQueryPlanScope(t *testing.T) {
 		{"日志平台来源别名", "bk_log_search", true, count, 2},
 		{"其他数据源", BkMonitor, true, count, 3},
 		{"普通时序查询", BkLog, false, count, 3},
-		{"按维度计数", BkLog, true, AggregateMethodList{{Method: "count", Dimensions: Dimensions{"service"}}}, 3},
-		{"按时间窗口计数", BkLog, true, AggregateMethodList{{Method: "count", Window: "1m"}}, 3},
-		{"趋势图", BkLog, true, AggregateMethodList{{Method: "count"}, {Method: "date_histogram", Window: "1m"}}, 3},
-		{"其他聚合", BkLog, true, AggregateMethodList{{Method: "sum"}}, 3},
+		{"按维度计数", BkLog, true, AggregateMethodList{{Method: "count", Dimensions: Dimensions{"service"}}}, 2},
+		{"按时间窗口计数", BkLog, true, AggregateMethodList{{Method: "count", Window: "1m"}}, 2},
+		{"趋势图", BkLog, true, AggregateMethodList{{Method: "count"}, {Method: "date_histogram", Window: "1m"}}, 2},
+		{"APM Tokens", BkApm, true, AggregateMethodList{{Method: "sum", Dimensions: Dimensions{"trace_id"}}}, 2},
+		{"APM AVG 趋势", "bk_apm", true, AggregateMethodList{{Method: "avg"}, {Method: "date_histogram", Window: "1m"}}, 2},
+		{"日志极值", BkLog, true, AggregateMethodList{{Method: "min"}}, 2},
+		{"其他聚合", BkLog, true, AggregateMethodList{{Method: "cardinality"}}, 3},
+		{"嵌套聚合", BkApm, true, AggregateMethodList{{Method: "avg"}, {Method: "sum"}}, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, q, _ := rawPlanFixture() // A → B → A

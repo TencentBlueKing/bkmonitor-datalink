@@ -13,6 +13,7 @@ import (
 	"cmp"
 	"context"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
@@ -36,8 +37,28 @@ type queryMode uint8
 const (
 	timeSeriesQuery queryMode = iota
 	rawQuery
-	logTotalCountQuery
+	eventAggregateQuery
 )
+
+func canMergeEventAggregate(aggs metadata.Aggregates, queries []*metadata.Query) bool {
+	// 一个值聚合，可带分组、内置窗口或外层 date_histogram。
+	if len(aggs) != 1 && !(len(aggs) == 2 && aggs[1].Name == "date_histogram") {
+		return false
+	}
+	switch aggs[0].Name {
+	case function.Count, function.Sum, function.Min, function.Max, function.Avg:
+	default:
+		return false
+	}
+	for _, q := range queries {
+		switch q.StorageType {
+		case metadata.ElasticsearchStorageType, metadata.BkSqlStorageType, metadata.DorisStorageType:
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 type queryMetricPlan struct {
 	queries *metadata.QueryMetric

@@ -36,6 +36,7 @@ type queryMode uint8
 const (
 	timeSeriesQuery queryMode = iota
 	rawQuery
+	logTotalCountQuery
 )
 
 type queryMetricPlan struct {
@@ -103,14 +104,14 @@ type queryMergeTarget struct {
 	sourceType  string
 }
 
-// mergeTarget 生成 DB 合并分组键，Raw 查询同时区分集群、Measurement 和 SourceType。
+// 按存储目标查询时，只有集群、Measurement 和 SourceType 相同的 DB 才能合并。
 func mergeTarget(query *metadata.Query, mode queryMode) queryMergeTarget {
 	target := queryMergeTarget{storageUUID: query.StorageUUID(), backend: query.QueryBackend}
 	// 未显式选后端时执行器使用 StorageType，续页的显式标记不应拆分同一组查询。
 	if target.backend == "" {
 		target.backend = query.StorageType
 	}
-	if mode == rawQuery {
+	if mode != timeSeriesQuery {
 		target.clusterName = query.ClusterName
 		target.measurement = query.Measurement
 		target.sourceType = query.SourceType

@@ -141,6 +141,38 @@ func TestRawQueryPlanPreservesRouteWindowsAndTimeSeries(t *testing.T) {
 	assert.Equal(t, plan.Routes, seriesReference)
 }
 
+func TestLogCountQueryPlanScope(t *testing.T) {
+	count := AggregateMethodList{{Method: "count"}}
+	for _, tc := range []struct {
+		name      string
+		source    string
+		reference bool
+		methods   AggregateMethodList
+		targets   int
+	}{
+		{"日志总数", BkLog, true, count, 2},
+		{"日志平台来源别名", "bk_log_search", true, count, 2},
+		{"其他数据源", BkMonitor, true, count, 3},
+		{"普通时序查询", BkLog, false, count, 3},
+		{"按维度计数", BkLog, true, AggregateMethodList{{Method: "count", Dimensions: Dimensions{"service"}}}, 3},
+		{"按时间窗口计数", BkLog, true, AggregateMethodList{{Method: "count", Window: "1m"}}, 3},
+		{"趋势图", BkLog, true, AggregateMethodList{{Method: "count"}, {Method: "date_histogram", Window: "1m"}}, 3},
+		{"其他聚合", BkLog, true, AggregateMethodList{{Method: "sum"}}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, q, _ := rawPlanFixture() // A → B → A
+			q.Reference = tc.reference
+			item := q.QueryList[0]
+			item.DataSource = tc.source
+			item.NotPromFunc = true
+			item.AggregateMethodList = tc.methods
+			ref, err := q.ToQueryReference(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tc.targets, ref.Count())
+		})
+	}
+}
+
 func TestRawQueryPlanDistinguishesEffectiveStorageTargets(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

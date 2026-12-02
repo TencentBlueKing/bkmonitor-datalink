@@ -935,20 +935,25 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		ReferenceName: referenceName,
 		MetricName:    metricName,
 	}
-	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}
-	if mode == rawQuery {
-		plan.routes = &metadata.QueryMetric{ReferenceName: referenceName, MetricName: metricName}
-	}
-
 	var aggregates metadata.Aggregates
 	aggregates, err = q.Aggregates()
 	if err != nil {
 		return queryMetricPlan{}, err
 	}
 
+	qp := metadata.GetQueryParams(ctx)
+	// 日志总数按明细的存储目标各查一次。各路 count 的时间戳代表查询起点，不能按路由生效时间过滤。
+	if mode == timeSeriesQuery && qp.IsReference && q.DataSource == BkLog && len(aggregates) == 1 &&
+		aggregates[0].Name == function.Count && aggregates[0].Window == 0 && len(aggregates[0].Dimensions) == 0 {
+		mode = logTotalCountQuery
+	}
+	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}
+	if mode != timeSeriesQuery {
+		plan.routes = &metadata.QueryMetric{ReferenceName: referenceName, MetricName: metricName}
+	}
+
 	// 注入时区和时区偏移，用于聚合处理
 	var timeZoneOffset int64
-	qp := metadata.GetQueryParams(ctx)
 	if qp.Timezone != "" && qp.Timezone != "UTC" {
 		utcAlignStart := function.TimeOffset(qp.Start, "UTC", qp.Step)
 		// 不同时区对齐时间的差值
@@ -1054,7 +1059,7 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 				routedQuery.RouteQueryStart = storageRange.QueryStart
 				routedQuery.RouteQueryEnd = storageRange.QueryEnd
 			}
-			if mode == rawQuery {
+			if mode != timeSeriesQuery {
 				plan.routes.QueryList = append(plan.routes.QueryList, &routedQuery)
 				target := rawTarget(query)
 				if _, exists := targets[target]; exists {

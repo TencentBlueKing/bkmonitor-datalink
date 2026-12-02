@@ -445,6 +445,8 @@ func TestSpansMetrics(t *testing.T) {
 	assert.True(t, SpansMetrics(map[string]string{"a": `__name__="a_value"`, "b": `result_table_id="rt", __name__=~"b_.*"`}))
 	assert.True(t, SpansMetrics(map[string]string{"a": `__name__!~"x"`}))
 	assert.True(t, SpansMetrics(map[string]string{"a": `__name__!="x"`}))
+	assert.False(t, SpansMetrics(map[string]string{"a": `__name__="a_value", result_table_id="rt" or __name__="a_value", result_table_id="rt1"`}))
+	assert.True(t, SpansMetrics(map[string]string{"a": `__name__="a_value", result_table_id="rt" or __name__="b_value", result_table_id="rt1"`}))
 	assert.False(t, SpansMetrics(nil))
 }
 

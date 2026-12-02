@@ -586,13 +586,21 @@ func WithoutSalt(names []string) []string {
 }
 
 // SpansMetrics reports whether a VM metric filter condition can select more than one metric: a regular expression or a
-// negative match on the metric name. Such a reference makes Result.Relabels true, as a selector without a single metric
-// name does.
+// negative match on the metric name, or alternatives (joined by or, one per table) naming different metrics. Such a
+// reference makes Result.Relabels true, as a selector without a single metric name does.
 func SpansMetrics(conditions map[string]string) bool {
 	for _, c := range conditions {
 		if strings.Contains(c, labels.MetricName+"=~") || strings.Contains(c, labels.MetricName+"!~") ||
 			strings.Contains(c, labels.MetricName+"!=") {
 			return true
+		}
+		var name string
+		for i, part := range strings.Split(c, labels.MetricName+`="`)[1:] {
+			part, _, _ = strings.Cut(part, `"`)
+			if i > 0 && part != name {
+				return true
+			}
+			name = part
 		}
 	}
 	return false

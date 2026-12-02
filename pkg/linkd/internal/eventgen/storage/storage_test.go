@@ -10,7 +10,6 @@
 package storage
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,9 +18,7 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/config"
 	"linkd/internal/eventgen"
 )
@@ -106,53 +103,6 @@ func TestElasticsearchEventgenContract(t *testing.T) {
 		}
 		if !strings.Contains(string(rows[0]), "tenant-a.") {
 			t.Fatal("tenant isolation failed")
-		}
-	}
-}
-
-func TestMySQLEventgenContract(t *testing.T) {
-	dsn := os.Getenv("LINKD_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("set LINKD_TEST_MYSQL_DSN for isolated MySQL storage tests")
-	}
-	parsed, err := driver.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	s, err := Open(ctx, config.StorageConfig{Repository: "mysql", MySQL: &config.MySQLConfig{Address: parsed.Addr, Database: parsed.DBName, Username: parsed.User, Password: parsed.Passwd}}, eventgen.NewRunID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	defer func() {
-		for _, kind := range []string{"records", "runs"} {
-			//nolint:gosec // G202: kind 仅来自 records/runs 两个固定值，namespace 使用绑定参数。
-			if _, err := s.db.ExecContext(ctx, "DELETE FROM "+s.table(kind)+" WHERE namespace=?", s.namespace); err != nil {
-				t.Error(err)
-			}
-		}
-	}()
-	for _, kind := range []string{"records", "runs"} {
-		for _, tenant := range []string{"tenant-a.", "tenant-b."} {
-			if err = s.Put(ctx, kind, tenant+"task", "", json.RawMessage(`{"name":"test"}`)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		body, version, err := s.Get(ctx, kind, "tenant-a.task")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = s.Put(ctx, kind, "tenant-a.task", version, body); err != nil {
-			t.Fatal(err)
-		}
-		if err = s.Put(ctx, kind, "tenant-a.task", version, body); !errors.Is(err, eventgen.ErrConflict) {
-			t.Fatal(err)
-		}
-		rows, err := s.List(ctx, kind, "tenant-a.", "tenant-a.", 10)
-		if err != nil || len(rows) != 1 {
-			t.Fatal(rows, err)
 		}
 	}
 }

@@ -29,7 +29,7 @@ flowchart TB
     Cleaner["Cleaner Worker<br/>清洗与标准化<br/>先保存 Event，再入队"]
     Redis[("Redis<br/>Mailbox / Signal / 租约<br/>抑制计数、窗口、Recent Alert")]
     Lifecycle["Lifecycle Worker<br/>Event Enrich、状态裁决<br/>屏蔽、合并入窗、准入"]
-    Store[("Linkd 持久存储<br/>ES 或 MySQL<br/>事件、告警、配置、关系与任务")]
+    Store[("Linkd 持久存储<br/>Elasticsearch<br/>事件、告警、配置、关系与任务")]
     Resources["外部只读资源<br/>Kingeye / OneModel / 展示缓存<br/>blueking → APIGW / CMDB"]
     Hooks["来源普通 Hooks<br/>Kafka 快照、索引维护等"]
     Plugin["控制面：KAC 全局插件<br/>兼容索引维护、同步与重试"]
@@ -63,9 +63,8 @@ flowchart TB
 读取策略窗口，并通过持久存储保存配置、关系和可靠投递进度。KAC 插件从这些持久待办继续推进。
 普通 Hooks 包括 Kafka 快照及旧 KAC Hook；活跃集合与软限流由来源 active_alert_limits 统一声明；旧 KAC Hook 与插件可靠处置受互斥约束。
 
-Linkd 的 ES/MySQL Repository 保存告警事实与持久控制进度；外部 Kingeye MySQL、OneModel 和展示
-缓存提供只读信息。KAC `alarm_event` 是独立兼容存储，即使 Linkd Repository 选择 MySQL，也仍由
-插件写入 KAC Elasticsearch。控制面按配置启用相关任务，图示不意味着每个部署都启用了所有依赖。
+Linkd 的 Elasticsearch Repository 保存告警事实与持久控制进度；外部 Kingeye MySQL、OneModel 和展示
+缓存提供只读信息。KAC `alarm_event` 是独立兼容存储，由插件写入 KAC Elasticsearch。控制面按配置启用相关任务，图示不意味着每个部署都启用了所有依赖。
 
 `blueking` 统一保存应用凭据及多租户开关，`resources.cmdb` 启用 CMDB APIGW 读取。单租户使用
 `admin`；多租户按实际租户查询并缓存 `bk_admin`，查询失败或空结果不回退猜测身份。该开关不改变

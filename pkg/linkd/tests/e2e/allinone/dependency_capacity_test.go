@@ -29,7 +29,7 @@ import (
 	policyruntime "linkd/internal/policy/runtime"
 )
 
-// 关系源使用真实隔离 ES 索引和元数据；业务仓储分别运行 ES/MySQL。
+// 关系源使用真实隔离 ES 索引和元数据；业务仓储使用 Elasticsearch。
 // 只给测试子告警延后定时元数据，以证明多页解除由正式终态提示推进。
 func TestAllInOneDependencyCapacityE2E(t *testing.T) {
 	if os.Getenv(e2eEnabledEnv) != "1" {
@@ -38,16 +38,12 @@ func TestAllInOneDependencyCapacityE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarnessWithTimeout(t, root, binary, backend, 15*time.Minute)
-			h.checkDependencyCapacity()
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarnessWithTimeout(t, root, binary, 15*time.Minute)
+	h.checkDependencyCapacity()
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 const dependencyCapacityTenant = "dependency-cmdb"

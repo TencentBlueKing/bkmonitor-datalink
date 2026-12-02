@@ -115,11 +115,9 @@ const allInOneConfig = `logging:
   level: info
   format: json
 storage:
-  repository: mysql
-  mysql:
-    address: mysql.example.com:3306
-    database: linkd
-    username: linkd
+  repository: elasticsearch
+  elasticsearch:
+    addresses: [http://elasticsearch.example.com:9200]
   redis:
     address: redis.example.com:6379
     database: 0

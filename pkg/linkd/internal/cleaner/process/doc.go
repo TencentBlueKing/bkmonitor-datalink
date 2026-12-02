@@ -7,5 +7,5 @@
 // an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 // specific language governing permissions and limitations under the License.
 
-// Package process 装配 cleaner 的 Kafka、MySQL、Redis 和消息运行时依赖。
+// Package process 装配 cleaner 的 Kafka、Elasticsearch、Redis 和消息运行时依赖。
 package process

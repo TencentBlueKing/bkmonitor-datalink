@@ -117,7 +117,7 @@ func TestManualShieldBinderIncludesDependencyCatalog(t *testing.T) {
 	hook := &manualRedisHook{}
 	client.AddHook(hook)
 	source := eventsource.Release{ID: a.EventSourceID, Version: 1}
-	shared := &AlertProcessorResources{repository: &storeassembly.Runtime{Repository: repo, Backend: config.RepositoryTypeMySQL}, client: client, hooks: map[controlHookKey]*controlHooks{{source.ID, 1}: {release: source}}, latest: map[string]controlHookKey{}}
+	shared := &AlertProcessorResources{repository: &storeassembly.Runtime{Repository: repo}, client: client, hooks: map[controlHookKey]*controlHooks{{source.ID, 1}: {release: source}}, latest: map[string]controlHookKey{}}
 	sources := &batchSourceReader{}
 	sources.version.Store(1)
 	cfg := config.Config{Storage: &config.StorageConfig{Redis: &config.RedisConfig{}}, Lifecycle: &config.LifecycleConfig{}}

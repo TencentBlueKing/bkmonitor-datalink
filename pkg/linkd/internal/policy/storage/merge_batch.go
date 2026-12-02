@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 
 	"linkd/internal/policy"
 )
@@ -28,27 +27,6 @@ func (s *Store) GetMany(ctx context.Context, kind string, ids []string) (map[str
 		if err := valid(kind, id); err != nil {
 			return nil, err
 		}
-	}
-	if s.db != nil {
-		args := []any{s.namespace}
-		for _, id := range ids {
-			args = append(args, id)
-		}
-		//nolint:gosec // G202: kind 限定为合并成员或关系引用表，ID 使用绑定参数。
-		rows, err := s.db.QueryContext(ctx, "SELECT id,payload FROM "+s.table(kind)+" WHERE namespace=? AND id IN ("+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+")", args...)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var id string
-			var raw []byte
-			if err := rows.Scan(&id, &raw); err != nil {
-				return nil, err
-			}
-			result[id] = raw
-		}
-		return result, rows.Err()
 	}
 	raw, err := json.Marshal(map[string]any{"ids": ids})
 	if err != nil {
@@ -119,20 +97,6 @@ func (s *Store) writeMergeDocuments(ctx context.Context, kind string, documents 
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	if s.db != nil {
-		args := make([]any, 0, 3*len(ids))
-		for _, id := range ids {
-			args = append(args, s.namespace, id, []byte(documents[id]))
-		}
-		columns, values := "namespace,id,version,payload", "(?,?,1,?),"
-		duplicate := "id=id"
-		if replace {
-			duplicate = "payload=VALUES(payload)"
-		}
-		//nolint:gosec // G202: kind 限定为合并集合，业务值使用绑定参数。
-		_, err := s.db.ExecContext(ctx, "INSERT INTO "+s.table(kind)+"("+columns+") VALUES "+strings.TrimSuffix(strings.Repeat(values, len(ids)), ",")+" ON DUPLICATE KEY UPDATE "+duplicate, args...)
-		return err
-	}
 	var body bytes.Buffer
 	encoder := json.NewEncoder(&body)
 	action := "create"

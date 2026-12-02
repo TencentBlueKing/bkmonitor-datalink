@@ -32,16 +32,12 @@ func TestAllInOneMergeCapacityE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarnessWithTimeout(t, root, binary, backend, 20*time.Minute)
-			h.checkMergeCapacity()
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarnessWithTimeout(t, root, binary, 20*time.Minute)
+	h.checkMergeCapacity()
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 const capacityTenant = "merge-capacity"

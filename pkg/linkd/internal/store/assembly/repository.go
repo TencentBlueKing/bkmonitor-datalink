@@ -11,22 +11,16 @@ package assembly
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
-	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/config"
 	"linkd/internal/store"
 	elasticsearchstore "linkd/internal/store/elasticsearch"
-	mysqlstore "linkd/internal/store/mysql"
 )
 
 const (
-	databaseMaxLifetime                = 30 * time.Minute
 	minElasticsearchConnectionsPerHost = 4
 	maxElasticsearchConnectionsPerHost = 1024
 )
@@ -69,7 +63,7 @@ func (r *ElasticsearchManagerRuntime) Close() {
 	})
 }
 
-// Open 根据 storage.repository 选择 MySQL 或 Elasticsearch，并完成启动所需的 schema 初始化。
+// Open 打开 Elasticsearch Repository，并完成启动所需的 schema 就绪校验。
 func Open(
 	ctx context.Context,
 	cfg config.StorageConfig,
@@ -85,14 +79,10 @@ func Open(
 	if maxConnections < 0 {
 		return nil, fmt.Errorf("open repository: max connections must be positive")
 	}
-	switch cfg.Repository {
-	case config.RepositoryTypeMySQL:
-		return openMySQL(ctx, *cfg.MySQL, maxConnections)
-	case config.RepositoryTypeElasticsearch:
-		return openElasticsearch(ctx, *cfg.Elasticsearch, maxConnections)
-	default:
-		return nil, fmt.Errorf("open repository: storage.repository is required")
+	if cfg.Repository != config.RepositoryTypeElasticsearch {
+		return nil, fmt.Errorf("open repository: storage.repository must be %q", config.RepositoryTypeElasticsearch)
 	}
+	return openElasticsearch(ctx, *cfg.Elasticsearch, maxConnections)
 }
 
 // Close 释放 Repository 持有的连接资源；重复调用安全。
@@ -106,66 +96,6 @@ func (r *Runtime) Close() error {
 		}
 	})
 	return r.closeErr
-}
-
-func openMySQL(ctx context.Context, cfg config.MySQLConfig, maxConnections int) (*Runtime, error) {
-	return openMySQLMode(ctx, cfg, maxConnections, true)
-}
-
-func openMySQLMode(ctx context.Context, cfg config.MySQLConfig, maxConnections int, initialize bool) (*Runtime, error) {
-	dsn := driver.NewConfig()
-	dsn.User = cfg.Username
-	dsn.Passwd = cfg.Password
-	dsn.Net = "tcp"
-	dsn.Addr = cfg.Address
-	dsn.DBName = cfg.Database
-	// 驱动转义绑定参数，避免每次临时 prepare/execute/close；JSON 参数使用文本编码。
-	dsn.InterpolateParams = true
-	dsn.ParseTime = true
-	dsn.Loc = time.UTC
-	database, err := sql.Open("mysql", dsn.FormatDSN())
-	if err != nil {
-		return nil, fmt.Errorf("open mysql repository: %w", err)
-	}
-	configureMySQLPool(database, maxConnections)
-	if err := database.PingContext(ctx); err != nil {
-		_ = database.Close()
-		return nil, fmt.Errorf("connect mysql repository: %w", err)
-	}
-	repository, err := mysqlstore.New(database)
-	if err != nil {
-		_ = database.Close()
-		return nil, fmt.Errorf("initialize mysql repository: %w", err)
-	}
-	if initialize {
-		if err := repository.EnsureSchema(ctx); err != nil {
-			_ = database.Close()
-			return nil, fmt.Errorf("initialize mysql repository schema: %w", err)
-		}
-	}
-	return &Runtime{
-		Repository: repository,
-		Backend:    config.RepositoryTypeMySQL,
-		close: func() error {
-			if err := database.Close(); err != nil {
-				return fmt.Errorf("close mysql repository: %w", err)
-			}
-			return nil
-		},
-	}, nil
-}
-
-// configureMySQLPool 保留允许的并发连接，避免请求波谷触发空闲淘汰和反复握手。
-func configureMySQLPool(database *sql.DB, maxConnections int) {
-	database.SetMaxOpenConns(maxConnections)
-	// 空闲预算小于并发预算会在每波请求结束时销毁连接，下一波重新建连。
-	// 0 沿用既有无限 open 语义，不能直接作为 idle=0（它表示完全禁用复用）。
-	idleConnections := maxConnections
-	if idleConnections == 0 {
-		idleConnections = math.MaxInt
-	}
-	database.SetMaxIdleConns(idleConnections)
-	database.SetConnMaxLifetime(databaseMaxLifetime)
 }
 
 func openElasticsearch(ctx context.Context, cfg config.ElasticsearchConfig, maxConnections int) (*Runtime, error) {
@@ -316,16 +246,12 @@ func OpenExisting(ctx context.Context, cfg config.StorageConfig, maxConnections 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	switch cfg.Repository {
-	case config.RepositoryTypeMySQL:
-		return openMySQLMode(ctx, *cfg.MySQL, maxConnections, false)
-	case config.RepositoryTypeElasticsearch:
-		r, _, transport, err := newElasticsearchComponents(*cfg.Elasticsearch, maxConnections)
-		if err != nil {
-			return nil, err
-		}
-		return &Runtime{Repository: r, Backend: cfg.Repository, close: func() error { transport.Close(); return nil }}, nil
-	default:
-		return nil, fmt.Errorf("repository backend required")
+	if cfg.Repository != config.RepositoryTypeElasticsearch {
+		return nil, fmt.Errorf("elasticsearch repository backend required")
 	}
+	r, _, transport, err := newElasticsearchComponents(*cfg.Elasticsearch, maxConnections)
+	if err != nil {
+		return nil, err
+	}
+	return &Runtime{Repository: r, Backend: cfg.Repository, close: func() error { transport.Close(); return nil }}, nil
 }

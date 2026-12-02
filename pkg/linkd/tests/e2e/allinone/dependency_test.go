@@ -29,17 +29,13 @@ func TestAllInOneDependencyShieldE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarness(t, root, binary, backend)
-			h.checkDependencyShield("custom_shield", "dependency-custom")
-			h.checkDependencyShield("cmdb_shield", "dependency-cmdb")
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarness(t, root, binary)
+	h.checkDependencyShield("custom_shield", "dependency-custom")
+	h.checkDependencyShield("cmdb_shield", "dependency-cmdb")
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 func (h *policyHarness) checkDependencyShield(mode, tenant string) {

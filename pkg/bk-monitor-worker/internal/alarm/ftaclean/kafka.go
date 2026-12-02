@@ -99,9 +99,65 @@ func (e endpoint) settings() (*sarama.Config, error) {
 	return c, nil
 }
 
+type batchSender func(context.Context, []*sarama.ProducerMessage) error
+
+// Each attempt owns its replies. A late acknowledgement after cancellation can
+// neither advance an input offset nor acknowledge a batch in the next session.
+func kafkaSender(producer sarama.AsyncProducer) batchSender {
+	go func() {
+		successes, failures := producer.Successes(), producer.Errors()
+		for successes != nil || failures != nil {
+			select {
+			case msg, open := <-successes:
+				if !open {
+					successes = nil
+					continue
+				}
+				msg.Metadata.(chan *sarama.ProducerError) <- nil
+			case failure, open := <-failures:
+				if !open {
+					failures = nil
+					continue
+				}
+				failure.Msg.Metadata.(chan *sarama.ProducerError) <- failure
+			}
+		}
+	}()
+	return func(ctx context.Context, messages []*sarama.ProducerMessage) error {
+		// One reply per enqueued message fits even if the claim has already exited.
+		replies := make(chan *sarama.ProducerError, len(messages))
+		for _, msg := range messages {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			msg.Metadata = replies
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case producer.Input() <- msg:
+			}
+		}
+		var failed sarama.ProducerErrors
+		for range messages {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case failure := <-replies:
+				if failure != nil {
+					failed = append(failed, failure)
+				}
+			}
+		}
+		if len(failed) > 0 {
+			return failed
+		}
+		return nil
+	}
+}
+
 type handler struct {
 	pipeline  *pipeline
-	producers map[uint]sarama.SyncProducer
+	producers map[uint]batchSender
 }
 
 func (h handler) Setup(sarama.ConsumerGroupSession) error {
@@ -127,12 +183,15 @@ func (h handler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.
 		for cluster, messages := range groups {
 			var failuresLog failureWindow
 			for ctx.Err() == nil {
-				if err = h.producers[cluster].SendMessages(messages); err == nil {
+				if err = h.producers[cluster](ctx, messages); err == nil {
 					if count := failuresLog.recovered(); count > 0 {
 						logger.Infof("FTA DataID %d partition %d output cluster %d recovered after %d failures", h.pipeline.id, claim.Partition(), cluster, count)
 					}
 					outputs.WithLabelValues(id).Add(float64(len(messages)))
 					break
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
 				// Sarama identifies the failed messages after all broker replies arrive.
 				// Retry that subset so a failing record does not duplicate its siblings.
@@ -183,12 +242,7 @@ func consume(ctx context.Context, spec *config.FTAInputConfig, p *pipeline) erro
 	if initial, ok := spec.Option["kafka_initial_offset"].(float64); ok && initial < 0 {
 		sc.Consumer.Offsets.Initial = int64(initial)
 	}
-	h := handler{pipeline: p, producers: make(map[uint]sarama.SyncProducer)}
-	defer func() {
-		for _, prod := range h.producers {
-			prod.Close()
-		}
-	}()
+	h := handler{pipeline: p, producers: make(map[uint]batchSender)}
 	for _, rt := range spec.ResultTableList {
 		for _, ship := range rt.ShipperList {
 			e, err := readEndpoint(ship)
@@ -202,11 +256,16 @@ func consume(ctx context.Context, spec *config.FTAInputConfig, p *pipeline) erro
 			if err != nil {
 				return err
 			}
-			prod, err := sarama.NewSyncProducer(e.brokers(), c)
+			// Fetch metadata on the first send so an unavailable output broker
+			// cannot block construction or cancellation of the source.
+			c.Metadata.Full = false
+			c.Producer.Retry.Max = 0 // the claim retries failed messages
+			prod, err := sarama.NewAsyncProducer(e.brokers(), c)
 			if err != nil {
 				return err
 			}
-			h.producers[e.cluster.ClusterId] = prod
+			defer prod.AsyncClose()
+			h.producers[e.cluster.ClusterId] = kafkaSender(prod)
 		}
 	}
 	group, err := sarama.NewConsumerGroup(input.brokers(), config.FTAConsumerGroup(input.topic), sc)

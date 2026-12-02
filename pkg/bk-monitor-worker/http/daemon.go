@@ -53,6 +53,19 @@ func ReloadDaemonTask(c *gin.Context) {
 		return
 	}
 
+	if strings.HasPrefix(params.UniId, ftaclean.Kind+"-") {
+		var shard task.SerializerTask
+		if err := jsonx.Unmarshal(daemonTaskBytes, &shard); err != nil {
+			ServerErrResponse(c, "reload FTA shard: %v", err)
+			return
+		}
+		if err := daemon.FTACleanBinding().Reload(shard); err != nil {
+			ServerErrResponse(c, "reload FTA shard: %v", err)
+			return
+		}
+		Response(c, &gin.H{"data": params.UniId})
+		return
+	}
 	broker := rdb.GetRDB()
 	// 检查是否已经存在于重载队列中
 	exist, err := broker.Client().SIsMember(context.Background(), common.DaemonReloadReqChannel(), params.UniId).Result()
@@ -88,8 +101,15 @@ func ReloadDaemonTask(c *gin.Context) {
 	Response(c, &gin.H{"data": fmt.Sprintf("send %s to channel: %s", params.UniId, common.DaemonReloadReqChannel())})
 }
 
+func daemonTaskKey(taskUniId string) string {
+	if strings.HasPrefix(taskUniId, ftaclean.Kind+"-") {
+		return common.FTACleanScope + common.DaemonTaskKey()
+	}
+	return common.DaemonTaskKey()
+}
+
 func getDaemonTask(taskUniId string) ([]byte, error) {
-	tasks, err := rdb.GetRDB().Client().SMembers(context.Background(), common.DaemonTaskKey()).Result()
+	tasks, err := rdb.GetRDB().Client().SMembers(context.Background(), daemonTaskKey(taskUniId)).Result()
 	if err != nil {
 		return nil, err
 	}

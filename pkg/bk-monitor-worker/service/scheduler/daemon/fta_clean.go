@@ -24,7 +24,7 @@ import (
 )
 
 func EnsureFTACleanTasks(ctx context.Context, queues []string) error {
-	if !slices.Contains(queues, ftaclean.Queue) || !config.FTAClean.Enabled {
+	if !slices.Contains(queues, common.FTACleanQueue) || !config.FTAClean.Enabled {
 		return nil
 	}
 	if err := ftaclean.ValidateSettings(); err != nil {
@@ -40,13 +40,13 @@ func registerFTAShards(ctx context.Context, client redis.UniversalClient, count 
 		if err != nil {
 			return err
 		}
-		member, err := json.Marshal(task.SerializerTask{Kind: ftaclean.Kind, Payload: payload, Options: task.Options{Queue: ftaclean.Queue}})
+		member, err := json.Marshal(task.SerializerTask{Kind: ftaclean.Kind, Payload: payload, Options: task.Options{Queue: common.FTACleanQueue}})
 		if err != nil {
 			return err
 		}
 		members = append(members, string(member))
 	}
-	key := common.DaemonTaskKey()
+	key := common.FTACleanScope + common.DaemonTaskKey()
 	existing, err := client.SMembers(ctx, key).Result()
 	if err != nil {
 		return err

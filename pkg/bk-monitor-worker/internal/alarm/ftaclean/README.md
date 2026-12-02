@@ -16,12 +16,14 @@
 | `fta_clean.refresh_interval` | `60s` | 元数据刷新周期 |
 | `fta_clean.batch_messages / batch_bytes / batch_wait` | `128 / 1048576 / 50ms` | 每个输入分区独立组批，达到任一阈值后处理 |
 
-1. 先以关闭接管的配置部署相关组件。核对该源的输入 Kafka 集群、topic 和 Transfer 实际 group.id，记录分区位点。保持 GSE 上报和旧 Transfer Consul 配置。
+1. 先以关闭接管的配置部署相关组件。至少一个新版 controller 在线后才会调度清洗分片。清洗任务和绑定使用独立 Redis 键；仅已启用接管且监听该队列的新版 worker 会发布对应心跳。核对该源的输入 Kafka 集群、topic 和 Transfer 实际 group.id，记录分区位点。保持 GSE 上报和旧 Transfer Consul 配置。
 2. 给专用清洗 worker 开启本批 DataID，让它先加入原消费组。通过 Kafka 确认新成员与 Transfer 同组；多分区时可分别处理不同分区，单分区时新成员可能暂时空闲。
 3. 在 Python 和 Go 元数据发布端设置相同的接管范围，待配置生效后移除本批旧键，让 Transfer 平稳退出并排空在途输出。确认 worker 接管全部分区，原消费组继续推进、结果表有新输出、事件进入 ES。重平衡会短暂停顿，Transfer 延迟提交的位点可能导致边界消息重投。
 4. 回滚时先恢复元数据发布并刷新旧配置，让 Transfer 重新加入原消费组，再让专用 worker 退出该批 DataID。确认分区归属、积压和输出恢复后再扩大范围。修改固定分片数仍应先停旧清洗 worker，再以统一的新配置启动。
 
-同一分区一次处理一个批次。批内分块并行，按输入顺序汇集，再批量写各目标 Kafka 集群。收到所有有效输出的确认后才标记输入位点。已知部分失败仅重试未确认的消息，进程中断或 rebalance 可能导致已写消息重投。Kafka 分区和 broker 继续决定实际存储顺序。
+接管后，worker 忽略 Transfer 的数据源字节限速（`mq_config.consume_rate`）和进程字节限速。`fta_clean.max_concurrency` 只限制解码和清洗的并发数。
+
+同一分区一次处理一个批次。批内分块并行，按输入顺序汇集，再批量写各目标 Kafka 集群。收到所有有效输出的确认后才标记输入位点。已知部分失败仅重试未确认的消息，进程中断或 rebalance 可能导致已写消息重投。等待发送或 Kafka 确认时，取消 session 会让分区退出，当前批次保留原位点。已发出的请求可能在退出后才获得确认。
 
 ## 测试
 
@@ -30,13 +32,17 @@
 ```sh
 go test -race ./internal/alarm/ftaclean
 go test -race ./config -run TestFTACleanConfig
-go test -race -gcflags='github.com/facebookincubator/go-qfext=-d=checkptr=0' ./service/scheduler/daemon -run TestFTAShardRegistration
+go test -race -gcflags='github.com/facebookincubator/go-qfext=-d=checkptr=0' ./service ./service/scheduler/daemon -run 'Test(FTAWorkerHeartbeat|FTAShard)'
 BMW_FTA_TEST_DSN='root@tcp(127.0.0.1:3306)/test?parseTime=true' go test -race -vet=off ./internal/alarm/ftaclean ./internal/metadata/service -run 'Test(Discovery|FTAMetadata)$'
 go test -tags jsonsonic -run '^$' -bench='Benchmark(Clean|Pipeline)' -benchmem -benchtime=200ms -count=5 -cpu=8 ./internal/alarm/ftaclean
 go test -tags jsonsonic -run '^$' -bench='BenchmarkClean/limit8$' -benchmem -benchtime=200ms -count=5 -cpu=1,2,4 ./internal/alarm/ftaclean
 ```
 
-daemon 的 race 命令仅为既有依赖 go-qfext 关闭 checkptr。worker 清洗包保持默认 race 检查。用例覆盖规则与 Transfer 的兼容性、并发上限、三个刷批条件、部分写入失败、取消与位点、慢分区隔离、元数据查询失败、租户隔离和规则热更新。
+daemon 的 race 命令仅为既有依赖 go-qfext 关闭 checkptr。worker 清洗包保持默认 race 检查。
+
+`TestFTAShardBindingIsolationAndFailover` 在同一测试 Redis 中执行旧命名空间的调度和绑定清理，再模拟心跳失效与缩容。`TestCancelWhileBrokerWithholdsAck` 使用真实 Sarama producer，对模拟 broker 的 ProduceRequest 不返回响应，验证 session 取消后分区在 1 秒内退出且没有标记输入位点。
+
+用例覆盖规则与 Transfer 的兼容性、并发上限、三个刷批条件、部分写入失败、取消与位点、慢分区隔离、元数据查询失败、租户隔离和规则热更新。
 
 ## 性能基线
 
@@ -57,10 +63,10 @@ daemon 的 race 命令仅为既有依赖 go-qfext 关闭 checkptr。worker 清�
 
 | 场景 | events/s | ns/op | B/op | allocs/op | 低流量源平均交付延迟 |
 |---|---:|---:|---:|---:|---:|
-| 单热点分区 | 315,125 | 812,378 | 4,067,623 | 26,987 | — |
+| 单热点分区 | 323,388 | 791,619 | 4,185,202 | 26,987 | — |
 | 同源四分区 | 511,407 | 2,002,322 | 14,597,092 | 107,888 | — |
 | 多源混合 | 412,211 | 1,865,556 | 12,381,231 | 81,083 | 86.9 µs |
-| 单分区慢写 | 334,711 | 3,059,365 | 14,684,970 | 107,891 | — |
+| 单分区慢写 | 334,131 | 3,064,674 | 14,788,582 | 107,891 | — |
 
 这些数值覆盖解码、规则匹配、生成输出及进程内批量交付。线上吞吐和时延还取决于 Kafka、分区分布、消息大小及实际规则。
 

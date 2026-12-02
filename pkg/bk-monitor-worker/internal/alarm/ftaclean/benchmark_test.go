@@ -78,7 +78,7 @@ func BenchmarkPipeline(b *testing.B) {
 							ch <- input[0]
 							close(ch)
 							start := time.Now()
-							producer := testProducer{send: func(messages []*sarama.ProducerMessage) error {
+							producer := func(_ context.Context, messages []*sarama.ProducerMessage) error {
 								if len(messages) == 0 {
 									b.Error("empty output")
 								}
@@ -86,8 +86,8 @@ func BenchmarkPipeline(b *testing.B) {
 									time.Sleep(time.Millisecond)
 								}
 								return nil
-							}}
-							h := handler{pipeline: p, producers: map[uint]sarama.SyncProducer{7: producer}}
+							}
+							h := handler{pipeline: p, producers: map[uint]batchSender{7: producer}}
 							session := &testSession{ctx: context.Background()}
 							err := h.ConsumeClaim(session, testClaim{messages: ch})
 							if len(session.marked) != 1 {

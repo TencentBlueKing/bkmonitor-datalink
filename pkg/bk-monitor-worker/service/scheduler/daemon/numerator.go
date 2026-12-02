@@ -15,11 +15,9 @@ import (
 	"time"
 
 	linq "github.com/ahmetb/go-linq/v3"
-	redis "github.com/go-redis/redis/v8"
 	"golang.org/x/exp/maps"
 	"golang.org/x/exp/slices"
 
-	rdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/broker/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/service"
@@ -35,8 +33,8 @@ type DefaultNumeratorOptions struct {
 type DefaultNumerator struct {
 	ctx context.Context
 
-	config      DefaultNumeratorOptions
-	redisClient redis.UniversalClient
+	config DefaultNumeratorOptions
+	*Binding
 }
 
 func (d *DefaultNumerator) start() {
@@ -46,35 +44,7 @@ func (d *DefaultNumerator) start() {
 	for {
 		select {
 		case <-ticker.C:
-			workers, err := d.listWorker()
-			if err != nil {
-				logger.Errorf("Numerator loop failed. error: %s", err)
-				continue
-			}
-			taskUniIdMapping, err := d.listTask()
-			if err != nil {
-				logger.Errorf("Numerator loop failed. %s", err)
-				continue
-			}
-			workerTaskMapping, taskWorkerMapping, err := d.listBindingMapping(workers, taskUniIdMapping)
-			if err != nil {
-				logger.Errorf("Numerator loop failed. %s", err)
-				continue
-			}
-			invalidTaskUniIdBindings := d.checkWorkerCorrect(workers, workerTaskMapping, taskUniIdMapping)
-			exceptAddTasks, invalidWorkerIdBindings := d.checkTaskCorrect(taskUniIdMapping, taskWorkerMapping, workers)
-
-			linq.From(invalidTaskUniIdBindings).ForEach(func(i any) {
-				if err = GetBinding().deleteBinding(i.(string)); err != nil {
-					logger.Errorf("Numerator delete binding failed, error: %s", err)
-				}
-			})
-			linq.From(exceptAddTasks).ForEach(func(i any) { GetBinding().addTask(i.(task.SerializerTask)) })
-			linq.From(invalidWorkerIdBindings).ForEach(func(i any) {
-				if err = GetBinding().deleteWorkerBinding(i.(string)); err != nil {
-					logger.Errorf("Numerator delete worker binding failed, error: %s", err)
-				}
-			})
+			d.reconcile()
 
 		case <-d.ctx.Done():
 			logger.Info("Daemon task-scheduler numerator stopped.")
@@ -82,6 +52,52 @@ func (d *DefaultNumerator) start() {
 			return
 		}
 	}
+}
+
+func (d *DefaultNumerator) reconcile() {
+	if d.scope != "" {
+		// With takeover disabled there is no reason to scan Redis for eligible workers.
+		count, err := d.redisClient.Exists(d.ctx, d.scope+common.DaemonTaskKey(), d.taskBindingKey()).Result()
+		if err != nil {
+			logger.Errorf("FTA daemon registration lookup failed: %v", err)
+			return
+		}
+		if count == 0 {
+			return
+		}
+	}
+	workers, err := d.listWorker()
+	if err != nil {
+		logger.Errorf("Numerator loop failed. error: %s", err)
+		return
+	}
+	if d.scope != "" && len(workers) == 0 {
+		return
+	}
+	taskUniIdMapping, err := d.listTask()
+	if err != nil {
+		logger.Errorf("Numerator loop failed. %s", err)
+		return
+	}
+	workerTaskMapping, taskWorkerMapping, err := d.listBindingMapping(workers, taskUniIdMapping)
+	if err != nil {
+		logger.Errorf("Numerator loop failed. %s", err)
+		return
+	}
+	invalidTaskUniIdBindings := d.checkWorkerCorrect(workers, workerTaskMapping, taskUniIdMapping)
+	exceptAddTasks, invalidWorkerIdBindings := d.checkTaskCorrect(taskUniIdMapping, taskWorkerMapping, workers)
+
+	linq.From(invalidTaskUniIdBindings).ForEach(func(i any) {
+		if err = d.deleteBinding(i.(string)); err != nil {
+			logger.Errorf("Numerator delete binding failed, error: %s", err)
+		}
+	})
+	linq.From(exceptAddTasks).ForEach(func(i any) { d.addTask(i.(task.SerializerTask)) })
+	linq.From(invalidWorkerIdBindings).ForEach(func(i any) {
+		if err = d.deleteWorkerBinding(i.(string), taskUniIdMapping); err != nil {
+			logger.Errorf("Numerator delete worker binding failed, error: %s", err)
+		}
+	})
 }
 
 func (d *DefaultNumerator) checkWorkerCorrect(
@@ -138,7 +154,7 @@ func (d *DefaultNumerator) checkTaskCorrect(
 			)
 			expectAddTasks = append(expectAddTasks, taskInstance)
 		} else {
-			workerBinding, err := GetBinding().toWorkerBinding(bindingWorkerStr)
+			workerBinding, err := d.toWorkerBinding(bindingWorkerStr)
 			if err != nil {
 				logger.Errorf("failed to parse value to WorkerBinding: %s, error: %s", bindingWorkerStr, err)
 				continue
@@ -150,12 +166,13 @@ func (d *DefaultNumerator) checkTaskCorrect(
 		}
 	}
 
-	return expectAddTasks, invalidWorkerIds
+	slices.Sort(invalidWorkerIds)
+	return expectAddTasks, slices.Compact(invalidWorkerIds)
 }
 
 func (d *DefaultNumerator) listWorker() ([]service.WorkerInfo, error) {
 	var res []service.WorkerInfo
-	workerPrefix := fmt.Sprintf("%s*", common.WorkerKeyPrefix())
+	workerPrefix := d.scope + common.WorkerKeyPrefix() + "*"
 	workers, err := d.redisClient.Keys(d.ctx, workerPrefix).Result()
 	if err != nil {
 		return res, fmt.Errorf("failed to obtain all worker keys whose prefix is: %s. error: %s", workerPrefix, err)
@@ -179,15 +196,15 @@ func (d *DefaultNumerator) listWorker() ([]service.WorkerInfo, error) {
 
 func (d *DefaultNumerator) listTask() (map[string]task.SerializerTask, error) {
 	res := make(map[string]task.SerializerTask)
-	tasks, err := d.redisClient.SMembers(d.ctx, common.DaemonTaskKey()).Result()
+	tasks, err := d.redisClient.SMembers(d.ctx, d.scope+common.DaemonTaskKey()).Result()
 	if err != nil {
-		return res, fmt.Errorf("failed to get list of tasks with key: %s, error: %s", common.DaemonTaskKey(), err)
+		return res, fmt.Errorf("failed to get list of tasks with key: %s, error: %s", d.scope+common.DaemonTaskKey(), err)
 	}
 
 	for _, item := range tasks {
 		var instance task.SerializerTask
 		if err = jsonx.Unmarshal([]byte(item), &instance); err != nil {
-			return res, fmt.Errorf("failed to unmarshal value(%s) to Task on %s. error: %s", item, common.DaemonTaskKey(), err)
+			return res, fmt.Errorf("failed to unmarshal value(%s) to Task on %s. error: %s", item, d.scope+common.DaemonTaskKey(), err)
 		}
 		res[ComputeTaskUniId(instance)] = instance
 	}
@@ -205,11 +222,11 @@ func (d *DefaultNumerator) listBindingMapping(workers []service.WorkerInfo, task
 	}
 
 	for _, workerId := range workerIds {
-		workerTaskBindings, err := d.redisClient.HKeys(d.ctx, common.DaemonBindingWorker(workerId)).Result()
+		workerTaskBindings, err := d.redisClient.HKeys(d.ctx, d.workerBindingKey(workerId)).Result()
 		if err != nil {
 			return workerTaskMapping, taskWorkerMapping, fmt.Errorf(
 				"failed to obtain current binding tasks with workerIdKey: %s, error: %s",
-				common.DaemonBindingWorker(workerId), err,
+				d.workerBindingKey(workerId), err,
 			)
 		}
 
@@ -218,19 +235,19 @@ func (d *DefaultNumerator) listBindingMapping(workers []service.WorkerInfo, task
 
 	for taskUniId := range taskUniIdMapping {
 
-		exist, err := d.redisClient.HExists(d.ctx, common.DaemonBindingTask(), taskUniId).Result()
+		exist, err := d.redisClient.HExists(d.ctx, d.taskBindingKey(), taskUniId).Result()
 		if err != nil {
 			return workerTaskMapping, taskWorkerMapping, fmt.Errorf(
 				"failed to obtain current binding worker with taskUniId: %s, error: %s", taskUniId, err,
 			)
 		}
 		if exist {
-			workerId, err := d.redisClient.HGet(d.ctx, common.DaemonBindingTask(), taskUniId).Result()
+			workerId, err := d.redisClient.HGet(d.ctx, d.taskBindingKey(), taskUniId).Result()
 			if err != nil {
 				return workerTaskMapping, taskWorkerMapping, fmt.Errorf(
 					"failed to obtain current workerId "+
 						"with taskUnidId on field: %s of key: %s. error: %s",
-					taskUniId, common.DaemonBindingTask(), err)
+					taskUniId, d.taskBindingKey(), err)
 			}
 			if workerId != "" {
 				taskWorkerMapping[taskUniId] = workerId
@@ -242,8 +259,12 @@ func (d *DefaultNumerator) listBindingMapping(workers []service.WorkerInfo, task
 }
 
 func NewDefaultNumerator(ctx context.Context) Numerator {
+	return newNumerator(ctx, GetBinding())
+}
+
+func newNumerator(ctx context.Context, binding *Binding) *DefaultNumerator {
 	opts := DefaultNumeratorOptions{
 		checkInterval: config.SchedulerDaemonTaskNumeratorInterval,
 	}
-	return &DefaultNumerator{ctx: ctx, config: opts, redisClient: rdb.GetRDB().Client()}
+	return &DefaultNumerator{ctx: ctx, config: opts, Binding: binding}
 }

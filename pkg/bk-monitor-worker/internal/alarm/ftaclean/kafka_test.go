@@ -44,13 +44,6 @@ func (testClaim) Partition() int32 { return 0 }
 
 func (testClaim) HighWaterMarkOffset() int64 { return 2 }
 
-type testProducer struct {
-	sarama.SyncProducer
-	send func([]*sarama.ProducerMessage) error
-}
-
-func (p testProducer) SendMessages(msgs []*sarama.ProducerMessage) error { return p.send(msgs) }
-
 func TestKafkaAcknowledgements(t *testing.T) {
 	saved := config.FTAClean
 	defer func() { config.FTAClean = saved }()
@@ -67,7 +60,7 @@ func TestKafkaAcknowledgements(t *testing.T) {
 	}
 	close(claim.messages)
 	calls := 0
-	prod := testProducer{send: func(out []*sarama.ProducerMessage) error {
+	prod := func(_ context.Context, out []*sarama.ProducerMessage) error {
 		require.Len(t, out, 6)
 		calls++
 		if calls == 2 {
@@ -75,8 +68,8 @@ func TestKafkaAcknowledgements(t *testing.T) {
 			return errors.New("partial broker failure")
 		}
 		return nil
-	}}
-	h := handler{pipeline: p, producers: map[uint]sarama.SyncProducer{7: prod}}
+	}
+	h := handler{pipeline: p, producers: map[uint]batchSender{7: prod}}
 	require.ErrorIs(t, h.ConsumeClaim(session, claim), context.Canceled)
 	require.Equal(t, 2, calls)
 	require.Equal(t, []int64{0}, session.marked)
@@ -95,7 +88,7 @@ func TestPartialWriteRetriesFailedMessages(t *testing.T) {
 	close(claim.messages)
 	var pending []*sarama.ProducerMessage
 	calls := 0
-	prod := testProducer{send: func(batch []*sarama.ProducerMessage) error {
+	prod := func(_ context.Context, batch []*sarama.ProducerMessage) error {
 		calls++
 		require.Empty(t, session.marked)
 		if calls == 1 {
@@ -105,8 +98,8 @@ func TestPartialWriteRetriesFailedMessages(t *testing.T) {
 		}
 		require.Equal(t, pending, batch)
 		return nil
-	}}
-	h := handler{p, map[uint]sarama.SyncProducer{7: prod}}
+	}
+	h := handler{p, map[uint]batchSender{7: prod}}
 	require.NoError(t, h.ConsumeClaim(session, claim))
 	require.Equal(t, 2, calls)
 	require.Equal(t, []int64{0}, session.marked)
@@ -121,4 +114,94 @@ func TestFailureWindow(t *testing.T) {
 	require.Equal(t, 3, w.recovered())
 	require.Zero(t, w.recovered())
 	require.Equal(t, 1, w.failure(start.Add(time.Minute+time.Second)))
+}
+
+// Exercise the real producer transport: metadata succeeds, but ProduceRequest
+// receives no response. Rebalance must release the claim before the read timeout.
+func TestCancelWhileBrokerWithholdsAck(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), 1).
+			SetLeader("alerts", 0, 1).SetLeader("mirror", 0, 1),
+	})
+	cfg, err := (endpoint{}).settings()
+	require.NoError(t, err)
+	cfg.Metadata.Full = false
+	cfg.Producer.Retry.Max = 0
+	producer, err := sarama.NewAsyncProducer([]string{broker.Addr()}, cfg)
+	require.NoError(t, err)
+	defer producer.AsyncClose()
+
+	saved := config.FTAClean
+	defer func() { config.FTAClean = saved }()
+	config.FTAClean.BatchMessages = 1
+	config.FTAClean.BatchBytes = 1024
+	config.FTAClean.BatchWait = time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p, msgs := fixture(t, make(slots, 2), 3)
+	claim := testClaim{messages: make(chan *sarama.ConsumerMessage, 1)}
+	claim.messages <- msgs[0]
+	close(claim.messages)
+	session := &testSession{ctx: ctx}
+	h := handler{p, map[uint]batchSender{7: kafkaSender(producer)}}
+	done := make(chan error, 1)
+	go func() { done <- h.ConsumeClaim(session, claim) }()
+	require.Eventually(t, func() bool {
+		for _, req := range broker.History() {
+			if _, ok := req.Request.(*sarama.ProduceRequest); ok {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("claim waited for the broker after cancellation")
+	}
+	require.Empty(t, session.marked)
+}
+
+type heldProducer struct {
+	sarama.AsyncProducer
+	input     chan *sarama.ProducerMessage
+	successes chan *sarama.ProducerMessage
+	failures  chan *sarama.ProducerError
+}
+
+func (p heldProducer) Input() chan<- *sarama.ProducerMessage { return p.input }
+
+func (p heldProducer) Successes() <-chan *sarama.ProducerMessage { return p.successes }
+
+func (p heldProducer) Errors() <-chan *sarama.ProducerError { return p.failures }
+
+func TestCancelBlockedEnqueueAndLateReply(t *testing.T) {
+	p := heldProducer{input: make(chan *sarama.ProducerMessage), successes: make(chan *sarama.ProducerMessage), failures: make(chan *sarama.ProducerError)}
+	defer close(p.successes)
+	defer close(p.failures)
+	send := kafkaSender(p)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- send(ctx, []*sarama.ProducerMessage{{}, {}}) }()
+	first := <-p.input
+	// No receiver for the second enqueue.
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("enqueue ignored session cancellation")
+	}
+	go func() { result <- send(context.Background(), []*sarama.ProducerMessage{{}, {}}) }()
+	second, third := <-p.input, <-p.input
+	p.successes <- first // late reply for the cancelled session
+	p.successes <- third
+	failure := &sarama.ProducerError{Msg: second, Err: errors.New("rejected")}
+	p.failures <- failure
+	require.Equal(t, sarama.ProducerErrors{failure}, <-result)
 }

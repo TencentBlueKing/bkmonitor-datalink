@@ -28,8 +28,6 @@ import (
 
 const Kind = "daemon:alarm:fta-clean"
 
-const Queue = "fta-clean"
-
 var processSlots = sync.OnceValue(func() slots {
 	slotsLimit.Set(float64(config.FTAClean.MaxConcurrency))
 	return make(slots, config.FTAClean.MaxConcurrency)

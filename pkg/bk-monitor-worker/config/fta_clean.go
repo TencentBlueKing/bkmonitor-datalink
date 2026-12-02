@@ -48,3 +48,32 @@ func loadFTAClean() {
 func FTACleanOwns(etl string, id uint) bool {
 	return FTAClean.Enabled && etl == FTAEvent && (FTAClean.All || slices.Contains(FTAClean.DataIDs, int(id)))
 }
+
+// FTAInputConfig contains the metadata fields used by an alert cleaner.
+type FTAInputConfig struct {
+	DataID          int               `json:"data_id"`
+	Option          map[string]any    `json:"option"`
+	MQConfig        *FTAKafkaConfig   `json:"mq_config"`
+	ResultTableList []*FTAResultTable `json:"result_table_list"`
+}
+
+type FTAKafkaConfig struct {
+	ClusterType   string         `json:"cluster_type"`
+	ClusterConfig map[string]any `json:"cluster_config"`
+	StorageConfig map[string]any `json:"storage_config"`
+	AuthInfo      map[string]any `json:"auth_info"`
+}
+
+type FTAResultTable struct {
+	ResultTable string            `json:"result_table"`
+	FieldList   []*FTAField       `json:"field_list"`
+	ShipperList []*FTAKafkaConfig `json:"shipper_list"`
+}
+
+type FTAField struct {
+	FieldName string         `json:"field_name"`
+	Type      string         `json:"type"`
+	Option    map[string]any `json:"option"`
+}
+
+func FTAConsumerGroup(topic string) string { return FTAClean.GroupPrefix + topic }

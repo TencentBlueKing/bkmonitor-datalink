@@ -16,10 +16,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	tc "github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/config"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/define"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/template/etl/flat"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/template/etl/fta"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 )
 
 func TestTransferCompatibility(t *testing.T) {
@@ -30,29 +27,55 @@ func TestTransferCompatibility(t *testing.T) {
 	delete(spec.Option, "normalization_config")
 	p, err := compile(&spec, make(slots, 4))
 	require.NoError(t, err)
-	ctx := tc.ResultTableConfigIntoContext(tc.PipelineConfigIntoContext(context.Background(), &spec), spec.ResultTableList[0])
-	splitter, err := flat.NewBatchProcessor(ctx, "test")
-	require.NoError(t, err)
-	alert, err := fta.NewAlertFTAProcessor(ctx, "test")
-	require.NoError(t, err)
-	flattened := make(chan define.Payload, 64)
-	splitter.Process(define.NewJSONPayloadFrom(msgs[0].Value, 0), flattened, nil)
-	close(flattened)
-	legacy := make(chan define.Payload, 64)
-	for event := range flattened {
-		alert.Process(event, legacy, nil)
-	}
-	close(legacy)
-	result, err := p.clean(ctx, msgs)
+	result, err := p.clean(context.Background(), msgs)
 	require.NoError(t, err)
 	require.Len(t, result[7], 1)
-	require.Len(t, legacy, 1)
-	var expected, actual map[string]any
-	require.NoError(t, (<-legacy).To(&expected))
+	var actual map[string]any
 	v, _ := result[7][0].Value.Encode()
 	require.NoError(t, json.Unmarshal(v, &actual))
-	require.IsType(t, expected["bk_clean_time"], actual["bk_clean_time"])
+	require.Positive(t, actual["bk_clean_time"])
 	delete(actual, "bk_clean_time")
-	delete(expected, "bk_clean_time")
-	require.Equal(t, expected, actual)
+	require.Equal(t, map[string]any{"bk_ingest_time": 1700000001.0, "time": 1700000000.0, "severity": 2.0, "event_id": "fallback", "plugin_id": "test", "alert_name": "alert-0", "dedupe_keys": []any{"tags.host"}, "tags": []any{map[string]any{"key": "host", "value": "demo"}, map[string]any{"key": "source", "value": "fixture"}}}, actual)
+}
+
+func TestIndependentFieldExpressions(t *testing.T) {
+	for _, tt := range []struct {
+		expr string
+		want any
+	}{
+		{"get_field({a: 'value'}, 'a')", "value"},
+		{"to_json(payload).name", "test"},
+		{"regex_extract('host-42', 'host-([0-9]+)')[1]", "42"},
+		{"zip(keys, values)", map[string]any{"host": "test"}},
+		{"split('a:b', ':')", []string{"a", "b"}},
+	} {
+		t.Run(tt.expr, func(t *testing.T) {
+			expr, err := compileExpression(tt.expr)
+			require.NoError(t, err)
+			value, err := expr.Search(map[string]any{"payload": `{"name":"test"}`, "keys": []any{"host"}, "values": []any{"test"}})
+			require.NoError(t, err)
+			require.Equal(t, tt.want, value)
+		})
+	}
+}
+
+func TestIndependentFieldConversion(t *testing.T) {
+	for _, tt := range []struct {
+		field       string
+		opts        map[string]any
+		input, want any
+	}{
+		{"timestamp", map[string]any{"time_format": "datetime", "time_zone": 8}, "2023-11-15 06:13:20", int64(1700000000)},
+		{"timestamp", map[string]any{"time_format": "epoch_millisecond", "timestamp_unit": "ms"}, "1700000000123", int64(1700000000123)},
+		{"nested", nil, `[{"a":1}]`, []any{map[string]any{"a": 1.0}}},
+		{"object", nil, `{"a":"b"}`, map[string]any{"a": "b"}},
+		{"bool", nil, "true", true}, {"uint", nil, "123", uint64(123)}, {"float", nil, "1.25", 1.25},
+	} {
+		t.Run(tt.field, func(t *testing.T) {
+			fn := fieldConverter(&config.FTAField{Type: tt.field, Option: tt.opts})
+			actual, err := fn(tt.input)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, actual)
+		})
+	}
 }

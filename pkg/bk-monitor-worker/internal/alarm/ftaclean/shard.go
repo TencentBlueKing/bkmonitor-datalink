@@ -23,7 +23,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
-	tc "github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -183,12 +182,12 @@ func reconcile(ctx context.Context, db *gorm.DB, index int, active map[uint]*con
 	return nil
 }
 
-func update(ctx context.Context, active map[uint]*consumer, id uint, raw []byte, capacity slots, run func(context.Context, *tc.PipelineConfig, *pipeline) error) error {
+func update(ctx context.Context, active map[uint]*consumer, id uint, raw []byte, capacity slots, run func(context.Context, *config.FTAInputConfig, *pipeline) error) error {
 	old := active[id]
 	if old != nil && bytes.Equal(old.config, raw) {
 		return nil
 	}
-	var spec tc.PipelineConfig
+	var spec config.FTAInputConfig
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return err
 	}

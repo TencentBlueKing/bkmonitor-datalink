@@ -12,23 +12,22 @@ package ftaclean
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
 
 	"github.com/Shopify/sarama"
+	"github.com/cstockton/go-conv"
+	"github.com/jmespath/go-jmespath"
 	"golang.org/x/time/rate"
 
-	tc "github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/config"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/define"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/etl"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/json"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/template/etl/fta"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/utils"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
+	json "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
 type table struct {
-	record  *etl.FunctionalRecord
+	record  func(map[string]any, map[string]any) error
 	targets []destination
 }
 
@@ -42,23 +41,28 @@ type pipeline struct {
 	restarts         failureWindow
 	dropEmptyMetrics bool
 	id               int
-	decoder          *etl.PayloadDecoder
-	flatten          *etl.FunctionalRecord
+	batchKey         string
+	items            *jmespath.JMESPath
 	tables           []table
 	slots            slots
 }
 
-func compile(spec *tc.PipelineConfig, capacity slots) (*pipeline, error) {
-	tc.InitFTAPipelineOptions(spec)
-	field, ok := spec.Option[tc.PipelineConfigOptFlatBatchKey].(string)
-	if !ok {
-		return nil, fmt.Errorf("invalid flat batch field for DataID %d", spec.DataID)
+func compile(spec *config.FTAInputConfig, capacity slots) (*pipeline, error) {
+	key := "data"
+	if v, exists := spec.Option["flat_batch_key"]; exists {
+		var ok bool
+		key, ok = v.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid flat batch field for DataID %d", spec.DataID)
+		}
 	}
-	decode, flat := etl.FlatBatch(field, true)
-	p := &pipeline{id: spec.DataID, decoder: decode, flatten: flat, slots: capacity, recordErrors: rate.NewLimiter(rate.Every(time.Minute), 1)}
-	p.dropEmptyMetrics, _ = utils.NewMapHelper(spec.Option).GetBool(tc.PipelineConfigDropEmptyMetrics)
+	items, err := jmespath.Compile(key)
+	if err != nil {
+		return nil, err
+	}
+	p := &pipeline{id: spec.DataID, batchKey: key, items: items, slots: capacity, recordErrors: rate.NewLimiter(rate.Every(time.Minute), 1), dropEmptyMetrics: conv.Bool(spec.Option["drop_empty_metrics"])}
 	for _, rt := range spec.ResultTableList {
-		record, err := fta.NewAlertRecord(rt.ResultTable, spec.Option, rt)
+		record, err := newAlertRecord(rt.ResultTable, spec.Option, rt)
 		if err != nil {
 			return nil, err
 		}
@@ -88,13 +92,36 @@ type cleanedEvent struct {
 	value []byte
 }
 
+// A batch item overlays the GSE envelope; the item can itself supply the inner data field.
+type batchItem struct {
+	envelope map[string]any
+	item     any
+}
+
+func (p *pipeline) decode(raw []byte) ([]batchItem, error) {
+	var envelope map[string]any
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, err
+	}
+	value, err := p.items.Search(envelope)
+	if err != nil {
+		return nil, err
+	}
+	items, _ := value.([]any)
+	result := make([]batchItem, len(items))
+	for i, item := range items {
+		result[i] = batchItem{envelope, item}
+	}
+	return result, nil
+}
+
 func (p *pipeline) clean(ctx context.Context, msgs []*sarama.ConsumerMessage) (map[uint][]*sarama.ProducerMessage, error) {
 	id := strconv.Itoa(p.id)
 	wait := slotWait.WithLabelValues(id)
-	decoded := make([][]etl.Container, len(msgs))
+	decoded := make([][]batchItem, len(msgs))
 	err := p.slots.run(ctx, len(msgs), 4, wait, func(start, end int) {
 		for i := start; i < end; i++ {
-			events, err := p.decoder.Decode(define.NewJSONPayloadFrom(msgs[i].Value, 0))
+			events, err := p.decode(msgs[i].Value)
 			if err != nil {
 				discarded.WithLabelValues(id, "decode").Inc()
 				if p.recordErrors.Allow() {
@@ -108,7 +135,7 @@ func (p *pipeline) clean(ctx context.Context, msgs []*sarama.ConsumerMessage) (m
 	if err != nil {
 		return nil, err
 	}
-	var events []etl.Container
+	var events []batchItem
 	for _, items := range decoded {
 		events = append(events, items...)
 	}
@@ -116,14 +143,17 @@ func (p *pipeline) clean(ctx context.Context, msgs []*sarama.ConsumerMessage) (m
 	rows := make([][]cleanedEvent, len(events))
 	err = p.slots.run(ctx, len(events), 16, wait, func(start, end int) {
 		for i := start; i < end; i++ {
-			flat := etl.NewMapContainer()
-			if err := p.flatten.Transform(events[i], flat); err != nil {
+			item, ok := events[i].item.(map[string]any)
+			if !ok {
 				discarded.WithLabelValues(id, "flatten").Inc()
 				continue
 			}
+			flat := maps.Clone(events[i].envelope)
+			flat[p.batchKey] = item
+			maps.Copy(flat, item)
 			for j, t := range p.tables {
-				result := etl.NewMapContainer()
-				if err := t.record.Transform(flat, result); err != nil {
+				result := make(map[string]any)
+				if err := t.record(flat, result); err != nil {
 					discarded.WithLabelValues(id, "transform").Inc()
 					continue
 				}
@@ -156,7 +186,7 @@ func (p *pipeline) clean(ctx context.Context, msgs []*sarama.ConsumerMessage) (m
 
 // Kafka's Transfer backend skips records with exclusively nil metrics. FTA
 // normally emits flat alerts without a metrics field.
-func skipOutput(row etl.MapContainer, dropEmpty bool) bool {
+func skipOutput(row map[string]any, dropEmpty bool) bool {
 	metrics, ok := row["metrics"].(map[string]any)
 	if !ok || len(metrics) == 0 {
 		return dropEmpty

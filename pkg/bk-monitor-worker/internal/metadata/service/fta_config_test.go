@@ -17,8 +17,8 @@ import (
 	"github.com/jinzhu/gorm"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
-	tc "github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/config"
 )
 
 // The test uses only connection-local tables in an explicitly selected sandbox database.
@@ -50,12 +50,12 @@ func TestFTAMetadata(t *testing.T) {
 		require.NoError(t, db.Exec(sql).Error)
 	}
 	src := resulttable.DataSource{BkDataId: 42, BkTenantId: "source", MqClusterId: 1, DataName: "unrelated"}
-	check := func() tc.PipelineConfig {
+	check := func() config.FTAInputConfig {
 		raw, err := NewDataSourceSvc(&src).FTAConfig(db)
 		require.NoError(t, err)
 		b, err := json.Marshal(raw)
 		require.NoError(t, err)
-		var spec tc.PipelineConfig
+		var spec config.FTAInputConfig
 		require.NoError(t, json.Unmarshal(b, &spec))
 		return spec
 	}

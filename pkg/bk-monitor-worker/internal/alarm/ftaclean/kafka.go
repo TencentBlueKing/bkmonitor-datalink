@@ -24,7 +24,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 	scram "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/kafka"
-	tc "github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -34,7 +33,7 @@ type endpoint struct {
 	topic   string
 }
 
-func readEndpoint(meta *tc.MetaClusterInfo) (endpoint, error) {
+func readEndpoint(meta *config.FTAKafkaConfig) (endpoint, error) {
 	var e endpoint
 	if meta == nil {
 		return e, fmt.Errorf("missing Kafka configuration")
@@ -172,7 +171,7 @@ func (h handler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.
 	})
 }
 
-func consume(ctx context.Context, spec *tc.PipelineConfig, p *pipeline) error {
+func consume(ctx context.Context, spec *config.FTAInputConfig, p *pipeline) error {
 	input, err := readEndpoint(spec.MQConfig)
 	if err != nil {
 		return err
@@ -181,7 +180,7 @@ func consume(ctx context.Context, spec *tc.PipelineConfig, p *pipeline) error {
 	if err != nil {
 		return err
 	}
-	if initial, ok := spec.Option[tc.PipelineConfigOptKafkaInitialOffset].(float64); ok && initial < 0 {
+	if initial, ok := spec.Option["kafka_initial_offset"].(float64); ok && initial < 0 {
 		sc.Consumer.Offsets.Initial = int64(initial)
 	}
 	h := handler{pipeline: p, producers: make(map[uint]sarama.SyncProducer)}
@@ -210,7 +209,7 @@ func consume(ctx context.Context, spec *tc.PipelineConfig, p *pipeline) error {
 			h.producers[e.cluster.ClusterId] = prod
 		}
 	}
-	group, err := sarama.NewConsumerGroup(input.brokers(), spec.MQConfig.AsKafkaCluster().ConsumerGroup(config.FTAClean.GroupPrefix), sc)
+	group, err := sarama.NewConsumerGroup(input.brokers(), config.FTAConsumerGroup(input.topic), sc)
 	if err != nil {
 		return err
 	}

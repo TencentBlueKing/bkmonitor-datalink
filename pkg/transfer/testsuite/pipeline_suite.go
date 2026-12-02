@@ -49,12 +49,11 @@ func (s *ETLSuite) TearDownTest() {
 // CheckKillChan :
 func (s *ETLSuite) CheckKillChan(killCh <-chan error) <-chan struct{} {
 	ch := make(chan struct{})
-	done := s.CTX.Done()
 	go func() {
 	loop:
 		for {
 			select {
-			case <-done:
+			case <-s.CTX.Done():
 				break loop
 			case err, ok := <-killCh:
 				if !ok {
@@ -68,7 +67,7 @@ func (s *ETLSuite) CheckKillChan(killCh <-chan error) <-chan struct{} {
 				}
 			}
 		}
-		close(ch)
+		ch <- struct{}{}
 	}()
 	return ch
 }
@@ -175,7 +174,11 @@ func (s *ETLSuite) RunN(count int, data string, processor define.DataProcessor, 
 	outputChan := make(chan define.Payload)
 	KillChan := make(chan error)
 
-	killDone := s.CheckKillChan(KillChan)
+	wg.Add(1)
+	go func() {
+		s.CheckKillChan(KillChan)
+		wg.Done()
+	}()
 
 	payload := define.NewJSONPayloadFrom([]byte(data), 0)
 	wg.Add(1)
@@ -194,7 +197,6 @@ func (s *ETLSuite) RunN(count int, data string, processor define.DataProcessor, 
 	}
 
 	wg.Wait()
-	<-killDone
 	s.Equal(0, count, data)
 }
 

@@ -22,7 +22,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
-	tc "github.com/TencentBlueKing/bkmonitor-datalink/pkg/transfer/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 )
 
 func fixture(tb testing.TB, s slots, n int) (*pipeline, []*sarama.ConsumerMessage) {
@@ -33,16 +33,16 @@ func fixture(tb testing.TB, s slots, n int) (*pipeline, []*sarama.ConsumerMessag
 	return p, msgs
 }
 
-func fixtureSpec(tb testing.TB, n int) (tc.PipelineConfig, []*sarama.ConsumerMessage) {
+func fixtureSpec(tb testing.TB, n int) (config.FTAInputConfig, []*sarama.ConsumerMessage) {
 	tb.Helper()
-	fields := []*tc.MetaFieldConfig{{FieldName: "alert_name", Type: "string"}, {FieldName: "time", Type: "timestamp"}, {FieldName: "severity", Type: "int"}}
+	fields := []*config.FTAField{{FieldName: "alert_name", Type: "string"}, {FieldName: "time", Type: "timestamp"}, {FieldName: "severity", Type: "int"}}
 	rules := []map[string]string{{"field": "alert_name", "expr": "name"}, {"field": "time", "expr": "time"}, {"field": "severity", "expr": "level"}, {"field": "tags", "expr": "labels"}, {"field": "dimensions", "expr": "{host: host}"}}
-	var tables []*tc.MetaResultTableConfig
+	var tables []*config.FTAResultTable
 	for _, topic := range []string{"alerts", "mirror"} {
-		ship := &tc.MetaClusterInfo{ClusterType: "kafka", ClusterConfig: map[string]any{"domain_name": "test", "port": 9092, "cluster_id": 7}, StorageConfig: map[string]any{"topic": topic}}
-		tables = append(tables, &tc.MetaResultTableConfig{ResultTable: topic, FieldList: fields, ShipperList: []*tc.MetaClusterInfo{ship}})
+		ship := &config.FTAKafkaConfig{ClusterType: "kafka", ClusterConfig: map[string]any{"domain_name": "test", "port": 9092, "cluster_id": 7}, StorageConfig: map[string]any{"topic": topic}}
+		tables = append(tables, &config.FTAResultTable{ResultTable: topic, FieldList: fields, ShipperList: []*config.FTAKafkaConfig{ship}})
 	}
-	spec := tc.PipelineConfig{DataID: 42, ETLConfig: "bk_fta_event", Option: map[string]any{"normalization_config": rules}, ResultTableList: tables, MQConfig: tables[0].ShipperList[0]}
+	spec := config.FTAInputConfig{DataID: 42, Option: map[string]any{"normalization_config": rules}, ResultTableList: tables, MQConfig: tables[0].ShipperList[0]}
 	events := make([]map[string]any, n)
 	for i := range events {
 		events[i] = map[string]any{"name": fmt.Sprintf("alert-%d", i), "time": 1700000000, "level": 2, "host": "demo", "labels": map[string]string{"source": "fixture"}}
@@ -206,7 +206,7 @@ func TestUpdateRules(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ready := make(chan string, 2)
-	run := func(ctx context.Context, _ *tc.PipelineConfig, p *pipeline) error {
+	run := func(ctx context.Context, _ *config.FTAInputConfig, p *pipeline) error {
 		out, err := p.clean(ctx, msgs)
 		if err != nil {
 			return err

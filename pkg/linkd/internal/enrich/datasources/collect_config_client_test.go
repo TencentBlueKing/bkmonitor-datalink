@@ -14,6 +14,7 @@ package datasources
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"strings"
@@ -21,8 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"linkd/internal/enrich"
 	"linkd/internal/enrich/models"
+	"linkd/internal/sqldb"
 )
 
 func TestNewCollectConfigClientValidatesConfig(t *testing.T) {
@@ -211,5 +215,37 @@ func TestCollectConfigClientCancelsInFlightQuery(t *testing.T) {
 	}
 	if err := <-result; !errors.Is(err, context.Canceled) {
 		t.Fatalf("GetCollectConfig() error=%v, want context.Canceled", err)
+	}
+}
+
+func TestCollectConfigClientUsesJSONValueOnDamengDialector(t *testing.T) {
+	t.Parallel()
+	db, err := gorm.Open(sqldb.NewDMDialector(&sql.DB{}), &gorm.Config{
+		DryRun:               true,
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open(dm): %v", err)
+	}
+	var gotSQL string
+	if err := db.Callback().Query().After("gorm:query").Register("capture_dm_sql", func(tx *gorm.DB) {
+		gotSQL = tx.Statement.SQL.String()
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	client, err := NewCollectConfigClient(CollectConfigClientConfig{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.GetCollectConfig(context.Background(), "tenant-dm", "12345"); err != nil {
+		t.Fatalf("dry-run GetCollectConfig(dm): %v", err)
+	}
+	if !strings.Contains(gotSQL, `FROM "core_v1alpha1_collect"`) ||
+		!strings.Contains(gotSQL, "JSON_VALUE(spec, '$.remote_collect_info.is_remote_collect')") ||
+		!strings.Contains(gotSQL, "JSON_VALUE(status, '$.bk_collect_task_id')") ||
+		!strings.Contains(gotSQL, "COALESCE(JSON_VALUE(status, '$.delete_status'), '')") ||
+		strings.Contains(gotSQL, "JSON_UNQUOTE") {
+		t.Fatalf("unexpected DM collect config SQL: %s", gotSQL)
 	}
 }

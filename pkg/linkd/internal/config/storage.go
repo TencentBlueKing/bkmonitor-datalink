@@ -57,12 +57,65 @@ type StorageConfig struct {
 	Redis         *RedisConfig         `yaml:"redis,omitempty"`
 }
 
-// MySQLConfig 描述外部只读 MySQL 连接的结构化参数（供动态配置来源和公共资源复用）。
+const (
+	// DatabaseDriverMySQL 使用标准 MySQL 驱动（默认）。
+	DatabaseDriverMySQL = "mysql"
+	// DatabaseDriverDM 使用达梦（DM8）驱动（需使用 -tags dameng 构建启用）。
+	DatabaseDriverDM = "dm"
+)
+
+// MySQLConfig 描述外部只读 MySQL 连接的结构化参数（供动态配置来源、兼容配置和 Doris 复用）。
 type MySQLConfig struct {
 	Address  string `yaml:"address"`
 	Database string `yaml:"database"`
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+}
+
+// DatabaseConfig 描述外部只读关系型数据库连接的结构化参数（支持 mysql 与 dm）。
+type DatabaseConfig struct {
+	Driver   string `yaml:"driver,omitempty" json:"driver,omitempty"`
+	Address  string `yaml:"address" json:"address"`
+	Database string `yaml:"database" json:"database"`
+	Username string `yaml:"username" json:"username"`
+	Password string `yaml:"password" json:"password"`
+}
+
+// EffectiveDriver 返回归一化后的数据库驱动名，空值默认回退为 mysql。
+func (c DatabaseConfig) EffectiveDriver() string {
+	driver := strings.ToLower(strings.TrimSpace(c.Driver))
+	if driver == "" {
+		return DatabaseDriverMySQL
+	}
+	return driver
+}
+
+// Validate 校验外部只读关系型数据库驱动、地址和认证目标。
+func (c DatabaseConfig) Validate() error {
+	driver := c.EffectiveDriver()
+	switch driver {
+	case DatabaseDriverMySQL, DatabaseDriverDM:
+	default:
+		return fmt.Errorf("unsupported database driver %q (expected %q or %q)", c.Driver, DatabaseDriverMySQL, DatabaseDriverDM)
+	}
+	if err := (MySQLConfig{Address: c.Address, Database: c.Database, Username: c.Username, Password: c.Password}).Validate(); err != nil {
+		return err
+	}
+	if driver == DatabaseDriverDM {
+		if strings.ContainsAny(c.Address, "\r\n\x00?@&=") {
+			return fmt.Errorf("address contains unsupported characters for dm driver")
+		}
+		if strings.ContainsAny(c.Database, "\r\n\x00?&=") {
+			return fmt.Errorf("database contains unsupported characters for dm driver")
+		}
+		if strings.ContainsAny(c.Username, "\r\n\x00:@?") {
+			return fmt.Errorf("username contains unsupported characters for dm driver")
+		}
+		if strings.ContainsAny(c.Password, "\r\n\x00") {
+			return fmt.Errorf("password contains unsupported control characters")
+		}
+	}
+	return nil
 }
 
 // ElasticsearchConfig 描述 Elasticsearch HTTP 连接与可选认证。

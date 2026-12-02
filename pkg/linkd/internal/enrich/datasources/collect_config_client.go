@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm"
 	"linkd/internal/enrich"
 	"linkd/internal/enrich/models"
+	"linkd/internal/sqldb"
 )
 
 var _ enrich.CollectConfigReader = (*CollectConfigClient)(nil)
@@ -76,15 +77,27 @@ func (c *CollectConfigClient) GetCollectConfig(ctx context.Context, tenantID, ta
 	}
 	// 只取定位字段，避免加载 spec 中的采集凭据。最多两条即可判断身份是否歧义。
 	// collect_enable 仅表示启停，停用后的在途告警仍需定位；active 才是软删除标记。
+	// 达梦 DM8 对 CLOB/TEXT 列执行 JSON_UNQUOTE(JSON_EXTRACT(...)) 返回大对象类型，
+	// 直接用于 CASE/WHERE 等值比较会报 -6105 Data type mismatch，因此达梦方言改用 ANSI JSON_VALUE。
+	var (
+		remoteCollectExpr = "JSON_UNQUOTE(JSON_EXTRACT(spec, '$.remote_collect_info.is_remote_collect'))"
+		taskIDExpr        = "JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id'))"
+		deleteStatusExpr  = "JSON_UNQUOTE(JSON_EXTRACT(status, '$.delete_status'))"
+	)
+	if c.db.Dialector != nil && c.db.Name() == sqldb.DriverDM {
+		remoteCollectExpr = "JSON_VALUE(spec, '$.remote_collect_info.is_remote_collect')"
+		taskIDExpr = "JSON_VALUE(status, '$.bk_collect_task_id')"
+		deleteStatusExpr = "JSON_VALUE(status, '$.delete_status')"
+	}
 	var rows []collectConfigRow
 	err := c.db.WithContext(ctx).Table(collectConfigTable).
 		Select("uid, bk_tenant_id, bk_object_code, bk_inst_id, final_biz_id, "+
-			"CASE JSON_UNQUOTE(JSON_EXTRACT(spec, '$.remote_collect_info.is_remote_collect')) WHEN 'true' THEN 1 ELSE 0 END AS remote_collect, "+
-			"JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS bk_collect_task_id, "+
+			"CASE "+remoteCollectExpr+" WHEN 'true' THEN 1 ELSE 0 END AS remote_collect, "+
+			taskIDExpr+" AS bk_collect_task_id, "+
 			"JSON_TYPE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS task_id_type").
 		Where("bk_tenant_id = ? AND active = ?", tenantID, true).
-		Where("JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id')) = ?", taskID).
-		Where("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(status, '$.delete_status')), '') NOT IN (?, ?)", "deleting", "deleted").
+		Where(taskIDExpr+" = ?", taskID).
+		Where("COALESCE("+deleteStatusExpr+", '') NOT IN (?, ?)", "deleting", "deleted").
 		Limit(2).Find(&rows).Error
 	if err != nil {
 		return models.CollectConfig{}, false, fmt.Errorf("query collect config: %w", err)

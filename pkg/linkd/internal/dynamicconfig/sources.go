@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	redis "github.com/redis/go-redis/v9"
 	"linkd/internal/config"
 	"linkd/internal/redisclient"
+	"linkd/internal/sqldb"
 )
 
 // OpenSource 只构造指定来源的连接池；首次网络访问发生在 Read/Watch，失败不阻塞进程装配。
@@ -35,23 +35,21 @@ func OpenSource(c config.DynamicSourceConfig, binding config.DynamicBinding) (So
 	}
 	switch c.Type {
 	case config.DynamicSourceAlarmLevel:
-		x := driver.NewConfig()
-		x.Net = "tcp"
-		x.Addr = c.MySQL.Address
-		x.DBName = c.MySQL.Database
-		x.User = c.MySQL.Username
-		x.Passwd = c.MySQL.Password
-		x.Timeout = c.Timeout()
-		x.ReadTimeout = c.Timeout()
-		x.WriteTimeout = c.Timeout()
-		db, err := sql.Open("mysql", x.FormatDSN())
+		dbCfg := c.EffectiveDatabase()
+		db, err := sqldb.OpenSQL(sqldb.Config{
+			Driver:       dbCfg.EffectiveDriver(),
+			Address:      dbCfg.Address,
+			Database:     dbCfg.Database,
+			Username:     dbCfg.Username,
+			Password:     dbCfg.Password,
+			Timeout:      c.Timeout(),
+			ReadTimeout:  c.Timeout(),
+			WriteTimeout: c.Timeout(),
+		}, 2, 1, 30*time.Minute)
 		if err != nil {
 			return nil, err
 		}
-		db.SetMaxOpenConns(2)
-		db.SetMaxIdleConns(1)
-		db.SetConnMaxLifetime(30 * time.Minute)
-		return &alarmLevelSource{db: db, table: c.Table, tenant: c.BKTenantID}, nil
+		return &alarmLevelSource{db: db, driver: dbCfg.EffectiveDriver(), table: c.Table, tenant: c.BKTenantID}, nil
 	case config.DynamicSourceRedis:
 		o := c.Redis.ClientOptions()
 		o.ContextTimeoutEnabled = true
@@ -66,14 +64,15 @@ func OpenSource(c config.DynamicSourceConfig, binding config.DynamicBinding) (So
 }
 
 type alarmLevelSource struct {
-	db            *sql.DB
-	table, tenant string
+	db                    *sql.DB
+	driver, table, tenant string
 }
 
 func (s *alarmLevelSource) Read(ctx context.Context) (json.RawMessage, error) {
 	// table 已由配置限定为普通标识符；业务租户始终绑定参数。完整 SELECT 同时观察
 	// 新增、删除和 bulk_update 的排序变化，不能依赖可能不更新的 updated_at。
-	rows, err := s.db.QueryContext(ctx, "SELECT name, priority FROM `"+s.table+"` WHERE bk_tenant_id = ? ORDER BY priority, name LIMIT 257", s.tenant) //nolint:gosec // G202: 表名经标识符白名单验证，租户使用绑定参数。
+	quotedTable := sqldb.QuoteIdentifier(s.driver, s.table)
+	rows, err := s.db.QueryContext(ctx, "SELECT name, priority FROM "+quotedTable+" WHERE bk_tenant_id = ? ORDER BY priority, name LIMIT 257", s.tenant) //nolint:gosec // G202: 表名经标识符白名单验证，租户使用绑定参数。
 	if err != nil {
 		return nil, err
 	}

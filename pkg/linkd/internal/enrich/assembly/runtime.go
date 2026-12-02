@@ -71,11 +71,11 @@ func Open(
 	}
 	runtime := &Runtime{}
 	sources := enrich.Sources{}
-	if dataSources.MySQL != nil {
-		dataSourceConfig := datasources.Config{MySQL: mysqlDataSourceConfig(dataSources.MySQL)}
+	if dbResource := dataSources.EffectiveDatabase(); dbResource != nil {
+		dataSourceConfig := datasources.Config{Database: databaseDataSourceConfig(dbResource)}
 		dataSourceRuntime, err := datasources.Open(ctx, dataSourceConfig, maxConnections)
 		if err != nil {
-			return nil, fmt.Errorf("open enrich mysql datasources: %w", err)
+			return nil, fmt.Errorf("open enrich database datasources: %w", err)
 		}
 		runtime.dataSources = dataSourceRuntime
 		sources = dataSourceRuntime.Sources()
@@ -161,12 +161,15 @@ func (r *Runtime) Router(source config.EventSource, telemetryRuntime *telemetry.
 	return NewRouter([]config.EventSource{source}, r.sources, options...)
 }
 
-func mysqlDataSourceConfig(value *config.MySQLResource) *datasources.MySQLConfig {
+func databaseDataSourceConfig(value *config.DatabaseResource) *datasources.DatabaseConfig {
 	if value == nil {
 		return nil
 	}
-	return &datasources.MySQLConfig{
-		Address: value.Address, Database: value.Database,
-		Username: value.Username, Password: value.Password,
+	return &datasources.DatabaseConfig{
+		Driver:   value.EffectiveDriver(),
+		Address:  value.Address,
+		Database: value.Database,
+		Username: value.Username,
+		Password: value.Password,
 	}
 }

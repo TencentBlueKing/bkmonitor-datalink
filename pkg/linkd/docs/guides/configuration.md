@@ -165,7 +165,8 @@ severity:
     - { name: info, priority: 3 }
 
 resources:
-  mysql:
+  database:
+    driver: mysql # 可选：mysql（默认）或 dm（达梦 DM8，需使用 -tags dameng 构建启用）
     address: kingeye-mysql.example.com:3306
     database: kingeye
     username: reader
@@ -1015,6 +1016,26 @@ control_plane:
 启用告警等级同步时，将以下块合并到控制面的配置。Worker 无需持有上游数据库凭据，
 通过现有控制面地址和 Worker token 接收配置。
 
+### 达梦数据库（DM8）支持与构建说明
+
+`resources.database` 与 `control_plane.dynamic_config.sources.<name>.database` 均支持配置外部只读关系型数据库，
+`driver` 可选 `mysql`（默认，可省略）或 `dm`（达梦 DM8）。历史配置 `resources.mysql` 与
+`control_plane.dynamic_config.sources.<name>.mysql` 保持向后兼容，但同一作用域下 `database` 与 `mysql` 互斥，
+不可同时配置。
+
+为遵守开源合规要求，开源仓库 `go.mod` 不包含达梦商业闭源驱动模块 `dm`，默认构建无需达梦驱动即可编译运行；
+若在未启用达梦驱动的二进制中配置 `driver: dm`，运行时会返回明确错误（`dameng driver is not enabled in this build`）。
+
+在发行流水线或本地验证中如需启用达梦驱动，可在工作区外通过 `GOWORK`（或构建期 `replace`）注入官方 `dm-go-driver`
+模块（模块路径为 `dm`），并使用 `-tags dameng` 构建（仅需官方驱动包，无需商业 GORM 方言包）：
+
+```bash
+# 示例：使用外部 go.work 注入达梦官方驱动模块并启用 -tags dameng 构建
+GOWORK=/path/to/dameng.work go build -tags dameng ./cmd/linkd
+```
+
+真库端到端集成测试见 `tests/dameng/dameng_live_test.go`，通过环境变量 `LINKD_TEST_DM_ADDRESS` 启用。
+
 ```yaml
 control_plane:
   dynamic_config:
@@ -1022,7 +1043,8 @@ control_plane:
     sources:
       kingeye_levels:
         type: kingeye_alarmlevel
-        mysql:
+        database:
+          driver: mysql # 可选 mysql（默认）或 dm；与旧字段 mysql 互斥
           address: kingeye-mysql:3306
           database: kingeye
           username: linkd_reader
@@ -1036,7 +1058,7 @@ control_plane:
         source: kingeye_levels
 ```
 
-来源 MySQL 只需要 SELECT 权限。快照保存在 Linkd 自己的 `storage.repository`，其账户沿用
+来源数据库只需要 SELECT 权限。快照保存在 Linkd 自己的 `storage.repository`，其账户沿用
 现有 schema 初始化和读写权限；不会把快照写回 Kingeye。
 
 Redis 适配器可在后续绑定已确定的 dynamicconfig 字段。值须为完整等级数组，包含必填的

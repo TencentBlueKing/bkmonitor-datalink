@@ -26,7 +26,9 @@ type ResourcesConfig struct {
 	KingeyeDisplay *DisplayResource `yaml:"kingeye_display,omitempty" json:"kingeye_display,omitempty"`
 	// DynamicGroup 将 Kingeye 无租户后缀的投影 keyspace 显式绑定到租户。
 	DynamicGroup *DynamicGroupResource `yaml:"dynamic_group,omitempty" json:"dynamic_group,omitempty"`
-	// MySQL 指向 Kingeye schema，供元数据 Reader 共用。
+	// Database 指向 Kingeye 外部只读关系型数据库（支持 mysql / dm），供元数据 Reader 共用；与 MySQL 互斥。
+	Database *DatabaseResource `yaml:"database,omitempty" json:"database,omitempty"`
+	// MySQL 指向 Kingeye schema，供元数据 Reader 共用（向后兼容旧配置，推荐改用 Database）。
 	MySQL *MySQLResource `yaml:"mysql,omitempty" json:"mysql,omitempty"`
 	// OneModel 指向统一实例、关系和业务拓扑存储，独立于 Linkd Repository。
 	OneModel *OneModelResource `yaml:"onemodel,omitempty" json:"onemodel,omitempty"`
@@ -49,12 +51,45 @@ type DynamicGroupTenantResource struct {
 	KeyPrefix string      `yaml:"key_prefix" json:"key_prefix"`
 }
 
-// MySQLResource 定义公共资源使用的 MySQL 只读连接。
+// DatabaseResource 定义公共资源使用的外部只读关系型数据库连接（支持 mysql / dm）。
+type DatabaseResource struct {
+	Driver   string `yaml:"driver,omitempty" json:"driver,omitempty"`
+	Address  string `yaml:"address" json:"address"`
+	Database string `yaml:"database" json:"database"`
+	Username string `yaml:"username" json:"username"`
+	Password string `yaml:"password" json:"password"`
+}
+
+// EffectiveDriver 返回归一化后的数据库驱动名，空值默认回退为 mysql。
+func (c DatabaseResource) EffectiveDriver() string {
+	return DatabaseConfig(c).EffectiveDriver()
+}
+
+// MySQLResource 定义公共资源使用的 MySQL 只读连接（向后兼容）。
 type MySQLResource struct {
 	Address  string `yaml:"address" json:"address"`
 	Database string `yaml:"database" json:"database"`
 	Username string `yaml:"username" json:"username"`
 	Password string `yaml:"password" json:"password"`
+}
+
+// EffectiveDatabase 返回统一后的外部只读数据库连接（优先使用 Database，兼容旧配置 MySQL）。
+func (c ResourcesConfig) EffectiveDatabase() *DatabaseResource {
+	if c.Database != nil {
+		value := *c.Database
+		value.Driver = value.EffectiveDriver()
+		return &value
+	}
+	if c.MySQL != nil {
+		return &DatabaseResource{
+			Driver:   DatabaseDriverMySQL,
+			Address:  c.MySQL.Address,
+			Database: c.MySQL.Database,
+			Username: c.MySQL.Username,
+			Password: c.MySQL.Password,
+		}
+	}
+	return nil
 }
 
 // OneModelResource 定义通用实例读取后端及可选的 CMDB 主线拓扑 ES 连接。
@@ -98,6 +133,10 @@ func (c ResourcesConfig) Clone() ResourcesConfig {
 		}
 		cloned.DynamicGroup = &value
 	}
+	if c.Database != nil {
+		value := *c.Database
+		cloned.Database = &value
+	}
 	if c.MySQL != nil {
 		value := *c.MySQL
 		cloned.MySQL = &value
@@ -131,6 +170,9 @@ func (c ResourcesConfig) Redacted() ResourcesConfig {
 			redacted.DynamicGroup.Tenants[tenant] = resource
 		}
 	}
+	if redacted.Database != nil && redacted.Database.Password != "" {
+		redacted.Database.Password = redactedSecret
+	}
 	if redacted.MySQL != nil && redacted.MySQL.Password != "" {
 		redacted.MySQL.Password = redactedSecret
 	}
@@ -146,6 +188,10 @@ func (c ResourcesConfig) Redacted() ResourcesConfig {
 		}
 	}
 	return redacted
+}
+
+func (c DatabaseResource) validate() error {
+	return DatabaseConfig(c).Validate()
 }
 
 func (c MySQLResource) validate() error {
@@ -198,6 +244,14 @@ func (c ResourcesConfig) Validate() error {
 	if c.CMDB != nil {
 		if err := c.CMDB.Validate(); err != nil {
 			return fmt.Errorf("resources.cmdb: %w", err)
+		}
+	}
+	if c.Database != nil && c.MySQL != nil {
+		return fmt.Errorf("resources.database and resources.mysql cannot both be configured")
+	}
+	if c.Database != nil {
+		if err := c.Database.validate(); err != nil {
+			return fmt.Errorf("resources.database: %w", err)
 		}
 	}
 	if c.MySQL != nil {

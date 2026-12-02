@@ -108,6 +108,6 @@ control_plane:
 
 event_sources: []
 
-# 公共第三方只读连接：按需配置 mysql / onemodel / kingeye_display。
+# 公共第三方只读连接：按需配置 database（支持 mysql / dm，向后兼容旧键 mysql）、onemodel、kingeye_display。
 # 处理规则属于 EventSource，连接配置不随来源发布。
 resources: {}

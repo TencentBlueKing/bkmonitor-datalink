@@ -182,6 +182,7 @@ type FormatFactory struct {
 	end        time.Time
 	timeFormat string
 
+	averageParts                  function.AverageParts
 	isReference                   bool
 	explicitDateHistogramInterval bool
 
@@ -558,6 +559,7 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 	// 这份双键与 metadata.FieldAlias.AddAliasKeysWhenOriginalFieldPresent 是同一套过渡方案，将来一起清理。
 	// reference 查询直出聚合结果、下游按结果列取值，补键会凭空多出一列导致错位，
 	// 所以改成把别名键重命名为请求名：列数不变，且与 /query/ts、bksql 的返回口径一致。
+	af.averageParts = f.averageParts != nil
 	af.extraLabelKeys = f.extraLabelKeys
 	af.renameLabel = f.isReference
 
@@ -605,6 +607,10 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 		}
 
 		timeSeriesMap[seriesKey].Labels = tsLabels
+		if f.averageParts != nil {
+			f.averageParts.Append(timeSeriesMap[seriesKey], im.timestamp, im.value, float64(im.count))
+			continue
+		}
 		timeSeriesMap[seriesKey].Samples = append(timeSeriesMap[seriesKey].Samples, prompb.Sample{
 			Value:     im.value,
 			Timestamp: im.timestamp,
@@ -712,6 +718,10 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 				agg = curAgg
 				name = curName
 			case Avg:
+				if f.averageParts != nil {
+					name, agg = FieldValue, elastic.NewStatsAggregation().Field(info.FieldName)
+					continue
+				}
 				curName := FieldValue
 				curAgg := elastic.NewAvgAggregation().Field(info.FieldName)
 				if agg != nil {
@@ -885,6 +895,9 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 			}
 
 			for _, order := range info.Orders {
+				if f.averageParts != nil && order.Name == FieldValue {
+					order.Name += ".avg"
+				}
 				curAgg = curAgg.Order(order.Name, order.Ast)
 			}
 			if agg != nil {

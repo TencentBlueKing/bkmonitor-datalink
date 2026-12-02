@@ -142,6 +142,9 @@ type TimeField struct {
 
 // Aggregate 聚合方法
 type Aggregate struct {
+	// MergeByTarget 标记日志和 APM reference 按物理存储合并的值聚合。
+	MergeByTarget bool `json:"-"`
+
 	Name  string `json:"name,omitempty"`
 	Field string `json:"field,omitempty"`
 
@@ -155,10 +158,12 @@ type Aggregate struct {
 	Args []any `json:"args,omitempty"`
 }
 
-// HasTimeBucket 与各存储实际生成的时间分桶保持一致，不能通过 instant 或 step 判断。
+// HasTimeBucket 识别显式直方图和存储值聚合生成的时间桶。
 func (a Aggregate) HasTimeBucket(storageType string) bool {
-	return a.Name == "date_histogram" ||
-		(a.Window > 0 && (storageType != ElasticsearchStorageType || !a.Without))
+	if a.Name == "date_histogram" {
+		return true
+	}
+	return a.Window > 0 && (!a.Without || (storageType != ElasticsearchStorageType && storageType != InfluxDBStorageType))
 }
 
 // OffSetInfo Offset的信息存储，供promql查询转换为influxdb查询语句时使用
@@ -664,7 +669,7 @@ func (qRef QueryReference) GetMaxWindowAndTimezone() (time.Duration, string) {
 	)
 	qRef.Range("", func(q *Query) {
 		for _, a := range q.Aggregates {
-			if a.HasTimeBucket(q.StorageType) && a.Window > window {
+			if a.Window > window && a.HasTimeBucket(q.StorageType) {
 				window = a.Window
 				timezone = a.TimeZone
 			}
@@ -680,6 +685,14 @@ func (vs VmCondition) String() string {
 
 func (vs VmCondition) ToMatch() string {
 	return fmt.Sprintf("{%s}", vs)
+}
+
+// TargetMethod 是各物理存储之间使用的值聚合，外层可以还有时间桶。
+func (a Aggregates) TargetMethod() string {
+	if len(a) > 0 && a[0].MergeByTarget {
+		return a[0].Name
+	}
+	return ""
 }
 
 // InnerAggName 获取最内层聚合函数；Aggregates 按内到外排序。
@@ -704,6 +717,7 @@ func (a Aggregates) Copy() Aggregates {
 	aggs := make(Aggregates, len(a))
 	for i, agg := range a {
 		aggs[i] = Aggregate{
+			MergeByTarget:  agg.MergeByTarget,
 			Name:           agg.Name,
 			Field:          agg.Field,
 			Dimensions:     append([]string{}, agg.Dimensions...),

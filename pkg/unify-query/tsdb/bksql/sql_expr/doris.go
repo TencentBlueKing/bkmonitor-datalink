@@ -225,6 +225,7 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 	)
 
 	dimensionSet = set.New[string]([]string{FieldValue}...)
+	stringGroupExprs := make(map[string]string)
 
 	for _, agg := range aggregates {
 		for _, dim := range agg.Dimensions {
@@ -237,7 +238,16 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 			dimensionSet.Add(dim)
 
 			newDim, as = d.dimTransform(dim)
-			if as != "" {
+			if agg.MergeByTarget && d.isStringGroup(dim) {
+				// ES terms 将缺失字符串放进单空格桶。必须在 GROUP BY 和 LIMIT 前合并两种值。
+				alias := newDim
+				if as != "" {
+					alias = fmt.Sprintf("`%s`", as)
+				}
+				newDim = fmt.Sprintf("COALESCE(%s, ' ')", newDim)
+				selectAlias = newDim + " AS " + alias
+				stringGroupExprs[dim] = newDim
+			} else if as != "" {
 				selectAlias = fmt.Sprintf("%s AS `%s`", newDim, as)
 				newDim = d.encodeFunc(dim)
 			} else {
@@ -259,7 +269,7 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 		// date_histogram 不支持无需进行函数聚合
 		case "date_histogram":
 		default:
-			selectFields = append(selectFields, fmt.Sprintf("%s(%s) AS `%s`", strings.ToUpper(agg.Name), valueField, Value))
+			selectFields = append(selectFields, metricValueFields(agg, valueField)...)
 			valueProjected = true
 		}
 
@@ -363,9 +373,15 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 			orderField = order.Name
 		}
 
-		orderField = d.orderFieldTransform(orderField)
-		if orderField == "" {
-			continue
+		if order.Name == FieldValue && aggregates.TargetMethod() == "avg" {
+			orderField = fmt.Sprintf("AVG(%s)", valueField)
+		} else if group, ok := stringGroupExprs[order.Name]; ok {
+			orderField = group
+		} else {
+			orderField = d.orderFieldTransform(orderField)
+			if orderField == "" {
+				continue
+			}
 		}
 
 		// 移除重复的排序字段
@@ -638,6 +654,11 @@ func isDorisNumericType(fieldType string) bool {
 func isDorisStringType(fieldType string) bool {
 	return fieldType == DorisTypeString || fieldType == DorisTypeText ||
 		strings.HasPrefix(fieldType, "VARCHAR(") || strings.HasPrefix(fieldType, "CHAR(")
+}
+
+func (d *DorisSQLExpr) isStringGroup(dim string) bool {
+	t := strings.ToUpper(d.getFieldType(d.physicalFieldName(dim)).FieldType)
+	return t == "VARCHAR" || t == "CHAR" || isDorisStringType(t)
 }
 
 func isDorisDateType(fieldType string) bool {

@@ -115,7 +115,7 @@ func (q *Querier) getQueryListWithFailures(matchers []*labels.Matcher) (string, 
 				metadata.MsgQueryTs,
 				"查询实例为空",
 			).Warn(ctx)
-			if metadata.IsStrictQueryFailures(ctx) {
+			if metadata.GetQueryParams(ctx).IsReference || metadata.IsStrictQueryFailures(ctx) {
 				failedQueries = append(failedQueries, query)
 			}
 			return
@@ -157,9 +157,13 @@ func (q *Querier) selectFn(hints *storage.SelectHints, matchers ...*labels.Match
 
 	referenceName, queryList, failedQueries := q.getQueryListWithFailures(matchers)
 	span.Set("reference_name", referenceName)
-	if qp.IsReference && queryList.hasRoutedRangeAggregate() {
-		span.Set("range_aggregation", true)
-		return q.selectRangeAggregate(ctx, queryList)
+	if qp.IsReference {
+		// 缺实例的有效路由也参与分段判断，不能把多目标去重降为单库成功。
+		routes := append(queryList, failedQueries...)
+		if routes.hasRoutedRangeAggregate() {
+			span.Set("range_aggregation", true)
+			return q.selectRangeAggregate(ctx, routes)
+		}
 	}
 	mergeFunc := queryList.mergeFuncName(hints)
 	bucketDuration := queryList.mergeBucketDuration(mergeFunc, qp.Step)
@@ -204,7 +208,7 @@ func (q *Querier) selectFn(hints *storage.SelectHints, matchers ...*labels.Match
 	}
 	for _, failed := range failedQueries {
 		if _, relevant := failed.calcSelectStrategyWithMergeContext(startTime, endTime, mergeFunc); relevant {
-			recordQueryError(fmt.Errorf("query instance unavailable for storage type %q", failed.qry.StorageType))
+			recordQueryError(fmt.Errorf("query instance unavailable for storage type %q, storage ID %q", failed.qry.StorageType, failed.qry.StorageID))
 		}
 	}
 

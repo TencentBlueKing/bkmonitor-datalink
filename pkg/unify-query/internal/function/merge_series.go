@@ -76,6 +76,13 @@ func mergeSeriesSetWithFunc(name string, step time.Duration, series []storage.Se
 	}
 
 	for _, s := range series {
+		if avg, ok := s.(*averageSeries); ok && IsAvgFunc(name) {
+			for _, point := range avg.points {
+				valueMap[point.timestamp] += point.sum
+				countMap[point.timestamp] += point.count
+			}
+			continue
+		}
 		tr, ok := s.(SeriesTimeRange)
 		start, end := int64(0), int64(0)
 		if ok {

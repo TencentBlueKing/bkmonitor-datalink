@@ -13,6 +13,7 @@ import (
 	"cmp"
 	"context"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
@@ -36,7 +37,41 @@ type queryMode uint8
 const (
 	timeSeriesQuery queryMode = iota
 	rawQuery
+	eventAggregateQuery
 )
+
+func canMergeEventAggregate(aggs metadata.Aggregates, queries []*metadata.Query) bool {
+	// 一个值聚合，可带分组、内置窗口或外层 date_histogram。
+	if len(aggs) != 1 && !(len(aggs) == 2 && aggs[1].Name == "date_histogram") {
+		return false
+	}
+	switch aggs[0].Name {
+	case function.Count, function.Sum, function.Min, function.Max, function.Avg:
+	case "cardinality":
+		// 同一张物理表反复登记时，由后端在完整区间内去重一次。
+		// 不同目标交回分段路径，只有一个生效分段时才能返回原生去重值。
+		if len(aggs) != 1 || len(queries) == 0 || aggs[0].HasTimeBucket(queries[0].StorageType) {
+			return false
+		}
+		first := queries[0]
+		target := rawTarget(first)
+		for _, q := range queries[1:] {
+			if q.TableID != first.TableID || rawTarget(q) != target {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	for _, q := range queries {
+		switch q.StorageType {
+		case metadata.ElasticsearchStorageType, metadata.BkSqlStorageType, metadata.DorisStorageType:
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 type queryMetricPlan struct {
 	queries *metadata.QueryMetric
@@ -103,14 +138,14 @@ type queryMergeTarget struct {
 	sourceType  string
 }
 
-// mergeTarget 生成 DB 合并分组键，Raw 查询同时区分集群、Measurement 和 SourceType。
+// 按存储目标查询时，只有集群、Measurement 和 SourceType 相同的 DB 才能合并。
 func mergeTarget(query *metadata.Query, mode queryMode) queryMergeTarget {
 	target := queryMergeTarget{storageUUID: query.StorageUUID(), backend: query.QueryBackend}
 	// 未显式选后端时执行器使用 StorageType，续页的显式标记不应拆分同一组查询。
 	if target.backend == "" {
 		target.backend = query.StorageType
 	}
-	if mode == rawQuery {
+	if mode != timeSeriesQuery {
 		target.clusterName = query.ClusterName
 		target.measurement = query.Measurement
 		target.sourceType = query.SourceType

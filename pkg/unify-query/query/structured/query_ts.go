@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
@@ -935,20 +936,16 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		ReferenceName: referenceName,
 		MetricName:    metricName,
 	}
-	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}
-	if mode == rawQuery {
-		plan.routes = &metadata.QueryMetric{ReferenceName: referenceName, MetricName: metricName}
-	}
-
 	var aggregates metadata.Aggregates
 	aggregates, err = q.Aggregates()
 	if err != nil {
 		return queryMetricPlan{}, err
 	}
 
+	qp := metadata.GetQueryParams(ctx)
+
 	// 注入时区和时区偏移，用于聚合处理
 	var timeZoneOffset int64
-	qp := metadata.GetQueryParams(ctx)
 	if qp.Timezone != "" && qp.Timezone != "UTC" {
 		utcAlignStart := function.TimeOffset(qp.Start, "UTC", qp.Step)
 		// 不同时区对齐时间的差值
@@ -1036,6 +1033,24 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		}
 		batches = append(batches, batch)
 	}
+	// reference 的事件聚合复用明细选出的物理目标；其他时序后端仍按路由分段。
+	if mode == timeSeriesQuery && qp.IsReference && q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
+		canMergeEventAggregate(aggregates, pendingQueries) {
+		mode = eventAggregateQuery
+		for _, query := range pendingQueries {
+			aggs := query.Aggregates
+			aggs[0].MergeByTarget = true
+			if len(aggs) == 2 && len(aggs[1].Dimensions) > 0 {
+				// 物理目标按同一组维度聚合。保留值聚合的维度顺序，再追加外层时间桶独有的维度。
+				aggs[0].Dimensions = lo.Uniq(append(aggs[0].Dimensions, aggs[1].Dimensions...))
+				aggs[1].Dimensions = nil
+			}
+		}
+	}
+	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}
+	if mode != timeSeriesQuery {
+		plan.routes = &metadata.QueryMetric{ReferenceName: referenceName, MetricName: metricName}
+	}
 	if mode == rawQuery {
 		restoreMergedDorisPagination(pendingQueries)
 	}
@@ -1054,7 +1069,7 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 				routedQuery.RouteQueryStart = storageRange.QueryStart
 				routedQuery.RouteQueryEnd = storageRange.QueryEnd
 			}
-			if mode == rawQuery {
+			if mode != timeSeriesQuery {
 				plan.routes.QueryList = append(plan.routes.QueryList, &routedQuery)
 				target := rawTarget(query)
 				if _, exists := targets[target]; exists {

@@ -141,6 +141,74 @@ func TestRawQueryPlanPreservesRouteWindowsAndTimeSeries(t *testing.T) {
 	assert.Equal(t, plan.Routes, seriesReference)
 }
 
+func TestEventAggregateQueryPlanScope(t *testing.T) {
+	count := AggregateMethodList{{Method: "count"}}
+	for _, tc := range []struct {
+		name      string
+		source    string
+		reference bool
+		methods   AggregateMethodList
+		targets   int
+	}{
+		{"日志总数", BkLog, true, count, 2},
+		{"日志平台来源别名", "bk_log_search", true, count, 2},
+		{"其他数据源", BkMonitor, true, count, 3},
+		{"普通时序查询", BkLog, false, count, 3},
+		{"按维度计数", BkLog, true, AggregateMethodList{{Method: "count", Dimensions: Dimensions{"service"}}}, 2},
+		{"按时间窗口计数", BkLog, true, AggregateMethodList{{Method: "count", Window: "1m"}}, 2},
+		{"趋势图", BkLog, true, AggregateMethodList{{Method: "count"}, {Method: "date_histogram", Window: "1m"}}, 2},
+		{"APM Tokens", BkApm, true, AggregateMethodList{{Method: "sum", Dimensions: Dimensions{"trace_id"}}}, 2},
+		{"APM AVG 趋势", "bk_apm", true, AggregateMethodList{{Method: "avg"}, {Method: "date_histogram", Window: "1m"}}, 2},
+		{"日志极值", BkLog, true, AggregateMethodList{{Method: "min"}}, 2},
+		{"其他聚合", BkLog, true, AggregateMethodList{{Method: "cardinality"}}, 3},
+		{"嵌套聚合", BkApm, true, AggregateMethodList{{Method: "avg"}, {Method: "sum"}}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, q, _ := rawPlanFixture() // A → B → A
+			q.Reference = tc.reference
+			item := q.QueryList[0]
+			item.DataSource = tc.source
+			item.NotPromFunc = true
+			item.AggregateMethodList = tc.methods
+			ref, err := q.ToQueryReference(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tc.targets, ref.Count())
+		})
+	}
+}
+
+func TestEventHistogramGroupDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		value, bucket, extra, want []string
+	}{
+		{"value", []string{"zone", "app"}, nil, nil, []string{"zone", "app"}},
+		{"histogram", nil, []string{"zone", "app"}, nil, []string{"zone", "app"}},
+		{"add_dimensions", nil, nil, []string{"app"}, []string{"app"}},
+		{"overlap", []string{"zone", "app"}, []string{"team", "app"}, nil, []string{"zone", "app", "team"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, q, _ := rawPlanFixture()
+			q.Reference = true
+			q.AddDimensions = tc.extra
+			item := q.QueryList[0]
+			item.NotPromFunc = true
+			item.AggregateMethodList = AggregateMethodList{
+				{Method: "avg", Dimensions: tc.value},
+				{Method: "date_histogram", Window: "1m", Dimensions: tc.bucket},
+			}
+			ref, err := q.ToQueryReference(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 2, ref.Count())
+			ref.Range("", func(target *metadata.Query) {
+				require.Equal(t, tc.want, target.Aggregates[0].Dimensions)
+				require.Empty(t, target.Aggregates[1].Dimensions)
+				require.Equal(t, time.Minute, target.Aggregates[1].Window)
+			})
+		})
+	}
+}
+
 func TestRawQueryPlanDistinguishesEffectiveStorageTargets(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -775,12 +775,12 @@ func queryReferenceWithPromEngine(ctx context.Context, queryTs *structured.Query
 				}
 				metadata.SetStatus(ctx, metadata.QueryTsPartial, message)
 			}
-			if status := metadata.GetStatus(ctx); status != nil && status.Code == metadata.QueryTsPartial {
-				resp.IsPartial = true
-			}
 		}
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)
+		if resp.Status != nil && resp.Status.Code == metadata.QueryTsPartial {
+			resp.IsPartial = true
+		}
 		span.End(&err)
 	}()
 

@@ -18,6 +18,7 @@ import (
 
 	rdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/broker/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/ftaclean"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/service/scheduler/daemon"
 	storeRedis "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
@@ -100,6 +101,10 @@ func CreateTask(c *gin.Context) {
 			return
 		}
 	} else if strings.HasPrefix(kind, DaemonTask) {
+		if kind == ftaclean.Kind {
+			BadReqResponse(c, "FTA cleaning shards are registered by the worker")
+			return
+		}
 		if err = enqueueDaemonTask(newedTask); err != nil {
 			ServerErrResponse(c, "enqueue daemon task error error, %v", err)
 			return
@@ -199,7 +204,7 @@ func RemoveAllTask(c *gin.Context) {
 	switch params.TaskType {
 	case DaemonTask:
 		broker := rdb.GetRDB()
-		_, err := broker.Client().Del(context.Background(), common.DaemonTaskKey()).Result()
+		_, err := broker.Client().Del(context.Background(), common.DaemonTaskKey(), common.FTACleanScope+common.DaemonTaskKey()).Result()
 		if err != nil {
 			ServerErrResponse(c, fmt.Sprintf("failed to delete key: %s.", common.DaemonTaskKey()), err)
 			return
@@ -226,7 +231,7 @@ func RemoveTask(c *gin.Context) {
 			return
 		}
 		if daemonTaskBytes != nil {
-			rdb.GetRDB().Client().SRem(context.Background(), common.DaemonTaskKey(), daemonTaskBytes)
+			rdb.GetRDB().Client().SRem(context.Background(), daemonTaskKey(params.TaskUniId), daemonTaskBytes)
 			Response(c, &gin.H{"data": params.TaskUniId})
 			return
 		}
@@ -247,7 +252,7 @@ func ListTask(c *gin.Context) {
 	switch taskType {
 	case DaemonTask:
 		client := rdb.GetRDB()
-		tasks, err := client.Client().SMembers(context.Background(), common.DaemonTaskKey()).Result()
+		tasks, err := client.Client().SUnion(context.Background(), common.DaemonTaskKey(), common.FTACleanScope+common.DaemonTaskKey()).Result()
 		if err != nil {
 			ServerErrResponse(c, fmt.Sprintf("failed to list task by key: %s.", common.DaemonTaskKey()), err)
 			return
@@ -274,7 +279,11 @@ func ListTask(c *gin.Context) {
 			}
 
 			// 查询绑定信息
-			workerId, err := daemon.GetBinding().GetBindingWorkerIdByTask(item)
+			binding := daemon.GetBinding()
+			if item.Kind == ftaclean.Kind {
+				binding = daemon.FTACleanBinding()
+			}
+			workerId, err := binding.GetBindingWorkerIdByTask(item)
 			if err != nil {
 				ServerErrResponse(c, fmt.Sprintf("failed to get worker for taskUnid: %s", taskUinId), err)
 				return
@@ -290,7 +299,7 @@ func ListTask(c *gin.Context) {
 			if workerId != "" {
 				bindingInfo.WorkerId = workerId
 				// 获取 worker 是否存活
-				alive, err = daemon.GetBinding().IsWorkerAlive(workerId, item.Options.Queue)
+				alive, err = binding.IsWorkerAlive(workerId, item.Options.Queue)
 				if err != nil {
 					ServerErrResponse(c, fmt.Sprintf("failed to get worker status for taskUnid: %s", taskUinId), err)
 					return

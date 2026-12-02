@@ -12,6 +12,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,6 +46,7 @@ type RunMaintainer struct {
 
 	listenWorkerId  string
 	listenTaskKey   string
+	listenFTAKey    string
 	listenReloadKey string
 
 	redisClient           redis.UniversalClient
@@ -77,7 +80,7 @@ func (r *RunMaintainer) Run() {
 			return
 		case <-ticker.C:
 			currentTask := make(map[string]bool)
-			taskHash, err := r.redisClient.HGetAll(r.ctx, r.listenTaskKey).Result()
+			taskHash, err := r.listBindings()
 			if err != nil {
 				logger.Errorf("DaemonTask maintainer(%s) check %s change failed. error: %s", r.listenWorkerId, r.listenTaskKey, err)
 				continue
@@ -108,6 +111,19 @@ func (r *RunMaintainer) Run() {
 			taskMarkMapping = currentTask
 		}
 	}
+}
+
+func (r *RunMaintainer) listBindings() (map[string]string, error) {
+	tasks, err := r.redisClient.HGetAll(r.ctx, r.listenTaskKey).Result()
+	if err != nil || r.listenFTAKey == "" {
+		return tasks, err
+	}
+	shards, err := r.redisClient.HGetAll(r.ctx, r.listenFTAKey).Result()
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(tasks, shards)
+	return tasks, nil
 }
 
 func (r *RunMaintainer) handleAddTaskBinding(taskBinding TaskBinding) {
@@ -276,7 +292,12 @@ func NewDaemonTaskRunMaintainer(ctx context.Context, workerId string) *RunMainta
 		RetryTolerateCount: config.WorkerDaemonTaskRetryTolerateCount,
 	}
 
+	var ftaKey string
+	if config.FTAClean.Enabled && slices.Contains(config.WorkerQueues, common.FTACleanQueue) {
+		ftaKey = common.FTACleanScope + common.DaemonBindingWorker(workerId)
+	}
 	return &RunMaintainer{
+		listenFTAKey:          ftaKey,
 		ctx:                   ctx,
 		config:                options,
 		listenWorkerId:        workerId,

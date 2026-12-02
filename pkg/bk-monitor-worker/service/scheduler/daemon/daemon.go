@@ -16,9 +16,9 @@ import (
 	"fmt"
 	"math/rand"
 
-	rdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/broker/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/cmdbcache"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/ftaclean"
 	apmTasks "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/apm/pre_calculate"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
@@ -79,6 +79,7 @@ var taskDefine = map[string]OperatorDefine{
 		logger.Info("cmdb_cache_refresh daemon task is initialized")
 		return &cmdbcache.CacheRefreshDaemon{}, nil
 	}},
+	ftaclean.Kind: {initialFunc: func(context.Context) (Operator, error) { return ftaclean.Operator{}, nil }},
 	ActiveProfilingTaskKind: {initialFunc: func(ctx context.Context) (Operator, error) {
 		return newActiveProfilingOperator(ctx), nil
 	}},
@@ -89,6 +90,9 @@ var daemonTaskDimensionOperatorMapping map[string]func(payload []byte) string
 // getDimensionOperator because we need to get the dimension of the daemonTask to compute the taskUniId.
 // And the taskUniId must be not change when daemonTask update
 func getDimensionOperator(kind string) func(payload []byte) string {
+	if kind == ftaclean.Kind {
+		return ftaclean.Operator{}.GetTaskDimension
+	}
 	if daemonTaskDimensionOperatorMapping != nil {
 		return daemonTaskDimensionOperatorMapping[kind]
 	}
@@ -105,12 +109,14 @@ func getDimensionOperator(kind string) func(payload []byte) string {
 type TaskScheduler struct {
 	ctx context.Context
 
-	watcher   Watcher
-	numerator Numerator
+	watcher      Watcher
+	numerator    Numerator
+	ftaNumerator Numerator
 }
 
 func (d *TaskScheduler) Run() {
 	d.watcher.start()
+	go d.ftaNumerator.start()
 	d.numerator.start()
 
 	for {
@@ -127,9 +133,10 @@ func NewDaemonTaskScheduler(ctx context.Context) *TaskScheduler {
 	numerator := NewDefaultNumerator(ctx)
 
 	return &TaskScheduler{
-		ctx:       ctx,
-		watcher:   watcher,
-		numerator: numerator,
+		ctx:          ctx,
+		watcher:      watcher,
+		numerator:    numerator,
+		ftaNumerator: newNumerator(ctx, FTACleanBinding()),
 	}
 }
 
@@ -150,10 +157,10 @@ func ComputeTaskUniId(task task.SerializerTask) string {
 	return fmt.Sprintf("%s-%s", task.Kind, hex.EncodeToString([]byte(dimension)))
 }
 
-func computeWorkerId(t task.SerializerTask) (string, error) {
+func (b *Binding) computeWorkerId(t task.SerializerTask) (string, error) {
 	ctx := context.Background()
 
-	redisClient := rdb.GetRDB().Client()
+	redisClient := b.redisClient
 	var queue string
 	if t.Options.Queue != "" {
 		queue = t.Options.Queue
@@ -163,7 +170,7 @@ func computeWorkerId(t task.SerializerTask) (string, error) {
 
 	var res service.WorkerInfo
 	// 获取此队列下的所有worker
-	queueWorkerPrefix := fmt.Sprintf("%s*", common.WorkerKeyQueuePrefix(queue))
+	queueWorkerPrefix := b.scope + common.WorkerKeyQueuePrefix(queue) + ":*"
 	keys, err := redisClient.Keys(ctx, queueWorkerPrefix).Result()
 	if err != nil {
 		return "", fmt.Errorf("failed to obtain the workers with the prefix: %s from redis. Task: %s will not be attempted to schedule until the next numerator check", queueWorkerPrefix, t.Kind)

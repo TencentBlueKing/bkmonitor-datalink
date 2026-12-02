@@ -225,7 +225,7 @@ func TestAPMTokensAcrossStorageSwitch(t *testing.T) {
 				}
 				oldCalls.Add(1)
 				assert.Contains(t, req.SQL, fmt.Sprintf("`dtEventTimeStamp` >= %d AND `dtEventTimeStamp` <= %d", start, end))
-				assert.Contains(t, req.SQL, "GROUP BY `trace_id`")
+				assert.Contains(t, req.SQL, "GROUP BY COALESCE(`trace_id`, ' ')")
 				rows := []map[string]any{{"trace_id": "trace-a", sql_expr.Value: tc.oldValue}}
 				if tc.bucket {
 					rows[0][sql_expr.TimeStamp] = start

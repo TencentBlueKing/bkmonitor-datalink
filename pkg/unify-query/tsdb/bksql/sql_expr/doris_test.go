@@ -1240,6 +1240,33 @@ func TestDorisSQLExpr_ParserAggregatesAndOrders_ValueFieldIgnore(t *testing.T) {
 	})
 }
 
+func TestDorisEventMissingStringGroup(t *testing.T) {
+	expr := NewSQLExpr(Doris).WithInternalFields("dtEventTimeStamp", "tokens").
+		WithFieldsMap(metadata.FieldsMap{
+			"tokens": {FieldType: "BIGINT"}, "service": {FieldType: "varchar(128)"},
+			"ext.team": {FieldType: "TEXT"}, "priority": {FieldType: "INT"},
+		}).WithFieldAlias(metadata.FieldAlias{"app": "service"}).
+		WithEncode(func(name string) string { return strings.ReplaceAll(name, ".", "_") })
+	for _, method := range []string{"sum", "count", "min", "max", "avg"} {
+		t.Run(method, func(t *testing.T) {
+			agg := metadata.Aggregate{Name: method, MergeByTarget: true, Dimensions: []string{"app", "ext.team", "priority"}}
+			selects, groups, orders, _, _, err := expr.ParserAggregatesAndOrders(nil, metadata.Aggregates{agg}, metadata.Orders{{Name: "app"}, {Name: "priority"}})
+			require.NoError(t, err)
+			require.Equal(t, "COALESCE(`service`, ' ') AS `app`", selects[0])
+			require.Equal(t, "COALESCE(`service`, ' ')", groups[0])
+			require.Contains(t, groups[1], "COALESCE(CAST(")
+			require.Equal(t, groups[1]+" AS `ext_team`", selects[1])
+			require.Equal(t, "`priority`", groups[2])
+			require.Equal(t, []string{groups[0] + " DESC", "`priority` DESC"}, orders)
+
+			agg.MergeByTarget = false
+			_, groups, _, _, _, err = expr.ParserAggregatesAndOrders(nil, metadata.Aggregates{agg}, nil)
+			require.NoError(t, err)
+			require.NotContains(t, strings.Join(groups, ", "), "COALESCE")
+		})
+	}
+}
+
 func TestDorisEventAverageProjectionAndOrder(t *testing.T) {
 	expr := NewSQLExpr(Doris).(*DorisSQLExpr).
 		WithInternalFields("ts", "tokens").
@@ -1251,7 +1278,7 @@ func TestDorisEventAverageProjectionAndOrder(t *testing.T) {
 	agg := metadata.Aggregate{Name: "avg", MergeByTarget: true, Dimensions: []string{"__bk_avg_count__"}}
 	fields, _, order, _, _, err := expr.ParserAggregatesAndOrders(nil, metadata.Aggregates{agg}, metadata.Orders{{Name: FieldValue}})
 	require.NoError(t, err)
-	assert.Contains(t, fields, "`__bk_avg_count__`")
+	assert.Contains(t, fields, "COALESCE(`__bk_avg_count__`, ' ') AS `__bk_avg_count__`")
 	assert.Contains(t, fields, "COUNT(`tokens`) AS `__bk_avg_count___`")
 	assert.Contains(t, fields, "SUM(`tokens`) AS `_value_`")
 	assert.Equal(t, []string{"AVG(`tokens`) DESC"}, order)

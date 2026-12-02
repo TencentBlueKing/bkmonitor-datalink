@@ -322,7 +322,11 @@ func (f *QueryFactory) FormatDataToQueryResult(
 	if f.averageParts != nil {
 		countColumn = sql_expr.AverageCountColumn(f.query.Aggregates[0])
 	}
-	needsValue := method == function.Min || method == function.Max || method == function.Avg
+	valueMethod := method
+	if f.query.IsRangeAggregation {
+		valueMethod = strings.ToLower(f.query.Aggregates.OuterAggName())
+	}
+	needsValue := valueMethod == function.Min || valueMethod == function.Max || valueMethod == function.Avg
 	isAddZero := !needsValue && f.timeAggregate.Window > 0 && f.expr.Type() == sql_expr.Doris
 
 	// 先获取维度的 key 保证顺序一致
@@ -584,6 +588,10 @@ func (f *QueryFactory) BuildWhere() (string, error) {
 		timeCondition = fmt.Sprintf("`%s` >= %d AND `%s` <= %d", f.timeField, f.start.UnixMilli(), f.timeField, f.end.UnixMilli())
 	}
 	s = append(s, timeCondition)
+	if f.query.RangeEndExclusive {
+		// Doris 的时间范围原本包含终点；迁移切换点只能由后一路贡献。
+		s = append(s, fmt.Sprintf("`%s` < %d", f.timeField, f.end.UnixMilli()))
+	}
 	theDateFilter, err := f.getTheDateIndexFilters()
 	if err != nil {
 		return "", err

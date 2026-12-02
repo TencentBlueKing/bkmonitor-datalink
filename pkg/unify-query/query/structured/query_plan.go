@@ -47,6 +47,19 @@ func canMergeEventAggregate(aggs metadata.Aggregates, queries []*metadata.Query)
 	}
 	switch aggs[0].Name {
 	case function.Count, function.Sum, function.Min, function.Max, function.Avg:
+	case "cardinality":
+		// 同一张物理表反复登记时，由后端在完整区间内去重一次。
+		// 不同目标交回分段路径，只有一个生效分段时才能返回原生去重值。
+		if len(aggs) != 1 || len(queries) == 0 || aggs[0].HasTimeBucket(queries[0].StorageType) {
+			return false
+		}
+		first := queries[0]
+		target := rawTarget(first)
+		for _, q := range queries[1:] {
+			if q.TableID != first.TableID || rawTarget(q) != target {
+				return false
+			}
+		}
 	default:
 		return false
 	}

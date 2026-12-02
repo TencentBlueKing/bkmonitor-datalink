@@ -11,6 +11,8 @@ package bksql
 
 import (
 	"context"
+	"encoding/json"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,51 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
 )
+
+// 在内存中执行 Doris 和 SQLite 共用的分组 SQL，验证归组发生在排序、LIMIT 和补桶之前。
+func TestEventMissingGroupBeforeLimit(t *testing.T) {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 is required to execute the generated grouping SQL")
+	}
+	mock.Init()
+	ctx := metadata.InitHashID(context.Background())
+	start := time.UnixMilli(1700000040000)
+	end := start.Add(time.Minute - time.Millisecond)
+	metadata.GetQueryParams(ctx).SetTime(start, start, end, time.Minute, "ms", "UTC").SetIsReference(true)
+	q := &metadata.Query{
+		QueryBackend: "doris", Measurement: "doris", Field: "tokens", Size: 1,
+		DirectTables: []metadata.PhysicalTable{{Database: "logs", Table: "events"}},
+		Aggregates:   metadata.Aggregates{{Name: "sum", MergeByTarget: true, Dimensions: []string{"service"}, Window: time.Minute}},
+		Orders:       metadata.Orders{{Name: "_value"}},
+	}
+	fields := metadata.FieldsMap{"service": {FieldType: "VARCHAR(32)"}, "tokens": {FieldType: "INT"}, "dtEventTimeStamp": {FieldType: "BIGINT"}}
+	f := NewQueryFactory(ctx, q).WithFieldsMap(fields).WithRangeTime(start, end).WithShardKeyTimeBucket(false)
+	query, err := f.SQL()
+	require.NoError(t, err)
+	const setup = "ATTACH ':memory:' AS logs; CREATE TABLE logs.events(dtEventTimeStamp INTEGER, service TEXT, tokens INTEGER); INSERT INTO logs.events VALUES "
+	for name, rows := range map[string]string{
+		"NULL first":  "(1700000040000,NULL,2),(1700000040000,' ',5),(1700000040000,'api',6)",
+		"space first": "(1700000040000,' ',5),(1700000040000,NULL,2),(1700000040000,'api',6)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(sqlite, "-batch", "-bail", "-json", ":memory:")
+			cmd.Stdin = strings.NewReader(setup + rows + ";\n" + query + ";")
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s\n%s", query, out)
+			var result []map[string]any
+			require.NoError(t, json.Unmarshal(out, &result))
+			res, err := f.FormatDataToQueryResult(ctx, result)
+			require.NoError(t, err)
+			require.Len(t, res.Timeseries, 1)
+			series := res.Timeseries[0]
+			require.Len(t, series.Labels, 1)
+			require.Equal(t, " ", series.Labels[0].Value)
+			require.Len(t, series.Samples, 1)
+			require.Equal(t, float64(7), series.Samples[0].Value)
+		})
+	}
+}
 
 func TestNativeDorisSQLUsesPhysicalTables(t *testing.T) {
 	mock.Init()

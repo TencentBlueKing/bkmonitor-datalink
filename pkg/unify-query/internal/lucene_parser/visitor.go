@@ -109,7 +109,13 @@ type LogicNode struct {
 }
 
 func (n *LogicNode) Error() error {
-	return n.err
+	if n.err != nil {
+		return n.err
+	}
+	if n.Option.sqlErr != nil {
+		return *n.Option.sqlErr
+	}
+	return nil
 }
 
 func (n *LogicNode) SetField(field Node) {
@@ -360,6 +366,7 @@ func (n *ConditionNode) String() string {
 	if field == "" {
 		field = DefaultLogField
 	}
+	fieldName := field
 
 	if field == "_exists_" {
 		fieldName := ""
@@ -410,7 +417,7 @@ func (n *ConditionNode) String() string {
 			}
 
 			value := normalizeStringConditionValue(v.Start.String(), false)
-			s = append(s, fmt.Sprintf("%s %s '%s'", field, o, escapeSQLStringValue(value)))
+			s = append(s, fmt.Sprintf("%s %s '%s'", field, o, n.literalContent(fieldName, value)))
 		}
 		if v.End != nil {
 			o := "<"
@@ -419,7 +426,7 @@ func (n *ConditionNode) String() string {
 			}
 
 			value := normalizeStringConditionValue(v.End.String(), false)
-			s = append(s, fmt.Sprintf("%s %s '%s'", field, o, escapeSQLStringValue(value)))
+			s = append(s, fmt.Sprintf("%s %s '%s'", field, o, n.literalContent(fieldName, value)))
 		}
 		return strings.Join(s, fmt.Sprintf(" %s ", logicAnd))
 	case *WildCardNode:
@@ -441,11 +448,12 @@ func (n *ConditionNode) String() string {
 	}
 	if n.isQuoted {
 		value = normalizeStringConditionValue(value, true)
-		value = escapeSQLStringValue(value)
 	} else if _, ok := n.value.(*StringNode); ok {
 		value = normalizeStringConditionValue(value, false)
-		value = escapeSQLStringValue(value)
 	}
+	// 通配和正则保留写法里的反斜杠（LIKE 的转义、正则的转义），和其他值一样按字面量规则转义，
+	// 让它们原样到达 LIKE 和 REGEXP；不转义时字面量会先把反斜杠消费掉
+	value = n.literalContent(fieldName, value)
 
 	switch op {
 	case "=":
@@ -481,8 +489,31 @@ func (n *ConditionNode) String() string {
 	return fmt.Sprintf("%s %s '%s'", field, op, value)
 }
 
-func escapeSQLStringValue(value string) string {
-	return strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(value)
+// CheckSQLStringValue 检查要写进 SQL 单引号字面量的值。计算平台的查询引擎会把 SQL 解析后重新输出，
+// 值里反斜杠紧跟单引号时，重新输出的字面量不能保持原值，所以这类值具名报错，不渲染。
+func CheckSQLStringValue(field, value string) error {
+	if strings.Contains(value, `\'`) {
+		return fmt.Errorf("condition value of field %s contains a backslash followed by a single quote, which is unsupported", field)
+	}
+	return nil
+}
+
+// sqlLiteralContent 是 content 在 Doris 单引号字面量里的写法，不含两侧引号：经计算平台（native 为 false）时先按
+// CheckSQLStringValue 检查；Doris 按 MySQL 规则解析字面量，反斜杠是转义符，先写成两个，再把单引号翻倍。
+func sqlLiteralContent(field, content string, native bool) (string, error) {
+	if !native {
+		if err := CheckSQLStringValue(field, content); err != nil {
+			return "", err
+		}
+	}
+	return strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(content), nil
+}
+
+// literalContent 是写进 SQL 单引号字面量的内容；不合规时记下错误，由根节点的 Error() 返回。
+func (n *ConditionNode) literalContent(field, content string) string {
+	s, err := sqlLiteralContent(field, content, n.Option.NativeSQL)
+	n.recordSQLError(err)
+	return s
 }
 
 // nonEmptyFieldSQL 渲染 SQL/Doris 路径的“字段存在且不为空字符串”条件，用于 NOT field:"" 兼容语义。

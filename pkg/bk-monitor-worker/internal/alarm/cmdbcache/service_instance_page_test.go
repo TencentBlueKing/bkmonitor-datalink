@@ -76,7 +76,10 @@ func TestGetServiceInstancesPagesWithUniqueSort(t *testing.T) {
 	}
 }
 
-func TestCmdbPagedRequestsUseUniqueSort(t *testing.T) {
+func TestCmdbPagedRequestsUseConfiguredConcurrencyAndUniqueSort(t *testing.T) {
+	previous := cfg.CmdbPageConcurrent
+	cfg.CmdbPageConcurrent = 3
+	t.Cleanup(func() { cfg.CmdbPageConcurrent = previous })
 	var sort any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -94,7 +97,8 @@ func TestCmdbPagedRequestsUseUniqueSort(t *testing.T) {
 	errStop := errors.New("stop after first page")
 	patches := gomonkey.ApplyFunc(tenant.GetTenantAdminUser, func(string) (string, error) { return "admin", nil })
 	patches.ApplyFunc(api.GetCmdbApi, getCmdbApi)
-	patches.ApplyFunc(api.BatchApiRequest, func(_ int, _ func(any) (int, error), getReqFunc func(int) define.Operation, _ int) ([]any, error) {
+	patches.ApplyFunc(api.BatchApiRequest, func(_ int, _ func(any) (int, error), getReqFunc func(int) define.Operation, concurrency int) ([]any, error) {
+		assert.Equal(t, 3, concurrency)
 		var resp any
 		_, _ = getReqFunc(1).SetResult(&resp).Request()
 		return nil, errStop
@@ -111,8 +115,10 @@ func TestCmdbPagedRequestsUseUniqueSort(t *testing.T) {
 	cases := []struct {
 		name string
 		call func() error
-		sort string
+		sort any
 	}{
+		{"host topology", func() error { _, _, err := getHostAndTopoByBiz(ctx, bkTenantId, 2); return err }, nil},
+		{"service instance", func() error { _, err := getServiceInstances(ctx, bkTenantId, 2); return err }, "-id"},
 		{"module", func() error { _, err := getModuleListByBizID(ctx, bkTenantId, 2); return err }, "bk_module_id"},
 		{"set", func() error { _, err := getSetListByBizID(ctx, bkTenantId, 2); return err }, "bk_set_id"},
 		{"business", func() error { _, err := getBusinessList(ctx, bkTenantId); return err }, "bk_biz_id"},

@@ -52,8 +52,9 @@ type Result struct {
 }
 
 // Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
-// does not match with on(...) and has no side free of labels (labelsWithin), and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is
-// free of Salt already (saltFree). It changes expr in place and returns it. An expression that uses Salt itself (see
+// does not match with on(...), except an unmodified arithmetic or comparison with a side free of labels (labelsWithin),
+// and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is free of Salt already
+// (saltFree). It changes expr in place and returns it. An expression that uses Salt itself (see
 // Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once. With the switch off
 // (Enabled) the expression is returned untouched with a zero Result.
 func Rewrite(expr parser.Expr) (parser.Expr, Result) {
@@ -94,17 +95,19 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 			if n.LHS == nil || n.RHS == nil || n.LHS.Type() != parser.ValueTypeVector || n.RHS.Type() != parser.ValueTypeVector {
 				return nil
 			}
-			// VM takes a side without labels as a scalar, but only when the operation has no on/ignoring/group
-			// modifier (app/vmselect/promql/binary_op.go, isScalar): ignoring would make a / sum(b) match nothing.
-			if labelsWithin(n.LHS) || labelsWithin(n.RHS) {
-				return nil
-			}
 			if n.VectorMatching == nil {
 				card := parser.CardOneToOne
 				if n.Op.IsSetOperator() {
 					card = parser.CardManyToMany
 				}
 				n.VectorMatching = &parser.VectorMatching{Card: card}
+			}
+			// VM takes a side without labels as a scalar in arithmetic and comparisons, but only when the operation
+			// has no on/ignoring/group modifier (app/vmselect/promql/binary_op.go, adjustBinaryOpTags): adding
+			// ignoring there would make a / sum(b) match nothing. Set operators (many-to-many) and modified operations
+			// have no such path, so they get Salt as usual.
+			if unmodified(n.VectorMatching) && (labelsWithin(n.LHS) || labelsWithin(n.RHS)) {
+				return nil
 			}
 			if n.VectorMatching.On || slices.Contains(n.VectorMatching.MatchingLabels, Salt) {
 				return nil
@@ -140,8 +143,16 @@ func namesOneMetric(vs *parser.VectorSelector) bool {
 	return false
 }
 
+// unmodified reports whether a one-to-one vector matching is written without on, ignoring or group_left/group_right:
+// the parser gives a plain a / b such a matching with no labels.
+func unmodified(m *parser.VectorMatching) bool {
+	return !m.On && len(m.MatchingLabels) == 0 && len(m.Include) == 0 && m.Card == parser.CardOneToOne
+}
+
 // labelsWithin reports whether every label of the expression's result is one of names; with no names, whether the
-// result has no labels at all. It answers false whenever it cannot tell.
+// result has no labels at all. It answers false whenever it cannot tell, so a side that only turns out label-free at
+// run time (without listing all its labels, label_replace emptying them) still gets ignoring and loses VM's scalar
+// path.
 func labelsWithin(e parser.Expr, names ...string) bool {
 	switch n := e.(type) {
 	case *parser.ParenExpr:

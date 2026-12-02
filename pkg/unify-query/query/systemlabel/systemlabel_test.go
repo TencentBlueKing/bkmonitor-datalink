@@ -59,9 +59,11 @@ func TestRewrite(t *testing.T) {
 		// a side without labels: VM takes it as a scalar only without a matching modifier
 		{name: "vector function", in: `vector(1) + a`, want: `vector(1) + a`},
 		{name: "aggregation without grouping", in: `a / sum(b)`, want: `a / sum(b)`},
-		{name: "label-free composition", in: `a / (sum(b) or vector(0)) > topk(1, max_over_time(sum(b)[5m:1m]) * 2)`, want: `a / (sum(b) or vector(0)) > topk(1, max_over_time(sum(b)[5m:1m]) * 2)`},
+		{name: "label-free composition", in: `a / (sum(b) or vector(0)) > topk(1, max_over_time(sum(b)[5m:1m]) * 2)`, want: `a / (sum(b) or ignoring (bk_salt) vector(0)) > topk(1, max_over_time(sum(b)[5m:1m]) * 2)`, ignoring: 1},
 		{name: "quantile over by le", in: `a > histogram_quantile(0.9, sum by (le) (rate(b[5m])))`, want: `a > histogram_quantile(0.9, sum by (le) (rate(b[5m])))`},
 		{name: "aggregation by a label", in: `a / sum by (pod) (b)`, want: `a / ignoring (bk_salt) sum by (pod) (b)`, ignoring: 1},
+		{name: "label-free side with ignoring", in: `a / ignoring (pod) sum(b)`, want: `a / ignoring (pod, bk_salt) sum(b)`, ignoring: 1},
+		{name: "label-free side of a set operator", in: `a and sum(b)`, want: `a and ignoring (bk_salt) sum(b)`, ignoring: 1},
 		// functions
 		{name: "rate", in: `rate(a[5m])`, want: `rate(a[5m])`},
 		{name: "histogram_quantile", in: `histogram_quantile(0.9, rate(a[5m]))`, want: `histogram_quantile(0.9, sum without (bk_salt) (rate(a[5m])))`, wrapped: 1},
@@ -141,6 +143,13 @@ func TestRewriteBuiltExpressions(t *testing.T) {
 	set := &parser.BinaryExpr{Op: parser.LAND, LHS: a, RHS: b}
 	Rewrite(set)
 	assert.Equal(t, parser.CardManyToMany, set.VectorMatching.Card)
+
+	// A set operator has no scalar path in VM, so a side without labels does not spare it.
+	total := &parser.AggregateExpr{Op: parser.SUM, Expr: b}
+	out, _ = Rewrite(&parser.BinaryExpr{Op: parser.LUNLESS, LHS: a, RHS: total})
+	assert.Equal(t, `a unless ignoring (bk_salt) sum(b)`, out.String())
+	out, _ = Rewrite(&parser.BinaryExpr{Op: parser.DIV, LHS: a, RHS: total})
+	assert.Equal(t, `a / sum(b)`, out.String())
 
 	out, res = Rewrite(nil)
 	assert.Nil(t, out)

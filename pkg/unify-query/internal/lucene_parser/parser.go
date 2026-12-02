@@ -28,6 +28,8 @@ type Option struct {
 
 	FieldsMap       metadata.FieldsMap
 	FieldEncodeFunc func(string) string
+	// NativeSQL 表示 SQL 由 UQ 直接交给存储执行，不经计算平台的查询引擎重新输出，值不做 CheckSQLStringValue 检查
+	NativeSQL bool
 }
 
 // ParseLuceneWithVisitor 解析

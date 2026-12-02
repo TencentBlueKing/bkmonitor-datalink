@@ -132,15 +132,16 @@ func TestQueryStringWildcardAndRegexpValuesReachTheirOperatorsAsWritten(t *testi
 }
 
 // 写进 SQL 字面量的值里有反斜杠紧跟单引号时，渲染 SQL 具名报错：这类值经计算平台查询引擎重新输出后不能保持原值。
-// 通配、正则保留写法里的反斜杠，词项、短语、范围的值先去掉 query_string 的转义再检查。ES 的 DSL 路径不渲染 SQL，不受影响。
+// 通配、正则保留写法里的反斜杠，词项、短语、范围的值先去掉 query_string 的转义再检查。ES 的 DSL 路径不渲染 SQL，不受影响；
+// 直连 Doris（NativeSQL）不经查询引擎，照常渲染，字面量按 MySQL 规则还原后是写进去的值。
 func TestQueryStringSQLRejectsBackslashQuoteValues(t *testing.T) {
 	ctx := metadata.InitHashID(context.Background())
 	fields := metadata.FieldsMap{"f": {FieldType: "keyword"}}
-	for _, q := range []string{
-		`f:it\'s*`,        // 通配：值是 it\'s*
-		`f:/a\'b/`,        // 正则：值是 a\'b
-		`f:a\\\'b`,        // 词项：去掉转义后是 a\'b
-		`f:[a\\\'b TO z]`, // 范围的起点
+	for q, native := range map[string][]string{
+		`f:it\'s*`:        {`it\'s%`},    // 通配：值是 it\'s*
+		`f:/a\'b/`:        {`a\'b`},      // 正则：值是 a\'b
+		`f:a\\\'b`:        {`a\'b`},      // 词项：去掉转义后是 a\'b
+		`f:[a\\\'b TO z]`: {`a\'b`, `z`}, // 范围的起点
 	} {
 		t.Run(q, func(t *testing.T) {
 			node := ParseLuceneWithVisitor(ctx, q, Option{FieldsMap: fields})
@@ -156,6 +157,12 @@ func TestQueryStringSQLRejectsBackslashQuoteValues(t *testing.T) {
 			require.NoError(t, esNode.Error())
 			must, should, mustNot := esNode.DSL()
 			assert.NotEmpty(t, append(append(must, should...), mustNot...))
+
+			nativeNode := ParseLuceneWithVisitor(ctx, q, Option{FieldsMap: fields, NativeSQL: true})
+			nativeSQL := nativeNode.String()
+			require.NoError(t, nativeNode.Error(), "SQL %s", nativeSQL)
+			literals, _ := dorisLiterals(t, nativeSQL)
+			assert.Equal(t, native, literals, "SQL %s", nativeSQL)
 		})
 	}
 	for _, q := range []string{`f:it\\s*`, `f:/a\\b/`, `f:it's`, `f:/it's/`} {

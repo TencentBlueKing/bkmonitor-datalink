@@ -162,6 +162,7 @@ func (d *DorisSQLExpr) ParserQueryString(ctx context.Context, qs string) (string
 			s, _ = d.dimTransform(s)
 			return s
 		},
+		NativeSQL: d.nativeDoris,
 	}
 
 	node := lucene_parser.ParseLuceneWithVisitor(ctx, qs, opt)
@@ -1008,7 +1009,8 @@ func (d *DorisSQLExpr) physicalFieldName(s string) string {
 	return s
 }
 
-// WithNativeDoris 承接 BKBase 执行前对平台虚拟时间字段的转换。
+// WithNativeDoris 标记 UQ 直连 Doris：SQL 不经计算平台的查询引擎，承接 BKBase 执行前对平台虚拟时间字段的转换，
+// 字符串字面量只转义、不做 CheckSQLStringValue 检查。
 func (d *DorisSQLExpr) WithNativeDoris() { d.nativeDoris = true }
 
 func (d *DorisSQLExpr) dimTransform(s string) (ns string, as string) {
@@ -1098,5 +1100,5 @@ func normalizeDorisFieldName(s string) string {
 
 // valueTransform 是值在单引号字面量里的写法：Doris、TSpider 转义反斜杠（mysqlLiteralContent）。
 func (d *DorisSQLExpr) valueTransform(field, s string) (string, error) {
-	return mysqlLiteralContent(field, s)
+	return mysqlLiteralContent(field, s, d.nativeDoris)
 }

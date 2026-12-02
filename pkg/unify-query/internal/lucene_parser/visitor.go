@@ -498,18 +498,20 @@ func CheckSQLStringValue(field, value string) error {
 	return nil
 }
 
-// sqlLiteralContent 是 content 在 Doris 单引号字面量里的写法，不含两侧引号：先按 CheckSQLStringValue 检查；
-// Doris 按 MySQL 规则解析字面量，反斜杠是转义符，先写成两个，再把单引号翻倍。
-func sqlLiteralContent(field, content string) (string, error) {
-	if err := CheckSQLStringValue(field, content); err != nil {
-		return "", err
+// sqlLiteralContent 是 content 在 Doris 单引号字面量里的写法，不含两侧引号：经计算平台（native 为 false）时先按
+// CheckSQLStringValue 检查；Doris 按 MySQL 规则解析字面量，反斜杠是转义符，先写成两个，再把单引号翻倍。
+func sqlLiteralContent(field, content string, native bool) (string, error) {
+	if !native {
+		if err := CheckSQLStringValue(field, content); err != nil {
+			return "", err
+		}
 	}
 	return strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(content), nil
 }
 
 // literalContent 是写进 SQL 单引号字面量的内容；不合规时记下错误，由根节点的 Error() 返回。
 func (n *ConditionNode) literalContent(field, content string) string {
-	s, err := sqlLiteralContent(field, content)
+	s, err := sqlLiteralContent(field, content, n.Option.NativeSQL)
 	n.recordSQLError(err)
 	return s
 }

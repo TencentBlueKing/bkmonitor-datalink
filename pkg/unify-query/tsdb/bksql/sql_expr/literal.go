@@ -22,14 +22,16 @@ import (
 //     所以先把反斜杠写成两个，再把单引号翻倍。只翻倍单引号时，以反斜杠结尾的值会把收尾的引号当成字面字符。
 //   - HDFS 经 Trino 执行，按 ANSI 规则，反斜杠是普通字符，只翻倍单引号；默认方言的存储不确定，保持同样的写法。
 //
-// 写进单引号字面量的内容一律经 mysqlLiteralContent 或 ansiLiteralContent：先按 lucene_parser.CheckSQLStringValue
-// 检查（query_string 那条用同一判据），再转义。
+// 写进单引号字面量的内容一律经 mysqlLiteralContent 或 ansiLiteralContent 转义；经计算平台时先按
+// lucene_parser.CheckSQLStringValue 检查（query_string 那条用同一判据），UQ 直连 Doris（native）时不经查询引擎，不检查。
 var mysqlStringEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
 
 // mysqlLiteralContent 是 content 在 Doris、TSpider 单引号字面量里的写法，不含两侧引号。
-func mysqlLiteralContent(field, content string) (string, error) {
-	if err := lucene_parser.CheckSQLStringValue(field, content); err != nil {
-		return "", err
+func mysqlLiteralContent(field, content string, native bool) (string, error) {
+	if !native {
+		if err := lucene_parser.CheckSQLStringValue(field, content); err != nil {
+			return "", err
+		}
 	}
 	return mysqlStringEscaper.Replace(content), nil
 }

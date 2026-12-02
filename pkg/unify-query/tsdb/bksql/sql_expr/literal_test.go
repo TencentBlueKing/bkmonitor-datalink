@@ -26,21 +26,28 @@ import (
 
 // literalDialect 是一种方言和它的存储解析字符串字面量的规则。计算平台的查询引擎不处理反斜杠转义，字面量原样交给存储：
 // Doris、TSpider 按 MySQL 规则（反斜杠转义）；HDFS 经 Trino 按 ANSI 规则（反斜杠是普通字符），默认方言同样写法。
+// native 是 UQ 直连 Doris：SQL 不经计算平台的查询引擎，Doris 直接按 MySQL 规则解析。
 type literalDialect struct {
-	expr SQLExpr
-	ansi bool
+	expr   SQLExpr
+	ansi   bool
+	native bool
 }
 
-// literalDialects 是 BkSql 的四种方言。
+const nativeDoris = Doris + " native"
+
+// literalDialects 是 BkSql 的四种方言，加上直连 Doris。
 func literalDialects() map[string]literalDialect {
 	fields := metadata.FieldsMap{
 		"f": {FieldType: DorisTypeString},
 	}
+	native := NewSQLExpr(Doris).WithFieldsMap(fields)
+	native.(*DorisSQLExpr).WithNativeDoris()
 	return map[string]literalDialect{
-		Doris:     {expr: NewSQLExpr(Doris).WithFieldsMap(fields)},
-		TSpider:   {expr: NewSQLExpr(TSpider).WithFieldsMap(fields)},
-		"default": {expr: NewSQLExpr("default"), ansi: true},
-		HDFS:      {expr: NewSQLExpr(HDFS), ansi: true},
+		nativeDoris: {expr: native, native: true},
+		Doris:       {expr: NewSQLExpr(Doris).WithFieldsMap(fields)},
+		TSpider:     {expr: NewSQLExpr(TSpider).WithFieldsMap(fields)},
+		"default":   {expr: NewSQLExpr("default"), ansi: true},
+		HDFS:        {expr: NewSQLExpr(HDFS), ansi: true},
 	}
 }
 
@@ -189,7 +196,8 @@ func shapeOf(tokens []sqlToken) []string {
 	return shape
 }
 
-// rejectedValue 说明值里有反斜杠紧跟单引号：这类值经计算平台查询引擎重新输出后不能保持原值，UQ 具名报错、不渲染。
+// rejectedValue 说明值里有反斜杠紧跟单引号：这类值经计算平台查询引擎重新输出后不能保持原值，UQ 具名报错、不渲染；
+// 直连 Doris 不经查询引擎，照常渲染。
 func rejectedValue(values ...string) bool {
 	for _, v := range values {
 		if strings.Contains(v, `\'`) {
@@ -258,7 +266,7 @@ func TestStringValuesStayInsideOneLiteral(t *testing.T) {
 						values = []string{value, "w"}
 					}
 					t.Run(fmt.Sprintf("%s %s %q", name, operator, values), func(t *testing.T) {
-						if rejectedValue(values...) {
+						if rejectedValue(values...) && !d.native {
 							_, err := renderConditionErr(d.expr, operator, values)
 							assertRejected(t, err, "f")
 							return
@@ -334,7 +342,7 @@ func TestComparisonValuesAreNumbersOrOneStringLiteral(t *testing.T) {
 			}
 			for _, value := range strs {
 				t.Run(fmt.Sprintf("%s %s string %q", name, operator, value), func(t *testing.T) {
-					if rejectedValue(value) {
+					if rejectedValue(value) && !d.native {
 						_, err := renderConditionErr(expr, operator, []string{value})
 						assertRejected(t, err, "f")
 						return
@@ -400,6 +408,12 @@ func TestDialectLiteralRendering(t *testing.T) {
 		want     string
 	}
 	cases := map[string][]kase{
+		nativeDoris: {
+			{metadata.ConditionNotEqual, false, []string{`\'`}, "`f` != '\\\\'''"},
+			{metadata.ConditionEqual, false, []string{`a\'b`, "w"}, "`f` IN ('a\\\\''b', 'w')"},
+			{metadata.ConditionContains, true, []string{`it\'s*`}, "`f` LIKE 'it\\\\''s%'"},
+			{metadata.ConditionGte, false, []string{`abc\`}, "`f` >= 'abc\\\\'"},
+		},
 		Doris: {
 			{metadata.ConditionEqual, false, []string{`a\b`}, "`f` = 'a\\\\b'"},
 			{metadata.ConditionEqual, false, []string{`a\`, `it's`}, "`f` IN ('a\\\\', 'it''s')"},

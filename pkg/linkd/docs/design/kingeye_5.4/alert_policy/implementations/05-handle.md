@@ -1,703 +1,662 @@
 ---
-title: Linkd Handle 告警处理开发设计文档
-module: kac
-updated: 2026-12-01
+title: Linkd Handle 告警处理与处理插件开发设计文档
+module: linkd-handle
+updated: 2026-12-02
 ---
 
-# Linkd Handle 告警处理开发设计文档
+# Linkd Handle 告警处理与处理插件开发设计文档
 
-> **文档定位**：本文是 Kingeye 5.4「告警处理策略（`AlertHandlePolicy`）」面向研发与架构评审的**人类可读开发设计文档**，重点说明 `Handle` 在 Linkd 整体体系中的架构位置、进程内部模块拆解、四大动作状态流转、存储与外部回调协议，以及从既有 KINGEYE-112 分支演进到 5.4 的改造边界。
+> **文档定位**：本文是 Kingeye 5.4「告警处理策略（`AlertHandlePolicy`）」面向研发与架构评审的开发设计文档，结合 [5.4 告警处理策略规格](../alert-handle.md)、[通用 As Code 规范](../README.md) 以及 Linkd 总体架构 [architecture.md](../../../architecture.md)，系统定义 `Handle` 进程在 Linkd 体系中的架构位置、处理插件架构（Python Runtime）、内部模块分层、四大动作完整状态机、存储所有权与外部回调协议。
 >
-> **上游契约**：业务领域模型与 As Code 语法以 [5.4 告警处理策略规格](../alert-handle.md) 和 [5.4 告警策略通用 As Code 规范](../README.md) 为唯一真源；策略发布协议见 [03-publication.md](03-publication.md)，公共求值内核见 [04-runtime.md](04-runtime.md)。
+> **关联文档**：策略发布协议见 [03-publication.md](03-publication.md)，公共求值内核见 [04-runtime.md](04-runtime.md)，验收用例见 [07-delivery.md](07-delivery.md)，待确认事项见 [08-decisions.md](08-decisions.md)。
 
-**快速导航**：[核心定位与边界](#0-核心定位与边界) · [Handle 在 Linkd 的架构图](#1-handle-在-linkd-的架构图) · [核心处理链路与决策冻结](#2-核心处理链路与决策冻结) · [四大处置动作设计](#3-四大处置动作设计) · [数据存储与所有权](#4-数据存储与所有权) · [外部接口与可靠回调](#5-外部接口与可靠回调) · [部署、多租户与切流](#6-部署多租户与切流) · [工程基线与改造清单](#7-工程基线与改造清单)
+**快速导航**：[1. 核心定位与五方边界](#1-核心定位与五方边界) · [2. Handle 与处理插件在 Linkd 的整体架构](#2-handle-与处理插件在-linkd-的整体架构) · [3. 处理插件架构专项设计](#3-处理插件架构专项设计) · [4. Handle 进程内部模块设计](#4-handle-进程内部模块设计) · [5. 核心处理链路与决策冻结](#5-核心处理链路与决策冻结) · [6. 四大处置动作与完整状态机](#6-四大处置动作与完整状态机) · [7. 数据存储与所有权](#7-数据存储与所有权) · [8. 跨边界接口与可靠回调](#8-跨边界接口与可靠回调) · [9. 部署、多租户与平滑切流](#9-部署多租户与平滑切流) · [10. 工程基线与改造清单](#10-工程基线与改造清单)
 
 ---
 
-## 0. 核心定位与边界
+## 1. 核心定位与五方边界
 
-在 Kingeye 5.3 及之前，Linkd 负责事件清洗和告警生命周期，而告警命中后的分派、升级、转工单、自愈、通知仍由 KAC 侧的 Celery 异步任务执行，导致**策略匹配分散、状态归属割裂、重投幂等困难**。
+5.4 的完整告警链路打通为：**告警源插件接入（Linkd 采集 + Python Runtime）→ Linkd 生命周期（Cleaner + Lifecycle）→ Linkd 处置编排与处理插件（Handle + Python Runtime）**。
 
-在 5.4 中，**Linkd 新增第四个独立运行角色 `Handle`（`linkd run handle`）**，正式接管活动告警的处置编排：
-
-- **只做决策、调度与编排**：接收 Lifecycle 产出的处置触发，复用 Linkd 公共策略求值内核仲裁出唯一命中规则，**冻结该次决策快照**，并驱动自动关闭、告警分派、转工单、自愈处理及后续通知、提醒、升级与回调结算。
-- **不越权篡改权威事实**：告警本体状态与真实关闭事实仍归 **Lifecycle** 维护（Handle 通过 `CloseAlertCommand` 请求关闭）；策略编辑、IAM 授权、外部资产目录与前端页面仍归 **KAC 控制面**；外部工单、自愈流程与消息通道仍由对应第三方平台（或 KAC 适配插件）执行具体协议。
-
-| 角色 / 系统 | 唯一职责（做什么） | 明确边界（不做什么） |
+| 角色 / 组件 | 核心职责（做什么） | 明确边界（不做什么） |
 | --- | --- | --- |
-| **KAC 控制面** | 管理单表 `AlertHandlePolicy`、表单 ⇄ AST 转换、静态校验、IAM 鉴权、发布至 Linkd、承接页面人工操作路由、提供外部资产目录与 Python 协议适配 | 不做在线策略第二次择策；不直接决定工单/自愈结束后是否关闭告警 |
-| **Linkd Control Plane** | 校验并编译发布不可变策略 Release、管理集群调度与后台维护任务、暴露管理 API | 不承载高并发处置动作与长耗时外部调用 |
-| **Linkd Lifecycle** | 维护 Event 与 Alert 权威事实、执行丰富/抑制/屏蔽/收敛、产出稳定处置触发、落盘真实关闭终态 | 不关心分派给谁、是否建单、自愈进度或通知送达 |
-| **Linkd Handle（本文主角）** | 消费处置触发、仲裁并冻结命中决策、执行四大处置动作、调度升级/提醒/自愈/轮询 Worker、归并外部回调、写回展示投影 | 不修改告警核心事实（标题/内容/对象/来源）；不绕过 Lifecycle 私自写 Alert 终态 |
-| **外部平台（ITSM / SOPS / 通知渠道）** | 执行工单创建、自愈流程运行、消息外发并回报外部事实 | 不直接操作 Kingeye 告警状态机 |
+| **KAC 控制面与页面** | 管理单表 `AlertHandlePolicy`、表单 ⇄ AST 转换、静态校验、IAM 鉴权、发布策略与插件包管理、承接页面人工操作路由、展示告警与处置详情 | 不做在线策略第二次择策；不直接决定工单/自愈结束后是否关闭告警 |
+| **Linkd Control Plane** | 策略 v2 编译与不可变 Release 发布、告警源与采集调度、集群后台维护任务、暴露管理 API | 不承载高并发外部处置调用与长耗时插件执行 |
+| **Linkd Lifecycle** | 维护 Event 与 Alert 权威事实、执行丰富/去重/抑制/屏蔽/收敛、产出稳定处置触发、落盘真实关闭终态与监控恢复事实 | 不关心分派人选、插件调度、审批、工单或自愈进度 |
+| **Linkd Handle（处置编排宿主）** | 消费处置触发、仲裁并冻结策略与插件版本、执行内置动作（分派/关闭/审批/人工命令）、渲染步骤参数并调度处理插件、持久化执行记录、跟踪回调/轮询与异步 Worker、写回展示投影 | 不修改告警核心事实（标题/内容/对象/来源）；不绕过 Lifecycle 私自写 Alert 终态 |
+| **Python Runtime（插件运行时）** | 常驻插件执行服务；与告警源插件共用插件加载器、多版本注册表与执行进程池；按绑定版本执行处理插件，短调用返回同步结果或外部任务引用并即刻释放执行槽 | **无状态沙箱**：不持有 Linkd 业务存储、告警状态机、长任务定时器或 Kafka/Lifecycle 连接 |
 
 ---
 
-## 1. Handle 在 Linkd 的架构图
+## 2. Handle 与处理插件在 Linkd 的整体架构
 
-### 1.1 宏观架构：Handle 在 Linkd 整体拓扑中的位置
-
-Linkd 原本由 **Cleaner**、**Lifecycle**、**Control Plane** 三个核心角色组成。5.4 引入 **Handle** 后，整体演进为**四进程协作拓扑**（小规模环境仍支持 `all-in-one` 合跑）：
-
-- **上游数据流**：`Kafka → Cleaner → Redis Mailbox → Lifecycle`，完成清洗、丰富、抑制、屏蔽、收敛并写入权威存储。
-- **处置触发流**：当活动告警产生可处置变化时，Lifecycle 向 `Redis Stream (alertqueue)` 发布轻量通知，**`Handle` 进程独立消费并承接后续全部处置链路**。
-- **策略控制流**：KAC 控制面将 `AlertHandlePolicy` 通过 v2 协议发布到 `Control Plane`，`Handle` 进程订阅并原子热替换内存中的不可变 `Policy Catalog`。
-- **闭环回流**：当 `auto_close`、工单结束或自愈结束要求关闭告警时，`Handle` 向 `Control Plane / Lifecycle` 提交带稳定 `operation_id` 的 `CloseAlertCommand`，由 Lifecycle 确认真实终态，避免双写冲突。
+下图从**全链路全局视角**呈现 `Handle` 与 **`Python Runtime（处理插件）`** 在 Linkd 体系中的位置，同时展示其与上游告警源插件共用 Python Runtime 运行机制的对称设计：
 
 ```mermaid
 flowchart TB
-    subgraph KAC_CP["KAC 控制面与页面（Python / Web）"]
-        WebUI["告警管理 / 策略配置页面"]
+    subgraph KAC_CP["KAC 控制面与页面（配置 / 插件管理 / 展示）"]
+        WebUI["告警管理 / 策略配置 / 人工操作页面"]
         PolicySvc["Policy Service<br/>单表 AlertHandlePolicy SSOT<br/>AST 校验 & Publisher"]
+        PluginMgr["插件发布与版本管理<br/>来源插件包 / 处理插件包"]
         DispRoute["人工处置路由<br/>disposition-owner / operation"]
-        KACAdapt["KAC 外部协议适配器<br/>工单插件 / 回调转发 / 租户凭据"]
     end
 
-    subgraph Linkd["Linkd 核心数据面与控制面（Go）"]
-        CP["Control Plane<br/>linkd run control-plane<br/>策略 v2 编译发布 / 调度 / 维护"]
-        Cleaner["Cleaner<br/>linkd run cleaner<br/>清洗标准化 → Event 落库"]
-        Lifecycle["Lifecycle<br/>linkd run lifecycle<br/>丰富 → 去重 → 抑制 → 屏蔽 → 收敛"]
-        Handle["Handle（5.4 新增独立角色）<br/>linkd run handle<br/>仲裁冻结 / 四大动作 / 异步 Worker / 回调结算"]
+    subgraph Linkd["Linkd 核心平台（Go 宿主进程群）"]
+        CP["Control Plane<br/>linkd run control-plane<br/>策略 v2 编译发布 / 采集调度 / 维护"]
+        Ingest["采集接入服务<br/>HTTP 推送 / Collector Worker<br/>按绑定版本调用来源插件 → Kafka"]
+        Cleaner["Cleaner<br/>linkd run cleaner<br/>标准化 → Event 落库 → Mailbox"]
+        Lifecycle["Lifecycle<br/>linkd run lifecycle<br/>丰富 / 去重 / 抑制 / 屏蔽 / 收敛 / 真实关闭"]
+        Handle["Handle（处置编排宿主）<br/>linkd run handle<br/>仲裁冻结 / 内置动作 / 插件步骤编排 / 执行记录 / Worker"]
+    end
+
+    subgraph PyRuntime["Python Runtime（常驻插件运行时 · 共用加载器/注册表/进程池）"]
+        Loader["热加载器与多版本注册表<br/>按「插件名 + 版本」隔离登记<br/>新版本就绪可绑定，旧版继续服务在途"]
+        SrcPlugin["告警源插件入口<br/>push / pull / recovery<br/>(来源协议：events + proposed_state)"]
+        ActPlugin["处理插件执行入口<br/>ticket / heal / analysis<br/>(独立处理协议 · 调用结束即释放执行槽)"]
     end
 
     subgraph Infra["消息与持久化基础设施"]
-        Kafka[("Kafka<br/>上游原始事件")]
+        Kafka[("Kafka<br/>来源事件通道")]
         Redis[("Redis<br/>Mailbox / alertqueue Stream<br/>告警分布式租约 / 滑窗")]
-        LinkdStore[("Linkd Store<br/>ES / MySQL<br/>Event / Alert / Release")]
-        SharedMySQL[("共享运行库 MySQL<br/>execute_owners / execute_decisions<br/>升级 / 提醒 / 自愈 / 工单记录")]
+        LinkdStore[("Linkd Store<br/>ES / MySQL<br/>Event / Alert / Policy Release")]
+        ExecDB[("Linkd 执行记录 & 共享运行库 MySQL<br/>execute_owners / execute_decisions<br/>步骤执行记录 / 升级 / 提醒 / 工单 / 自愈")]
         KACES[("KAC Elasticsearch<br/>alarm_event 投影<br/>AlertLog / NotifyDetails")]
     end
 
-    subgraph External["只读资产与外部执行系统"]
-        Assets["只读依赖资产<br/>OneModel 拓扑 / 共享日历 Calendar<br/>值班组 / 用户组织 / 通知模板"]
-        SOPS["自愈平台 SOPS<br/>创建 / 启动 / 状态查询"]
-        ITSM["外部工单系统<br/>建单 / 回调 / 轮询"]
+    subgraph External["只读依赖与外部系统"]
+        Assets["只读依赖资产<br/>OneModel / 共享日历 Calendar<br/>值班组 / 组织 / 通知模板"]
+        ExtSys["外部业务系统<br/>工单系统 / 自愈平台(SOPS) / 分析服务"]
         NotifyCh["通知渠道与群机器人<br/>企微 / 邮件 / 短信 / Webhook"]
     end
 
-    %% 配置与发布流
-    WebUI -->|"配置策略"| PolicySvc
+    %% 插件发布与策略控制流
+    PluginMgr -.->|"发布通知 / 取包"| Loader
+    Loader -.->|"可用版本目录"| PolicySvc
+    Loader -.->|"按版本取入口"| SrcPlugin
+    Loader -.->|"按版本取入口"| ActPlugin
+    WebUI -->|"配置策略与插件绑定"| PolicySvc
     PolicySvc -->|"PUT /api/v2/policies"| CP
     CP -->|"写入不可变 Release"| LinkdStore
     CP -.->|"热更新 Policy Catalog"| Handle
-    CP -.->|"配置与调度"| Cleaner
-    CP -.->|"配置与调度"| Lifecycle
+    CP -.->|"下发来源与采集调度"| Ingest
 
-    %% 数据主链路
-    Kafka --> Cleaner
+    %% 上游数据流
+    Ingest -->|"调用来源插件"| SrcPlugin
+    SrcPlugin -->|"事件 + 候选游标"| Ingest
+    Ingest -->|"发布来源事件"| Kafka
+    Kafka --> Cleaner -->|"入队 Mailbox"| Redis -->|"领取"| Lifecycle
     Cleaner -->|"保存 Event"| LinkdStore
-    Cleaner -->|"入队 Mailbox"| Redis
-    Redis -->|"领取 Event"| Lifecycle
-    Lifecycle -->|"读写 Alert 权威事实"| LinkdStore
+    Lifecycle -->|"读写权威 Alert"| LinkdStore
     Lifecycle -->|"发布轻量处置触发 (alertqueue)"| Redis
 
-    %% Handle 核心交互
-    Redis -->|"XREADGROUP 消费触发 & 抢占租约"| Handle
+    %% Handle 核心数据流与插件调用
+    Redis -->|"消费触发 & 抢占告警租约"| Handle
     Handle -->|"读取实时 Alert 快照"| LinkdStore
-    Handle -->|"读写归属 / 冻结决策 / 任务进度"| SharedMySQL
-    Handle -->|"写处置投影 / 日志 / 送达明细"| KACES
+    Handle -->|"读写冻结决策与执行记录"| ExecDB
     Handle -->|"只读解析目标 / 日历 / 当班人"| Assets
+    Handle -->|"调度处理插件步骤 (租户/Alert/参数)"| ActPlugin
+    ActPlugin -->|"执行外部操作"| ExtSys
+    ExtSys -->|"同步结果 / 外部任务引用"| ActPlugin
+    ActPlugin -->|"返回结果或任务引用并释放槽位"| Handle
 
-    %% 人工命令与关闭闭环
-    WebUI -->|"认领 / 响应 / 审批 / 手动自愈"| DispRoute
+    %% 回调、人工操作、关闭闭环与投影
+    ExtSys -.->|"受信异步回调"| Handle
+    WebUI -->|"手动分派 / 认领 / 响应 / 审批 / 手动关闭"| DispRoute
     DispRoute -->|"POST /internal/handle/disposition-operation"| Handle
-    Handle -->|"需要关闭时提交 CloseAlertCommand"| CP
-    CP -->|"推进真实终态"| Lifecycle
-
-    %% 外部动作执行与回调
-    Handle -->|"自愈任务 SDK 调用"| SOPS
-    Handle -->|"建单 / 查单（经适配器或直连）"| KACAdapt
-    KACAdapt -->|"第三方工单协议"| ITSM
-    ITSM -.->|"受信回调 / 轮询回执"| KACAdapt
-    KACAdapt -.->|"归一化回调事件"| Handle
+    Handle -->|"要求关闭时提交 CloseAlertCommand"| CP
+    CP -->|"推进 Alert 真实关闭终态"| Lifecycle
     Handle -->|"按场景/轮次外发"| NotifyCh
+    Handle -->|"写回处置投影 / 分析结果 / 日志"| KACES
 
     classDef core fill:#e8f1ff,stroke:#3b7ddd,stroke-width:1.5px;
     classDef handleNode fill:#e6f7ef,stroke:#1f9d63,stroke-width:2.5px;
-    classDef control fill:#f3ecff,stroke:#7c4dff,stroke-width:1.5px;
+    classDef plugin fill:#f3ecff,stroke:#7c4dff,stroke-width:2px;
+    classDef control fill:#eef2f7,stroke:#5c7080,stroke-width:1.3px;
     classDef store fill:#fff7e6,stroke:#d9822b,stroke-width:1.5px;
     classDef ext fill:#f7f7f8,stroke:#6c757d,stroke-width:1.2px;
 
-    class Cleaner,Lifecycle core;
+    class Ingest,Cleaner,Lifecycle core;
     class Handle handleNode;
-    class CP,PolicySvc,DispRoute,KACAdapt,WebUI control;
-    class Kafka,Redis,LinkdStore,SharedMySQL,KACES store;
-    class Assets,SOPS,ITSM,NotifyCh ext;
+    class Loader,SrcPlugin,ActPlugin,PluginMgr plugin;
+    class CP,PolicySvc,DispRoute,WebUI control;
+    class Kafka,Redis,LinkdStore,ExecDB,KACES store;
+    class Assets,ExtSys,NotifyCh ext;
 ```
 
-#### 四个关键架构决策
+#### 全局架构的四个核心设计原则
 
-1. **为什么把 `Handle` 拆成独立进程，而不是塞进 `Lifecycle` 或 `Control Plane`？**
-   - **故障域隔离**：工单、自愈、通知依赖大量外部 HTTP/网关调用，延迟不可控；拆分后即使外部系统超时或 Handle 积压，也绝不会阻塞 `Lifecycle` 的事件处理与屏蔽/收敛判断。
-   - **独立扩缩容**：处置工作负载依赖 MySQL 事务、外部 I/O 并发和定时扫描，与 `Lifecycle` 的内存/Redis 密集型负载特征不同。
-2. **为什么仍通过 `Redis Stream (alertqueue)` 异步衔接？**
-   - 复用 Linkd 现有的轻量事件队列机制（`internal/alertqueue`），Lifecycle 仅发布租户、告警 ID 和稳定 `action_id`，不与 Handle 产生同步 RPC 强耦合；Handle 重启后直接从 Consumer Group PEL 恢复。
-3. **为什么自动关闭/工单关闭/自愈关闭必须回调 `Lifecycle`？**
-   - 维持“**单一真相写者**”原则：Alert 的权威状态（`active / recovered / closed`）与活跃索引搬迁归 Lifecycle 管理；Handle 负责做出“应当关闭”的处置决策，提交带幂等 `operation_id` 的 `CloseAlertCommand`，待 Lifecycle 确认真实关闭后，Handle 再推进处置终态与关闭通知。
-4. **为什么 KAC 保留适配器，但不做策略决策？**
-   - KAC 现有工单适配器（`adapter_utils.py`）和部分渠道插件依赖 Python 生态及既有租户凭据管理，Handle 可通过窄协议委托 KAC 发起外部调用或承接历史第三方回调；但**选哪条策略、是否重试、是否关闭告警、失败是否转手动**全部收口在 Handle 内判断。
+1. **两端对称、共享底座的插件体系**：告警源接入（输入侧）与告警处理（输出侧）复用同一套 `Python Runtime` 基础设施（包分发、热加载器、多版本注册表、执行进程池与超时/内存预算），大幅降低插件生态维护成本；但**是否同池部署按容量实测决定**，线上高吞吐场景可拆分为独立的 `source-runtime` 和 `action-runtime` 进程池实现故障隔离。
+2. **协议严格解耦**：告警源插件专属的 `events`、`proposed_state` 游标语义保持在来源协议内；处理插件使用独立的执行协议，只面向“单步动作执行（返回同步分析结果或外部任务引用）”和“按外部引用查状态”。
+3. **宿主掌控状态，插件即用即放**：Linkd Handle 始终作为唯一编排宿主，掌握策略版本、审批状态、步骤状态、外部任务引用与超时防重；Python 插件不等待外部工单审批或长达数十分钟的自愈流程，创建任务拿到引用后**立即返回并释放 Python 执行槽**。
+4. **单向关闭闭环不变**：无论由内置 `auto_close`、人工手动关闭，还是由工单/自愈插件结算触发的同步关闭，最终都经 `CloseAlertCommand` 交由 **Lifecycle** 确认并落盘 Alert 真实关闭终态。
 
 ---
 
-### 1.2 微观架构：`linkd run handle` 进程内部模块设计
+## 3. 处理插件架构专项设计
 
-下图展示 `linkd run handle` 进程内部从**入口层 → 仲裁冻结层 → 动作执行层 → 异步 Worker 群 → 存储与外部适配层**的完整分层与协作关系。
+本节明确处理插件的全生命周期、运行时协议与宿主编排契约。
+
+### 3.1 处理插件全生命周期架构图（发布 → 热加载 → 策略绑定 → 编排执行 → 状态跟踪）
+
+```mermaid
+flowchart LR
+    subgraph Publish["A. 插件发布与热注册（虚线：版本控制流）"]
+        P1["发布处理插件<br/>插件包、名称、版本、入口<br/>更新时通知在线 Runtime"]
+        P2["Python Runtime 热加载与注册<br/>导入处理入口，登记类型/版本/动作能力<br/>加载失败不影响旧版；旧版继续服务在途"]
+        P3["处置策略绑定<br/>例：自动转工单 → ticket 2.0<br/>配置动作、参数模板与审批条件"]
+    end
+
+    subgraph Runtime["B. Linkd 编排与插件执行（短调用释放执行槽）"]
+        R1["Alert 状态变化<br/>Lifecycle 产生处置触发<br/>普通重复事件由生命周期归并"]
+        R2["Linkd 处置编排 (Handle)<br/>匹配策略 → 渲染步骤参数<br/>需审批步骤获批后调度<br/>冻结本次动作、步骤与插件版本"]
+        R3["处理插件执行入口 (Python)<br/>按绑定版本领取调用<br/>接收租户、Alert 与步骤参数<br/>调用结束即释放执行槽"]
+        R4["外部系统<br/>工单系统 / 自愈平台 / 分析服务<br/>建单 / 启动流程 / 查态 / 辅助分析"]
+    end
+
+    subgraph Track["C. 宿主执行记录与结果结算"]
+        T1["Linkd 执行记录<br/>保存同步结果、外部任务引用与步骤状态<br/>通过回调或按引用查询跟踪异步任务<br/>建任务超时先核实防重复"]
+        T2["处置结果与告警状态<br/>分析结果归档；失败可转手动处理<br/>策略要求关闭时提交 Lifecycle 处理"]
+    end
+
+    %% 版本与绑定流
+    P1 -.->|"发布通知 / 取包"| P2
+    P2 -.->|"可用插件版本"| P3
+    P2 -.->|"按版本取处理入口"| R3
+    P3 -.->|"步骤与版本绑定"| R2
+
+    %% 执行与数据流
+    R1 -->|"告警处置动作"| R2
+    R2 -->|"调度处理步骤 (HTTP/RPC)"| R3
+    R3 -->|"执行外部操作"| R4
+    R4 -->|"同步结果 / 外部任务引用"| R3
+    R3 -->|"返回结果或任务引用"| R2
+
+    %% 记录与异步跟踪
+    R2 -->|"记录本次执行意图与回执"| T1
+    R4 -.->|"外部回调 / 按引用查询"| T1
+    T1 -->|"最终处置结果与关闭命令"| T2
+
+    classDef pub fill:#f3ecff,stroke:#7c4dff;
+    classDef host fill:#e8f1ff,stroke:#3b7ddd;
+    classDef exec fill:#e6f7ef,stroke:#1f9d63;
+    classDef ext fill:#fff7e6,stroke:#d9822b;
+
+    class P1,P2,P3 pub;
+    class R1,R2,T1,T2 host;
+    class R3 exec;
+    class R4 ext;
+```
+
+### 3.2 插件能力分类：同步归档 vs 异步任务引用
+
+| 插件类型 | 典型场景 | 核心能力方法（动作能力声明） | 执行与返回模型 | 宿主后续跟踪方式 |
+| --- | --- | --- | --- | --- |
+| **辅助分析插件 (`analysis`)** | 根因定位、关联指标/日志诊断、AI 摘要 | `analyze` | **同步返回**：在请求预算内直接返回结构化分析结果（摘要、证据、建议） | Linkd 归档至执行记录与告警详情，不阻塞主状态机；超时/失败记录诊断信息 |
+| **工单插件 (`ticket`)** | ITSM、Jira、ServiceNow、自研工单 | `create_ticket`、`query_ticket`（可选 `parse_callback`） | **异步任务引用**：建单后返回 `external_id` 与外部链接，**立即释放 Python 执行槽** | Linkd 保存外部单号；由第三方回调或 `TicketPollingWorker` 按引用调用 `query_ticket` 结算 |
+| **自愈插件 (`heal`)** | 蓝鲸 SOPS、Ansible、自定义运维自动化 | `create_task`、`start_task`、`query_task`（可选 `lookup_by_op_id`） | **异步任务引用**：按阶段建/启任务返回 `external_task_id`，**立即释放 Python 执行槽** | Linkd `HealingWorker` 持久化推进阶段状态机，结合回调/轮询与 `retryTimes` 结算 |
+| **通知渠道插件 (`notify`，可选扩展)** | 自定义企微/飞书/钉钉/Webhook 通道 | `send_message`（可选 `query_delivery`） | **同步送达回执**：按批次/收件人返回逐条送达状态 | Linkd `NotifyWorker` 按细粒度送达键记账，局部失败仅重试失败收件人 |
+
+### 3.3 Handle ↔ Python Runtime 调用协议契约
+
+1. **宿主发往 Python Runtime（`POST /action/execute`）**：
+   - **路由锚点**：`plugin_name`、`plugin_version`（来自本轮冻结决策，**绝不在途漂移到最新版本**）、`capability`（如 `create_ticket` / `query_ticket` / `analyze`）。
+   - **可信上下文**：`bk_tenant_id`、`alert_id`、`action_id`、`step_id`、`operation_id`（透传给外部系统作幂等键）。
+   - **最小载荷**：已由 Handle 渲染完成的 `params`、当前步骤所需的脱敏 `alert_context` 视图、引用凭据/连接参数（运行日志禁止落盘凭据原文）。
+   - **硬预算**：单次调用携带明确超时（`timeout_ms`）与最大响应字节限制；超时由宿主取消并按“结果未知”分支处理。
+2. **Python Runtime 返回给宿主**：
+   - `outcome`：`succeeded`（同步结果就绪） | `accepted`（异步外部任务已受理，附 `external_ref`） | `rejected`（对端明确业务拒绝，附 `error_code / reason`） | `unknown`（外部超时/网络断连，结果未明）；
+   - `external_ref`：`{ provider, external_id, external_url, status, raw_version }`；
+   - `analysis_result`（仅分析插件）：结构化诊断数据与附件引用。
+3. **热加载与多版本安全规则**：
+   - 新版本插件包发布后，Runtime 加载校验入口类与能力清单，成功后在注册表登记 `(plugin_name, version)` 并上报“版本就绪”；
+   - 加载或校验失败时**拒绝注册，不影响既有版本继续提供服务**；
+   - 只有版本处于“就绪”状态时，策略配置才能绑定该版本；
+   - 策略升级插件版本（如 `1.0 → 2.0`）时，**已触发并在途的工单/自愈实例**的 `query_ticket / query_task` 仍路由到冻结的 `1.0`，直到在途实例全部清零后才允许下线回收旧版本。
+
+### 3.4 与 `AlertHandlePolicy` As Code 的平滑演进
+
+- **向后兼容现有 `alert-handle.md` 配置**：当前 `create_ticket` 的 `ticketSystemId / ticketFlowId` 与 `auto_heal` 的 `healFlowId` 保持原有字段不变；在系统资产目录中将具体工单系统或自愈平台关联到对应的 `pluginRef`（`{ name, version }`），编译发布到 Linkd 时由编译器自动展开并冻结本次使用的插件版本。
+- **为“辅助分析”预留标准扩展位**：后续若产品在策略配置中开放辅助分析步骤，可在 `spec.rules[].then` 增补可选 `preSteps[]` 或 `analysis` 插件步骤声明（复用同一 `pluginRef + params` 契约），无需改造 Handle 编排内核或插件运行时协议。
+
+---
+
+## 4. Handle 进程内部模块设计
+
+`linkd run handle` 进程内部拆分为 **5 层架构**，在处置编排层清晰区分**内置动作执行器**与**插件步骤调度器（`PluginStepDispatcher`）**：
 
 ```mermaid
 flowchart TB
     subgraph Entry["1. 接入与配置同步层"]
         StreamC["Redis Stream Consumer<br/>消费 Lifecycle 处置触发<br/>多 lane 并发 / PEL 恢复"]
-        HTTPAPI["Internal HTTP API<br/>/internal/handle/disposition-operation<br/>/internal/handle/callbacks (拟议)"]
-        CatSync["Policy Catalog Syncer<br/>订阅 Control Plane Release<br/>原子热替换不可变规则索引"]
+        HTTPAPI["Internal HTTP API<br/>/internal/handle/disposition-operation<br/>/internal/handle/callbacks"]
+        CatSync["Policy Catalog Syncer<br/>订阅 Control Plane v2 Release<br/>原子热替换不可变策略与插件版本绑定"]
     end
 
     subgraph Core["2. 路由、求值与决策冻结层"]
         Router["OwnershipRouter<br/>按部署/租户/告警确认执行归属<br/>kac_only | dual | linkd_only"]
         Lease["AlertLeaseManager<br/>按 (bk_tenant_id, alert_id)<br/>抢占 Redis 分布式租约"]
-        Eval["公共策略求值内核（复用 internal/policy）<br/>scope.space 硬过滤<br/>TargetResolver + AlertTreeMatcher<br/>ScheduleCalendarEvaluator"]
-        Freezer["Arbitrator & DecisionFreezer<br/>priority + 动作优先级仲裁<br/>条件写入 execute_decisions 冻结快照"]
+        Eval["公共策略求值内核（复用 internal/policy）<br/>scope.space 硬过滤<br/>TargetResolver + AlertTreeMatcher<br/>ScheduleCalendarEvaluator(含日历)"]
+        Freezer["Arbitrator & DecisionFreezer<br/>五级仲裁 + 冻结策略版本、步骤与插件版本<br/>条件写入 execute_decisions"]
     end
 
-    subgraph Exec["3. 四大动作编排器 (Action Executors)"]
-        ExClose["CloseExecutor<br/>auto_close"]
-        ExDisp["DispatchExecutor<br/>dispatch & 人工认领/响应"]
-        ExTicket["TicketExecutor<br/>create_ticket & 回调结算"]
-        ExHeal["HealExecutor<br/>auto_heal & 审批流"]
+    subgraph Orchestrator["3. 处置编排层（内置动作 vs 插件步骤）"]
+        BuiltinExec["内置动作执行器（Go 原生）<br/>CloseExecutor (auto_close)<br/>DispatchExecutor (dispatch / 兜底未分派)<br/>ManualExecutor (手动分派/认领/响应/审批/手动关闭)"]
+        PluginDisp["插件步骤调度器 (PluginStepDispatcher)<br/>参数模板渲染 → 审批门禁检查<br/>固定插件版本 → 调 Python Runtime<br/>持久化步骤记录与外部任务引用"]
+        Settler["统一结果结算器 (ExecutionSettler)<br/>归档分析结果 / 归并回调与轮询<br/>失败转自愈失败→手动 / 完成按需提交关闭"]
     end
 
-    subgraph Workers["4. 后台异步调度 Worker 群（按租户游标领取）"]
+    subgraph Workers["4. 后台异步调度 Worker 群（按租户游标有界领取）"]
         WUpgrade["UpgradeWorker<br/>分派超时升级推进"]
-        WRemind["ReminderWorker（5.4 新增）<br/>延迟首发 + 未响应/未关闭提醒"]
-        WHeal["HealingWorker<br/>SOPS 建/启/查状态机推进"]
-        WTicket["TicketPollingWorker（5.4 新增）<br/>无回调工单平台状态轮询"]
-        WNotify["NotifyWorker（5.4 补齐）<br/>按场景/轮次/渠道/收件人异步外发"]
+        WRemind["ReminderWorker<br/>延迟首发 + 未响应/未关闭提醒"]
+        WHeal["HealingWorker<br/>按冻结插件版本推进 SOPS/自愈阶段与重试"]
+        WTicket["TicketPollingWorker<br/>按外部任务引用调插件查单结算"]
+        WNotify["NotifyWorker<br/>按场景/轮次/收件人外发与局部重试"]
     end
 
-    subgraph Adapters["5. 存储与外部端口适配层 (Ports & Adapters)"]
-        GormDB["GORM Storage Adapter<br/>MySQL 单连接池<br/>归属/冻结/分派/升级/提醒/自愈/工单"]
+    subgraph Ports["5. 存储与外部端口适配层 (Ports & Adapters)"]
+        GormDB["GORM Storage Adapter<br/>MySQL 单连接池<br/>归属/冻结/步骤记录/分派/升级/提醒/工单/自愈"]
+        PyClient["Python Runtime Client<br/>POST /action/execute<br/>版本路由 / 超时预算 / 响应大小硬上限"]
         LifeCli["Lifecycle Close Client<br/>提交 CloseAlertCommand"]
         ProjWriter["KAC Projection & Log Writer<br/>写 ES alarm_event / AlertLog / NotifyDetails"]
         AssetDS["Read-Only DataSources<br/>值班 / 人员 / 组织 / 日历 / OneModel"]
-        ExtClient["External Adapters<br/>SOPS SDK / 工单适配器 / 通知网关"]
     end
 
-    %% 内部流转
-    StreamC --> Router
-    Router -->|"属于 Handle 管辖"| Lease
-    HTTPAPI -->|"人工操作 / 外部回调"| Lease
-    CatSync -.->|"提供不可变规则版本"| Eval
+    StreamC --> Router -->|"属于 Handle"| Lease
+    HTTPAPI -->|"人工命令 / 外部回调"| Lease
+    CatSync -.->|"提供不可变 Release"| Eval
 
     Lease --> Freezer
-    Freezer -->|"首次触发：加载目录求值"| Eval
-    Eval -->|"读取目标/日历"| AssetDS
-    Eval -->|"返回命中候选"| Freezer
-    Freezer -->|"读写冻结记录"| GormDB
+    Freezer -->|"首次触发求值"| Eval
+    Eval --> AssetDS
+    Eval --> Freezer
+    Freezer -->|"读写冻结决策"| GormDB
 
-    Freezer --> ExClose
-    Freezer --> ExDisp
-    Freezer --> ExTicket
-    Freezer --> ExHeal
+    Freezer --> BuiltinExec
+    Freezer --> PluginDisp
+    BuiltinExec -->|"审批通过放行插件步骤"| PluginDisp
 
-    %% 执行器落库与调度
-    ExClose --> LifeCli
-    ExDisp --> AssetDS
-    ExDisp --> GormDB
-    ExTicket --> GormDB
-    ExTicket --> ExtClient
-    ExHeal --> GormDB
-    ExHeal --> ExtClient
+    PluginDisp -->|"先落步骤意图"| GormDB
+    PluginDisp -->|"短调用"| PyClient
+    PyClient -->|"返回同步结果或外部引用"| Settler
+    Settler -->|"更新步骤与执行记录"| GormDB
+    Settler -->|"策略要求关闭"| LifeCli
+    BuiltinExec -->|"auto_close / 手动关闭"| LifeCli
 
-    %% Worker 驱动
-    WUpgrade -->|"到期抢锁并重检状态"| Lease
-    WRemind -->|"到期读取提醒批次"| GormDB
+    WUpgrade -->|"到期抢锁重检"| Lease
+    WRemind --> GormDB
     WRemind --> WNotify
-    WHeal -->|"推进 SOPS 阶段"| ExtClient
-    WHeal -->|"结算成功/失败"| ExHeal
-    WTicket -->|"查外部单态"| ExtClient
-    WTicket -->|"统一结算"| ExTicket
+    WHeal -->|"推进外部任务"| PyClient
+    WHeal --> Settler
+    WTicket -->|"按引用查单"| PyClient
+    WTicket --> Settler
 
-    %% 通用出口
-    ExClose -.-> WNotify
-    ExDisp -.-> WNotify
-    ExTicket -.-> WNotify
-    ExHeal -.-> WNotify
-    ExTicket -->|"完成且配置关闭"| LifeCli
-    ExHeal -->|"完成且配置关闭"| LifeCli
-    WNotify --> ExtClient
+    BuiltinExec -.-> WNotify
+    Settler -.-> WNotify
     WNotify --> ProjWriter
-    ExClose --> ProjWriter
-    ExDisp --> ProjWriter
-    ExTicket --> ProjWriter
-    ExHeal --> ProjWriter
+    BuiltinExec --> ProjWriter
+    Settler --> ProjWriter
 
     classDef entry fill:#eaf3ff,stroke:#4285d4;
     classDef core fill:#e6f7ef,stroke:#1f9d63;
-    classDef exec fill:#fff4df,stroke:#d9822b;
+    classDef orch fill:#fff4df,stroke:#d9822b;
     classDef worker fill:#f3ecff,stroke:#7c4dff;
-    classDef adapter fill:#f7f7f8,stroke:#6c757d;
+    classDef port fill:#f7f7f8,stroke:#6c757d;
 
     class StreamC,HTTPAPI,CatSync entry;
     class Router,Lease,Eval,Freezer core;
-    class ExClose,ExDisp,ExTicket,ExHeal exec;
+    class BuiltinExec,PluginDisp,Settler orch;
     class WUpgrade,WRemind,WHeal,WTicket,WNotify worker;
-    class GormDB,LifeCli,ProjWriter,AssetDS,ExtClient adapter;
+    class GormDB,PyClient,LifeCli,ProjWriter,AssetDS port;
 ```
 
-#### 代码包目录组织（承接 KINGEYE-112 分支）
-
-`pkg/linkd/internal/handle/` 按职责边界组织，复用现有基础包（`internal/policy`、`internal/onemodel`、`internal/alertqueue`、`internal/kaccompat`），避免循环依赖：
+#### Go 包目录组织
 
 ```text
 pkg/linkd/internal/handle/
-├── process/          # 进程装配：Stream 消费、HTTP 服务、Catalog 订阅、各 Worker 生命周期监督
-├── ownership.go      # OwnershipRouter（kac_only / dual / linkd_only 切流归属判断）
-├── execute.go        # 主入口 ExecuteSender：抢锁 → 查冻结决策 → 公共求值仲裁 → 动作分发
-├── execute_close.go  # auto_close 执行与 CloseAlertCommand 封装
-├── execute_dispatch.go # dispatch 首派、选人、延迟/提醒/升级待办登记
-├── execute_manual.go # 人工命令处理（认领、响应、审批、手动关闭/自愈）
-├── execute_upgrade.go# 分派超时升级推进与并发状态检查
-├── execute_ticket.go # [5.4 新增] create_ticket 建单意图、适配器调用与回调/轮询结算
-├── execute_heal.go   # auto_heal 审批与 SOPS 阶段推进
-├── execute_notify.go # [5.4 新增] 通知事件拆解、按场景/轮次/收件人发送与局部重试
-├── storage/          # GORM MySQL 适配器（mysql.go / decision.go / assignment.go / upgrade.go / reminder.go / healing.go / ticket.go / manual.go）
-└── datasources/      # 只读外部资产读取（用户、组、值班组、部门、模板、日历客户端）
+├── process/              # 进程装配：Stream 消费、HTTP 服务、Catalog 订阅、Worker 监督
+├── ownership.go          # OwnershipRouter（kac_only / dual / linkd_only）
+├── execute.go            # 主入口 ExecuteSender：抢锁 → 查冻结决策 → 公共求值仲裁 → 动作分发
+├── execute_close.go      # auto_close 内置关闭与 CloseAlertCommand 封装
+├── execute_dispatch.go   # dispatch 首派、无策略兜底、延迟/提醒/升级登记
+├── execute_manual.go     # 人工命令处理（手动分派、认领、响应、审批、手动关闭、手动自愈）
+├── execute_upgrade.go    # 分派超时升级推进与并发状态检查
+├── plugin_dispatcher.go  # 插件步骤参数渲染、版本冻结、短调用调度与超时核实
+├── plugin_client.go      # Python Runtime HTTP/RPC 客户端（复用预算与取消传播）
+├── execute_ticket.go     # create_ticket 编排、回调/轮询统一结算
+├── execute_heal.go       # auto_heal 审批、SOPS/自愈插件阶段推进与重试结算
+├── execute_analysis.go   # 辅助分析插件同步结果归档
+├── execute_notify.go     # 通知拆解、细粒度送达键外发与局部重试
+├── storage/              # GORM MySQL 适配器（mysql / decision / step / assignment / upgrade / reminder / ticket / healing / manual）
+└── datasources/          # 只读外部资产读取（值班组、用户、部门、通知模板、共享日历客户端）
 ```
 
 ---
 
-## 2. 核心处理链路与决策冻结
+## 5. 核心处理链路与决策冻结
 
-### 2.1 什么时候会触发 Handle？
+### 5.1 三维状态模型与触发边界
 
-Handle 只处理**需要新做处置决策或推进处置状态**的明确事件，绝不对高频重复的原始告警反复触发处置：
+告警的三个维度状态**分别记录、互不覆盖**：
 
-| 上游输入类型 | 来源 | Handle 行为 |
+1. **异常状态（Lifecycle 维护）**：`活动 / 已恢复 / 未知`（记录监控源的真实恢复时间与依据）；
+2. **响应分类（Lifecycle 维护）**：`活动告警 / 屏蔽中→被屏蔽 / 收敛中→被收敛`；
+3. **处置状态（Handle 维护）**：`未分派 / 待响应 / 手动处理中 / 工单处理中 / 待审批 / 自愈处理中 / 自愈处理失败 / 告警处置关闭（自动关闭·手动关闭·工单关闭·自愈关闭）`。
+   > **硬约束**：**处置关闭不自动等同于监控恢复**；告警被关闭后若监控源发来恢复事件，Lifecycle 独立记录监控恢复时间，不破坏原处置关闭记录。
+
+#### 触发 Handle 的输入边界
+
+| 上游输入类型 | 来源说明 | Handle 行为 |
 | --- | --- | --- |
 | **新激活（`activated`）** | Alert 首次经过抑制/屏蔽/收敛准入成为活动告警 | 进入匹配仲裁，创建一轮新处置 |
-| **解除屏蔽（`unshielded`）** | 屏蔽到期或取消，告警仍异常且未被收敛 | 进入匹配仲裁，创建一轮新处置 |
-| **解除收敛（`unconverged`）** | 脱离主告警承接成为独立活动告警 | 进入匹配仲裁，创建一轮新处置 |
-| **严重度升级（`severity_upgraded`）** | 活动告警等级提升（如 `warning → fatal`） | 进入匹配仲裁（与在途处置的衔接策略见第 7.3 节待确认项） |
-| **普通重复 `Raw Alert` 更新** | 同一指纹持续上报，未改变处置资格 | **Lifecycle 不产生处置触发**；仅更新告警计数与最近发生时间 |
-| **监控恢复 / 人工或系统关闭** | Alert 进入 `recovered` / `closed` 终态 | **走终态收尾**：撤销未到期的升级与提醒待办，按冻结策略发送恢复/关闭通知，禁止发起新建单或自愈 |
+| **解除屏蔽（`unshielded`）** | `屏蔽中` 告警在屏蔽失效且仍未恢复时 `重新打开告警`，经收敛判断无有效主告警承接 | 进入匹配仲裁，创建一轮新处置 |
+| **解除收敛（`unconverged`）** | 脱离有效主告警承接成为独立活动告警 | 进入匹配仲裁，创建一轮新处置 |
+| **严重度升级（`severity_upgraded`）** | 活动告警等级提升 | 进入匹配仲裁（与在途处置衔接规则见第 10.3 节） |
+| **普通重复 `Raw Alert` 更新** | 同一指纹持续上报，仅归并更新告警计数与时间 | **Lifecycle 不产生处置触发** |
+| **监控恢复 / 终态关闭** | Alert 进入 `recovered / closed` | **走终态收尾**：撤销未到期升级与提醒，按冻结策略发送恢复/关闭通知，禁止新建单或自愈 |
 
-#### 5.4 触发信封增强（`ActionRequest`）
+`ActionRequest` 触发信封需携带稳定字段：`bk_tenant_id`、`linkd_alert_id`、`action_id`、`trigger_cause`、`evaluated_at`、`alert_version`、`alert_snapshot_ref`，避免重投时因使用 `time.Now()` 或仅判 `received` 导致漏触发或结果漂移。
 
-在既有 `kaccompat.ActionRequest` 基础上，5.4 明确要求每条处置触发携带以下不可变事实字段：
+### 5.2 策略匹配与五级仲裁规则
 
-```json
-{
-  "schema_version": "v4",
-  "bk_tenant_id": "t1",
-  "linkd_alert_id": "alert-20261201100000-abc123def4567",
-  "action_id": "act-20261201100000-9f8e7d6c5b4a3",
-  "trigger_cause": "unshielded",
-  "evaluated_at": "2026-12-01T10:00:00Z",
-  "alert_version": 4,
-  "alert_snapshot_ref": "alert-20261201100000-abc123def4567@v4"
-}
-```
+1. **硬边界过滤**：校验 `bk_tenant_id` 并按 `scope.space` 强制过滤（全局空间由目录 `global` 标志判定，禁止硬编码 `bkcc__0`）。
+2. **公共三值求值**：复用 `internal/policy` 对每条规则按 `target AND alert AND schedule(含日历)` 求值，根节点必须为 `true` 才算命中（`unknown` 不命中）。
+3. **五级确定性仲裁**：
+   1. `spec.priority` 数值小者优先（`1..999`，对应旧 `ExecuteSpec.Weight`，勿与旧表按动作派生的 `priority` 混淆）；
+   2. 主动作优先级：`auto_close` ＞ `auto_heal` ＞ `create_ticket` ＞ `dispatch`；
+   3. 策略 `updated_at` 降序；
+   4. 策略稳定 `metadata.id` 升序；
+   5. 同策略多条 `rules[]` 同时命中时取配置顺序靠前者（同策略内主动作类型一致）。
+4. **无策略命中时的兜底路由**：
+   - 冻结本轮 `matched = false` 结论（防止重投命中新版策略）；
+   - 按告警当前是否已有处理人决定初始处置状态：**无当前处理人 → `未分派`**，**已有当前处理人 → `待响应`**。
 
-> **为什么必须带 `action_id` 和 `evaluated_at`？**
-> KINGEYE-112 早期分支通过 `status == received` 过滤并用 `time.Now().UTC()` 求值。这会导致两个缺陷：① 仅靠 `received` 会漏掉解除屏蔽/升级触发，仅靠 `active` 又会重复发起；② 重投时用当前时间求值，可能跨过时间窗或日历边界导致结果漂移。携带稳定 `action_id` + 冻结 `evaluated_at` 后，重投可 100% 稳定复现原裁决。
+### 5.3 决策冻结（策略版本 + 插件版本双冻结）
 
----
+以 `executeKey = sha256(bk_tenant_id, alert_id, action_id)` 条件写入 `execute_decisions`，冲突时直接读取胜出记录续办：
 
-### 2.2 策略匹配与五级仲裁规则
+- **冻结项（在途不可变）**：策略身份与 Release 版本、`rule_id`、`bindings_digest`、`evaluated_at`、`trigger_cause`、主动作与参数模板、**本轮绑定的处理插件名称与版本号（`plugin_name + plugin_version`）**、审批人规则、重试次数与 `closeAlertOnFinish`、通知场景与渠道配置。
+- **动态解析项**：分派选人规则中的值班组、用户组、部门仅冻结引用 ID，在实际分派或升级到期时刻实时查询当班人。
+- **编辑/停用/删除策略或升级插件版本**：只影响后续新触发，不影响已在途的处置实例。
 
-当一条新的处置触发进入 Handle 并抢占告警租约后，按以下步骤求值并选出唯一胜出规则：
-
-1. **前置隔离校验（硬边界）**：按 `bk_tenant_id` 加载该租户当前已生效的不可变 `Policy Catalog`，强制过滤 `scope.space`（具体空间匹配告警业务归属；全局空间由空间目录的 `global` 标志判定，禁止硬编码 `bkcc__0`）。
-2. **公共三值内核求值**：对候选策略每条规则调用 `internal/policy` 公共组件，按 `target AND alert AND schedule(含日历)` 求值：
-   - `when.target`：`TargetResolver` 校验 OneModel 模型与实例范围（与 `scope.space` 取交集）；
-   - `when.alert`：`AlertTreeMatcher` 按三值逻辑（`true / false / unknown`）计算条件树，**只有根节点为 `true` 才算命中**；
-   - `when.schedule`：`ScheduleCalendarEvaluator` 按 `evaluated_at` 与策略时区求值基础时间窗并集，再叠加 `calendar`（`include` 取交集 / `exclude` 取差集）。
-3. **五级确定性仲裁**（多条策略或规则同时命中时，严格按以下顺序选出唯一胜出项）：
-   1. **`spec.priority` 数值小者优先**（`1..999`；对应旧表 `ExecuteSpec.Weight`，注意不要与旧表按动作派生的 `priority` 混淆）；
-   2. **主动作类型优先级**：`auto_close` ＞ `auto_heal` ＞ `create_ticket` ＞ `dispatch`；
-   3. **策略 `updated_at` 降序**（最近修改的策略优先）；
-   4. **策略稳定 `metadata.id` 升序**（保证跨节点完全确定）；
-   5. **同策略内多条 `rules[]` 同时命中**：取配置声明顺序靠前者（同策略下所有规则的主动作类型必须一致）。
-
----
-
-### 2.3 决策冻结（Decision Freeze）与幂等恢复
-
-**核心问题**：一条告警命中策略后，外部工单创建、人工审批、周期提醒、超时升级可能持续数小时甚至数天。如果期间管理员修改、停用或删除了该策略，或者 Handle 进程重启重投了同一条触发消息，系统该如何保证行为确定、不重复建单？
-
-**解决方案：按 `(bk_tenant_id, alert_id, action_id)` 冻结本轮决策快照**
-
-- **冻结键**：`executeKey = sha256(bk_tenant_id, alert_id, action_id)`，条件插入 `execute_decisions` 表（唯一键冲突则直接读取已胜出的原记录继续执行，保证并发与重投幂等）。
-- **冻结内容（在途不可变）**：
-  - 身份与版本：`bk_tenant_id`、`alert_id`、`action_id`、`policy_id`、`rule_id`、`release_version`、`bindings_digest`、`evaluated_at`、`trigger_cause`；
-  - 动作意图：主动作 `action` 及完整参数（关闭原因、分派选人规则、提醒/升级间隔、工单系统/流程/参数、自愈流程/审批人/重试次数、`closeAlertOnFinish`、通知场景与渠道/机器人配置）；
-  - **空命中同样冻结**：若首次评估无任何策略命中，同样落一条 `matched=false` 的冻结记录，防止同一 `action_id` 重试时意外命中后来新发布的策略。
-- **动态解析项（不冻结具体人员结果）**：
-  - 分派对象里的**值班组、用户组、部门**只冻结“选人规则（引用 ID）”，在实际分派或升级到期时刻动态读取最新班表与成员，确保值班交接后通知到真正当班的人。
-- **策略变更的影响边界**：
-  - 编辑、停用或删除策略，仅影响**之后新产生的处置触发**；
-  - 已冻结在途的升级、提醒、审批、工单、自愈实例继续沿用本轮冻结的参数与版本收尾。
-
----
-
-### 2.4 端到端处置交互时序图
+### 5.4 端到端处置交互时序图（含插件执行与槽位释放）
 
 ```mermaid
 sequenceDiagram
     participant L as Linkd Lifecycle
     participant Q as Redis Stream (alertqueue)
-    participant H as Linkd Handle
-    participant D as MySQL 运行库 (execute_decisions / 任务表)
-    participant A as 外部适配器 (工单 / SOPS / 通知)
-    participant K as KAC 页面 & ES 投影
+    participant H as Linkd Handle (编排宿主)
+    participant D as 执行记录库 (MySQL)
+    participant P as Python Runtime (处理插件)
+    participant X as 外部系统 (工单/自愈/分析)
+    participant K as KAC ES 投影 & 页面
 
     L->>Q: 1. 发布轻量处置触发 (tenant, alert_id, action_id, evaluated_at)
-    Q->>H: 2. Consumer Group 拉取触发消息
-    H->>H: 3. OwnershipRouter 核验执行归属 & 抢占告警 Redis 租约
-    H->>D: 4. 按 executeKey 读取是否已有冻结决策
+    Q->>H: 2. 拉取触发 → OwnershipRouter 核验归属 → 抢占告警租约
+    H->>D: 3. 按 executeKey 读取是否已有冻结决策
 
-    alt 已有冻结决策（重投或故障恢复）
-        D-->>H: 返回原冻结决策与已完成进度
-        Note over H: 跳过策略重算，从断点续办未完成副作用
+    alt 已有冻结决策（重投或恢复）
+        D-->>H: 返回原冻结决策、插件版本与步骤状态
     else 首次触发
-        H->>H: 5. 复用公共内核求值 (scope + target + alert + schedule/calendar) & 五级仲裁
-        H->>D: 6. 条件写入冻结决策 (execute_decisions)
+        H->>H: 4. 公共内核求值 (scope + target + alert + schedule/calendar) & 五级仲裁
+        H->>D: 5. 条件写入冻结决策（含策略版本 & 绑定插件版本）
     end
 
-    alt 需要调用外部系统（建单 / 自愈 / 通知）
-        H->>D: 7. 先持久化动作意图与稳定 operation_id
-        H->>A: 8. 携带 operation_id 提交外部请求
-        A-->>H: 返回 accepted(external_id) / 明确拒绝 / 超时未知
-        H->>D: 9. 保存外部回执与当前阶段
+    alt 命中需要插件的步骤（工单 / 自愈 / 辅助分析）
+        opt 需要审批
+            H->>K: 写入「待审批」并等待本轮 approvers 通过
+        end
+        H->>D: 6. 渲染步骤参数，持久化步骤意图与 operation_id
+        H->>P: 7. POST /action/execute (plugin_name, frozen_version, tenant, params, op_id)
+        P->>X: 8. 执行外部建单 / 启流程 / 辅助分析
+        X-->>P: 返回同步分析结果 或 外部任务引用 (external_ref)
+        P-->>H: 9. 返回 outcome + 结果/引用（立即释放 Python 执行槽）
+        H->>D: 10. 持久化分析结果或 external_ref 与步骤阶段
     end
 
-    opt 异步推进与结果结算（工单回调 / SOPS 轮询 / 升级提醒）
-        A-->>H: 10. 受信回调或轮询拉取外部最终状态
-        H->>H: 11. 抢占告警租约，幂等归并外部事件
-        H->>D: 12. 条件推进任务阶段（失败则转手动处理中）
+    opt 异步外部任务跟踪（工单 / 自愈）
+        alt 第三方主动回调
+            X-->>H: 11a. 受信回调 (tenant, provider, external_id, event_id, status)
+        else 无回调或超时补偿轮询
+            H->>P: 11b. 按冻结插件版本调用 query_ticket / query_task (external_ref)
+            P->>X: 查询外部任务状态
+            X-->>P: 返回最新状态
+            P-->>H: 返回归一化状态（释放槽位）
+        end
+        H->>D: 12. 抢占租约，幂等归并并推进状态（失败则转自愈失败/手动处理中）
     end
 
-    opt 决策要求关闭告警（auto_close / 完成即关闭）
+    opt 策略要求关闭告警（auto_close / 工单关闭 / 自愈关闭）
         H->>L: 13. 提交冻结的 CloseAlertCommand (operation_id, reason)
-        L-->>H: 14. 返回确认的真实终态与关闭事实
+        L-->>H: 14. 确认 Alert 真实关闭终态（保留源监控状态独立语义）
     end
 
-    H->>K: 15. 写回 KAC 处置状态投影、AlertLog 与 NotifyDetails
+    H->>K: 15. 写回处置状态、分析结果、AlertLog 与 NotifyDetails
     H->>Q: 16. XACK 确认本条触发消息
 ```
 
 ---
 
-## 3. 四大处置动作设计
+## 6. 四大处置动作与完整状态机
 
-### 3.1 四大动作总览流转图
+### 6.1 四大处置动作完整状态流转图
 
 ```mermaid
 flowchart TB
-    Start["Handle 冻结唯一命中决策<br/>(tenant, alert_id, action_id)"]
+    Start["处置策略匹配与冻结<br/>(活动告警触发 · tenant, alert_id, action_id)"]
 
-    Start --> Close["1. auto_close 自动关闭"]
-    Start --> Disp["2. dispatch 告警分派"]
-    Start --> Ticket["3. create_ticket 告警转工单"]
-    Start --> Heal["4. auto_heal 自愈处理"]
+    Start --> AutoS["自动关闭方案<br/>auto_close"]
+    Start --> DispS["告警分派方案<br/>dispatch"]
+    Start --> TicketS["告警转工单方案<br/>create_ticket (插件步骤)"]
+    Start --> HealS["自愈处理方案<br/>auto_heal (插件步骤)"]
+    Start -->|"无其他策略命中"| Fallback{"是否已有当前处理人?"}
 
     %% 自动关闭
-    Close --> CloseCmd["提交 CloseAlertCommand<br/>至 Linkd Lifecycle"]
-    CloseCmd --> ClosedAuto["终态：自动关闭<br/>(保留源监控异常/恢复独立语义)"]
+    AutoS -->|"提交 Lifecycle 关闭"| AutoClosed["自动关闭"]
 
-    %% 告警分派
-    Disp --> ResolveUser{"动态解析当班/处理人"}
-    ResolveUser -->|"无人"| Unassigned["状态：未分派"]
-    ResolveUser -->|"有人"| PendingResp["状态：待响应"]
-    PendingResp -->|"延迟首发 / 周期提醒"| Notify["通知渠道外发<br/>按场景/轮次/收件人记账"]
-    PendingResp -->|"超时未响应（UpgradeWorker）"| Disp
-    PendingResp -->|"人工认领或响应"| Manual["状态：手动处理中<br/>(保留处置记录与失败原因)"]
-    Unassigned -->|"人工认领"| Manual
-    Manual -->|"已响应未关闭提醒"| Notify
+    %% 告警分派 + 兜底 + 人工流转
+    DispS -->|"无当前处理人"| Unassigned["未分派"]
+    DispS -->|"已有当前处理人"| Waiting["待响应"]
+    Fallback -->|"无"| Unassigned
+    Fallback -->|"有"| Waiting
+
+    Unassigned -->|"用户手动分派"| Waiting
+    Unassigned -->|"用户认领"| Manual["手动处理中<br/>(保留处置、工单与自愈记录)"]
+    Waiting -->|"当前处理人响应"| Manual
+    Waiting -.->|"超时未响应（UpgradeWorker）"| DispS
+    Waiting -.->|"延迟首发 / 未响应提醒"| Notify["通知渠道外发"]
+    Manual -.->|"已响应未关闭提醒"| Notify
+    Manual -->|"当前处理人手动关闭"| ManualClosed["手动关闭"]
 
     %% 告警转工单
-    Ticket --> CreateOrder["先落意图 → 调工单适配器建单"]
-    CreateOrder -->|"建单成功获 external_id"| InTicket["状态：工单处理中"]
-    CreateOrder -->|"明确失败 / 流程失效"| Manual
-    CreateOrder -->|"超时结果未知"| VerifyOrder["按业务键核查原单<br/>或标记待人工核对（禁止盲目重发）"]
-    InTicket -->|"回调 / 轮询结算完成"| TicketClose{"closeAlertOnFinish?"}
-    TicketClose -->|"true"| LifeCloseT["提交 Lifecycle 关闭<br/>→ 终态：工单关闭"]
-    TicketClose -->|"false"| Manual
+    TicketS -->|"调用工单插件建单"| TicketRun["工单处理中<br/>(已保存 external_id)"]
+    TicketS -->|"建单明确失败 / 流程失效"| Manual
+    TicketS -.->|"建单超时结果未知"| VerifyExt["按业务键核查原单<br/>或人工核对（禁止盲目重发）"]
+    TicketRun -->|"工单结束且配置关闭"| TicketClosed["工单关闭"]
+    TicketRun -->|"工单结束但不关闭告警"| Manual
 
     %% 自愈处理
-    Heal --> NeedApp{"needApproval?"}
-    NeedApp -->|"true"| WaitApp["状态：待审批"]
-    WaitApp -->|"审批拒绝"| Manual
-    WaitApp -->|"本轮 approvers 同意"| InHeal["状态：自愈处理中"]
-    NeedApp -->|"false"| InHeal
-    InHeal --> SOPSFlow["HealingWorker 推进 SOPS<br/>creating → starting → executing"]
-    SOPSFlow -->|"业务明确失败"| RetryHeal{"仍有 retryTimes 余量?"}
-    RetryHeal -->|"是"| SOPSFlow
-    RetryHeal -->|"否（重试耗尽 / 流程失效）"| Manual
-    SOPSFlow -->|"执行成功"| HealClose{"closeAlertOnFinish?"}
-    HealClose -->|"true"| LifeCloseH["提交 Lifecycle 关闭<br/>→ 终态：自愈关闭"]
-    HealClose -->|"false"| Manual
+    HealS -->|"需审批"| Approval["待审批"]
+    HealS -->|"无需审批"| Healing["自愈处理中<br/>(自愈插件推进阶段)"]
+    Approval -->|"审批通过"| Healing
+    Approval -->|"审批拒绝"| Manual
+    Healing -->|"执行失败 / 流程被删除<br/>（重试耗尽）"| HealFailed["自愈处理失败<br/>(保留失败结果与执行记录)"]
+    HealFailed -->|"转手动处理"| Manual
+    Healing -->|"自愈结束且不关闭告警"| Manual
+    Healing -->|"自愈结束并关闭告警"| HealClosed["自愈关闭"]
 
-    %% 结果通知
-    ClosedAuto -.->|"配置关闭通知"| Notify
-    LifeCloseT -.->|"work_order_finish"| Notify
-    LifeCloseH -.->|"self_heal_finish"| Notify
-    Manual -.->|"失败通知场景"| Notify
+    %% 汇总至告警处置关闭
+    AutoClosed --> DisposalClosed["告警处置关闭<br/>(由 Lifecycle 落实真实终态；<br/>与监控异常恢复状态分别记录)"]
+    ManualClosed --> DisposalClosed
+    TicketClosed --> DisposalClosed
+    HealClosed --> DisposalClosed
 
-    classDef term fill:#e6f7ef,stroke:#1f9d63;
-    classDef wait fill:#eaf3ff,stroke:#4285d4;
-    classDef fallback fill:#fff4df,stroke:#d9822b;
-    classDef warn fill:#fdecea,stroke:#d93025;
+    AutoClosed -.->|"配置关闭通知"| Notify
+    TicketClosed -.->|"work_order_finish"| Notify
+    HealClosed -.->|"self_heal_finish"| Notify
+    Manual -.->|"失败场景通知"| Notify
 
-    class ClosedAuto,LifeCloseT,LifeCloseH term;
-    class PendingResp,InTicket,WaitApp,InHeal wait;
-    class Manual,Unassigned fallback;
-    class VerifyOrder warn;
+    classDef scheme fill:#eaf3ff,stroke:#4285d4;
+    classDef active fill:#e6f7ef,stroke:#1f9d63;
+    classDef wait fill:#fff4df,stroke:#d9822b;
+    classDef fail fill:#fdecea,stroke:#d93025;
+    classDef closed fill:#eef2f7,stroke:#495057,stroke-width:1.8px;
+
+    class Start,AutoS,DispS,TicketS,HealS scheme;
+    class Unassigned,Waiting,Manual,TicketRun,Healing active;
+    class Approval,VerifyExt wait;
+    class HealFailed fail;
+    class AutoClosed,ManualClosed,TicketClosed,HealClosed,DisposalClosed closed;
 ```
 
----
+### 6.2 `auto_close`（自动关闭）
 
-### 3.2 `auto_close`（自动关闭）
+- **流转**：`处置策略匹配 → 自动关闭方案 → 提交 CloseAlertCommand 给 Lifecycle → 自动关闭（归入告警处置关闭）`，记录命中策略、关闭时间与关闭原因，按配置发送关闭通知。
+- **关键边界**：移除 5.3 与旧分支 `planPolicyClose` 中“必须先选出处理人才能自动关闭”的前置条件，直接使用策略 `then.reason` 发起关闭（存量零处理人旧策略在迁移核对清单中单独复核）。
 
-- **执行流程**：命中后直接以冻结的 `(operation_id, reason, effective_at)` 调用 Lifecycle 提交 `CloseAlertCommand`；Lifecycle 确认真实关闭后，Handle 投影处置终态为 `自动关闭`，记录 AlertLog，并按策略已配通知场景（如 `auto_resolve` / 关闭通知）异步外发。
-- **语义边界**：处置关闭与监控源是否恢复**相互独立**；重试返回同一关闭结果，绝不重复写关闭日志。
-- **5.4 关键改造点（相较 KINGEYE-112 分支 & 5.3）**：
-  - 现有分支 `planPolicyClose` 沿用了 5.3 逻辑——先选处理人、无 `Assignment` 就不关闭，且关闭原因取固定常量；
-  - 5.4 按规格要求**移除“必须有处理人才能自动关闭”的前置条件**，直接使用策略配置的 `then.reason` 发起关闭（存量无处理人的旧自动关闭策略需在迁移核对清单中单独确认）。
+### 6.3 `dispatch`（告警分派与无策略兜底）
 
----
+- **流转与人工闭环**：
+  - 按冻结选人规则实时解析处理人：无人进 **`未分派`**，有人进 **`待响应`**；
+  - 无策略命中时走相同兜底判定（无处理人 → `未分派`，已有处理人 → `待响应`）；
+  - **`未分派` 两条人工出口**：用户手动分派 → **`待响应`**；用户认领 → **`手动处理中`**；
+  - **`待响应` 出口**：当前处理人响应 → **`手动处理中`**；超时未响应 → `UpgradeWorker` 在告警租约内重检状态并按冻结规则推进升级；
+  - **`手动处理中` 出口**：当前处理人手动关闭 → **`手动关闭`**（经 Lifecycle 确认终态，保存处理人、时间及原因）。
+- **时间任务协同**：延迟首发（`DelayNotifyInfo`）、超时升级（`UpgradeWorker`）、未响应/未关闭周期提醒（`ReminderWorker`）共享同一告警租约与状态条件更新；告警响应后停止升级与未响应提醒，关闭或恢复时撤销所有待办。
 
-### 3.3 `dispatch`（告警分派）
+### 6.4 `create_ticket`（告警转工单 · 插件步骤）
 
-- **执行流程**：
-  1. 按冻结的 `assignees` 选人规则（`users / groups / dutyGroups / departments / customFields`）实时解析当前处理人；
-  2. 处理人非空 → 写入分派关系，告警进入 **`待响应`**；处理人为空 → 进入 **`未分派`**；
-  3. 登记三类可选时间任务：
-     - **延迟首发通知**：`notify.delaySeconds > 0` 时写入 `DelayNotifyInfo`，到期若告警仍未关闭再发首轮通知；
-     - **超时升级**：配置 `notify.upgrade` 时写入升级待办记录（`alarm_execute_dispatchupgraderecord`）；
-     - **周期提醒**：配置 `notResponseRemindMinutes` / `notCloseRemindMinutes` 时写入提醒记录（`alarm_execute_dispatchtimingnotify`）；
-  4. 运维人员在 KAC 页面点击认领/响应后，经人工操作接口进入 **`手动处理中`**。
-- **并发与状态保护**：
-  - `UpgradeWorker` 扫描到期记录后，必须**先获取该告警的 Redis 租约**，重新校验告警是否仍处于未响应且未关闭状态；
-  - 若期间已被响应或关闭，直接撤销该升级待办，不再升级；若仍未响应，按冻结的升级选人规则解析当班人并推进新分派，避免“升级恰逢响应”造成状态覆盖；
-  - 已响应未关闭的告警，停止未响应提醒，仅保留已配置的未关闭周期提醒；告警关闭或恢复时统一清理所有未到期提醒和升级待办。
-- **5.4 关键改造点**：
-  - KINGEYE-112 分支目前仅装配了 `UpgradeWorker`，缺少原生的周期提醒 Worker，5.4 需补齐 `ReminderWorker`；
-  - 分支 `UpgradeWorker.plan` 原先每次到期读 `Catalog.Latest`，5.4 改为**读取本轮冻结决策的版本与升级选择器**，同时保持选人结果在到期时刻实时查班表。
+- **流转**：
+  1. Handle 渲染工单参数，先在执行记录表落建单意图与稳定 `operation_id`；
+  2. 通过 `PluginStepDispatcher` 按冻结插件版本调用工单插件 `create_ticket`：
+     - `accepted + external_id` → 落外部单号，释放 Python 执行槽，告警进入 **`工单处理中`**；
+     - `rejected`（流程失效/参数错误）→ 记录失败原因，转 **`手动处理中`**，按需触发 `work_order_failure` 通知；
+     - `unknown`（超时/断连）→ **严禁直接重发建单**；先调用插件按 `operation_id` 核查是否已建单，无法查证时保留待人工核对态。
+  3. 外部回调与 `TicketPollingWorker`（按冻结插件版本调用 `query_ticket`）共用同一幂等结算器：
+     - 工单结束且 `closeAlertOnFinish == true` → 提交 Lifecycle 关闭 → **`工单关闭`**；
+     - 工单结束但 `closeAlertOnFinish == false` → 保留工单记录，转 **`手动处理中`**。
 
----
+### 6.5 `auto_heal`（自愈处理 · 插件步骤）
 
-### 3.4 `create_ticket`（告警转工单）
-
-- **执行流程**：
-  1. **先落意图再外呼**：在 `alarm_execute_alarmautoorderrecord` 持久化本轮建单意图、冻结的 `operation_id`、`ticketSystemId`、`ticketFlowId`、`params`；
-  2. **调用工单适配器**：透传租户与 `operation_id` 发起建单（经 KAC 既有 Python 适配器 `adapter_utils.py` 或直连适配器）；
-  3. **三态回执处理**：
-     - `accepted + external_id`：保存外部工单号，告警进入 **`工单处理中`**；
-     - `明确拒绝`（如流程已停用/删除、参数校验失败）：记录失败原因，告警回退至 **`手动处理中`**，按需触发 `work_order_failure` 通知；
-     - `超时 / 结果未知`：**严禁直接当作失败重试建单**（防止对同一告警建出两张重复工单）。保留待核对状态，优先用稳定业务键向工单系统查询原单，查明未受理才允许再建；若第三方不支持查询，则标记“结果未知”并提供可审计的人工核对入口。
-  4. **统一结算**：外部工单完结回调与 `TicketPollingWorker` 轮询共用同一幂等结算函数：
-     - 工单成功结束且冻结配置 `closeAlertOnFinish == true` → 提交 `CloseAlertCommand` 给 Lifecycle，确认后落 **`工单关闭`** 终态；
-     - 工单成功结束但 `closeAlertOnFinish == false`，或工单异常终止 → 保留工单记录，流转至 **`手动处理中`**。
-- **5.4 关键改造点**：
-  - KINGEYE-112 分支中的 `workOrderLog` 仅占位返回 `OperationKindKACWorkOrderUnsupported`，5.4 需补齐真实建单链路；
-  - 旧 KAC 回调 `push_update_order_status` 固定传 `is_auto_close_alarm=True`，5.4 必须改为将外部事件转发至 Handle，**由 Handle 读取冻结配置中的 `closeAlertOnFinish` 统一裁决**。
+- **流转**：
+  1. **审批门禁**：`needApproval == true` 先入 **`待审批`**（绑定 `approval_record_id` 与本轮冻结 `approvers`）；审批拒绝 → **`手动处理中`**，审批通过 → **`自愈处理中`**；无需审批直接进 **`自愈处理中`**。
+  2. **插件阶段推进与重试**：`HealingWorker` 按冻结的自愈插件版本持久化推进 `approved → creating → created → starting → auto_executing → result_success / result_failure`，每次调用结束即释放 Python 执行槽：
+     - `creating` 超时无 `task_id` 保留 `creating` 等待核查，不盲目重创；`starting` 已有 `task_id` 优先查原任务；
+     - 仅明确业务执行失败才消耗 `retryTimes`，网络/重启重放不消耗业务重试次数。
+  3. **失败与终态结算**：
+     - 重试耗尽失败、或自愈流程被删除 → 进入显式状态 **`自愈处理失败`**（保留完整失败结果与执行记录，触发 `self_heal_failure` 通知），随后自动流转至 **`手动处理中`**；
+     - 自愈成功且 `closeAlertOnFinish == true` → 提交 Lifecycle 关闭 → **`自愈关闭`**；
+     - 自愈成功但 `closeAlertOnFinish == false` → 保留执行记录，转 **`手动处理中`**。
+  4. **多租户修复**：彻底移除 KINGEYE-112 分支 `execute_heal_worker.go` 中 `healGatewayTenant = "system"` 硬编码，全链路向自愈插件透传业务 `bk_tenant_id`。
 
 ---
 
-### 3.5 `auto_heal`（自愈处理）
+## 7. 数据存储与所有权
 
-- **执行流程**：
-  1. **审批门禁**：
-     - `needApproval == true` → 告警进入 **`待审批`**，绑定本轮冻结的 `approvers` 与 `approval_record_id`；审批人通过人工命令提交同意/拒绝，Handle 校验操作人是否在冻结的 `approvers` 范围内；拒绝转 **`手动处理中`**，同意进入 **`自愈处理中`**；
-     - `needApproval == false` → 直接进入 **`自愈处理中`**。
-  2. **SOPS 持久化状态机**：
-     复用分支 `HealingWorker` 的细粒度阶段持久推进：
-     `approved → creating → created → starting → auto_executing → result_success / result_failure`
-     - `creating` 阶段超时无 `task_id`：保持 `creating`，普通扫描**不会盲目重新创建**，需按外部业务键查证或人工核对；
-     - `starting` 阶段超时但已有 `task_id`：先查原任务状态；若明确收到 `start_rejected`，重试启动原任务而非新建任务。
-  3. **业务重试 vs 技术重放**：
-     - 仅在 SOPS 返回**明确的业务执行失败**时才消耗 `retryTimes` 发起下一轮自愈任务；
-     - 网络抖动、回调重发、进程重启导致的重试属于**技术重放**，不消耗 `retryTimes`。
-  4. **终态结算**：
-     - 自愈成功且冻结配置 `closeAlertOnFinish == true` → 提交 Lifecycle 关闭，确认后进入 **`自愈关闭`** 终态；
-     - 自愈成功但不关闭、重试耗尽失败、或引用的自愈流程已失效 → 保留执行日志与失败详情，流转至 **`手动处理中`**（不静默丢弃告警），按需触发 `self_heal_finish` / `self_heal_failure` 通知。
-- **5.4 关键改造点**：
-  - 补齐按本轮冻结 `approvers` 校验审批人权限及防迟到审批（携带 `approval_record_id`）；
-  - 将“成功后是否关闭”从分支原有的全局配置改为读取本轮冻结策略的 `closeAlertOnFinish`；
-  - 将失败终态统一收敛为“进入 `手动处理中` + 附带自愈失败执行结果”（对齐 5.4 规格，不再投影为孤立的 `autoexecuting_failure`）；
-  - **修复多租户硬编码**：移除分支 `execute_heal_worker.go` 中创建/启动任务写死的 `healGatewayTenant = "system"`，全链路透传真实业务 `bk_tenant_id`。
+### 7.1 存储选型与表设计决策
 
----
+- **策略配置单一真源**：策略配置统一收编至 KAC 单表 `AlertHandlePolicy`（SSOT），不再另建 `alarm_execute_alarmexecute_v2` 独立配置表；
+- **复用既有升级与提醒运行表**：不新建同构的 `*_v2` 升级/提醒表；升级进度复用 `alarm_execute_dispatchupgraderecord`（解除对旧策略表的外键强绑定，关联 `execute_decision_key` 并补租户领取索引），周期提醒复用 `alarm_execute_dispatchtimingnotify` + `DelayNotifyInfo` 并由 Handle `ReminderWorker` 按归属领取续办；
+- **新增处理插件步骤执行记录**：在运行库中新增轻量的 `handle_step_executions` 表（与 `execute_decisions` 关联），记录 `step_id / plugin_name / plugin_version / capability / operation_id / external_ref / step_status / analysis_result_json / updated_at`，支撑同步分析归档与异步任务按冻结版本轮询。
 
-## 4. 数据存储与所有权
+### 7.2 数据所有权全景矩阵
 
-### 4.1 明确拍板：为什么废弃 11 月草案的「三张 v2 物理表」？
-
-2026-11-24 的历史草案 [处理策略 v2 存储稿](../../../../../architecture/kac-execute-policy-storage.md) 曾建议新建三张物理表。结合 5.4 单表 As Code 架构与 KINGEYE-112 分支已有代码，**5.4 已拍板废止三张 v2 建表方案**：
-
-| 历史草案表 | 为什么不建？5.4 实际落地方式 |
-| --- | --- |
-| `alarm_execute_alarmexecute_v2`<br/>（可编辑策略配置） | **废止**。5.4 已统一收编到 KAC 单一声明式策略主表（`AlertHandlePolicy` 完整 `document` JSON + 外层索引列），Handle 直接消费 Linkd Control Plane 发布的不可变 Release，不再另建配置表。 |
-| `alarm_execute_dispatchupgraderecord_v2`<br/>（单告警升级进度） | **复用既有 `alarm_execute_dispatchupgraderecord`**。冻结 AST 只描述“10 分钟后升级”，无法记录“已升到第几级、下次何时到期”，因此进度必须落库。但 KINGEYE-112 分支的 `storage/upgrade.go` 已读写原表且已加 `linkd_owned` 字段；5.4 只需解除对旧 v1 策略表的外键强绑定、关联冻结处置身份（`execute_decision_key`）并补齐租户领取索引即可，无需新建同构表。 |
-| `alarm_execute_dispatchtimingnotify_v2`<br/>（周期提醒批次） | **复用既有 `alarm_execute_dispatchtimingnotify` + `DelayNotifyInfo`**。保留既有提醒数据，由 Handle 新增 `ReminderWorker` 按 `linkd_owned` 和到期时间领取续办；仅当故障重放验证确认现有字段无法区分同一收件人不同轮次时，才针对该缺口补字段，不另起 v2 表。 |
-
-> **同样不新建通用 `plan` 表**：分支已有的 `execute_decisions` 专门保存每次处置触发的冻结决策快照，各动作进度留在各自语义清晰的业务运行表中，避免把升级、提醒、审批、工单硬塞进一张大杂烩任务表。
-
----
-
-### 4.2 数据所有权全景矩阵
-
-| 存储介质 | 逻辑对象 / 物理表 | 唯一写者 | 读者 | 关键职责与备注 |
+| 存储介质 | 逻辑对象 / 物理表 | 唯一写者 | 读者 | 核心职责 |
 | --- | --- | --- | --- | --- |
-| **KAC MySQL** | 单一策略主表（`AlertHandlePolicy`）& 修订历史表 | KAC Policy Service | KAC Web / Publisher | 策略配置唯一真源（SSOT），不含运行时状态 |
-| **共享运行 MySQL** | `execute_owners` | Handle / KAC（切流切换点） | Handle / KAC Disposition Route | 持久化记录某告警归属 KAC 还是 Handle，保障在途自然收尾 |
-| **共享运行 MySQL** | `execute_decisions` | **Handle** | Handle | 按 `executeKey` 条件写入，冻结命中版本、规则、参数与完成标记 |
-| **共享运行 MySQL** | `alarm_useralarm` / `alarm_alarmusernotifytype` / `alarm_alarmrobotnotifytype` | Handle（新告警）/ KAC（旧在途） | Handle / KAC 展示 | 告警实际处理人、人员渠道、机器人 @ 关系 |
-| **共享运行 MySQL** | `alarm_execute_dispatchupgraderecord` | Handle（`linkd_owned=1`）/ KAC（旧） | Handle `UpgradeWorker` / 旧任务 | 单告警当前分派等级与下一次升级到期时刻 |
-| **共享运行 MySQL** | `alarm_execute_dispatchtimingnotify` & `DelayNotifyInfo` | Handle（`linkd_owned=1`）/ KAC（旧） | Handle `ReminderWorker` / 旧任务 | 延迟首发与未响应/未关闭周期提醒进度 |
-| **共享运行 MySQL** | `alarm_execute_alarmautoorderrecord` | Handle（`linkd_owned=1`）/ KAC（旧） | Handle / KAC 展示 | 建单意图、外部工单号 `order_task_id`、工单状态与回执 |
-| **共享运行 MySQL** | `alarm_execute_alarmautoexecuterecord` | Handle（`linkd_owned=1`）/ KAC（旧） | Handle `HealingWorker` / KAC 展示 | 审批记录、SOPS 阶段状态机、外部任务 ID 与重试次数 |
-| **Linkd Store (ES/MySQL)** | `Alert` & `Policy Release` | Lifecycle / Control Plane | Handle（只读） | 告警权威事实与策略不可变发布版本 |
-| **KAC ES** | `alarm_event` / `AlertLog` / `NotifyDetails` | Lifecycle + Handle（字段分权） | KAC 检索与详情页 | 展示投影、操作审计流水、按收件人/渠道记录的送达回执 |
-| **Redis** | `alertqueue` Stream & 告警租约键 | Lifecycle（写 Stream）/ Handle（抢租约） | Handle | 异步触发通道、同告警串行互斥锁（全带 `bk_tenant_id`） |
+| **KAC MySQL** | 单一策略主表（`AlertHandlePolicy`）& 修订表 | KAC Policy Service | KAC Web / Publisher | 策略配置与插件绑定唯一真源 |
+| **共享运行 MySQL** | `execute_owners` | Handle / KAC（切流边界） | Handle / KAC 路由 | 告警处置归属（保障切流在途自然收尾） |
+| **共享运行 MySQL** | `execute_decisions` | **Handle** | Handle | 按 `executeKey` 冻结策略版本、规则、插件版本与完成态 |
+| **共享运行 MySQL** | `handle_step_executions` | **Handle** | Handle / KAC 详情 | 记录插件步骤状态、冻结插件版本、外部任务引用、辅助分析归档结果 |
+| **共享运行 MySQL** | `alarm_useralarm` / 通知关系 / 升级 / 提醒 / 工单 / 自愈记录表 | Handle（`linkd_owned=1`）/ KAC（旧在途） | Handle 各 Worker / KAC 展示 | 分派关系、升级与提醒进度、外部工单号、自愈审批与任务明细 |
+| **Linkd Store** | `Alert` & `Policy Release` | Lifecycle / Control Plane | Handle（只读） | 告警权威事实、异常状态、策略不可变发布版本 |
+| **KAC ES** | `alarm_event` / `AlertLog` / `NotifyDetails` | Lifecycle + Handle（字段分权） | KAC 检索与详情页 | 展示投影、处置审计流水、逐收件人通知送达明细 |
+| **Redis** | `alertqueue` Stream & 告警租约键 | Lifecycle / Handle | Handle | 异步触发通道、同告警串行互斥租约（全带 `bk_tenant_id`） |
 
 ---
 
-## 5. 外部接口与可靠回调
+## 8. 跨边界接口与可靠回调
 
-所有跨进程和外部调用均遵循三个硬约束：**强制传播 `context.Context` 与超时预算**、**显式传递 `bk_tenant_id`**、**先落本地意图再外呼**。
+所有跨进程与外部调用强制执行三项铁律：**传播 `context.Context` 与超时预算**、**显式传递 `bk_tenant_id`**、**先落本地意图再外呼**。
 
-### 5.1 KAC 页面 → Handle 人工处置命令（分支已有，5.4 增强）
-
-用户在前台执行认领、响应、自愈审批、手动关闭或手动自愈时：
-
-1. **归属探查**：KAC `disposition_route.route_disposition` 先调用 `GET /api/v1/integrations/kac/alerts/{id}/disposition-owner`，判断该告警归旧 KAC 还是 Linkd Handle；
-2. **命令转发**：归属 Handle 时转发至 `POST /internal/handle/disposition-operation`，请求体包含：
-   - `bk_tenant_id`、`alert_id`、`operation_id`（幂等键）、`operation`（动作枚举）、`actor_id`（已由 KAC 校验的真实用户）及动作参数；
-   - **5.4 审批增强**：审批命令必须额外携带 `approval_record_id`（关联该轮冻结的审批实例），防止迟到审批误批新一轮自愈请求。
-3. **幂等与并发约束**：
-   - 以 `(bk_tenant_id, alert_id, operation_id)` 保存请求摘要与结果：同键同参重试直接返回原结果，**同键异参返回冲突**；
-   - 审批、响应与升级推进共用同一告警 Redis 租约和数据库条件更新，杜绝并发覆盖。
-
-### 5.2 Handle → 外部执行适配器（工单 / SOPS / 通知渠道）
-
-- **统一入参**：携带 `bk_tenant_id`、`alert_id`、`action_id`、`operation_id`、冻结的策略/规则版本引用，以及当前动作所需的最小业务字段（工单系统/流程/参数、SOPS 流程/参数、通知模板/渲染上下文/收件目标）。
-- **三态返回模型**：
-  1. `Accepted(external_id)`：对端确认受理，落库后推进至进行中状态；
-  2. `Rejected(code, reason)`：对端明确拒绝（参数非法、流程停用等），记录原因并按动作契约回退 `手动处理中`；
-  3. `Unknown(err)`：超时、断连或 5xx 等结果不明，**严禁伪装成失败直接重发**，先按 `operation_id` 向对端查询确认，或保留待核对态。
-- **通知细粒度送达键**：
-  - 通知按 `(bk_tenant_id, alert_id, action_id, scene, round, channel, recipient_or_robot)` 生成稳定送达键；
-  - 多收件人发送出现**局部失败**时，仅重试失败的收件人/机器人，不重复骚扰已送达者；
-  - 渠道发送已成功但写 ES `NotifyDetails` 失败时，仅补偿写投影，不重发消息。
-
-### 5.3 第三方 → Handle 回调归并协议（5.4 拟议）
-
-外部工单系统或自愈平台完成任务后，可通过 KAC 既有回调入口转发（或直连 Handle 受信回调接口），统一归一化为以下回调事件：
-
-```json
-{
-  "bk_tenant_id": "t1",
-  "provider": "itsm-prod",
-  "external_id": "INC202612010088",
-  "operation_id": "op-20261201-xxxx",
-  "event_id": "evt-99281",
-  "status": "finished_success",
-  "occurred_at": "2026-12-01T10:35:00Z"
-}
-```
-
-- **安全校验**：入口必须验签或校验受信服务鉴权，由凭据与本地运行记录共同锚定租户，**绝不信任匿名报文自报的 `bk_tenant_id`**；
-- **去重与乱序归并**：
-  - 以 `(bk_tenant_id, provider, event_id)` 作为接收去重键（无稳定 `event_id` 时使用外部状态版本号或本地状态机幂等归并）；
-  - **先持久确认再给对端返回 HTTP 200**；
-  - **早到回调**（早于建单响应落库到达）：按关联键暂存待核对，建单响应落库后合并推进；
-  - **迟到回调**（告警已被人工关闭或恢复）：仅追加记录外部结果，**绝不将已终结告警重新打开**；
-- **无回调平台兜底**：`TicketPollingWorker` / `HealingWorker` 主动查询 `external_id`，产出与回调完全同构的状态事实进入同一结算函数。
-
-### 5.4 Handle → 共享日历与只读资产接口
-
-- 复用 Kingeye 平台既有 `CalendarModel / CalendarItemModel`（[日历事项操作](../../../../../../src/kingeye/base/domains/calendar/operations/item.py) · [日历选择入口](../../../../../../src/kingeye/meta/legacy/calendar/views.py)）；
-- Handle 传入 `(bk_tenant_id, calendar.ref, evaluated_at 覆盖区间)`，返回确定的**日历版本、覆盖时间范围与 UTC 生效区间列表**（缓存键带租户、ref、版本与区间）；
-- **安全降级红线**：当 `when.schedule.windows` 命中但日历服务不可用、或本地缓存未覆盖评估时刻时，`include` 与 `exclude` 两种模式均必须返回 **`unknown`（不触发动作）并告警观测**——**尤其严禁在 `exclude` 模式下把查不到日历当成“今天不是节假日”而误放行！**
+1. **KAC 页面 → Handle 人工处置命令**：
+   - 先查 `GET /api/v1/integrations/kac/alerts/{id}/disposition-owner`，归属 Handle 则转发 `POST /internal/handle/disposition-operation`；
+   - 支持动作：`manual_dispatch`（未分派→待响应）、`claim`（未分派→手动处理中）、`respond`（待响应→手动处理中）、`approve / reject`（待审批→自愈处理中/手动处理中，必带 `approval_record_id` 防迟到审批）、`manual_close`（手动处理中→手动关闭）、`manual_heal`；
+   - 按 `(bk_tenant_id, alert_id, operation_id)` 去重，同键异参返回冲突。
+2. **Handle → Python Runtime 处理插件**：
+   - `POST /action/execute`（见第 3.3 节），按冻结 `(plugin_name, plugin_version)` 路由；返回四态 `succeeded / accepted / rejected / unknown`，调用结束立即释放执行槽。
+3. **第三方外部系统 → Handle 受信回调**：
+   - 统一归一化为 `{ bk_tenant_id, provider, external_id, operation_id, event_id, status, occurred_at }`；
+   - 入口必须验签并由凭据与本地运行记录双重锚定租户（绝不信任匿名报文自报租户）；
+   - 先持久化确认再返回 HTTP 200；支持 `(tenant, provider, event_id)` 去重、早于建单响应到达的回调暂存合并，以及**迟到回调绝不重开已终结告警**；
+   - 历史 KAC 工单回调入口（Kingeye 仓 `src/kingeye/kac/system_mgmt/adapter/api_view.py`）不再直接决定关闭，改为归一化后转发 Handle 统一结算。
+4. **Handle → 共享日历与只读资产接口**：
+   - 复用平台 `CalendarModel / CalendarItemModel`，传入 `(bk_tenant_id, calendar.ref, 评估区间)` 返回版本化 UTC 区间；
+   - **安全红线**：基础时间窗命中但日历不可达或缓存未覆盖时，`include` 与 `exclude` 均返回 `unknown`（不触发动作），**严禁把查不到日历当成“非节假日”放行**。
+5. **通知渠道细粒度送达**：
+   - 按 `(bk_tenant_id, alert_id, action_id, scene, round, channel, recipient_or_robot)` 建送达键，局部失败仅重试失败收件人；写 ES `NotifyDetails` 失败只补投影，不重发消息。
 
 ---
 
-## 6. 部署、多租户与切流
+## 9. 部署、多租户与平滑切流
 
-### 6.1 进程部署与故障隔离
+### 9.1 进程部署与插件运行时隔离
 
-沿用 Linkd 仓库 `pkg/linkd/docs/design/deployment.md` 的部署模式与进程拓扑规范，新增 `linkd run handle` 作为第四个常驻角色入口：
+沿用 Linkd [deployment.md](../../../deployment.md) 规范，独立部署模式下形成 **Linkd 四进程 + Python Runtime** 拓扑：
 
-| 部署模式 | 包含角色 | 适用场景 |
-| --- | --- | --- |
-| **独立四进程模式（生产推荐）** | `cleaner`、`lifecycle`、`control-plane`、**`handle`** | 各阶段独立扩缩容与故障隔离；Handle 异常仅影响处置延迟，不阻断告警接入、屏蔽与收敛 |
-| **`all-in-one` 模式** | 单进程聚合上述角色 | 本地联调、集成测试与小规模部署 |
+- `linkd run cleaner`、`linkd run lifecycle`、`linkd run control-plane`、`linkd run handle` 独立扩缩容与故障隔离；
+- `Python Runtime` 可按容量实测选择“来源插件与处理插件共享进程池”或“拆分为独立 `action-runtime` 池”，两种部署对 Handle 协议透明；
+- `all-in-one` 模式仍保留用于本地联调与小规模环境；
+- 优雅退出：Handle 收到 `SIGTERM` 后停止拉取新 Stream 消息与新到期任务，有界等待在途插件/外部调用落盘，未处理消息保留在 Redis Stream PEL 中安全恢复。
 
-- **优雅退出**：收到 `SIGTERM` 后停止拉取新 Stream 消息与新到期任务，等待已在途的外部 I/O 和写库在有界超时内收尾，未开始的消息保留在 Redis Stream PEL 中由其他副本或重启后接续。
-- **可观测性**：Handle 独立暴露 `/metrics`，重点观测 Stream lag/PEL、策略版本装载滞后、决策冻结耗时、各动作成功/失败/未知计数、日历 `unknown` 次数、各 Worker 到期延迟与回调乱序/异常数；日志严格遵循 Linkd 规范，携带 `bk_tenant_id / module / operation / alert_id / action_id`，不打印凭据与完整敏感 payload。
+### 9.2 多租户隔离强制清单
 
-### 6.2 多租户隔离强制清单
+- **全链路显式 `bk_tenant_id`**：Stream 负载、Redis 告警租约键、Policy Catalog、插件调用上下文、回调校验、日历与资产查询全部绑定业务租户；
+- **修复分支两处既有缺口**：① 移除 `execute_heal_worker.go` 中 `healGatewayTenant = "system"` 硬编码；② 将 `UpgradeWorker / HealingWorker` 及新增 `ReminderWorker / TicketPollingWorker` 统一改为按租户游标有界分批领取。
 
-| 维度 | 5.4 隔离要求 | 既有分支缺口与修复项 |
-| --- | --- | --- |
-| **消息与锁** | Stream 负载显式携带 `bk_tenant_id`；Redis 租约键、缓存键、去重键全部前缀带租户 | 保持全链路透传，严禁单租户兜底混入后台路径 |
-| **策略目录与求值** | `Policy Catalog`、字段绑定、OneModel 目标解析、共享日历查询全部按租户隔离 | 接入 v2 Release 租户目录，校验事实租户与策略租户一致 |
-| **Worker 扫描** | `UpgradeWorker / ReminderWorker / HealingWorker / TicketPollingWorker` 必须按租户游标有界分批领取 | **需修复**：分支 `DueUpgrades / HealingJobs` 现有首轮扫描仅按 `linkd_owned` 和到期状态筛选，需改造为显式租户作用域扫描 |
-| **外部调用** | SOPS、工单适配器、通知网关全部透传业务 `bk_tenant_id` | **需修复**：分支 `execute_heal_worker.go` 创建/启动写死 `healGatewayTenant="system"`，需改为业务租户（如网关确需平台代理身份，认证层须显式区分服务主体与业务租户并留审计） |
-| **回调归属** | 凭据与运行表记录双重锁定租户，跨租户伪造直接拒绝 | 新增回调鉴权与租户一致性校验 |
+### 9.3 平滑切流与灰度回滚
 
-### 6.3 平滑切流与灰度回滚
+基于 `execute_owners` 持久化归属表推进 `kac_only → dual（仅隔离验证环境，数据库/关闭命令/外部渠道物理隔离）→ linkd_only（按租户切换）`：
 
-基于 `execute_owners` 持久化归属表，支持无双发、可回退的平滑演进：
-
-1. **阶段一：`kac_only`** —— 全部告警仍由 KAC Celery 处置；Handle 进程先部署就绪、完成策略 v2 Catalog 装载与健康观测。
-2. **阶段二：`dual`（仅限隔离验证环境）** —— 对指定测试租户做旁路对比验证；**旁路副本必须物理隔离数据库、关闭命令与外部渠道**，严禁对生产告警双重建单或重复发信。
-3. **阶段三：`linkd_only`（按租户逐步切换）** —— 从切换边界起，新产生的活动告警统一登记 `owner = linkd_handle` 由 Handle 接管；**切换前已由 KAC 受理的在途告警（含已派升级、提醒、工单、自愈）继续由 KAC 原执行方自然收尾**，每个待办同一时刻只允许一个正式执行方领取。
-4. **回切策略**：若需回切某租户至 `kac_only`，仅切换新告警的归属路由；已由 Handle 受理的在途告警仍由 Handle 跑完收尾，确保零双发、零漏单。待旧待办清零并对账完成后，再下线旧 KAC Celery 处理任务。
+- 切换前已由 KAC 受理的在途告警继续由原执行方自然收尾；
+- 每个待办同一时刻仅允许唯一正式执行方领取；
+- 回切仅影响新告警路由，已由 Handle 受理的在途任务继续由 Handle 收尾，保证零双发、零漏单。
 
 ---
 
-## 7. 工程基线与改造清单
+## 10. 工程基线与改造清单
 
-### 7.1 可复用的既有代码基线（取证存档）
+### 10.1 可复用代码基线（存档参考）
 
-> 以下为已核实的仓库基线，方便研发拉取代码对照；具体 SHA 仅代表取证基线，不代表已合入 5.4 主线或已部署生产。
-
-| 基线来源 | 分支 / SHA | 已有可复用资产 |
+| 基线来源 | 分支 / 位置 | 可复用资产 |
 | --- | --- | --- |
-| **Linkd 主工作区** | `feat/linkd-2.x-dev@06ddbfdc` | 尚未合入独立 Handle 命令；提供 `internal/policy`、`internal/onemodel`、`internal/alertqueue`、`internal/kaccompat` 核心底座 |
-| **KINGEYE-112 Linkd 分支** | `feat/kingeye-112-linkd-execute@c18bdf9f50e5`（分叉自 `feat/linkd-dev@2a7ea75d`） | 已注册 `linkd run handle`（`internal/cli/root.go`）；已有 `internal/handle/process/process.go` 进程装配、`OwnershipRouter`、`execute_decisions` 冻结机制、`storage/{mysql,assignment,manual,healing,upgrade}.go`、`UpgradeWorker`、`HealingWorker`、`process/healing_adapter.go` |
-| **KINGEYE-112 KAC 配套分支** | `feat/kingeye-112-kac-execute@f1de0f78b111` | 已有 `kac/linkd/disposition_route.py` 人工操作路由、运行表 `linkd_owned` / `linkd_launch` 字段演进思路与人工操作事务去重（注意：**不要直接照搬该分支的 migration 编号到 5.4**） |
-| **KAC 既有外部资产源码** | Kingeye `develop/5.4.0@e33d940a` | 工单适配器 [adapter_utils.py](../../../../../../src/kingeye/kac/system_mgmt/adapter/adapter_utils.py)、旧回调 [api_view.py](../../../../../../src/kingeye/kac/system_mgmt/adapter/api_view.py)、运行模型 [models.py](../../../../../../src/kingeye/kac/alarm_execute/models.py)、提醒任务 [celery_tasks.py](../../../../../../src/kingeye/kac/alarm_execute/celery_tasks.py)、表单排序说明 [edit-handling-strategy.vue](../../../../../../src/web/src/projects/kac/src/views/alarm-config/components/edit-handling-strategy.vue) |
+| **Linkd 主线** | `feat/linkd-2.x-dev@06ddbfdc` | `internal/policy`、`internal/onemodel`、`internal/alertqueue`、`internal/kaccompat` |
+| **KINGEYE-112 Linkd 分支** | `feat/kingeye-112-linkd-execute@c18bdf9f50e5`（分叉自 `feat/linkd-dev@2a7ea75d`） | `linkd run handle`、`internal/handle/process/process.go`、`OwnershipRouter`、`execute_decisions` 冻结、`storage/{mysql,assignment,manual,healing,upgrade}.go`、`UpgradeWorker`、`HealingWorker` |
+| **KINGEYE-112 KAC 分支** | `feat/kingeye-112-kac-execute@f1de0f78b111` | `disposition_route.py` 人工路由、运行表 `linkd_owned / linkd_launch` 演进思路与人工操作事务去重（**勿直接移植 migration 编号**） |
+| **KAC 现有适配器（待插件化封装）** | Kingeye 仓 `src/kingeye/kac/system_mgmt/adapter/adapter_utils.py`、`api_view.py`、`alarm_execute/{models,celery_tasks}.py` | 既有工单创建/查态协议、运行表结构、日历服务（`src/kingeye/base/domains/calendar/operations/item.py`） |
 
-### 7.2 5.4 研发改造任务清单
+### 10.2 5.4 研发改造任务清单
 
-| 类别 | 模块 / 能力 | 5.4 具体改造工作 |
+| 类别 | 模块 / 能力 | 5.4 具体实施工作 |
 | --- | --- | --- |
-| **直接复用** | 进程框架与锁机制 | 复用 `linkd run handle`、Redis Stream 消费框架、告警分布式租约、`execute_owners`、`execute_decisions` 条件冻结 |
-| **改造对齐** | 策略接入与求值 | 对接 v2 `AlertHandlePolicy` Release；用 `internal/policy` 公共三值内核（`TargetResolver / AlertTreeMatcher / ScheduleCalendarEvaluator`）替换旧条件求值；接入共享日历 `include / exclude` |
-| **改造对齐** | 触发协议与仲裁 | 扩展 `ActionRequest` 携带 `trigger_cause / evaluated_at / alert_version`；补齐五级确定性仲裁及空命中冻结 |
-| **改造对齐** | `auto_close` | 移除 `planPolicyClose` 强依赖有处理人的前提，改用策略 `reason` 发起关闭 |
-| **改造对齐** | `dispatch` & `UpgradeWorker` | 到期升级由读 `Catalog.Latest` 改为读本轮冻结决策；选人直接传冻结 AST 选择器并动态解析班表；解除旧 v1 策略表 FK 约束并补租户索引 |
-| **改造对齐** | `auto_heal` & `HealingWorker` | 补本轮 `approvers` 校验与 `approval_record_id` 防迟到审批；按冻结 `closeAlertOnFinish` 结算；修复 `healGatewayTenant="system"` 与跨租户扫描 |
-| **新建补齐** | `create_ticket` 全链路 | 替换分支 `Unsupported` 占位；落建单意图、对接工单适配器、处理“结果未知”防重核查、实现 `TicketPollingWorker` 与回调统一结算（调整旧 `push_update_order_status` 路由） |
-| **新建补齐** | `ReminderWorker` & `NotifyWorker` | 补齐延迟首发与未响应/未关闭周期提醒原生 Worker；补齐按场景/轮次/渠道/收件人拆分送达键的通知外发、局部失败重试与 `NotifyDetails` 写入 |
+| **直接复用** | 进程框架与锁 | 复用 `linkd run handle`、Stream 消费、告警分布式租约、`execute_owners`、`execute_decisions` |
+| **新增核心** | **处理插件架构（Python Runtime + Handle 插件调度）** | 复用告警源 Runtime 热加载器与版本注册表，补齐处理插件独立协议 `/action/execute`；Handle 侧新建 `PluginStepDispatcher`、`PluginClient` 与 `handle_step_executions` 执行记录；封装首批标准工单/自愈插件及辅助分析插件接口 |
+| **改造对齐** | 策略接入、求值与兜底 | 对接 v2 `AlertHandlePolicy` Release（含插件版本绑定）；接入 `internal/policy` 公共三值内核与共享日历 `include / exclude`；补齐五级仲裁与“无策略命中 → 未分派/待响应”兜底 |
+| **改造对齐** | 人工闭环与内置关闭 | 补齐 `未分派 → 待响应`（手动分派）与 `手动处理中 → 手动关闭`；移除 `auto_close` 强依赖有处理人的前提，改用策略 `reason` |
+| **改造对齐** | `dispatch` & `UpgradeWorker` | 到期升级改为读取本轮冻结决策；解除旧策略表 FK 并补租户索引；新增原生 `ReminderWorker` |
+| **改造对齐** | `auto_heal` & `HealingWorker` | 接入自愈插件协议；补 `approval_record_id` 与本轮 `approvers` 校验；按冻结 `closeAlertOnFinish` 结算；补显式 **`自愈处理失败 → 手动处理中`** 流转；修复多租户硬编码与跨租户扫描 |
+| **新建补齐** | `create_ticket` & `NotifyWorker` | 接入工单插件 `create_ticket / query_ticket`、超时核实防重、`TicketPollingWorker`、回调统一结算；补齐按细粒度送达键外发的 `NotifyWorker` |
 
-### 7.3 仍需确认的边界问题与阶段验收标准
+### 10.3 待确认事项与阶段验收标准
 
-以下 4 项直接影响部分边界实现，实施前需与产品/关联方最终定案（完整台账见 [08-decisions.md](08-decisions.md) D14–D17）：
+以下事项在编码前需与产品/平台方定案（完整清单见 [08-decisions.md](08-decisions.md) D14–D17）：
 
-1. **严重度升级遇上在途处置如何衔接**：当告警已在 `工单处理中 / 待审批 / 自愈处理中` 时发生严重度升级并命中不同主动作，是**复用原未终止实例**、**替换并终止旧实例**还是**允许并行**？（推荐：同类等价动作复用原实例，异类方案交产品拍板并补回归用例。）
-2. **存量旧处理策略的配置差异**：5.3 存在“无处理人不自动关闭”、“多级不同人员升级”、“非分派动作也可配置首派”、“按场景选模板 / 个人渠道 / 监控来源绑定”等历史组合，需统计现网实数，决定哪些纳入 5.4 AST 扩展、哪些交业务方重配或自然退役。
-3. **无查询能力的第三方“结果未知”处理**：当工单或通知渠道超时断连且对端既不支持幂等键也不支持按业务键反查时，明确人工核对页面的交互与操作权限。
-4. **日历历史版本重放口径**：确认日历服务是否提供按历史修订重放，或历史不可复原时在 Dry-Run 中明确标示“按当前日历试算”。
+1. **Python Runtime 部署隔离策略**：来源插件与处理插件首期是同池部署还是拆分独立 `action-runtime` 进程池（需结合压测容量与故障隔离要求决定）。
+2. **严重度升级与在途处置衔接**：活动告警已在 `工单处理中 / 待审批 / 自愈处理中` 时发生严重度升级并命中不同主动作，是复用、替换还是并行。
+3. **存量旧策略配置差异**：统计 5.3“空处理人不自动关闭”、“多级不同人员升级”、“非分派动作首派”等配置实数，确定迁移重配或退役口径。
+4. **辅助分析插件在策略中的开放节奏**：首期是否仅预留插件协议与执行记录归档能力，还是同步在 5.4 页面开放辅助分析步骤配置。
+5. **无查询能力外部系统的“结果未知”人工核对入口**与**日历历史版本重放口径**。
 
-#### 阶段验收闭环标准
+#### 阶段验收闭环标准（详见 [07-delivery.md](07-delivery.md) T16–T20）
 
-阶段验收**不以单测通过或分支旧 SOPS 记录代替**，必须跑通以下端到端联调闭环（详细用例见 [07-delivery.md](07-delivery.md) T16–T20）：
-
-- KAC 单表保存并发布 `AlertHandlePolicy` → `linkd run handle` 原子装载新 Release；
-- 页面预览与线上实际触发对同一告警、同一模拟/评估时刻命中**同一策略版本、同一规则与同一主动作**；
-- 真实工单号或 SOPS 任务 ID 可从 Handle 运行记录双向追查，且重投触发与重复回调**只创建一张工单 / 只执行一次真实关闭**；
-- 渠道收到的通知、分派升级时间、关闭终态与冻结决策三方完全对账。
+- **插件热加载闭环**：发布处理插件新版本 `2.0` 并热注册，新触发策略绑定 `2.0` 正常执行，**已在途实例仍按冻结的 `1.0` 完成状态查询与结算**，加载异常不影响旧版可用；
+- **端到端状态与幂等闭环**：完整走通 `auto_close`、`dispatch`（含未分派手动分派、认领、响应、升级、手动关闭）、`create_ticket`、`auto_heal`（含审批与 `自愈处理失败 → 手动处理中`）；重投触发与重复回调只建一张工单、只触发一次 Lifecycle 真实关闭；
+- **三方对账一致**：页面预览与线上命中同一策略版本/规则/动作，Handle 执行记录、外部工单/自愈任务 ID、通知送达明细与 Lifecycle 真实终态三方完全对齐。

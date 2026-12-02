@@ -378,13 +378,14 @@ func runMergeTasks(ctx context.Context, cfg config.Config, sources *eventsource.
 	loader := &policyruntime.Suppressor{Observations: observations, Releases: policies, Catalog: catalog, Targets: resources.Dependencies}
 	operations := lifecycleprocess.NewMergeOperator(cfg, sources, journal, severity, logger, metrics, loader)
 	operations.UseResources(shared)
-	engine := &mergeflow.Executor{
+	engine, err := mergeflow.NewExecutor(mergeflow.Executor{
 		Batch:   budget,
 		Journal: journal, Publisher: &mergeflow.Publisher{Journal: journal, Events: observed, Mailboxes: inbox},
 		Judge:   &policyruntime.MergeJudge{Loader: loader, Windows: state, CurrentAlert: current, CurrentAlerts: currentBatch},
 		Windows: state, Policies: policies, CurrentAlert: current, Event: event, Severity: severity.SeveritySnapshot,
 		CurrentAlerts: currentBatch,
 		Operations:    operations,
+		Members:       mergeflow.NewMemberPool(),
 		Source: func(ctx context.Context) (eventsource.Release, error) {
 			record, err := sources.Get(ctx, domain.BuiltinMergeEventSourceID)
 			if err != nil {
@@ -395,8 +396,10 @@ func runMergeTasks(ctx context.Context, cfg config.Config, sources *eventsource.
 			}
 			return sources.GetRelease(ctx, record.ID, record.Published)
 		},
+	})
+	if err != nil {
+		return err
 	}
-	engine.Members = mergeflow.NewMemberPool()
 	var waitingAfter store.MergeWorkCursor
 	waitingScan := &mergeWaitingScan{due: state}
 	waiting := func(ctx context.Context) ([]mergeJob, bool, error) {

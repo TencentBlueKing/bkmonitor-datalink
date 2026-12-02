@@ -54,6 +54,8 @@ func (e dorisFailure) Error() string { return "onemodel Doris query failed" }
 
 func (e dorisFailure) Unwrap() error { return errors.Join(ErrDataSourceUnavailable, e.cause) }
 
+var dorisTablePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
+
 // NewDorisClient 不连接服务，不回退旧实例 ES；Doris 不提供的主线拓扑仅使用显式 ES 连接。
 func NewDorisClient(cfg DorisConfig) (*Client, error) {
 	if cfg.Reader == nil || cfg.Timeout <= 0 || cfg.Timeout > time.Minute {
@@ -66,7 +68,7 @@ func NewDorisClient(cfg DorisConfig) (*Client, error) {
 		cfg.EdgeTable = "kingeye_projection_edge"
 	}
 	quote := func(s string) (string, error) {
-		if len(s) > 256 || !regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$`).MatchString(s) {
+		if len(s) > 256 || !dorisTablePattern.MatchString(s) {
 			return "", fmt.Errorf("invalid Doris table identifier")
 		}
 		return "`" + strings.ReplaceAll(s, ".", "`.`") + "`", nil

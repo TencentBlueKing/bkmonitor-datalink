@@ -29,7 +29,7 @@ type WindowReader interface {
 // 调用方必须持有该租户/窗口的控制任务租约，使裁决创建、建联和丢失释放串行；releaser 另取成员 fingerprint lease。
 // true 表示该成员已完成本次清理，false 表示仍由窗口/裁决或原截止时间保护，不能据此开放处置。
 func (j *Journal) ReleaseLostWait(ctx context.Context, current store.StoredAlert, window string, windows WindowReader, releaser MemberReleaser, at time.Time) (bool, error) {
-	if windows == nil || releaser == nil || current.Version.IsZero() || current.Alert.Validate() != nil || at.IsZero() {
+	if windows == nil || releaser == nil || current.Version.IsZero() || current.Alert.ValidateState() != nil || at.IsZero() {
 		return false, policy.ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {

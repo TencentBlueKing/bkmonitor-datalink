@@ -65,7 +65,7 @@ func renderParent(ctx context.Context, decision Decision, members []Snapshot, so
 		if member.TenantID != decision.TenantID || member.Alert.BKTenantID != decision.TenantID || member.DecisionID != decision.ID {
 			return domain.Event{}, policy.ErrAccess
 		}
-		if member.Alert.AlertID != decision.MemberIDs[i] || member.Alert.Validate() != nil {
+		if member.Alert.AlertID != decision.MemberIDs[i] || member.Alert.ValidateState() != nil {
 			return domain.Event{}, policy.ErrInvalid
 		}
 		// 全量校验成员输入预算，不能只校验模板实际读取的字段而容忍无界快照。

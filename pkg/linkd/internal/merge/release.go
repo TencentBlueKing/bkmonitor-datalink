@@ -73,7 +73,7 @@ func validateReleasedMember(tenant, member, window string, released store.Stored
 	if err != nil {
 		return err
 	}
-	if released.Version.IsZero() || released.Alert.Validate() != nil || released.Alert.MergeChange != nil || released.Alert.PolicyChange != nil {
+	if released.Version.IsZero() || released.Alert.ValidateState() != nil || released.Alert.MergeChange != nil || released.Alert.PolicyChange != nil {
 		return fmt.Errorf("incomplete merge member release")
 	}
 	if released.Alert.BKTenantID != tenant || released.Alert.AlertID != member {

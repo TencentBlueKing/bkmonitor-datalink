@@ -318,7 +318,7 @@ func (j *Journal) MarkEnqueued(ctx context.Context, current StoredDecision, at t
 func (j *Journal) RecordParent(ctx context.Context, current StoredDecision, parent store.StoredAlert, at time.Time) (StoredDecision, error) {
 	d := current.Decision
 	p := parent.Alert
-	if d.Progress.Phase != "waiting_parent" || d.Progress.ParentEvent == nil || parent.Version.IsZero() || p.Validate() != nil || p.Merge == nil || p.Merge.Role != "aggregate" {
+	if d.Progress.Phase != "waiting_parent" || d.Progress.ParentEvent == nil || parent.Version.IsZero() || p.ValidateState() != nil || p.Merge == nil || p.Merge.Role != "aggregate" {
 		return StoredDecision{}, policy.ErrInvalid
 	}
 	if p.BKTenantID != d.TenantID || p.EventSourceID != domain.BuiltinMergeEventSourceID || p.Fingerprint != d.Progress.ParentEvent.Fingerprint {
@@ -385,7 +385,7 @@ func (j *Journal) Complete(ctx context.Context, current StoredDecision, parent *
 		return StoredDecision{}, policy.ErrConflict
 	}
 	if d.Progress.Phase == "linking" {
-		if parent == nil || parent.Version.IsZero() || parent.Alert.Validate() != nil || parent.Alert.BKTenantID != d.TenantID || parent.Alert.AlertID != d.Progress.ParentAlertID || parent.Alert.Merge == nil || parent.Alert.Merge.Role != "aggregate" || !parent.Alert.Merge.RelationsReady || !slices.Contains(parent.Alert.Merge.RelationIDs, d.ID) {
+		if parent == nil || parent.Version.IsZero() || parent.Alert.ValidateState() != nil || parent.Alert.BKTenantID != d.TenantID || parent.Alert.AlertID != d.Progress.ParentAlertID || parent.Alert.Merge == nil || parent.Alert.Merge.Role != "aggregate" || !parent.Alert.Merge.RelationsReady || !slices.Contains(parent.Alert.Merge.RelationIDs, d.ID) {
 			return StoredDecision{}, policy.ErrInvalid
 		}
 	}
@@ -470,7 +470,7 @@ func (j *Journal) ListMembers(ctx context.Context, tenant, id, after string, lim
 	last := after
 	for _, raw := range rows {
 		var s Snapshot
-		if len(raw) > 8<<20 || json.Unmarshal(raw, &s) != nil || s.Alert.Validate() != nil {
+		if len(raw) > 8<<20 || json.Unmarshal(raw, &s) != nil || s.Alert.ValidateState() != nil {
 			return nil, "", policy.ErrInvalid
 		}
 		if s.TenantID != tenant || s.DecisionID != id || s.Alert.BKTenantID != tenant {

@@ -79,7 +79,7 @@ func (s *ShieldRequests) Request(ctx context.Context, c shieldcheck.Command) (sh
 		if current.Alert.BKTenantID != c.TenantID || current.Alert.AlertID != c.AlertID {
 			return policy.ErrAccess
 		}
-		if current.Version.IsZero() || current.Alert.Validate() != nil {
+		if current.Version.IsZero() || current.Alert.ValidateState() != nil {
 			return policy.ErrInvalid
 		}
 		if current.Alert.Revision != c.ExpectedRevision {

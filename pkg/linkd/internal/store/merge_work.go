@@ -99,7 +99,7 @@ func MergeWorkPageFromAlerts(rows []StoredAlert, after MergeWorkCursor, limit in
 		key := MergeWorkCursor{TenantID: a.BKTenantID, AlertID: a.AlertID}
 		start := after
 		start.WindowID = ""
-		if row.Version.IsZero() || a.Validate() != nil || !HasMergeWork(a) || key.Compare(start) < 0 || (previous.TenantID != "" && key.Compare(previous) <= 0) {
+		if row.Version.IsZero() || a.ValidateState() != nil || !HasMergeWork(a) || key.Compare(start) < 0 || (previous.TenantID != "" && key.Compare(previous) <= 0) {
 			return MergeWorkPage{}, fmt.Errorf("%w: merge work row/index mismatch", ErrInvalidArgument)
 		}
 		previous = key

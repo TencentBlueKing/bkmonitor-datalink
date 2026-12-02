@@ -206,12 +206,16 @@ func (j *Journal) Get(ctx context.Context, tenant, id string) (Record, string, e
 	if domain.ValidateIdentityPart("tenant", tenant, 64) != nil || !hashID(id) {
 		return Record{}, "", policy.ErrInvalid
 	}
+	return j.get(ctx, tenant, id, true)
+}
+
+func (j *Journal) get(ctx context.Context, tenant, id string, validate bool) (Record, string, error) {
 	b, v, e := j.docs.Get(ctx, "suppression_cleanups", prefix(tenant)+id)
 	if e != nil {
 		return Record{}, "", e
 	}
 	var r Record
-	if len(b) > MaxRecordBytes || json.Unmarshal(b, &r) != nil || r.Validate() != nil || v == "" {
+	if len(b) > MaxRecordBytes || json.Unmarshal(b, &r) != nil || v == "" || (validate && r.Validate() != nil) {
 		return Record{}, "", policy.ErrInvalid
 	}
 	if r.Cause.TenantID != tenant || r.ID != id {
@@ -228,9 +232,10 @@ func (j *Journal) Run(ctx context.Context, c Cause, run func(context.Context) (R
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	r, v, e := j.Get(ctx, c.TenantID, c.ID())
+	id := c.ID()
+	r, v, e := j.get(ctx, c.TenantID, id, true)
 	if errors.Is(e, policy.ErrNotFound) {
-		r = Record{ID: c.ID(), Cause: c, State: "pending", StartedAt: j.now().Round(0).UTC()}
+		r = Record{ID: id, Cause: c, State: "pending", StartedAt: j.now().Round(0).UTC()}
 		v = ""
 	} else if e != nil {
 		return e
@@ -243,14 +248,11 @@ func (j *Journal) Run(ctx context.Context, c Cause, run func(context.Context) (R
 		}
 		r.PreviousUnconfirmed = true
 	}
-	if r.Validate() != nil {
-		return policy.ErrInvalid
-	}
 	if e = j.save(ctx, r, v); e != nil {
 		return e
 	}
 	// 读取实际 CAS；确认刚保存的 intent 身份，不能拿其他调用的版本完成记录。
-	saved, v, e := j.Get(ctx, c.TenantID, r.ID)
+	saved, v, e := j.get(ctx, c.TenantID, r.ID, false)
 	if e != nil {
 		return e
 	}
@@ -278,9 +280,6 @@ func (j *Journal) Run(ctx context.Context, c Cause, run func(context.Context) (R
 }
 
 func (j *Journal) save(ctx context.Context, r Record, version string) error {
-	if r.Validate() != nil {
-		return policy.ErrInvalid
-	}
 	raw, err := json.Marshal(r)
 	if err != nil || len(raw) > MaxRecordBytes {
 		return policy.ErrInvalid

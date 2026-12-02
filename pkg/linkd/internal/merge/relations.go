@@ -84,7 +84,7 @@ func (j *Journal) ensureRelation(ctx context.Context, tenant, id string, parent 
 	if ending {
 		allowedPhase = allowedPhase || d.Progress.Phase == "ending" || d.Progress.Phase == "completed"
 	}
-	if !allowedPhase || d.Outcome != "succeeded" || parent.Version.IsZero() || p.Validate() != nil || p.Merge == nil || p.Merge.Role != "aggregate" || at.Before(d.Progress.UpdatedAt) {
+	if !allowedPhase || d.Outcome != "succeeded" || parent.Version.IsZero() || p.ValidateState() != nil || p.Merge == nil || p.Merge.Role != "aggregate" || at.Before(d.Progress.UpdatedAt) {
 		return StoredRelation{}, policy.ErrInvalid
 	}
 	if p.BKTenantID != tenant || p.AlertID != d.Progress.ParentAlertID || p.EventSourceID != domain.BuiltinMergeEventSourceID || p.Fingerprint != d.Progress.ParentEvent.Fingerprint {
@@ -232,7 +232,7 @@ type relationMemberConfirmation struct {
 
 func validateRelationMember(r domain.MergeRelation, member store.StoredAlert) (relationMemberConfirmation, error) {
 	a := member.Alert
-	if member.Version.IsZero() || a.Validate() != nil || a.MergeChange != nil || a.PolicyChange != nil {
+	if member.Version.IsZero() || a.ValidateState() != nil || a.MergeChange != nil || a.PolicyChange != nil {
 		return relationMemberConfirmation{}, policy.ErrInvalid
 	}
 	if a.BKTenantID != r.TenantID {

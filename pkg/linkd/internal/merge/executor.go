@@ -61,11 +61,12 @@ type Executor struct {
 	Members *MemberPool
 }
 
-func (e *Executor) validate() error {
-	if e.Journal == nil || e.Publisher == nil || e.Judge == nil || e.Windows == nil || e.Policies == nil || e.Operations == nil || e.CurrentAlert == nil || e.Event == nil || e.Source == nil || e.Severity == nil {
-		return policy.ErrInvalid
+// NewExecutor 在构造期一次性校验必需依赖，不在每次任务执行入口重复检查。
+func NewExecutor(cfg Executor) (*Executor, error) {
+	if cfg.Journal == nil || cfg.Publisher == nil || cfg.Judge == nil || cfg.Windows == nil || cfg.Policies == nil || cfg.Operations == nil || cfg.CurrentAlert == nil || cfg.Event == nil || cfg.Source == nil || cfg.Severity == nil {
+		return nil, policy.ErrInvalid
 	}
-	return nil
+	return &cfg, nil
 }
 
 func (e *Executor) alert(ctx context.Context, tenant, id string) (store.StoredAlert, error) {
@@ -76,7 +77,7 @@ func (e *Executor) alert(ctx context.Context, tenant, id string) (store.StoredAl
 	if a.Alert.BKTenantID != tenant || a.Alert.AlertID != id {
 		return store.StoredAlert{}, policy.ErrAccess
 	}
-	if a.Version.IsZero() || a.Alert.Validate() != nil {
+	if a.Version.IsZero() || a.Alert.ValidateState() != nil {
 		return store.StoredAlert{}, policy.ErrInvalid
 	}
 	return a, nil
@@ -114,10 +115,7 @@ func (e *Executor) CheckWorkBatch(ctx context.Context, items []store.MergeWorkIt
 
 // checkWork 的 bool 表示仍需检查后续成员，false 表示本批窗口裁决已经完成。
 func (e *Executor) checkWork(ctx context.Context, item store.MergeWorkItem, at time.Time) (bool, error) {
-	if err := e.validate(); err != nil {
-		return true, err
-	}
-	if at.IsZero() || item.Alert.Version.IsZero() || item.Alert.Alert.Validate() != nil {
+	if at.IsZero() || item.Alert.Version.IsZero() || item.Alert.Alert.ValidateState() != nil {
 		return true, policy.ErrInvalid
 	}
 	tenant, id := item.Alert.Alert.BKTenantID, item.Alert.Alert.AlertID
@@ -210,7 +208,7 @@ func (e *Executor) claim(ctx context.Context, result policyruntime.MergeJudgment
 	snapshots := make(map[string]store.StoredAlert, len(result.Members))
 	for _, m := range result.Members {
 		_, selected := slices.BinarySearch(d.MemberIDs, m.Alert.AlertID)
-		if m.Version.IsZero() || m.Alert.BKTenantID != w.TenantID || m.Alert.Validate() != nil || !selected {
+		if m.Version.IsZero() || m.Alert.BKTenantID != w.TenantID || m.Alert.ValidateState() != nil || !selected {
 			return policy.ErrInvalid
 		}
 		snapshots[m.Alert.AlertID] = m
@@ -315,9 +313,6 @@ func (e *Executor) capture(ctx context.Context, current StoredDecision, snapshot
 
 // StepDecision 只推进已经持久化的阶段，模板准备后不再读取可变配置来重写父 Event。
 func (e *Executor) StepDecision(ctx context.Context, tenant, id string, at time.Time) error {
-	if err := e.validate(); err != nil {
-		return err
-	}
 	current, err := e.Journal.Get(ctx, tenant, id)
 	if err != nil {
 		return err
@@ -384,9 +379,6 @@ func (e *Executor) StepDecision(ctx context.Context, tenant, id string, at time.
 // StepDecisionBatch 推进一个持久阶段或成员块，报告是否有进展可立即续批。
 // 等待父 Event 与无进展时返回false；显式诊断请求仍保持 StepDecision 单步语义。
 func (e *Executor) StepDecisionBatch(ctx context.Context, tenant, id string, at time.Time) (bool, error) {
-	if err := e.validate(); err != nil {
-		return false, err
-	}
 	current, err := e.Journal.Get(ctx, tenant, id)
 	if err != nil {
 		return false, err
@@ -485,9 +477,6 @@ func (e *Executor) observeParent(ctx context.Context, current StoredDecision, at
 // 有进展时在同一窗口租约/调用期限内继续，避免每解除一个成员都等待下一轮 30 秒扫描；
 // 每步按配置预算确认成员终态；无进展和已结束关系立即停止，失败/取消后的确认由下次调用继续。
 func (e *Executor) CheckRelation(ctx context.Context, tenant, id string, at time.Time) error {
-	if err := e.validate(); err != nil {
-		return err
-	}
 	current, err := e.Journal.GetRelation(ctx, tenant, id)
 	if err != nil {
 		return err
@@ -511,9 +500,6 @@ func (e *Executor) CheckRelation(ctx context.Context, tenant, id string, at time
 // CheckRelationBatch 供自动任务推进一批，并报告是否可在新租约中立即续批。
 // 无进展、结束、失败或取消都不请求续跑；显式诊断仍保留 CheckRelation 的原步骤契约。
 func (e *Executor) CheckRelationBatch(ctx context.Context, tenant, id string, at time.Time) (bool, error) {
-	if err := e.validate(); err != nil {
-		return false, err
-	}
 	current, err := e.Journal.GetRelation(ctx, tenant, id)
 	if err != nil {
 		return false, err
@@ -624,7 +610,7 @@ func (e *Executor) checkRelationStep(ctx context.Context, current StoredRelation
 				if actual.Alert.BKTenantID != r.TenantID || actual.Alert.AlertID != id {
 					return flush(policy.ErrAccess)
 				}
-				if actual.Version.IsZero() || actual.Alert.Validate() != nil {
+				if actual.Version.IsZero() || actual.Alert.ValidateState() != nil {
 					return flush(policy.ErrInvalid)
 				}
 			} else {

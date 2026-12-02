@@ -129,7 +129,7 @@ func (e *Engine) Check(ctx context.Context, c Command) (result Check, err error)
 				result.Reason = "scope_mismatch"
 				return policy.ErrAccess
 			}
-			if owner.Version.IsZero() || a.Validate() != nil {
+			if owner.Version.IsZero() || a.ValidateState() != nil {
 				result.Outcome = "failed"
 				result.Reason = "invalid_state"
 				return policy.ErrInvalid

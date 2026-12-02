@@ -54,9 +54,6 @@ func (p *Processor) RecoverMergeParent(ctx context.Context, tenant, id, relation
 			if err != nil {
 				return store.StoredAlert{}, err
 			}
-			if actual.Version.IsZero() || actual.Alert.Validate() != nil || actual.Alert.BKTenantID != tenant || actual.Alert.AlertID != member.AlertID {
-				return store.StoredAlert{}, store.ErrInvalidArgument
-			}
 			if !actual.Alert.Status.Terminal() {
 				return current, nil
 			}

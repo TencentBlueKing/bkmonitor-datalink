@@ -42,8 +42,10 @@ func (j *Journal) RunBatch(ctx context.Context, causes []Cause, run func(context
 		return results
 	}
 	ids := make([]string, len(causes))
+	causeIDs := make([]string, len(causes))
 	for i, c := range causes {
-		ids[i] = prefix(c.TenantID) + c.ID()
+		causeIDs[i] = c.ID()
+		ids[i] = prefix(c.TenantID) + causeIDs[i]
 	}
 	current := docs.ReadCleanupBatch(ctx, ids)
 	records := make([]Record, len(causes))
@@ -53,7 +55,11 @@ func (j *Journal) RunBatch(ctx context.Context, causes []Cause, run func(context
 		var r Record
 		switch {
 		case errors.Is(row.Err, policy.ErrNotFound):
-			r = Record{ID: c.ID(), Cause: c, State: "pending", StartedAt: j.now().Round(0).UTC()}
+			if c.Validate() != nil {
+				results[i] = policy.ErrInvalid
+				continue
+			}
+			r = Record{ID: causeIDs[i], Cause: c, State: "pending", StartedAt: j.now().Round(0).UTC()}
 		case row.Err != nil:
 			results[i] = row.Err
 			continue
@@ -70,10 +76,6 @@ func (j *Journal) RunBatch(ctx context.Context, causes []Cause, run func(context
 				continue
 			}
 			r.PreviousUnconfirmed = true
-		}
-		if r.Validate() != nil {
-			results[i] = policy.ErrInvalid
-			continue
 		}
 		raw, err := json.Marshal(r)
 		if err != nil {

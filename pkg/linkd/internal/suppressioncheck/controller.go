@@ -66,7 +66,11 @@ func (c *Controller) Request(ctx context.Context, command Command) (Request, err
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var result Stored
-	err := withLease(ctx, c.locker, digest("suppression-request-admission", command.TenantID), func() error { var err error; result, err = c.journal.Enqueue(ctx, command, time.Now()); return err })
+	err := withLease(ctx, c.locker, digest("suppression-request-admission", command.TenantID), func() error {
+		var err error
+		result, err = c.journal.enqueueValidated(ctx, command, time.Now())
+		return err
+	})
 	return result.Request, err
 }
 
@@ -102,9 +106,6 @@ func (c *Controller) Execute(ctx context.Context, request Request) error {
 		}
 		if onlyBusy(checkErr) {
 			return checkErr
-		}
-		if result.Validate(current.Request.Command) != nil {
-			return errors.Join(checkErr, policy.ErrInvalid)
 		}
 		_, finishErr := c.journal.Finish(ctx, current, result)
 		return errors.Join(checkErr, finishErr)

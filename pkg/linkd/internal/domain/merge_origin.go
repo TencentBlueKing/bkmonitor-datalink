@@ -10,7 +10,6 @@
 package domain
 
 import (
-	"encoding/hex"
 	"fmt"
 	"slices"
 )
@@ -65,11 +64,8 @@ func (o *MergeOrigin) Validate(source string) error {
 	if err := o.Policy.Validate(); err != nil {
 		return err
 	}
-	for _, s := range []string{o.OperationID, o.WindowID, o.MembersDigest} {
-		raw, err := hex.DecodeString(s)
-		if err != nil || len(raw) != 32 {
-			return fmt.Errorf("invalid merge origin identity")
-		}
+	if !isHex64(o.OperationID) || !isHex64(o.WindowID) || !isHex64(o.MembersDigest) {
+		return fmt.Errorf("invalid merge origin identity")
 	}
 	return nil
 }

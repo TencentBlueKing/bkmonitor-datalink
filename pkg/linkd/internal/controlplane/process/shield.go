@@ -94,7 +94,7 @@ func checkShieldPage(ctx context.Context, work store.ShieldWorkStore, checker sh
 			for item := range jobs {
 				err := ctx.Err()
 				if err == nil {
-					err = item.Alert.Validate()
+					err = item.Alert.ValidateState()
 					if err == nil && item.Version.IsZero() {
 						err = store.ErrInvalidArgument
 					}

@@ -11,7 +11,6 @@ package redisstate
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -52,18 +51,22 @@ type AggregationDecision struct {
 }
 
 func (r AggregationRequest) validate() error {
-	if err := (ClipRequest{Identity: r.Identity, PolicyID: r.PolicyID, Version: r.Version, Digest: r.Digest, EventID: r.EventID, At: r.At, Duration: r.Duration, Threshold: 1}).validate(); err != nil {
+	if err := r.Validate(); err != nil {
 		return err
 	}
-	if !hash64(r.GroupKey) || r.CandidateAlertID == "" || len(r.CandidateAlertID) > domain.EntityIDMaxBytes {
+	if err := domain.ValidateIdentityPart("policy id", r.PolicyID, 80); err != nil {
+		return err
+	}
+	if !isHex64(r.Digest) || r.Version < 1 || r.Version >= 1<<53 {
+		return fmt.Errorf("invalid policy release")
+	}
+	if r.EventID == "" || len(r.EventID) > domain.EntityIDMaxBytes || r.At.IsZero() || r.At.UnixMilli() < 0 || r.At.UnixMilli() > 1<<46 || r.Duration < time.Second || r.Duration > 30*24*time.Hour || r.Duration%time.Second != 0 {
+		return fmt.Errorf("invalid aggregation request or budget")
+	}
+	if !isHex64(r.GroupKey) || r.CandidateAlertID == "" || len(r.CandidateAlertID) > domain.EntityIDMaxBytes {
 		return fmt.Errorf("invalid aggregation group/candidate")
 	}
 	return nil
-}
-
-func hash64(value string) bool {
-	raw, err := hex.DecodeString(value)
-	return err == nil && len(raw) == 32
 }
 
 func (s *Store) aggregationKeys(r AggregationRequest) ([]string, string, string) {
@@ -131,10 +134,10 @@ func (d AggregationDecision) validate() error {
 	if d.Role != "candidate" && d.Role != "pending" && d.Role != "owner" && d.Role != "suppressed" {
 		return ErrState
 	}
-	if !hash64(d.WindowID) || d.Epoch == "" || len(d.Epoch) > domain.EntityIDMaxBytes || d.Epoch != d.OwnerEventID || d.OwnerAlertID == "" || len(d.OwnerAlertID) > domain.EntityIDMaxBytes || d.StartedAtMillis < 0 || d.StartedAtMillis > 1<<46 || d.ExpiresAtMillis <= d.StartedAtMillis || d.ExpiresAtMillis-d.StartedAtMillis > (30*24*time.Hour).Milliseconds() {
+	if !isHex64(d.WindowID) || d.Epoch == "" || len(d.Epoch) > domain.EntityIDMaxBytes || d.Epoch != d.OwnerEventID || d.OwnerAlertID == "" || len(d.OwnerAlertID) > domain.EntityIDMaxBytes || d.StartedAtMillis < 0 || d.StartedAtMillis > 1<<46 || d.ExpiresAtMillis <= d.StartedAtMillis || d.ExpiresAtMillis-d.StartedAtMillis > (30*24*time.Hour).Milliseconds() {
 		return ErrState
 	}
-	return (Identity{TenantID: "validation", SourceID: d.OwnerSourceID, Fingerprint: d.OwnerFingerprint}).Validate()
+	return validateSourceFingerprint(d.OwnerSourceID, d.OwnerFingerprint)
 }
 
 // Lua 使用 Redis TIME 约束短期占位租期，业务窗口仍使用已冻结的处理时间。
@@ -193,7 +196,7 @@ func (s *Store) CommitAggregationOwner(ctx context.Context, r AggregationRequest
 		return false, err
 	}
 	keys, id, _ := s.aggregationKeys(r)
-	if err := d.validate(); err != nil || d.WindowID != id || d.OwnerAlertID != r.CandidateAlertID || d.OwnerEventID != r.EventID || d.OwnerSourceID != r.SourceID || d.OwnerFingerprint != r.Fingerprint || d.StartedAtMillis != r.At.UnixMilli() || d.Role != "candidate" {
+	if d.WindowID != id || d.Role != "candidate" || d.Epoch != r.EventID || d.OwnerAlertID != r.CandidateAlertID || d.OwnerEventID != r.EventID || d.OwnerSourceID != r.SourceID || d.OwnerFingerprint != r.Fingerprint || d.StartedAtMillis != r.At.UnixMilli() || d.ExpiresAtMillis <= d.StartedAtMillis || d.ExpiresAtMillis-d.StartedAtMillis > (30*24*time.Hour).Milliseconds() {
 		return false, ErrState
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)

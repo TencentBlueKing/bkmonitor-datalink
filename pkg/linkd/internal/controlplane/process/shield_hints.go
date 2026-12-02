@@ -189,7 +189,7 @@ func checkShieldHintPage(ctx context.Context, reader store.ShieldDependencyReade
 	last := item.after
 	for _, row := range page.Alerts {
 		a := row.Alert
-		if row.Version.IsZero() || a.Validate() != nil || a.BKTenantID != item.hint.TenantID || a.AlertID <= last || !slices.Contains(store.ShieldMainAlertIDs(a), item.hint.MainAlertID) {
+		if row.Version.IsZero() || a.ValidateState() != nil || a.BKTenantID != item.hint.TenantID || a.AlertID <= last || !slices.Contains(store.ShieldMainAlertIDs(a), item.hint.MainAlertID) {
 			return "", 0, 1, fmt.Errorf("shield hint page scope or order mismatch")
 		}
 		last = a.AlertID

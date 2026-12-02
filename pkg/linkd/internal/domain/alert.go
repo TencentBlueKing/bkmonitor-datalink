@@ -224,7 +224,7 @@ func (a Alert) ValidateState() error {
 	if err := ValidateIdentityPart("bk_tenant_id", a.BKTenantID, 64); err != nil {
 		return err
 	}
-	if !eventSourceIDPattern.MatchString(a.EventSourceID) {
+	if !isIdentityPart(a.EventSourceID) {
 		return fmt.Errorf("alert event_source_id has invalid format: %q", a.EventSourceID)
 	}
 	for _, field := range []struct {

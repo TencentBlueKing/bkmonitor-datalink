@@ -127,6 +127,10 @@ func NewEventFactoryWithResolvers(
 
 // Build 使用信封和 EventDraft 构造新的 Event，并执行统一规范化和领域终检。
 func (f *EventFactory) Build(message RawEventMessage, draft EventDraft) (domain.Event, error) {
+	return f.build(message, draft, false)
+}
+
+func (f *EventFactory) build(message RawEventMessage, draft EventDraft, payloadValidated bool) (domain.Event, error) {
 	if message.RecordID == "" {
 		return domain.Event{}, fmt.Errorf("raw event record id is required")
 	}
@@ -147,8 +151,10 @@ func (f *EventFactory) Build(message RawEventMessage, draft EventDraft) (domain.
 	if tenantID == "" {
 		return domain.Event{}, fmt.Errorf("event tenant is required")
 	}
-	if err := validateJSONObject(message.Payload); err != nil {
-		return domain.Event{}, err
+	if !payloadValidated {
+		if err := validateJSONObject(message.Payload); err != nil {
+			return domain.Event{}, err
+		}
 	}
 	var sourceRawData domain.JSONObject
 	if err := json.Unmarshal(message.Payload, &sourceRawData); err != nil {
@@ -186,9 +192,6 @@ func (f *EventFactory) Build(message RawEventMessage, draft EventDraft) (domain.
 		}
 		evaluation.Severity = severity
 		evaluations[index] = evaluation
-	}
-	if err := domain.ValidateEvaluations(evaluations); err != nil {
-		return domain.Event{}, err
 	}
 	receivedAt := message.ReceivedAt.Round(0).UTC()
 	producedAt := draft.ProducedAt

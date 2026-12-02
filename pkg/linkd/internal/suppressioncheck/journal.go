@@ -34,24 +34,25 @@ func NewJournal(d Documents) (*Journal, error) {
 }
 
 func validWindow(tenant, kind, id string) error {
-	if domain.ValidateIdentityPart("tenant", tenant, 64) != nil || (suppressioncleanup.Window{ID: id, Epoch: "validate"}).Validate(kind) != nil {
+	if domain.ValidateIdentityPart("tenant", tenant, 64) != nil || !suppressioncleanup.ValidWindowID(kind, id) {
 		return policy.ErrInvalid
 	}
 	return nil
 }
 
 func decode(raw json.RawMessage) (Request, error) {
+	return decodeRequest(raw, true)
+}
+
+func decodeRequest(raw json.RawMessage, validate bool) (Request, error) {
 	var r Request
-	if len(raw) > 64<<10 || json.Unmarshal(raw, &r) != nil || r.Validate() != nil {
+	if len(raw) > 64<<10 || json.Unmarshal(raw, &r) != nil || (validate && r.Validate() != nil) {
 		return r, policy.ErrInvalid
 	}
 	return r, nil
 }
 
 func (j *Journal) save(ctx context.Context, r Request, version string) error {
-	if r.Validate() != nil {
-		return policy.ErrInvalid
-	}
 	b, e := json.Marshal(r)
 	if e != nil || len(b) > 64<<10 {
 		return policy.ErrInvalid
@@ -64,7 +65,11 @@ func (j *Journal) Find(ctx context.Context, c Command) (Stored, error) {
 	if c.Validate() != nil {
 		return Stored{}, policy.ErrInvalid
 	}
-	r, e := j.Get(ctx, c.TenantID, c.Kind, c.WindowID, c.id())
+	return j.find(ctx, c, true)
+}
+
+func (j *Journal) find(ctx context.Context, c Command, validateDecoded bool) (Stored, error) {
+	r, e := j.get(ctx, c.TenantID, c.Kind, c.WindowID, c.id(), validateDecoded)
 	if e != nil {
 		return r, e
 	}
@@ -79,7 +84,14 @@ func (j *Journal) Enqueue(ctx context.Context, c Command, at time.Time) (Stored,
 	if c.Validate() != nil || at.IsZero() {
 		return Stored{}, policy.ErrInvalid
 	}
-	if r, e := j.Find(ctx, c); e == nil {
+	return j.enqueueValidated(ctx, c, at)
+}
+
+func (j *Journal) enqueueValidated(ctx context.Context, c Command, at time.Time) (Stored, error) {
+	if at.IsZero() {
+		return Stored{}, policy.ErrInvalid
+	}
+	if r, e := j.find(ctx, c, true); e == nil {
 		return r, nil
 	} else if !errors.Is(e, policy.ErrNotFound) {
 		return r, e
@@ -98,7 +110,7 @@ func (j *Journal) Enqueue(ctx context.Context, c Command, at time.Time) (Stored,
 	if e := j.save(ctx, r, ""); e != nil && !errors.Is(e, policy.ErrConflict) {
 		return Stored{}, e
 	}
-	return j.Find(ctx, c)
+	return j.find(ctx, c, false)
 }
 
 // Get 精确读取原窗口的请求，窗口已消失也可查最终结果。
@@ -106,11 +118,15 @@ func (j *Journal) Get(ctx context.Context, tenant, kind, id, requestID string) (
 	if validWindow(tenant, kind, id) != nil || !hashID(requestID) {
 		return Stored{}, policy.ErrInvalid
 	}
+	return j.get(ctx, tenant, kind, id, requestID, true)
+}
+
+func (j *Journal) get(ctx context.Context, tenant, kind, id, requestID string, validateDecoded bool) (Stored, error) {
 	raw, version, e := j.docs.Get(ctx, "suppression_requests", windowPrefix(tenant, kind, id)+requestID)
 	if e != nil {
 		return Stored{}, e
 	}
-	r, e := decode(raw)
+	r, e := decodeRequest(raw, validateDecoded)
 	if e != nil || version == "" {
 		return Stored{}, policy.ErrInvalid
 	}
@@ -138,7 +154,7 @@ func (j *Journal) Start(ctx context.Context, s Stored, at time.Time) (Stored, er
 	if e := j.save(ctx, r, s.Version); e != nil {
 		return Stored{}, e
 	}
-	saved, err := j.Get(ctx, r.Command.TenantID, r.Command.Kind, r.Command.WindowID, r.ID)
+	saved, err := j.get(ctx, r.Command.TenantID, r.Command.Kind, r.Command.WindowID, r.ID, false)
 	if err != nil {
 		return Stored{}, err
 	}
@@ -154,7 +170,7 @@ func (j *Journal) Finish(ctx context.Context, s Stored, result Check) (Stored, e
 	if s.Version == "" || r.Validate() != nil || r.State != "pending" || r.StartedAt == nil {
 		return Stored{}, policy.ErrInvalid
 	}
-	if result.Validate(r.Command) != nil {
+	if result.validateBody(r.Command) != nil {
 		return Stored{}, policy.ErrInvalid
 	}
 	// JSON 不保留进程内单调时钟；在 CAS 后读回核对前固定 UTC 精度，避免成功写入被误报冲突。
@@ -174,7 +190,7 @@ func (j *Journal) Finish(ctx context.Context, s Stored, result Check) (Stored, e
 	if e := j.save(ctx, r, s.Version); e != nil {
 		return Stored{}, e
 	}
-	saved, err := j.Get(ctx, r.Command.TenantID, r.Command.Kind, r.Command.WindowID, r.ID)
+	saved, err := j.get(ctx, r.Command.TenantID, r.Command.Kind, r.Command.WindowID, r.ID, false)
 	if err != nil {
 		return Stored{}, err
 	}

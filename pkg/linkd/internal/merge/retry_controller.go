@@ -75,7 +75,7 @@ func (c *RetryController) Request(ctx context.Context, command RetryCommand) (Re
 	defer cancel()
 	var result RetryRequest
 	err := c.withLease(call, hash("merge-request-admission", command.TenantID), func(ctx context.Context) error {
-		saved, e := c.journal.EnqueueRetry(ctx, command, time.Now())
+		saved, e := c.journal.enqueueRetryValidated(ctx, command, time.Now())
 		result = saved.Request
 		return e
 	})
@@ -179,9 +179,6 @@ func (c *RetryController) Execute(ctx context.Context, request RetryRequest, run
 			result.Outcome, result.Reason = "failed", reason
 		}
 		result.CheckedAt = time.Now().UTC()
-		if result.Validate(r.Command, r.WindowID) != nil {
-			return errors.Join(runErr, policy.ErrInvalid)
-		}
 		_, finishErr := c.journal.FinishRetry(ctx, current, result)
 		return errors.Join(runErr, finishErr)
 	})

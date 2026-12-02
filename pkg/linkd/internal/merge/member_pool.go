@@ -163,7 +163,7 @@ func (e *Executor) processBatchMembers(ctx context.Context, b *MemberBatch) erro
 
 func validatePoolMember(f domain.MergeMemberContext, id string, actual store.StoredAlert, unlink bool) error {
 	a := actual.Alert
-	if actual.Version.IsZero() || a.Validate() != nil || a.MergeChange != nil || a.PolicyChange != nil {
+	if actual.Version.IsZero() || a.ValidateState() != nil || a.MergeChange != nil || a.PolicyChange != nil {
 		return policy.ErrInvalid
 	}
 	if a.BKTenantID != f.TenantID || a.AlertID != id {

@@ -30,7 +30,7 @@ func (r *Repository) CreateAlert(ctx context.Context, alert domain.Alert) (store
 	if err := contextError(ctx); err != nil {
 		return store.CreateAlertResult{}, err
 	}
-	normalized, err := r.normalizeNewAlert(alert)
+	normalized, err := r.normalizeNewAlert(alert, false)
 	if err != nil {
 		return store.CreateAlertResult{}, err
 	}
@@ -64,23 +64,26 @@ func (r *Repository) CreateAlertAfterActiveLookup(
 	if err := contextError(ctx); err != nil {
 		return store.CreateAlertResult{}, err
 	}
-	normalized, err := r.normalizeNewAlert(alert)
+	normalized, err := r.normalizeNewAlert(alert, true)
 	if err != nil {
 		return store.CreateAlertResult{}, err
 	}
 	return r.createAlertDocument(ctx, normalized, "false")
 }
 
-func (r *Repository) normalizeNewAlert(alert domain.Alert) (domain.Alert, error) {
-	normalized, err := alert.Normalize()
+func (r *Repository) normalizeNewAlert(alert domain.Alert, stateOnly bool) (domain.Alert, error) {
+	var normalized domain.Alert
+	var err error
+	if stateOnly {
+		normalized, err = alert.NormalizeState()
+	} else {
+		normalized, err = alert.Normalize()
+	}
 	if err != nil {
 		return domain.Alert{}, fmt.Errorf("%w: normalize alert: %w", store.ErrInvalidArgument, err)
 	}
 	if err := domain.ValidateAlertCreation(normalized); err != nil {
 		return domain.Alert{}, fmt.Errorf("%w: %w", store.ErrInvalidArgument, err)
-	}
-	if err := validateAlertIdentity(normalized); err != nil {
-		return domain.Alert{}, err
 	}
 	if err := validateBucketAlertIdentity(r.router, normalized); err != nil {
 		return domain.Alert{}, fmt.Errorf("%w: %w", store.ErrInvalidArgument, err)
@@ -242,12 +245,14 @@ func (r *Repository) FindActiveAlert(
 	if err := contextError(ctx); err != nil {
 		return store.StoredAlert{}, err
 	}
-	for name, value := range map[string]string{
-		"bk_tenant_id": key.BKTenantID, "event_source_id": key.EventSourceID, "fingerprint": key.Fingerprint,
-	} {
-		if value == "" || len(value) > maxIdentityBytes {
-			return store.StoredAlert{}, fmt.Errorf("%w: %s is invalid", store.ErrInvalidArgument, name)
-		}
+	if key.BKTenantID == "" || len(key.BKTenantID) > maxIdentityBytes {
+		return store.StoredAlert{}, fmt.Errorf("%w: bk_tenant_id is invalid", store.ErrInvalidArgument)
+	}
+	if key.EventSourceID == "" || len(key.EventSourceID) > maxIdentityBytes {
+		return store.StoredAlert{}, fmt.Errorf("%w: event_source_id is invalid", store.ErrInvalidArgument)
+	}
+	if key.Fingerprint == "" || len(key.Fingerprint) > maxIdentityBytes {
+		return store.StoredAlert{}, fmt.Errorf("%w: fingerprint is invalid", store.ErrInvalidArgument)
 	}
 	targets, err := r.router.ActiveAlertTargets(ctx)
 	if err != nil {
@@ -432,9 +437,6 @@ func (r *Repository) compareAndSetAlertFromSnapshot(ctx context.Context, current
 	if err != nil {
 		return store.StoredAlert{}, fmt.Errorf("%w: alert %q: %w", store.ErrInvalidTransition, alertID, err)
 	}
-	if err := validateAlertIdentity(normalized); err != nil {
-		return store.StoredAlert{}, err
-	}
 	body, err := encodeAlertDocument(normalized)
 	if err != nil {
 		return store.StoredAlert{}, err
@@ -579,18 +581,6 @@ func storedAlertFromIndexResponse(
 		return store.StoredAlert{}, err
 	}
 	return store.StoredAlert{Alert: alert.Clone(), Version: version}, nil
-}
-
-func validateAlertIdentity(alert domain.Alert) error {
-	for name, value := range map[string]string{
-		"bk_tenant_id": alert.BKTenantID, "alert_id": alert.AlertID, "event_source_id": alert.EventSourceID,
-		"fingerprint": alert.Fingerprint, "severity": alert.Severity,
-	} {
-		if value == "" || len(value) > maxIdentityBytes {
-			return fmt.Errorf("%w: %s is invalid", store.ErrInvalidArgument, name)
-		}
-	}
-	return nil
 }
 
 var _ store.AlertStore = (*Repository)(nil)

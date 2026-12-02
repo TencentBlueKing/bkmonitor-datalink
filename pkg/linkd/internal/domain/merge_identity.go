@@ -22,8 +22,7 @@ func MergeDecisionID(tenant, window string) (string, error) {
 	if err := ValidateIdentityPart("tenant", tenant, 64); err != nil {
 		return "", err
 	}
-	raw, err := hex.DecodeString(window)
-	if err != nil || len(raw) != 32 || window != hex.EncodeToString(raw) {
+	if !isLowerHex64(window) {
 		return "", fmt.Errorf("invalid merge window identity")
 	}
 	encoded, _ := json.Marshal([]string{"merge-decision", tenant, window})

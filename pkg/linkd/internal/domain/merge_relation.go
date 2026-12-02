@@ -10,7 +10,6 @@
 package domain
 
 import (
-	"encoding/hex"
 	"fmt"
 	"slices"
 	"time"
@@ -65,11 +64,8 @@ func (r MergeRelation) Validate() error {
 	if ValidateIdentityPart("tenant", r.TenantID, 64) != nil || r.Policy.Validate() != nil || r.ParentAlertID == "" || len(r.ParentAlertID) > EntityIDMaxBytes || r.ParentFingerprint == "" || len(r.ParentFingerprint) > 128 || r.CreatedAt.IsZero() || r.UpdatedAt.Before(r.CreatedAt) {
 		return fmt.Errorf("invalid merge relation scope")
 	}
-	for _, id := range []string{r.ID, r.WindowID, r.GroupKey} {
-		raw, err := hex.DecodeString(id)
-		if err != nil || len(raw) != 32 {
-			return fmt.Errorf("invalid merge relation identity")
-		}
+	if !isHex64(r.ID) || !isHex64(r.WindowID) || !isHex64(r.GroupKey) {
+		return fmt.Errorf("invalid merge relation identity")
 	}
 	if len(r.Members) < 2 || r.IndexOffset < 0 || r.IndexOffset > len(r.Members)+1 {
 		return fmt.Errorf("invalid merge relation member budget")

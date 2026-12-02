@@ -200,7 +200,7 @@ func (p *Processor) preparePlan(ctx context.Context, event domain.Event, snapsho
 			plan.Evaluations = append(plan.Evaluations, store.EvaluationResult{Severity: evaluation.Severity, Action: evaluation.Action, State: domain.EventProcessStateRejected, Outcome: plan.Outcome, ReasonCode: plan.ReasonCode})
 		}
 		p.logger.WarnContext(ctx, "rejecting event with unknown severity", "module", "lifecycle", "operation", "severity_check", "bk_tenant_id", event.BKTenantID, "event_source_id", event.EventSourceID, "event_id", event.EventID, "unknown_severities", unknown, "config_digest", p.configDigest)
-		return plan, plan.Validate()
+		return plan, nil
 	}
 	highest := -1
 	for i, evaluation := range event.Evaluations {
@@ -374,7 +374,7 @@ func (p *Processor) preparePlan(ctx context.Context, event domain.Event, snapsho
 	}
 	slices.Sort(plan.RelatedAlertIDs)
 	plan.RelatedAlertIDs = slices.Compact(plan.RelatedAlertIDs)
-	return plan, plan.Validate()
+	return plan, nil
 }
 
 func setEvaluationResult(plan *store.EventPlan, index int, state domain.EventProcessState, outcome, reason string, ids []string) {
@@ -448,7 +448,7 @@ func (p *Processor) planNewAlert(ctx context.Context, plan *store.EventPlan, eve
 	if err != nil {
 		return domain.Alert{}, err
 	}
-	alert, err = alert.Normalize()
+	alert, err = alert.NormalizeState()
 	if err != nil {
 		return domain.Alert{}, err
 	}

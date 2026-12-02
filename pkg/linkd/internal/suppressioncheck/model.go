@@ -103,7 +103,14 @@ type Check struct {
 
 // Validate 确认结果与操作身份一致；clear 必须有相同 owner/代次的删除前观察。
 func (c Check) Validate(command Command) error {
-	if command.Validate() != nil || c.CheckedAt.IsZero() {
+	if command.Validate() != nil {
+		return policy.ErrInvalid
+	}
+	return c.validateBody(command)
+}
+
+func (c Check) validateBody(command Command) error {
+	if c.CheckedAt.IsZero() {
 		return policy.ErrInvalid
 	}
 	valid := map[string][]string{
@@ -199,7 +206,7 @@ func (r Request) Validate() error {
 		}
 		return nil
 	}
-	if r.Result == nil || r.Result.Validate(r.Command) != nil || r.StartedAt == nil || r.CompletedAt == nil || r.CompletedAt.Before(*r.StartedAt) || !r.CompletedAt.Equal(r.Result.CheckedAt) {
+	if r.Result == nil || r.Result.validateBody(r.Command) != nil || r.StartedAt == nil || r.CompletedAt == nil || r.CompletedAt.Before(*r.StartedAt) || !r.CompletedAt.Equal(r.Result.CheckedAt) {
 		return policy.ErrInvalid
 	}
 	want := "completed"

@@ -95,7 +95,7 @@ func (d suppressionDescriptor) validate(kind, tenant, id string) error {
 		return ErrState
 	}
 	if kind == "clip" {
-		if (Identity{TenantID: tenant, SourceID: d.SourceID, Fingerprint: d.Fingerprint}).Validate() != nil || d.Threshold < 1 || d.Threshold > 10000 || d.GroupKey != "" {
+		if validateSourceFingerprint(d.SourceID, d.Fingerprint) != nil || d.Threshold < 1 || d.Threshold > 10000 || d.GroupKey != "" {
 			return ErrState
 		}
 		subject := digest("identity", d.SourceID, d.Fingerprint)
@@ -142,6 +142,10 @@ func (v SuppressionWindow) Validate() error {
 	if domain.ValidateIdentityPart("tenant", v.TenantID, 64) != nil || !validSuppressionID(v.Kind, v.ID) || d.validate(v.Kind, v.TenantID, v.ID) != nil {
 		return ErrState
 	}
+	return v.validateBody()
+}
+
+func (v SuppressionWindow) validateBody() error {
 	if v.Epoch == "" || len(v.Epoch) > domain.EntityIDMaxBytes || len(v.OwnerAlertID) > domain.EntityIDMaxBytes || v.ObservedAtMillis < 0 || v.ObservedAtMillis > 1<<46 || v.RetentionMillis < 0 || v.RetentionMillis > (30*24*time.Hour+time.Minute).Milliseconds() || v.MemberCount < 0 || v.MemberCount > 10000 {
 		return ErrState
 	}
@@ -151,7 +155,7 @@ func (v SuppressionWindow) Validate() error {
 		}
 	} else {
 		decision := AggregationDecision{Role: "owner", WindowID: v.ID, Epoch: v.Epoch, OwnerAlertID: v.OwnerAlertID, OwnerEventID: v.OwnerEventID, OwnerSourceID: v.OwnerSourceID, OwnerFingerprint: v.OwnerFingerprint, StartedAtMillis: v.StartedAtMillis, ExpiresAtMillis: v.ExpiresAtMillis}
-		if decision.validate() != nil || v.Count != nil || v.LastEvaluatedAtMillis != 0 || (v.State != "pending" && v.State != "admitted") || v.ExpiresAtMillis-v.StartedAtMillis != d.DurationSeconds*1000 || (v.State == "pending" && (v.PendingUntilMillis < 1 || v.PendingUntilMillis > 1<<46)) || (v.State == "admitted" && v.PendingUntilMillis != 0) {
+		if decision.validate() != nil || v.Count != nil || v.LastEvaluatedAtMillis != 0 || (v.State != "pending" && v.State != "admitted") || v.ExpiresAtMillis-v.StartedAtMillis != v.DurationSeconds*1000 || (v.State == "pending" && (v.PendingUntilMillis < 1 || v.PendingUntilMillis > 1<<46)) || (v.State == "admitted" && v.PendingUntilMillis != 0) {
 			return ErrState
 		}
 	}
@@ -241,21 +245,29 @@ func (s *Store) ReadSuppressionWindow(ctx context.Context, tenant, kind, id stri
 	if len(raw) != 2 || raw[0] != "ok" || len(raw[1]) > 8192 {
 		return SuppressionWindow{}, false, ErrState
 	}
+	v, err := decodeSuppressionWindow(kind, tenant, id, raw[1])
+	if err != nil {
+		return SuppressionWindow{}, false, err
+	}
+	return v, true, nil
+}
+
+func decodeSuppressionWindow(kind, tenant, id, payload string) (SuppressionWindow, error) {
 	var wire struct {
 		Descriptor suppressionDescriptor `json:"descriptor"`
 		SuppressionWindow
 	}
-	if json.Unmarshal([]byte(raw[1]), &wire) != nil || wire.Descriptor.validate(kind, tenant, id) != nil {
-		return SuppressionWindow{}, false, ErrState
+	if json.Unmarshal([]byte(payload), &wire) != nil || wire.Descriptor.validate(kind, tenant, id) != nil {
+		return SuppressionWindow{}, ErrState
 	}
 	v, d := wire.SuppressionWindow, wire.Descriptor
 	v.ID, v.TenantID, v.Kind, v.Policy = id, tenant, kind, d.Policy
 	v.SourceID, v.Fingerprint, v.GroupKey = d.SourceID, d.Fingerprint, d.GroupKey
 	v.DurationSeconds, v.Threshold = d.DurationSeconds, d.Threshold
-	if err := v.Validate(); err != nil {
-		return SuppressionWindow{}, false, err
+	if err := v.validateBody(); err != nil {
+		return SuppressionWindow{}, err
 	}
-	return v, true, nil
+	return v, nil
 }
 
 var readSuppressionScript = redis.NewScript(`
@@ -338,7 +350,7 @@ func (s *Store) ListSuppressionMembers(ctx context.Context, tenant, kind, id, ep
 		if kind == "clip" {
 			member.SourceID, member.Fingerprint = v.SourceID, v.Fingerprint
 		}
-		if member.EventID == "" || len(member.EventID) > domain.EntityIDMaxBytes || seen[member.EventID] || (Identity{TenantID: tenant, SourceID: member.SourceID, Fingerprint: member.Fingerprint}).Validate() != nil || member.AtMillis < 0 || member.AtMillis > 1<<46 {
+		if member.EventID == "" || len(member.EventID) > domain.EntityIDMaxBytes || seen[member.EventID] || validateSourceFingerprint(member.SourceID, member.Fingerprint) != nil || member.AtMillis < 0 || member.AtMillis > 1<<46 {
 			return SuppressionMemberPage{}, ErrState
 		}
 		seen[member.EventID] = true

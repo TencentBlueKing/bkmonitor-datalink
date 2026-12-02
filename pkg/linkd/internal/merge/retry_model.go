@@ -169,7 +169,14 @@ type RetryResult struct {
 
 // Validate 验证观察范围和结果分类；失败结果不能推断没有副作用。
 func (r RetryResult) Validate(c RetryCommand, window string) error {
-	if c.Validate() != nil || r.CheckedAt.IsZero() {
+	if c.Validate() != nil {
+		return policy.ErrInvalid
+	}
+	return r.validateBody(c, window)
+}
+
+func (r RetryResult) validateBody(c RetryCommand, window string) error {
+	if r.CheckedAt.IsZero() {
 		return policy.ErrInvalid
 	}
 	for _, p := range []*ControlPoint{r.Before, r.After} {
@@ -265,7 +272,7 @@ func (r RetryRequest) Validate() error {
 		}
 		return nil
 	}
-	if r.StartedAt == nil || r.Result == nil || r.Result.Validate(r.Command, r.WindowID) != nil || r.CompletedAt == nil || !r.CompletedAt.Equal(r.Result.CheckedAt) || r.CompletedAt.Before(*r.StartedAt) {
+	if r.StartedAt == nil || r.Result == nil || r.Result.validateBody(r.Command, r.WindowID) != nil || r.CompletedAt == nil || !r.CompletedAt.Equal(r.Result.CheckedAt) || r.CompletedAt.Before(*r.StartedAt) {
 		return policy.ErrInvalid
 	}
 	expected := "completed"

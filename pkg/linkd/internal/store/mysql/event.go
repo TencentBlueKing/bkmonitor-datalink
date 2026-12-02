@@ -38,11 +38,8 @@ func (r *Repository) createEvent(ctx context.Context, event domain.Event) (store
 	if err != nil {
 		return store.CreateEventResult{}, fmt.Errorf("%w: normalize event: %w", store.ErrInvalidArgument, err)
 	}
-	if err := domain.ValidateNewEvent(normalized); err != nil {
+	if err := domain.ValidateNormalizedNewEvent(normalized); err != nil {
 		return store.CreateEventResult{}, fmt.Errorf("%w: validate new event: %w", store.ErrInvalidArgument, err)
-	}
-	if err := validateIdentity(normalized.BKTenantID, "event_id", normalized.EventID); err != nil {
-		return store.CreateEventResult{}, err
 	}
 	payload, err := encodeEvent(normalized)
 	if err != nil {

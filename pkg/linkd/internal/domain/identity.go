@@ -15,7 +15,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -29,10 +28,7 @@ const (
 	alertIDDomain       = "linkd:alert"
 )
 
-var (
-	identityPartPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	entityIDEncoding    = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
-)
+var entityIDEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
 // ParsedEntityID 是 EventID 或 AlertID 中按 UTC 秒解释的路由时间。
 // 租户和来源使用对象字段及仓储作用域，不从 ID 推断。
@@ -95,10 +91,49 @@ func ValidateIdentityPart(name, value string, maximum int) error {
 	if len(value) < 1 || len(value) > maximum {
 		return fmt.Errorf("%s length must be between 1 and %d bytes", name, maximum)
 	}
-	if !identityPartPattern.MatchString(value) {
+	if !isIdentityPart(value) {
 		return fmt.Errorf("%s has invalid format: %q", name, value)
 	}
 	return nil
+}
+
+func isIdentityPart(value string) bool {
+	if len(value) == 0 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validateEntityIDInput(bkTenantID, eventSourceID, stableSourceID string, timestamp time.Time) error {

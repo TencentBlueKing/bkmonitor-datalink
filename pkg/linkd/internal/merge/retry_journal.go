@@ -28,17 +28,18 @@ type RetryDocuments interface {
 }
 
 func decodeRetry(raw json.RawMessage) (RetryRequest, error) {
+	return decodeRetryRequest(raw, true)
+}
+
+func decodeRetryRequest(raw json.RawMessage, validate bool) (RetryRequest, error) {
 	var r RetryRequest
-	if len(raw) > 64<<10 || json.Unmarshal(raw, &r) != nil || r.Validate() != nil {
+	if len(raw) > 64<<10 || json.Unmarshal(raw, &r) != nil || (validate && r.Validate() != nil) {
 		return r, policy.ErrInvalid
 	}
 	return r, nil
 }
 
 func (j *Journal) saveRetry(ctx context.Context, r RetryRequest, version string) error {
-	if r.Validate() != nil {
-		return policy.ErrInvalid
-	}
 	b, e := json.Marshal(r)
 	if e != nil || len(b) > 64<<10 {
 		return policy.ErrInvalid
@@ -51,7 +52,11 @@ func (j *Journal) FindRetry(ctx context.Context, c RetryCommand) (StoredRetry, e
 	if c.Validate() != nil {
 		return StoredRetry{}, policy.ErrInvalid
 	}
-	r, e := j.GetRetry(ctx, c.TenantID, c.Kind, c.TargetID, c.id())
+	return j.findRetry(ctx, c, true)
+}
+
+func (j *Journal) findRetry(ctx context.Context, c RetryCommand, validateDecoded bool) (StoredRetry, error) {
+	r, e := j.getRetry(ctx, c.TenantID, c.Kind, c.TargetID, c.id(), validateDecoded)
 	if e != nil {
 		return r, e
 	}
@@ -66,7 +71,14 @@ func (j *Journal) EnqueueRetry(ctx context.Context, c RetryCommand, at time.Time
 	if c.Validate() != nil || at.IsZero() {
 		return StoredRetry{}, policy.ErrInvalid
 	}
-	if r, e := j.FindRetry(ctx, c); e == nil {
+	return j.enqueueRetryValidated(ctx, c, at)
+}
+
+func (j *Journal) enqueueRetryValidated(ctx context.Context, c RetryCommand, at time.Time) (StoredRetry, error) {
+	if at.IsZero() {
+		return StoredRetry{}, policy.ErrInvalid
+	}
+	if r, e := j.findRetry(ctx, c, true); e == nil {
 		return r, nil
 	} else if !errors.Is(e, policy.ErrNotFound) {
 		return r, e
@@ -93,7 +105,7 @@ func (j *Journal) EnqueueRetry(ctx context.Context, c RetryCommand, at time.Time
 	if e := j.saveRetry(ctx, r, ""); e != nil && !errors.Is(e, policy.ErrConflict) {
 		return StoredRetry{}, e
 	}
-	return j.FindRetry(ctx, c)
+	return j.findRetry(ctx, c, false)
 }
 
 // GetRetry 精确读取原目标的持久请求，不依赖 Redis 窗口。
@@ -101,11 +113,15 @@ func (j *Journal) GetRetry(ctx context.Context, tenant, kind, id, requestID stri
 	if !retryScope(tenant, kind, id) || !retryHash(requestID) {
 		return StoredRetry{}, policy.ErrInvalid
 	}
+	return j.getRetry(ctx, tenant, kind, id, requestID, true)
+}
+
+func (j *Journal) getRetry(ctx context.Context, tenant, kind, id, requestID string, validateDecoded bool) (StoredRetry, error) {
 	raw, version, e := j.docs.Get(ctx, "merge_requests", retryPrefix(tenant, kind, id)+requestID)
 	if e != nil {
 		return StoredRetry{}, e
 	}
-	r, e := decodeRetry(raw)
+	r, e := decodeRetryRequest(raw, validateDecoded)
 	if e != nil || version == "" {
 		return StoredRetry{}, policy.ErrInvalid
 	}
@@ -133,7 +149,7 @@ func (j *Journal) StartRetry(ctx context.Context, s StoredRetry, at time.Time) (
 	if e := j.saveRetry(ctx, r, s.Version); e != nil {
 		return StoredRetry{}, e
 	}
-	saved, err := j.GetRetry(ctx, r.Command.TenantID, r.Command.Kind, r.Command.TargetID, r.ID)
+	saved, err := j.getRetry(ctx, r.Command.TenantID, r.Command.Kind, r.Command.TargetID, r.ID, false)
 	if err != nil {
 		return StoredRetry{}, err
 	}
@@ -149,7 +165,7 @@ func (j *Journal) FinishRetry(ctx context.Context, s StoredRetry, result RetryRe
 	if s.Version == "" || r.Validate() != nil || r.State != "pending" || r.StartedAt == nil {
 		return StoredRetry{}, policy.ErrInvalid
 	}
-	if result.Validate(r.Command, r.WindowID) != nil {
+	if result.validateBody(r.Command, r.WindowID) != nil {
 		return StoredRetry{}, policy.ErrInvalid
 	}
 	// JSON 不保留进程内单调时钟；在 CAS 后读回核对前固定 UTC 精度，避免成功写入被误报冲突。
@@ -169,7 +185,7 @@ func (j *Journal) FinishRetry(ctx context.Context, s StoredRetry, result RetryRe
 	if e := j.saveRetry(ctx, r, s.Version); e != nil {
 		return StoredRetry{}, e
 	}
-	saved, err := j.GetRetry(ctx, r.Command.TenantID, r.Command.Kind, r.Command.TargetID, r.ID)
+	saved, err := j.getRetry(ctx, r.Command.TenantID, r.Command.Kind, r.Command.TargetID, r.ID, false)
 	if err != nil {
 		return StoredRetry{}, err
 	}

@@ -11,7 +11,6 @@ package redisstate
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,7 +74,7 @@ type MergeVerdict struct {
 	MemberIDs   []string `json:"member_ids"`
 }
 
-func mergeHash(v string) bool { raw, err := hex.DecodeString(v); return err == nil && len(raw) == 32 }
+func mergeHash(v string) bool { return isHex64(v) }
 
 func (r MergeRequest) validate() error {
 	if domain.ValidateIdentityPart("tenant", r.TenantID, 64) != nil || r.Policy.Validate() != nil || !mergeHash(r.GroupKey) || r.Member.Validate() != nil {

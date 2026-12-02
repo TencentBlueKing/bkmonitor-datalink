@@ -33,9 +33,6 @@ func (r *Repository) CreateAlert(ctx context.Context, alert domain.Alert) (store
 	if err := domain.ValidateAlertCreation(normalized); err != nil {
 		return store.CreateAlertResult{}, fmt.Errorf("%w: %w", store.ErrInvalidArgument, err)
 	}
-	if err := validateAlertIdentityColumns(normalized); err != nil {
-		return store.CreateAlertResult{}, err
-	}
 	payload, err := encodeAlert(normalized)
 	if err != nil {
 		return store.CreateAlertResult{}, err
@@ -128,10 +125,14 @@ func (r *Repository) FindActiveAlert(ctx context.Context, key store.ActiveAlertK
 	if err := contextError(ctx); err != nil {
 		return store.StoredAlert{}, err
 	}
-	for name, value := range map[string]string{"bk_tenant_id": key.BKTenantID, "event_source_id": key.EventSourceID, "fingerprint": key.Fingerprint} {
-		if err := validateIdentityPart(name, value); err != nil {
-			return store.StoredAlert{}, err
-		}
+	if err := validateIdentityPart("bk_tenant_id", key.BKTenantID); err != nil {
+		return store.StoredAlert{}, err
+	}
+	if err := validateIdentityPart("event_source_id", key.EventSourceID); err != nil {
+		return store.StoredAlert{}, err
+	}
+	if err := validateIdentityPart("fingerprint", key.Fingerprint); err != nil {
+		return store.StoredAlert{}, err
 	}
 	stored, err := scanStoredAlert(r.db.QueryRowContext(ctx, `SELECT `+storedAlertColumns+` FROM linkd_alerts WHERE bk_tenant_id=? AND event_source_id=? AND fingerprint=? AND active_marker=1`, key.BKTenantID, key.EventSourceID, key.Fingerprint))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -222,13 +223,4 @@ func (r *Repository) writeAlert(ctx context.Context, w alertWrite) (store.Stored
 		return store.StoredAlert{}, err
 	}
 	return store.StoredAlert{Alert: normalized, Version: versionToken(expectedVersion + 1)}, nil
-}
-
-func validateAlertIdentityColumns(alert domain.Alert) error {
-	for name, value := range map[string]string{"bk_tenant_id": alert.BKTenantID, "alert_id": alert.AlertID, "event_source_id": alert.EventSourceID, "fingerprint": alert.Fingerprint} {
-		if err := validateIdentityPart(name, value); err != nil {
-			return err
-		}
-	}
-	return nil
 }

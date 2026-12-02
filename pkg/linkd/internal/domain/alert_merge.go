@@ -10,7 +10,6 @@
 package domain
 
 import (
-	"encoding/hex"
 	"fmt"
 	"reflect"
 	"slices"
@@ -40,11 +39,8 @@ func (w MergeWait) Clone() MergeWait {
 
 // Validate 检查身份、首次条件组与固定半开区间；最多 32 个条件组、一天窗口。
 func (w MergeWait) Validate() error {
-	for _, v := range []string{w.WindowID, w.GroupKey} {
-		raw, err := hex.DecodeString(v)
-		if err != nil || len(raw) != 32 {
-			return fmt.Errorf("invalid merge identity")
-		}
+	if !isHex64(w.WindowID) || !isHex64(w.GroupKey) {
+		return fmt.Errorf("invalid merge identity")
 	}
 	if err := w.Policy.Validate(); err != nil {
 		return err
@@ -124,8 +120,7 @@ func (m *AlertMerge) Validate(status AlertStatus) error {
 		return fmt.Errorf("terminal alert cannot wait for merge")
 	}
 	for i, id := range m.RelationIDs {
-		raw, err := hex.DecodeString(id)
-		if err != nil || len(raw) != 32 || (i > 0 && m.RelationIDs[i-1] >= id) {
+		if !isHex64(id) || (i > 0 && m.RelationIDs[i-1] >= id) {
 			return fmt.Errorf("invalid merge relation identity")
 		}
 	}
@@ -152,8 +147,7 @@ func (m *AlertMerge) Validate(status AlertStatus) error {
 		if m.RelationsReady && (m.State != "merged" || len(m.RelationIDs) == 0) {
 			return fmt.Errorf("ready aggregate requires relation summary")
 		}
-		raw, err := hex.DecodeString(m.OperationID)
-		if err != nil || len(raw) != 32 || len(m.Pending) > 0 {
+		if !isHex64(m.OperationID) || len(m.Pending) > 0 {
 			return fmt.Errorf("invalid aggregate origin")
 		}
 	}
@@ -261,11 +255,8 @@ func (c *AlertMergeChange) Validate(a Alert) error {
 	if err := ValidateIdentityPart("merge operation", c.OperationID, 128); err != nil {
 		return err
 	}
-	for _, id := range []string{c.WindowID} {
-		raw, err := hex.DecodeString(id)
-		if err != nil || len(raw) != 32 {
-			return fmt.Errorf("invalid merge change identity")
-		}
+	if !isHex64(c.WindowID) {
+		return fmt.Errorf("invalid merge change identity")
 	}
 	if (a.Status != AlertStatusActive && c.Kind != "parent_recover") || c.Before == nil || c.After == nil || c.EffectiveAt.IsZero() || !c.EffectiveAt.Equal(a.UpdateAt) || c.Before.Validate(AlertStatusActive) != nil || c.After.Validate(a.Status) != nil || !reflect.DeepEqual(c.After, a.Merge) {
 		return fmt.Errorf("invalid merge change snapshots")
@@ -292,8 +283,7 @@ func (c *AlertMergeChange) Validate(a Alert) error {
 	case "parent_ready":
 		expected, changed, err = c.Before.WithReadyRelation(c.RelationID)
 	case "parent_recover":
-		raw, identityErr := hex.DecodeString(c.RelationID)
-		if identityErr != nil || len(raw) != 32 || c.Before.Role != "aggregate" || a.Status != AlertStatusRecovered || a.EndType != AlertEndTypeSystem || a.EndReason != "merge_members_ended" || a.EndAt == nil || !a.EndAt.Equal(c.EffectiveAt) || c.ActionReady != (a.Admission.AdmittedAt != nil) {
+		if !isHex64(c.RelationID) || c.Before.Role != "aggregate" || a.Status != AlertStatusRecovered || a.EndType != AlertEndTypeSystem || a.EndReason != "merge_members_ended" || a.EndAt == nil || !a.EndAt.Equal(c.EffectiveAt) || c.ActionReady != (a.Admission.AdmittedAt != nil) {
 			return fmt.Errorf("invalid merge parent recovery")
 		}
 		expected, changed = c.Before.Clone(), true
@@ -311,8 +301,7 @@ func (c *AlertMergeChange) Validate(a Alert) error {
 
 // LinkRelation 将一个原始成员的指定等待转为关系引用，保留其他窗口和关系。
 func (m *AlertMerge) LinkRelation(window, relation string) (*AlertMerge, bool, error) {
-	raw, err := hex.DecodeString(relation)
-	if err != nil || len(raw) != 32 || m == nil || m.Role != "original" {
+	if !isHex64(relation) || m == nil || m.Role != "original" {
 		return nil, false, fmt.Errorf("invalid member relation")
 	}
 	result, removed := m.ReleaseWindow(window)
@@ -334,8 +323,7 @@ func (m *AlertMerge) LinkRelation(window, relation string) (*AlertMerge, bool, e
 
 // WithReadyRelation 只更新 aggregate 的关系摘要；调用方须先确认完整持久化关系，不能用于原始成员。
 func (m *AlertMerge) WithReadyRelation(relation string) (*AlertMerge, bool, error) {
-	raw, err := hex.DecodeString(relation)
-	if err != nil || len(raw) != 32 || m == nil || m.Role != "aggregate" {
+	if !isHex64(relation) || m == nil || m.Role != "aggregate" {
 		return nil, false, fmt.Errorf("invalid aggregate relation")
 	}
 	result := m.Clone()
@@ -357,8 +345,7 @@ func (m *AlertMerge) WithReadyRelation(relation string) (*AlertMerge, bool, erro
 
 // WithoutRelation 只解除指定关系及其窗口，不改变其他关系、窗口或原始告警的生命周期。
 func (m *AlertMerge) WithoutRelation(window, relation string) (*AlertMerge, bool, error) {
-	raw, err := hex.DecodeString(relation)
-	if err != nil || len(raw) != 32 {
+	if !isHex64(relation) {
 		return nil, false, fmt.Errorf("invalid relation identity")
 	}
 	if m == nil {

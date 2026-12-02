@@ -44,7 +44,7 @@ func (p *Processor) PrepareMergeMemberBatchChange(ctx context.Context, current, 
 			return update, false, store.ErrInvalidTransition
 		}
 	} else {
-		if parent.Version.IsZero() || parent.Alert.Validate() != nil || parent.Alert.Status != domain.AlertStatusActive {
+		if parent.Version.IsZero() || parent.Alert.ValidateState() != nil || parent.Alert.Status != domain.AlertStatusActive {
 			return update, false, store.ErrInvalidTransition
 		}
 	}

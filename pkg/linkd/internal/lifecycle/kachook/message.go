@@ -52,7 +52,7 @@ func convertFieldsWithLevel(input lifecycle.FinalHookInput, resolve func(string)
 	if err := input.Cause.Validate(); err != nil {
 		return kingeye.AlarmMessage{}, fmt.Errorf("KAC alarm cause: %w", err)
 	}
-	if err := input.Alert.Validate(); err != nil {
+	if err := input.Alert.ValidateState(); err != nil {
 		return kingeye.AlarmMessage{}, fmt.Errorf("KAC alarm alert: %w", err)
 	}
 	effective, err := view.EnrichedAlert(input.Alert)

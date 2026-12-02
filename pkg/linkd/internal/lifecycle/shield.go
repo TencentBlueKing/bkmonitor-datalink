@@ -115,7 +115,7 @@ func (p *Processor) planAdmission(ctx context.Context, event domain.Event, snaps
 				plan.Logs = append(plan.Logs, log)
 			}
 		}
-		if err := a.Validate(); err != nil {
+		if err := a.ValidateState(); err != nil {
 			return err
 		}
 	}

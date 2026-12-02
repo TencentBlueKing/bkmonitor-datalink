@@ -39,7 +39,7 @@ func (p *Processor) readMergeAlert(ctx context.Context, tenant, id string) (stor
 	if err != nil {
 		return store.StoredAlert{}, err
 	}
-	if current.Version.IsZero() || current.Alert.BKTenantID != tenant || current.Alert.AlertID != id || current.Alert.Validate() != nil {
+	if current.Version.IsZero() || current.Alert.BKTenantID != tenant || current.Alert.AlertID != id || current.Alert.ValidateState() != nil {
 		return store.StoredAlert{}, fmt.Errorf("%w: merge alert scope or snapshot invalid", store.ErrInvalidArgument)
 	}
 	return current, nil

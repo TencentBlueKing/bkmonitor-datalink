@@ -116,7 +116,7 @@ func (a *API) requestSuppressionCheck(w http.ResponseWriter, r *http.Request) {
 		suppressionCheckFailure(w, err)
 		return
 	}
-	if result.Validate() != nil || result.Command != c {
+	if result.Command != c {
 		policyFailure(w, policy.ErrUnavailable)
 		return
 	}
@@ -162,10 +162,6 @@ func (a *API) readSuppressionChecks(w http.ResponseWriter, r *http.Request, exac
 	valid := func(q suppressioncheck.Request) bool {
 		if q.Command.TenantID != tenant || q.Command.Kind != kind || q.Command.WindowID != id {
 			policyFailure(w, policy.ErrAccess)
-			return false
-		}
-		if q.Validate() != nil {
-			policyFailure(w, policy.ErrUnavailable)
 			return false
 		}
 		return true

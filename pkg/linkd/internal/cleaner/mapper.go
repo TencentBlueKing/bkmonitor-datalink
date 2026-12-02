@@ -60,7 +60,8 @@ func (m *Mapper) MapMessage(ctx context.Context, message consume.Message) (domai
 	if err != nil {
 		return domain.Event{}, err
 	}
-	return m.factory.Build(raw, draft)
+	_, payloadValidated := m.cleaner.(StandardCleaner)
+	return m.factory.build(raw, draft, payloadValidated)
 }
 
 // PrepareMessage 预计算租户和 order key，使同一 fingerprint 在单进程内串行。

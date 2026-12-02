@@ -225,8 +225,12 @@ func requestID(c Command) string {
 func requestKey(r Request) string { return alertPrefix(r.Command.TenantID, r.Command.AlertID) + r.ID }
 
 func decodeRequest(raw json.RawMessage) (Request, error) {
+	return decodeRequestChecked(raw, true)
+}
+
+func decodeRequestChecked(raw json.RawMessage, validate bool) (Request, error) {
 	var r Request
-	if len(raw) > MaxDocumentBytes || json.Unmarshal(raw, &r) != nil || r.Validate() != nil {
+	if len(raw) > MaxDocumentBytes || json.Unmarshal(raw, &r) != nil || (validate && r.Validate() != nil) {
 		return r, policy.ErrInvalid
 	}
 	return r, nil
@@ -237,7 +241,11 @@ func (j *Journal) FindCommand(ctx context.Context, c Command) (StoredRequest, er
 	if c.Validate() != nil {
 		return StoredRequest{}, policy.ErrInvalid
 	}
-	r, err := j.GetRequest(ctx, c.TenantID, c.AlertID, requestID(c))
+	return j.findCommand(ctx, c, true)
+}
+
+func (j *Journal) findCommand(ctx context.Context, c Command, validateDecoded bool) (StoredRequest, error) {
+	r, err := j.getRequest(ctx, c.TenantID, c.AlertID, requestID(c), validateDecoded)
 	if err != nil {
 		return r, err
 	}
@@ -252,7 +260,7 @@ func (j *Journal) Enqueue(ctx context.Context, c Command, at time.Time) (StoredR
 	if c.Validate() != nil || at.IsZero() {
 		return StoredRequest{}, policy.ErrInvalid
 	}
-	if r, err := j.FindCommand(ctx, c); err == nil {
+	if r, err := j.findCommand(ctx, c, true); err == nil {
 		return r, nil
 	} else if !errors.Is(err, policy.ErrNotFound) {
 		return r, err
@@ -272,7 +280,7 @@ func (j *Journal) Enqueue(ctx context.Context, c Command, at time.Time) (StoredR
 	if err := j.docs.Put(ctx, "shield_requests", requestKey(r), "", raw); err != nil && !errors.Is(err, policy.ErrConflict) {
 		return StoredRequest{}, err
 	}
-	return j.FindCommand(ctx, c)
+	return j.findCommand(ctx, c, false)
 }
 
 // GetRequest 按明确租户和 Alert 精确读取请求，不接受跨作用域记录。
@@ -280,11 +288,15 @@ func (j *Journal) GetRequest(ctx context.Context, tenant, alert, id string) (Sto
 	if validScope(tenant, alert) != nil || !hashID(id) {
 		return StoredRequest{}, policy.ErrInvalid
 	}
+	return j.getRequest(ctx, tenant, alert, id, true)
+}
+
+func (j *Journal) getRequest(ctx context.Context, tenant, alert, id string, validateDecoded bool) (StoredRequest, error) {
 	raw, version, err := j.docs.Get(ctx, "shield_requests", alertPrefix(tenant, alert)+id)
 	if err != nil {
 		return StoredRequest{}, err
 	}
-	r, err := decodeRequest(raw)
+	r, err := decodeRequestChecked(raw, validateDecoded)
 	if err != nil || version == "" {
 		return StoredRequest{}, policy.ErrInvalid
 	}
@@ -309,7 +321,7 @@ func (j *Journal) Finish(ctx context.Context, current StoredRequest, result Chec
 	} else if result.ErrorCode != "" {
 		r.State = "failed"
 	}
-	if r.Validate() != nil {
+	if r.CompletedAt.Before(r.CreatedAt) || result.TenantID != r.Command.TenantID || result.AlertID != r.Command.AlertID || result.Trigger != "request" || result.RequestID != r.ID {
 		return StoredRequest{}, policy.ErrInvalid
 	}
 	raw, _ := json.Marshal(r)
@@ -319,7 +331,7 @@ func (j *Journal) Finish(ctx context.Context, current StoredRequest, result Chec
 	if err := j.docs.Put(ctx, "shield_requests", requestKey(r), current.Version, raw); err != nil {
 		return StoredRequest{}, err
 	}
-	return j.GetRequest(ctx, r.Command.TenantID, r.Command.AlertID, r.ID)
+	return j.getRequest(ctx, r.Command.TenantID, r.Command.AlertID, r.ID, false)
 }
 
 // SaveLatest 只更新一个 Alert 的最新诊断，旧的慢请求不覆盖已经记录的较新检查。

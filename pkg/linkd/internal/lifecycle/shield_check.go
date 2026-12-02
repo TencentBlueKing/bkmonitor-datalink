@@ -67,7 +67,7 @@ func (p *Processor) RecheckShield(ctx context.Context, tenant, id string, expect
 		if err != nil {
 			return report, err
 		}
-		if current.Version.IsZero() || current.Alert.Validate() != nil || current.Alert.BKTenantID != tenant || current.Alert.AlertID != id {
+		if current.Version.IsZero() || current.Alert.ValidateState() != nil || current.Alert.BKTenantID != tenant || current.Alert.AlertID != id {
 			return report, store.ErrInvalidArgument
 		}
 		now, err := p.now()

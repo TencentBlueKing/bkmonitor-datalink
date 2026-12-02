@@ -29,16 +29,24 @@ type Window struct {
 	Missing bool `json:"missing,omitempty"`
 }
 
-// Validate 检查类型对应身份和已知/未知代次，未知不能伪装为空代次的正常窗口。
-func (w Window) Validate(kind string) error {
-	parts := strings.Split(w.ID, ":")
+// ValidWindowID 检查抑制方式与窗口 ID 格式是否匹配。
+func ValidWindowID(kind, id string) bool {
+	parts := strings.Split(id, ":")
 	if (kind == "clip" && len(parts) != 2) || (kind == "aggregation" && len(parts) != 1) || (kind != "clip" && kind != "aggregation") {
-		return policy.ErrInvalid
+		return false
 	}
 	for _, part := range parts {
 		if !hashID(part) {
-			return policy.ErrInvalid
+			return false
 		}
+	}
+	return true
+}
+
+// Validate 检查类型对应身份和已知/未知代次，未知不能伪装为空代次的正常窗口。
+func (w Window) Validate(kind string) error {
+	if !ValidWindowID(kind, w.ID) {
+		return policy.ErrInvalid
 	}
 	if w.Missing {
 		if kind != "clip" || w.Epoch != "" {
@@ -55,7 +63,7 @@ func ValidWindowFilter(kind, id, epoch string) bool {
 	if kind != "" && kind != "clip" && kind != "aggregation" {
 		return false
 	}
-	if id != "" && (Window{ID: id, Epoch: "filter"}).Validate(kind) != nil {
+	if id != "" && !ValidWindowID(kind, id) {
 		return false
 	}
 	return len(epoch) <= domain.EntityIDMaxBytes && (epoch == "" || id != "")

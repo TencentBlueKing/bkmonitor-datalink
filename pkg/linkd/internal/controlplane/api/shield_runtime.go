@@ -183,7 +183,7 @@ func (a *API) listShieldRuntime(w http.ResponseWriter, r *http.Request) {
 			policyFailure(w, policy.ErrAccess)
 			return
 		}
-		if v.AlertID <= last || v.Validate() != nil || s.Version.IsZero() || !store.HasShieldWork(v) {
+		if v.AlertID <= last || v.ValidateState() != nil || s.Version.IsZero() || !store.HasShieldWork(v) {
 			policyFailure(w, policy.ErrUnavailable)
 			return
 		}
@@ -213,7 +213,7 @@ func (s *ShieldRuntime) get(ctx context.Context, tenant, id string) (domain.Aler
 	if saved.Alert.BKTenantID != tenant || saved.Alert.AlertID != id {
 		return domain.Alert{}, policy.ErrAccess
 	}
-	if saved.Version.IsZero() || saved.Alert.Validate() != nil {
+	if saved.Version.IsZero() || saved.Alert.ValidateState() != nil {
 		return domain.Alert{}, policy.ErrUnavailable
 	}
 	return saved.Alert, nil

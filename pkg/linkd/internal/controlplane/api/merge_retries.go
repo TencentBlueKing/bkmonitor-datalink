@@ -116,7 +116,7 @@ func (a *API) requestMergeRetry(w http.ResponseWriter, r *http.Request) {
 		mergeRetryFailure(w, err)
 		return
 	}
-	if result.Validate() != nil || result.Command != c {
+	if result.Command != c {
 		policyFailure(w, policy.ErrUnavailable)
 		return
 	}
@@ -162,10 +162,6 @@ func (a *API) readMergeRetries(w http.ResponseWriter, r *http.Request, exact boo
 	valid := func(q merge.RetryRequest) bool {
 		if q.Command.TenantID != tenant || q.Command.Kind != kind || q.Command.TargetID != id {
 			policyFailure(w, policy.ErrAccess)
-			return false
-		}
-		if q.Validate() != nil {
-			policyFailure(w, policy.ErrUnavailable)
 			return false
 		}
 		return true
@@ -271,7 +267,7 @@ func (a *API) mergeRetryPoint(w http.ResponseWriter, r *http.Request) {
 		mergeRetryFailure(w, err)
 		return
 	}
-	if point.Validate() != nil || point.TenantID != tenant || point.Kind != kind || point.TargetID != id {
+	if point.TenantID != tenant || point.Kind != kind || point.TargetID != id {
 		policyFailure(w, policy.ErrUnavailable)
 		return
 	}

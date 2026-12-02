@@ -30,7 +30,7 @@ func decodeSnapshot(raw json.RawMessage, tenant, id, alert string) (Snapshot, er
 	if value.TenantID != tenant || value.DecisionID != id || value.Alert.BKTenantID != tenant || value.Alert.AlertID != alert {
 		return Snapshot{}, policy.ErrAccess
 	}
-	if err := value.Alert.Validate(); err != nil {
+	if err := value.Alert.ValidateState(); err != nil {
 		return Snapshot{}, err
 	}
 	return value, nil

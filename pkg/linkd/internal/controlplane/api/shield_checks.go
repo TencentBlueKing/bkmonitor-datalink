@@ -76,10 +76,6 @@ func (a *API) shieldLatestCheck(w http.ResponseWriter, r *http.Request) {
 		shieldFailure(w, policy.ErrAccess)
 		return
 	}
-	if c.Validate() != nil {
-		shieldFailure(w, policy.ErrUnavailable)
-		return
-	}
 	writePolicyRuntime(w, map[string]any{"bk_tenant_id": q.tenant, "alert_id": q.alert, "check": c})
 }
 
@@ -117,10 +113,6 @@ func (a *API) shieldRequestHistory(w http.ResponseWriter, r *http.Request) {
 			shieldFailure(w, policy.ErrAccess)
 			return
 		}
-		if v.Validate() != nil {
-			shieldFailure(w, policy.ErrUnavailable)
-			return
-		}
 	}
 	if p.Items == nil {
 		p.Items = []shieldcheck.Request{}
@@ -152,10 +144,6 @@ func (a *API) shieldRequestDetail(w http.ResponseWriter, r *http.Request) {
 	v := value.Request
 	if v.Command.TenantID != q.tenant || v.Command.AlertID != q.alert || v.ID != r.PathValue("request") {
 		shieldFailure(w, policy.ErrAccess)
-		return
-	}
-	if v.Validate() != nil {
-		shieldFailure(w, policy.ErrUnavailable)
 		return
 	}
 	writePolicyRuntime(w, v)
@@ -198,7 +186,7 @@ func (a *API) requestShieldCheck(w http.ResponseWriter, r *http.Request) {
 		shieldFailure(w, err)
 		return
 	}
-	if result.Validate() != nil || result.Command != c {
+	if result.Command != c {
 		shieldFailure(w, policy.ErrUnavailable)
 		return
 	}

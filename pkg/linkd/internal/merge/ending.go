@@ -133,7 +133,7 @@ func validateUnlinkedMember(r domain.MergeRelation, id string, actual store.Stor
 		return err
 	}
 	a := actual.Alert
-	if actual.Version.IsZero() || a.Validate() != nil || a.MergeChange != nil || a.PolicyChange != nil {
+	if actual.Version.IsZero() || a.ValidateState() != nil || a.MergeChange != nil || a.PolicyChange != nil {
 		return fmt.Errorf("incomplete merge member unlink")
 	}
 	if a.BKTenantID != r.TenantID || a.AlertID != id {

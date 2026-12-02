@@ -84,13 +84,30 @@ func (i Identity) Validate() error {
 	if err := domain.ValidateIdentityPart("tenant", i.TenantID, 64); err != nil {
 		return err
 	}
-	if err := domain.ValidateIdentityPart("source", i.SourceID, 32); err != nil {
+	return validateSourceFingerprint(i.SourceID, i.Fingerprint)
+}
+
+func validateSourceFingerprint(sourceID, fingerprint string) error {
+	if err := domain.ValidateIdentityPart("source", sourceID, 32); err != nil {
 		return err
 	}
-	if i.Fingerprint == "" || len(i.Fingerprint) > 128 {
+	if fingerprint == "" || len(fingerprint) > 128 {
 		return fmt.Errorf("invalid fingerprint")
 	}
 	return nil
+}
+
+func isHex64(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // ClipRequest 的 At 必须来自当前内存策略上下文，EventID 在多等级和重试间相同。
@@ -123,8 +140,7 @@ func (r ClipRequest) validate() error {
 	if err := domain.ValidateIdentityPart("policy id", r.PolicyID, 80); err != nil {
 		return err
 	}
-	bytes, err := hex.DecodeString(r.Digest)
-	if err != nil || len(bytes) != 32 || r.Version < 1 || r.Version >= 1<<53 {
+	if !isHex64(r.Digest) || r.Version < 1 || r.Version >= 1<<53 {
 		return fmt.Errorf("invalid policy release")
 	}
 	if r.EventID == "" || len(r.EventID) > domain.EntityIDMaxBytes || r.At.IsZero() || r.At.UnixMilli() < 0 || r.At.UnixMilli() > 1<<46 || r.Duration < time.Second || r.Duration > 30*24*time.Hour || r.Duration%time.Second != 0 || r.Threshold < 1 || r.Threshold > 10000 {

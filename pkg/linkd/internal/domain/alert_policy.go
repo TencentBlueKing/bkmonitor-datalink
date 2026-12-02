@@ -10,7 +10,6 @@
 package domain
 
 import (
-	"encoding/hex"
 	"fmt"
 	"reflect"
 	"slices"
@@ -28,8 +27,7 @@ func (p PolicyVersion) Validate() error {
 	if err := ValidateIdentityPart("policy id", p.ID, 80); err != nil {
 		return err
 	}
-	raw, err := hex.DecodeString(p.Digest)
-	if err != nil || len(raw) != 32 || p.Version < 1 || p.Version >= 1<<53 {
+	if !isHex64(p.Digest) || p.Version < 1 || p.Version >= 1<<53 {
 		return fmt.Errorf("invalid policy version")
 	}
 	return nil
@@ -145,8 +143,7 @@ func (s AlertShield) Validate(alertID string, status AlertStatus) error {
 				return fmt.Errorf("invalid shield period")
 			}
 		}
-		raw, err := hex.DecodeString(b.BindingID)
-		if err != nil || len(raw) != 32 || seen[b.BindingID] || b.BoundAt.IsZero() || b.SourceEventID == "" || len(b.SourceEventID) > EntityIDMaxBytes || b.Severity == "" || len(b.Severity) > 32 || len(b.Reason) > 4096 {
+		if !isHex64(b.BindingID) || seen[b.BindingID] || b.BoundAt.IsZero() || b.SourceEventID == "" || len(b.SourceEventID) > EntityIDMaxBytes || b.Severity == "" || len(b.Severity) > 32 || len(b.Reason) > 4096 {
 			return fmt.Errorf("invalid shield binding")
 		}
 		switch b.Origin {
@@ -170,7 +167,7 @@ func (s AlertShield) Validate(alertID string, status AlertStatus) error {
 		}
 		switch b.Type {
 		case "time_shield":
-			if raw, err := hex.DecodeString(b.ActivationID); err != nil || len(raw) != 32 {
+			if !isHex64(b.ActivationID) {
 				return fmt.Errorf("time shield requires activation identity")
 			}
 			if b.Mode != "" || b.MainAlertID != "" || b.MainCandidate != nil {
@@ -356,8 +353,7 @@ func (o *AlertShieldOperation) clone() *AlertShieldOperation {
 }
 
 func (o AlertShieldOperation) validate() error {
-	raw, err := hex.DecodeString(o.RequestHash)
-	if ValidateIdentityPart("shield operation", o.ID, 128) != nil || err != nil || len(raw) != 32 || hex.EncodeToString(raw) != o.RequestHash {
+	if ValidateIdentityPart("shield operation", o.ID, 128) != nil || !isLowerHex64(o.RequestHash) {
 		return fmt.Errorf("invalid shield operation")
 	}
 	return nil

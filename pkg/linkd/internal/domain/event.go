@@ -13,12 +13,9 @@ import (
 	"cmp"
 	"fmt"
 	"reflect"
-	"regexp"
 	"slices"
 	"time"
 )
-
-var eventSourceIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // Event 是来源消息经过 SourceCleaner 和通用事件工厂标准化后的事件事实。
 // 来源事实创建后不可覆盖；Lifecycle 只能冻结 EventEnrichment 并追加 RelatedAlertIDs。
@@ -157,7 +154,7 @@ func (e Event) ValidateIdentity() error {
 	if err := ValidateIdentityPart("bk_tenant_id", e.BKTenantID, 64); err != nil {
 		return err
 	}
-	if len(e.EventSourceID) > 32 || !eventSourceIDPattern.MatchString(e.EventSourceID) {
+	if len(e.EventSourceID) > 32 || !isIdentityPart(e.EventSourceID) {
 		return fmt.Errorf("event event_source_id has invalid format")
 	}
 	if err := validateTextLength("event_id", e.EventID, 1, EntityIDMaxBytes); err != nil {
@@ -204,7 +201,7 @@ func (e Event) validate(validateJSON bool) error {
 	if err := ValidateIdentityPart("bk_tenant_id", e.BKTenantID, 64); err != nil {
 		return err
 	}
-	if !eventSourceIDPattern.MatchString(e.EventSourceID) {
+	if !isIdentityPart(e.EventSourceID) {
 		return fmt.Errorf("event event_source_id has invalid format: %q", e.EventSourceID)
 	}
 	for _, field := range []struct {
@@ -274,12 +271,9 @@ func ValidateNewEvent(event Event) error {
 	return validateNewEventState(event)
 }
 
-// ValidateNormalizedNewEvent 校验刚由 Event.Normalize 返回的 Event 是否可首次创建。
-// 调用方必须在其间不暴露或修改动态字段；任意外部输入仍使用 ValidateNewEvent。
+// ValidateNormalizedNewEvent 只校验刚由 Event.Normalize 完成规范化和字段校验的 Event
+// 是否满足首次创建状态，不再重复字段校验；任意外部输入仍使用 ValidateNewEvent。
 func ValidateNormalizedNewEvent(event Event) error {
-	if err := event.validate(false); err != nil {
-		return err
-	}
 	return validateNewEventState(event)
 }
 

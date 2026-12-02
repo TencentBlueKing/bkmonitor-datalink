@@ -21,6 +21,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -538,6 +539,18 @@ func TestNamedOutputsHideTheSystemLabel(t *testing.T) {
 	for _, output := range result.Outputs {
 		require.NotEmpty(t, output.Tables, "the mocked VM answers only the rewritten statement")
 	}
+}
+
+// The switch can be reloaded while a query runs: an expression sent as written with the switch off keeps bk_salt in its
+// result even if the switch is on by the time the result comes back.
+func TestSwitchTurnedOnMidQueryKeepsTheLabel(t *testing.T) {
+	switchSystemLabel(t, false)
+	ctx := metadata.InitHashID(context.Background())
+	expr, err := parser.ParseExpr(`sum without (pod) (a)`)
+	require.NoError(t, err)
+	assert.Equal(t, `sum without (pod) (a)`, hideSystemLabels(ctx, expr).String())
+	systemlabel.SetEnabled(true)
+	assert.True(t, metadata.GetQueryParams(ctx).KeepSystemLabels)
 }
 
 // GET /capabilities answers without authentication, like the health check, and follows the switch.

@@ -1612,11 +1612,12 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 }
 
 // hideSystemLabels rewrites a VM-bound expression so the system label does not change its result (query/systemlabel)
-// and records on the request whether the result keeps the label: only when the expression uses it itself. With the
-// switch off Rewrite returns the expression untouched and a zero result, so nothing is recorded or counted.
+// and records on the request whether the result keeps the label: when the expression uses it itself, or was left as
+// written because the switch was off (the switch can be reloaded while the query runs). With the switch off nothing is
+// counted.
 func hideSystemLabels(ctx context.Context, expr parser.Expr) parser.Expr {
 	expr, res := systemlabel.Rewrite(expr)
-	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit).SetSystemLabelRelabels(res.Relabels)
+	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit || res.Off).SetSystemLabelRelabels(res.Relabels)
 	if res.Explicit {
 		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelExplicit)
 	}

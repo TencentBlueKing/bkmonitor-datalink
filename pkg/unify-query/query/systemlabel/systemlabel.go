@@ -37,6 +37,9 @@ type Result struct {
 	// Explicit is set when the expression itself groups, matches or relabels on Salt. Such an expression is left as
 	// written and its result keeps Salt.
 	Explicit bool
+	// Off is set when the switch was off: the expression is left as written, so its result keeps Salt even if the
+	// switch is turned on before the result comes back.
+	Off bool
 	// WithoutAdded counts the without groupings Salt was added to.
 	WithoutAdded int
 	// IgnoringAdded counts the vector matchings Salt was added to as an ignored label.
@@ -60,7 +63,11 @@ type Result struct {
 // (Enabled) the expression is returned untouched with a zero Result.
 func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 	var res Result
-	if !Enabled() || expr == nil {
+	if !Enabled() {
+		res.Off = true
+		return expr, res
+	}
+	if expr == nil {
 		return expr, res
 	}
 	if usesSalt(expr) {

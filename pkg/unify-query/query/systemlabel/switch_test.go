@@ -43,7 +43,7 @@ func TestSwitchOffLeavesEverythingAsWritten(t *testing.T) {
 		got, res := Rewrite(expr)
 		assert.Same(t, expr, got, c.q)
 		assert.Equal(t, want, got.String(), c.q)
-		assert.Equal(t, Result{}, res, c.q)
+		assert.Equal(t, Result{Off: true}, res, c.q)
 	}
 	for _, explicit := range []string{`sum by (bk_salt) (a)`, `a / on (bk_salt) b`} {
 		expr, err := parser.ParseExpr(explicit)

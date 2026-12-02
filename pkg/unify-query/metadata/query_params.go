@@ -84,8 +84,8 @@ type QueryParams struct {
 	IsReference bool
 	IsSkipK8s   bool
 
-	// KeepSystemLabels keeps the system label in result series: set when the expression itself uses it
-	// (query/systemlabel.Rewrite), otherwise the result paths strip it.
+	// KeepSystemLabels keeps the system label in result series: set when the expression itself uses it or was left as
+	// written with the switch off (query/systemlabel.Rewrite), otherwise the result paths strip it.
 	KeepSystemLabels bool
 	// SystemLabelRelabels tells the result paths the expression rewrote labels (query/systemlabel Result.Relabels),
 	// so salted series colliding once the system label is stripped are reported apart from an ingestion defect.

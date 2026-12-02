@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metricmetadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/redis"
 	t "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
@@ -40,6 +41,10 @@ func RefreshTimeSeriesMetric(ctx context.Context, t *t.Task) error {
 	startTime := time.Now() // 记录开始时间
 	logger.Info("RefreshTimeSeriesMetric started!")
 	db := mysql.GetDBSession().DB
+	hasMetricMetaTables, probeErr := metricmetadata.ProbeSchema(ctx, db.DB())
+	if probeErr != nil {
+		logger.Warnf("RefreshTimeSeriesMetric: probe metric metadata schema failed, skipping expiry this round: %v", probeErr)
+	}
 	var tsGroupList []customreport.TimeSeriesGroup
 	if err := customreport.NewTimeSeriesGroupQuerySet(db).IsEnableEq(true).IsDeleteEq(false).All(&tsGroupList); err != nil {
 		return errors.Wrap(err, "find ts group record error")
@@ -130,6 +135,11 @@ func RefreshTimeSeriesMetric(ctx context.Context, t *t.Task) error {
 		}
 		go func(ts customreport.TimeSeriesGroup, tableIdChan chan [2]string, wg *sync.WaitGroup, ch chan struct{}, vmRt string, queryFromBkdata bool) {
 			defer func() {
+				if hasMetricMetaTables {
+					if _, expireErr := metricmetadata.ExpireGroup(ctx, db.DB(), ts.TimeSeriesGroupID, time.Now()); expireErr != nil {
+						logger.Warnf("RefreshTimeSeriesMetric: expire metric metadata group_id [%d] failed: %v", ts.TimeSeriesGroupID, expireErr)
+					}
+				}
 				<-ch
 				wg.Done()
 			}()

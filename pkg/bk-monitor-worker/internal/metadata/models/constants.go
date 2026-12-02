@@ -50,6 +50,7 @@ const (
 	OptionCustomReportDimensionValues = "dimension_values"
 	OptionSegmentedQueryEnable        = "segmented_query_enable"
 	OptionQueryRouterConfig           = "query_router_config"
+	OptionEnableMetricMetadata        = "enable_metric_metadata"
 )
 
 // MeasurementType

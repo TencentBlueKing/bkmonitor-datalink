@@ -129,38 +129,6 @@ taskConfig:
     window:
       maxDuration: 5m
       delay: 5m
-  metricmetadata:
-    batch:
-      # 达到记录数或消息字节上限时提前提交。
-      size: 30000
-      maxBytes: 16777216
-      # 消费聚合窗口时长上限，从第一条消息开始计时。
-      wait: 30s
-    queue:
-      # 队列按消息数和估算内存字节数限流，满载时阻塞读取。
-      maxMessages: 1000
-      maxBytes: 67108864
-    state:
-      # 完整状态刷新时每次查询的最大 scope 行数。
-      pageSize: 1000
-    capacity:
-      # 每个 group 的 scope 和 value 数量上限，0 表示不限制。
-      maxScopes: 0
-      maxValues: 0
-    database:
-      # 数据库操作超时。
-      timeout: 20s
-    # 数据库或 Kafka 超时后，重建运行实例前的等待时长。
-    retryInterval: 5s
-    # 退出或 rebalance 时的排空超时，必须大于 database.timeout。
-    drainTimeout: 25s
-    kafka:
-      # 消费组没有已提交位点时的起始位点：newest（默认，不回溯历史队列）或 oldest（首次接入回放全量历史消息）。
-      offsetReset: newest
-    # 过期 scope 清理周期。
-    refreshInterval: 5m
-    # 活跃 scope 的 last_seen 最小刷新间隔。
-    touchInterval: 24h
   # common: 任务通用配置
   common:
     queues:
@@ -223,6 +191,34 @@ taskConfig:
       flowClusterGroup: "default_inland"
       projectMaintainer: "admin"
       isAllowAllCmdbLevel: false
+    # metricMeta: 指标元信息消费与写入配置
+    metricMeta:
+      # 全局写入开关，需与数据源级 enable_metric_metadata 同时为真才写入。
+      enabled: false
+      # Consul 中 Kafka 配置路径：默认相对路径 metricmetadata/kafka（拼接 store.consul.pathPrefix）；以 "/" 开头时直接作为完整 Consul key。
+      consulKey: metricmetadata/kafka
+      # Kafka 消费组名。
+      consumerGroup: bkmonitor_metric_meta
+      # 单个消费窗口触发写入的最大记录数。
+      batchSize: 30000
+      # 消费聚合窗口时长上限，从窗口首条消息开始计时。
+      batchWait: 30s
+      # 单数据源最大 scope / value 数量上限，0 表示不限制。
+      maxReportScopesPerGroup: 2000
+      maxReportValuesPerGroup: 60000
+      # ConsumeClaim 到消费循环 msgCh 的缓冲消息数。
+      queueMaxMessages: 128
+      # 数据库操作超时与退出排空超时（drainTimeout 必须大于 databaseTimeout）。
+      databaseTimeout: 20s
+      drainTimeout: 25s
+      # 数据库或 Kafka 超时/1146 缺表降级后重建消费实例前的等待时长。
+      retryInterval: 5s
+      # DataID -> group_id 路由与开关快照刷新周期。
+      routeRefreshInterval: 5m
+      # 活跃 scope 刷新 last_seen 的最小间隔。
+      touchInterval: 24h
+      # 消费组无已提交位点时的起始位点：newest（默认）或 oldest。
+      kafkaOffsetReset: newest
   # apmPreCalculate: apm预计算配置
   apmPreCalculate:
     notifier:

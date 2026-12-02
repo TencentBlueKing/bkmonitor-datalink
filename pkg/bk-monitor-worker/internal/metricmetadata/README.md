@@ -1,22 +1,34 @@
 # 指标元数据消费模块
 
-`metricmetadata` 消费 Collector 通过 Kafka 上报的指标元数据，解析并合并重复记录后写入 Metadata MySQL，为自定义指标管理、按服务查询指标和 Histogram 指标族展示提供数据。
+`metricmetadata` 消费 Collector 通过 Kafka 上报的指标元数据，解析、路由并按业务数据源聚批写入 Metadata MySQL（`metadata_timeseriesreportvalue` 与 `metadata_timeseriesreportscope`），为自定义指标管理、按服务查询指标和 Histogram 指标族展示提供数据。
 
 ```mermaid
 flowchart LR
     C[Collector] --> K[Kafka]
-    K --> P[解码、路由与窗口合并]
-    P --> D[快照去重]
-    D --> DB[(MySQL)]
-    D --> A[确认 Kafka 消息]
-    DB --> A
+    K --> M["ConsumeClaim → msgCh"]
+    M --> L["单协程聚批（30,000 条或 30s）"]
+    L --> S["MetricMetaSvc.Apply（groupCache 缓存去重）"]
+    S --> DB[(MySQL)]
+    S --> A[全部提交后 MarkMessage]
 ```
 
-独立进程和 BMW daemon 使用相同的消费链路：按业务 DataID 路由、合并并去重后，按指标组写入 MySQL。
+独立进程（`start_metricmetadata`）和 BMW daemon（`daemon:metricmetadata:consume`）共用同一套消费与持久化链路。
+
+## 模块结构
+
+包内按职责收口为 5 个核心文件：
+
+- `config.go`：运行配置（`Options` 默认值与校验）与 Consul Kafka 连接发现（`LoadConsulConfig`）。
+- `record.go`：直接 JSON 数组与 Collector `data[].dimension` 信封解码（`jsonsonic` + 强类型结构体）、APM scope 转义解码、四字节字符替换 `U+FFFD`、指纹计算与 `uint32` 小端序编解码。
+- `store.go`：`MetricMetaSvc` 存储与缓存核心，维护有界 LRU+TTL `groupCache`，负责 `Apply`、`commitBatch`、`touchLastSeen`、`CheckSchema` 与 `LoadMetricRoutes`。
+- `cleanup.go`：生命周期清理实现与对外入口（`ProbeSchema`、`ExpireGroup`、`PurgeDeletedMetrics`）。
+- `consumer.go`：Kafka 消费组、`ConsumeClaim -> msgCh -> loop` 聚批与有界并发刷盘、5 分钟路由快照（含降级复用）、提交 offset 与指数退避重连（`Run` / `RunStandalone` / `GetTaskDimension`）。
 
 ## 配置
 
-消费 DataID 和 Kafka 连接信息从 Consul 固定 key 读取，key 位于 `store.consul.pathPrefix` 下：
+### Kafka 与 Consul
+
+消费 DataID 和 Kafka 连接信息从 Consul 固定 key 读取，位于 `store.consul.pathPrefix` 下：
 
 ```text
 ${store.consul.pathPrefix}/metricmetadata/kafka
@@ -36,80 +48,86 @@ Value 使用以下 JSON 格式：
 
 `brokers` 中每项使用 `host:port` 格式。用户名和密码同时为空时不启用 SASL，同时填写时使用 SCRAM-SHA512。
 
-daemon 启动时读取该 key，配置无效时会重试；独立命令启动时必须已有有效配置。消费者启动后修改配置，需重启 worker task。
+### 消费与写入参数
 
-窗口时长通过配置文件设置：
+配置位于 `taskConfig.metadata.metricMeta` 下：
 
 ```yaml
 taskConfig:
-  metricmetadata:
-    batch:
-      wait: 30s
+  metadata:
+    metricMeta:
+      enabled: true
+      consumerGroup: bkmonitor_metric_meta
+      batchSize: 30000
+      batchWait: 30s
+      maxReportScopesPerGroup: 2000
+      maxReportValuesPerGroup: 60000
 ```
 
-可配置项及默认值如下；`batch.wait` 从窗口内第一条 Kafka 消息开始计时：
+核心及运行时可配置项如下：
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `batch.size` | `30000` | 达到记录数后提交当前窗口 |
-| `batch.maxBytes` | `16777216` | 达到消息估算字节数后提交当前窗口 |
-| `batch.wait` | `30s` | 消费窗口时长上限 |
-| `queue.maxMessages` / `queue.maxBytes` | `1000` / `67108864` | 等待及处理中的消息数和估算字节上限 |
-| `state.pageSize` | `1000` | 状态刷新每条 SQL 查询的最大行数 |
-| `capacity.maxScopes` / `capacity.maxValues` | `0` / `0` | 每个业务分组的容量限制；`0` 表示不限制 |
-| `database.timeout` / `drainTimeout` | `20s` / `25s` | 数据库操作和退出排空超时 |
-| `retryInterval` | `5s` | 数据库或 Kafka 超时后重建运行实例前的等待时长 |
-| `kafka.offsetReset` | `newest` | 消费组没有已提交位点时的起始位点；`oldest` 表示回放全量历史消息 |
-| `refreshInterval` | `5m` | scope 过期清理周期 |
-| `touchInterval` | `24h` | 活跃 scope 的 `last_seen` 刷新周期 |
+| `enabled` | `false`（模块默认值 `true`） | 全局开关；需与数据源级 `enable_metric_metadata` 同时为真才入库 |
+| `consulKey` | `metricmetadata/kafka` | Consul 中 Kafka 配置路径：相对路径与 `store.consul.pathPrefix` 拼接，以 `/` 开头时直接作为完整 key |
+| `consumerGroup` | `bkmonitor_metric_meta` | Kafka 消费组名 |
+| `batchSize` | `30000` | 单次聚批触发写入的最大记录数 |
+| `batchWait` | `30s` | 聚批窗口时长上限（从窗口内首条消息开始计时） |
+| `maxReportScopesPerGroup` | `2000` | 单数据源最大 scope 数；`0` 表示不限制 |
+| `maxReportValuesPerGroup` | `60000` | 单数据源最大取值数；`0` 表示不限制 |
+| `queueMaxMessages` | `128` | `ConsumeClaim` 到消费循环 `msgCh` 的缓冲消息数 |
+| `databaseTimeout` / `drainTimeout` | `20s` / `25s` | 单次 DB 操作超时 / 会话退出排空超时 |
+| `retryInterval` | `5s` | DB/Kafka 超时或 1146 缺表降级后重建消费实例前的退避时长 |
+| `routeRefreshInterval` | `5m` | `DataID → group_id` 路由与开关快照刷新周期 |
+| `touchInterval` | `24h` | 活跃 scope 刷新 `last_seen` 的最小间隔 |
+| `kafkaOffsetReset` | `newest` | 消费组无已提交位点时的起始位点（`newest` 或 `oldest`） |
 
-> **注意**：`refreshInterval` 控制 scope 过期清理，默认 5 分钟；路由和完整指标状态的刷新周期固定为 15 分钟。指标过期时长复用 `taskConfig.metadata.global.timeSeriesMetricExpiredSeconds`，默认 30 天。
+> **说明**：指标与 scope 过期时长共用 `taskConfig.metadata.global.timeSeriesMetricExpiredSeconds`（默认 30 天）；过期清理由 `RefreshTimeSeriesMetric()` 调用 `ExpireGroup()` 执行，消费任务本身不另起周期清理协程。
 
 ## 启动
 
-启动前，需由 Metadata migration 创建 `metadata_timeseriesreportscope` 和 `metadata_timeseriesreportvalue`；本模块不自动建表。
+启动前需由 Metadata migration 创建 `metadata_timeseriesreportscope` 与 `metadata_timeseriesreportvalue`；本模块不自动建表，表缺失（MySQL 1146）时以退避降级模式等待迁移完成。
 
 ### 独立进程
 
 在 `pkg/bk-monitor-worker` 目录执行：
 
 ```bash
-go run ./bmw.go start_metricmetadata --config ./bmw.yaml
+go run -tags jsonsonic ./bmw.go start_metricmetadata --config ./bmw.yaml
 ```
-
-命令和 daemon 从固定 Consul key 读取消费 DataID 与 Kafka 连接信息；`store.mysql` 用于指标元数据持久化。消费组名为 `metric-metadata-<DataID>`。
 
 ### BMW daemon
 
-worker 需监听 `metricmetadata` 队列。daemon 注册固定任务 `daemon:metricmetadata:consume`，由任务在运行时读取 Consul 固定 key；与独立命令共用同一消费和持久化链路。
+worker 监听 `metricmetadata`（或 `default`）队列即可运行固定常驻任务 `daemon:metricmetadata:consume`。
 
-## 消息处理与可靠性
+## 消息处理、缓存与可靠性
 
-消息支持元数据记录 JSON 数组和 Collector `data[].dimension` 信封。消费 DataID 选择 Kafka topic，消息中的业务 DataID 匹配已启用且未删除的指标组；一个消费者可处理多个业务数据源。
+- **协议兼容**：同时支持直接记录 JSON 数组和 Collector `data[].dimension` 信封（含 `present` 位掩码）。APM scope 使用 `-` 分隔 `service_name` 与 `scope_name`，字面量 `-`、`%` 分别编码为 `%2D`、`%25`。
+- **窗口去重与进程内缓存**：同批相同 `(scope_hash, field_name)` 保留时间戳较新或最后到达的一条。`MetricMetaSvc` 为每个业务数据源维护唯一一份进程内 `groupCache`，热路径通过 `slices.BinarySearch` 判断缓存命中（同日/24h 内重报零 DB 查询）；缓存仅在事务提交成功后更新，在 rebalance、冲突重试或指标删除（`PurgeDeletedMetrics`）时按组失效。
+- **事务与锁顺序**：`Apply`、`ExpireGroup` 与 `Purge` 严格遵守 `scope → value` 加锁顺序，按升序主键 `WHERE id IN (...)` 批量加锁与更新，新增 scope 按批多行 `INSERT`，`scope_count` 引用数通过单条 `CASE id` 批量增减，确保与 MySQL 5.7/8.0 行为一致。
+- **At-least-once 语义**：批次内所有数据源全部提交成功后才调用 `session.MarkMessage`；任一写入失败不标记 offset，结束当前消费会话并退避重放。
 
-窗口内相同 `(group_id, scope_hash, field_name)` 的记录会合并：都有 timestamp 时保留较新的事件，否则按消费顺序保留最后一条。timestamp 仅在当前窗口内生效，不保证跨窗口或跨 partition 的事件顺序。APM scope 使用 `-` 分隔服务名和 scope 名，字面量 `-`、`%` 分别编码为 `%2D`、`%25`。
+## 运行指标
 
-scope 的指标清单和 value 引用数在同一事务中更新；增量消息未出现的指标不会被删除。重复记录通过内存快照去重，完整状态每 15 分钟刷新一次。其他写入者修改同一 scope 时，旧快照可能暂时跳过有效报告；刷新后持续上报可修正状态，但已跳过的一次性报告不会重放。
+模块自监控指标注册在项目已有 Prometheus Registry 下，统一使用 `bmw_metadata_metric_meta_` 前缀：
 
-批次中需要持久化的记录全部写入成功后才标记 Kafka offset。数据库提交后、offset 提交前发生故障时，消息可能重放，写入按幂等方式处理。队列预算覆盖已接收的等待及待提交消息；预算不足时暂停接收并提前提交当前窗口。各 partition 已从 Kafka 取出但仍在等待预算的消息，以及解析后的记录，不计入该预算。单条消息超过队列字节预算时，当前消费 session 停止且消息不确认。
-
-消费组尚无已提交位点时，默认从 topic 尾部（`kafka.offsetReset: newest`）开始消费，不回溯队列中已有的历史消息；低频上报的指标要等到采集器下次上报才会入库。如果首次接入就需要建出完整目录，可将 `kafka.offsetReset` 配置为 `oldest` 回放全部历史消息；该设置仅在消费组没有已提交位点时生效，已有提交位点的消费组不受影响。
-
-### 运行指标
-
-模块运行指标注册到项目已有 Prometheus Registry，名称以 `bmw_metricmetadata_` 开头。`refresh_duration_seconds` 按成功、失败或因并发失效而丢弃的结果记录刷新耗时；`cache_size` 提供 scope 数、指标引用数和估算字节数，估算字节数不是 Go 堆内存。Debug 日志中的 `state load timing` 记录加载耗时、分页数、计划的 value 查询批次数和 ID 数（跨页可能重复），可用于分析数据库读取成本。worker 模式通过已有 `/metrics` 暴露；独立命令在 `worker.listenHost:worker.listenPort` 上启动只提供 `/bmw/metrics` 的 HTTP 服务。
-
+- `bmw_metadata_metric_meta_records_total{data_id, result}`（`applied` / `cached` / `dropped`）
+- `bmw_metadata_metric_meta_dropped_total{data_id, reason}`
+- `bmw_metadata_metric_meta_rows_total{table, op}`（`report_value` / `report_scope`，`insert` / `update` / `delete`）
+- `bmw_metadata_metric_meta_retries_total{reason}`
+- `bmw_metadata_metric_meta_db_errors_total{op, code}`
+- `bmw_metadata_metric_meta_apply_seconds`
 
 ## 测试
 
-运行模块测试：
+运行单元测试（含竞态检测）：
 
 ```bash
 GOTOOLCHAIN=go1.24.4 go test -race -tags jsonsonic -vet=off ./internal/metricmetadata/...
 ```
 
-设置 `METRICMETADATA_TEST_DSN` 可运行隔离 MySQL 测试；再设置 `METRICMETADATA_TEST_KAFKA` 可运行 Kafka 集成测试。未设置对应变量时，相关集成用例会跳过。
+设置 `METRICMETADATA_TEST_DSN`（如 `root:123456@tcp(127.0.0.1:3306)/`）可自动创建隔离临时库运行真实 MySQL 端到端生命周期与吞吐测试，结束后自动清理临时库。
 
-## 设计
+## 设计与压测
 
-指标元信息模型参考[自定义指标开发方案](https://github.com/ZhuoZhuoCrayon/ai-workspace/blob/main/knowledge/bkmonitor/issues/2026-09-15-custom-metric-metadata/PLAN.md)。
+- 设计方案：[自定义指标元信息存储与开发方案 (PLAN.md)](https://github.com/ZhuoZhuoCrayon/ai-workspace/blob/main/knowledge/bkmonitor/issues/2026-09-15-custom-metric-metadata/PLAN.md)

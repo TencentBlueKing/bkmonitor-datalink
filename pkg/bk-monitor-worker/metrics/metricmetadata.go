@@ -9,22 +9,29 @@ package metrics
 
 import "github.com/prometheus/client_golang/prometheus"
 
-const metricMetadataNamespace = "bmw_metricmetadata"
-
+// 指标元信息消费、写入与过期监控指标，统一使用 bmw_metadata 命名空间和 metric_meta_ 前缀（对齐 PLAN.md）。
 var (
-	MetricMetadataMessages        = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metricMetadataNamespace, Name: "messages_total", Help: "Metadata messages by processing outcome."}, []string{"data_id", "result"})
-	MetricMetadataRecords         = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metricMetadataNamespace, Name: "records_total", Help: "Metadata records by outcome or rejection reason."}, []string{"data_id", "result"})
-	MetricMetadataScopes          = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metricMetadataNamespace, Name: "scope_changes_total", Help: "Committed reporting scope changes."}, []string{"data_id", "change"})
-	MetricMetadataStorageErrors   = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metricMetadataNamespace, Name: "storage_errors_total", Help: "Metadata database failures by operation."}, []string{"data_id", "operation"})
-	MetricMetadataRefreshDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: metricMetadataNamespace, Name: "refresh_duration_seconds", Help: "Metadata state refresh duration by outcome.", Buckets: prometheus.DefBuckets}, []string{"data_id", "result"})
-	MetricMetadataBatchDuration   = prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: metricMetadataNamespace, Name: "batch_duration_seconds", Help: "Metadata batch persistence duration.", Buckets: prometheus.DefBuckets}, []string{"data_id"})
-	MetricMetadataBatchRecords    = prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: metricMetadataNamespace, Name: "batch_records", Help: "Records per metadata persistence batch.", Buckets: []float64{1, 10, 100, 1000, 5000, 10000, 30000}}, []string{"data_id"})
-	MetricMetadataQueueMessages   = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: metricMetadataNamespace, Name: "queue_messages", Help: "Queued and processing metadata messages."}, []string{"data_id"})
-	MetricMetadataQueueBytes      = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: metricMetadataNamespace, Name: "queue_bytes", Help: "Estimated queued and processing Kafka message memory bytes."}, []string{"data_id"})
-	MetricMetadataCache           = prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: metricMetadataNamespace, Name: "cache_size", Help: "Retained metadata cache scopes, members and estimated bytes."}, []string{"data_id", "kind"})
-	MetricMetadataEvictions       = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metricMetadataNamespace, Name: "cache_evictions_total", Help: "Metadata cache invalidations."}, []string{"data_id", "reason"})
+	// result: applied 写库、cached 缓存命中未写库、dropped 丢弃
+	MetricMetaRecordsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metadataTaskNamespace, Name: "metric_meta_records_total", Help: "Metadata records by outcome (applied, cached, dropped)."}, []string{"data_id", "result"})
+	// reason: unknown_dataid、disabled、decode_failed、invalid、scope_limit、value_limit、value_id_overflow、source_mismatch、stale_timestamp
+	MetricMetaDroppedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metadataTaskNamespace, Name: "metric_meta_dropped_total", Help: "Dropped metadata records by reason."}, []string{"data_id", "reason"})
+	// table: report_value、report_scope; op: insert、update、delete
+	MetricMetaRowsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metadataTaskNamespace, Name: "metric_meta_rows_total", Help: "Metadata table rows written or deleted."}, []string{"table", "op"})
+	// reason: version_conflict、value_missing、duplicate_key、lock_timeout、deadlock
+	MetricMetaRetriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metadataTaskNamespace, Name: "metric_meta_retries_total", Help: "Metadata MySQL transaction retries by reason."}, []string{"reason"})
+	// op: apply、expire、routes、purge; code: MySQL 错误码或错误分类
+	MetricMetaDBErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: metadataTaskNamespace, Name: "metric_meta_db_errors_total", Help: "Metadata database errors by operation and MySQL error code."}, []string{"op", "code"})
+	// 单个数据源一次 Apply() 的耗时
+	MetricMetaApplySeconds = prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: metadataTaskNamespace, Name: "metric_meta_apply_seconds", Help: "Duration of one group Apply() call in seconds.", Buckets: prometheus.DefBuckets})
 )
 
 func init() {
-	Registry.MustRegister(MetricMetadataMessages, MetricMetadataRecords, MetricMetadataScopes, MetricMetadataStorageErrors, MetricMetadataRefreshDuration, MetricMetadataBatchDuration, MetricMetadataBatchRecords, MetricMetadataQueueMessages, MetricMetadataQueueBytes, MetricMetadataCache, MetricMetadataEvictions)
+	Registry.MustRegister(
+		MetricMetaRecordsTotal,
+		MetricMetaDroppedTotal,
+		MetricMetaRowsTotal,
+		MetricMetaRetriesTotal,
+		MetricMetaDBErrorsTotal,
+		MetricMetaApplySeconds,
+	)
 }

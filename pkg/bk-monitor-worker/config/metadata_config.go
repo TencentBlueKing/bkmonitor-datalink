@@ -148,6 +148,14 @@ var (
 
 	// InitialMaxWaitTime 初始最大等待时间
 	InitialMaxWaitTime string
+
+	// 指标元信息消费与写入配置（taskConfig.metadata.metricMeta.*）
+	MetadataMetricMetaEnabled                 bool
+	MetadataMetricMetaConsumerGroup           string
+	MetadataMetricMetaBatchSize               int
+	MetadataMetricMetaBatchWait               time.Duration
+	MetadataMetricMetaMaxReportScopesPerGroup int
+	MetadataMetricMetaMaxReportValuesPerGroup int
 )
 
 func initMetadataVariables() {
@@ -198,6 +206,13 @@ func initMetadataVariables() {
 	BuildInResultTableDetailKey = GetValue("taskConfig.metadata.space.buildInResultTableDetailKey", fmt.Sprintf("%s:built_in_result_table_detail", SpaceRedisKey))
 	BkAppToSpaceKey = GetValue("taskConfig.metadata.space.bkAppSpace", fmt.Sprintf("%s:bk_app_to_space", SpaceRedisKey))
 	BkAppToSpaceChannelKey = GetValue("taskConfig.metadata.space.bkAppSpaceChannel", fmt.Sprintf("%s:bk_app_to_space:channel", SpaceRedisKey))
+
+	MetadataMetricMetaEnabled = GetValue("taskConfig.metadata.metricMeta.enabled", false)
+	MetadataMetricMetaConsumerGroup = GetValue("taskConfig.metadata.metricMeta.consumerGroup", "bkmonitor_metric_meta")
+	MetadataMetricMetaBatchSize = GetValue("taskConfig.metadata.metricMeta.batchSize", 30000)
+	MetadataMetricMetaBatchWait = GetValue("taskConfig.metadata.metricMeta.batchWait", 30*time.Second, viper.GetDuration)
+	MetadataMetricMetaMaxReportScopesPerGroup = GetValue("taskConfig.metadata.metricMeta.maxReportScopesPerGroup", 2000)
+	MetadataMetricMetaMaxReportValuesPerGroup = GetValue("taskConfig.metadata.metricMeta.maxReportValuesPerGroup", 60000)
 
 	BkdataDefaultBizId = GetValue("taskConfig.metadata.bkdata.defaultBizId", 0)
 	BkdataProjectId = GetValue("taskConfig.metadata.bkdata.projectId", 1)

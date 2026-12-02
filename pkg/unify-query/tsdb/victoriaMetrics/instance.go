@@ -12,6 +12,7 @@ package victoriaMetrics
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 )
@@ -290,7 +292,11 @@ func spanSetVmQueryClusterIfPresent(span *trace.Span, prefix string, v *metadata
 	span.Set(key, string(b))
 }
 
-func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span) (result promql.Vector, err error) {
+// vectorFormat converts an instant result. Unless keep is set, the system label is stripped from the series and
+// samples left with the same labels are merged (see systemlabel.MergeVector). relabeled (Result.Relabels) means equal
+// labels may belong to different entities: nothing is merged then, and a collision of two salted samples is reported
+// as the expression's.
+func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Vector, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-vectorFormat")
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
@@ -318,16 +324,10 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 		seriesNum := 0
 
 		vector := make(promql.Vector, 0, len(data.Result))
+		salted := make([]bool, 0, len(data.Result))
+		strippedAny := false
 		for _, series := range data.Result {
-			metricIndex := 0
-			metric := make(labels.Labels, len(series.Metric))
-			for name, value := range series.Metric {
-				metric[metricIndex] = labels.Label{
-					Name:  name,
-					Value: value,
-				}
-				metricIndex++
-			}
+			seriesLabels, stripped := systemlabel.Labels(series.Metric, keep)
 
 			var point promql.Point
 			if data.ResultType != VectorType {
@@ -345,21 +345,38 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 			point.T = nt
 			point.V = nv
 			vector = append(vector, promql.Sample{
-				Metric: metric,
+				Metric: seriesLabels,
 				Point:  point,
 			})
+			salted = append(salted, stripped)
+			strippedAny = strippedAny || stripped
 
 			seriesNum++
 		}
 
 		span.Set("resp-series-num", seriesNum)
+		if strippedAny {
+			metric.SystemLabelAdd(ctx, metric.SystemLabelStripped)
+			var (
+				merged     bool
+				collisions int
+			)
+			if vector, merged, collisions = systemlabel.MergeVector(vector, salted, !relabeled); merged {
+				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
+			}
+			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
+		}
 		return vector, nil
 	}
 
 	return nil, nil
 }
 
-func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span) (result promql.Matrix, partial bool, err error) {
+// matrixFormat converts a range (or instant) result. Unless keep is set, the system label is stripped from the series
+// and series left with the same labels are merged (see systemlabel.MergeMatrix). relabeled (Result.Relabels) means
+// equal labels may belong to different entities: only a lone unsalted and salted pair that do not overlap in time is
+// merged then, and a collision of two salted series is reported as the expression's.
+func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Matrix, partial bool, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-matrixFormat")
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
@@ -390,16 +407,10 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 		isPartial := resp.Data.List[0].IsPartial
 
 		matrix := make(promql.Matrix, 0, len(data.Result))
+		salted := make([]bool, 0, len(data.Result))
+		strippedAny := false
 		for _, series := range data.Result {
-			metricIndex := 0
-			metric := make(labels.Labels, len(series.Metric))
-			for name, value := range series.Metric {
-				metric[metricIndex] = labels.Label{
-					Name:  name,
-					Value: value,
-				}
-				metricIndex++
-			}
+			seriesLabels, stripped := systemlabel.Labels(series.Metric, keep)
 
 			points := make([]promql.Point, 0)
 			if data.ResultType == VectorType {
@@ -432,9 +443,11 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 				}
 			}
 			matrix = append(matrix, promql.Series{
-				Metric: metric,
+				Metric: seriesLabels,
 				Points: points,
 			})
+			salted = append(salted, stripped)
+			strippedAny = strippedAny || stripped
 
 			seriesNum++
 			pointNum += len(points)
@@ -442,10 +455,29 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 
 		span.Set("resp-series-num", seriesNum)
 		span.Set("resp-point-num", pointNum)
+		if strippedAny {
+			metric.SystemLabelAdd(ctx, metric.SystemLabelStripped)
+			var (
+				merged     bool
+				collisions int
+			)
+			if matrix, merged, collisions = systemlabel.MergeMatrix(matrix, salted, !relabeled); merged {
+				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
+			}
+			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
+		}
 		return matrix, isPartial, nil
 	}
 
 	return nil, false, nil
+}
+
+// collisionAction names a salted-series collision by whether the expression rewrote labels itself.
+func collisionAction(relabeled bool) string {
+	if relabeled {
+		return metric.SystemLabelSaltedCollisionRelabel
+	}
+	return metric.SystemLabelSaltedCollision
 }
 
 // responseError 让即时查询和区间查询把同一种后端拒收归为同一类错误。
@@ -736,7 +768,7 @@ func (i *Instance) DirectQueryRange(
 		return nil, false, err
 	}
 
-	result, isPartial, err := i.matrixFormat(ctx, vmResp, span)
+	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
 
 	var responseVMClusterList []string
 	if vmResp != nil && vmResp.Data.VmQueryCluster != nil {
@@ -817,7 +849,7 @@ func (i *Instance) DirectQueryWithPartial(
 		return nil, false, err
 	}
 
-	result, err := i.vectorFormat(ctx, vmResp, span)
+	result, err := i.vectorFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
 	isPartial := len(vmResp.Data.List) > 0 && vmResp.Data.List[0].IsPartial
 
 	var responseVMClusterList []string
@@ -882,6 +914,12 @@ func (i *Instance) QuerySeries(ctx context.Context, query *metadata.Query, start
 	}
 
 	series, err = i.seriesFormat(ctx, resp, span)
+	// The system label is listed only when the request names it (query.Source carries the requested keys).
+	if systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
+		for _, s := range series {
+			delete(s, systemlabel.Salt)
+		}
+	}
 	return series, err
 }
 
@@ -936,7 +974,12 @@ func (i *Instance) QueryLabelNames(ctx context.Context, query *metadata.Query, s
 		return nil, err
 	}
 
-	return i.labelFormat(ctx, resp, span)
+	names, err := i.labelFormat(ctx, resp, span)
+	if err != nil {
+		return nil, err
+	}
+	// The system label is not a dimension users pick; it is listed only by asking for its values explicitly.
+	return systemlabel.WithoutSalt(names), nil
 }
 
 func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, name string, start, end time.Time) (res []string, err error) {
@@ -1004,7 +1047,8 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 
 		err = i.vmQuery(ctx, string(sql), resp, span)
 		if err == nil {
-			series, _, err := i.matrixFormat(ctx, resp, span)
+			// count(...) by (name): the only label is the requested one, the system label included when asked for.
+			series, _, err := i.matrixFormat(ctx, resp, span, true, false)
 			if err == nil {
 				lbsMap := set.New[string]()
 				for _, s := range series {

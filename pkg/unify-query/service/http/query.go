@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	promPromql "github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/spf13/cast"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/downsample"
@@ -36,6 +37,7 @@ import (
 	uqMetric "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	redisUtil "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
@@ -1017,6 +1019,10 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 		if err != nil {
 			return instance, stmt, routeInfo, err
 		}
+		// Only VM data carries the system label; the engine path (InfluxDB, Elasticsearch, Doris and BkSql, ...) is
+		// left as written even with the switch on.
+		expr = hideSystemLabels(ctx, expr, vmExpand)
+		systemLabelsSpanMetrics(ctx, vmExpand)
 		metadata.SetExpand(ctx, vmExpand)
 		instance = prometheus.GetTsDbInstance(ctx, &metadata.Query{
 			// 兼容 storage 结构体，用于单元测试
@@ -1221,13 +1227,18 @@ func queryTsNamedOutputs(ctx context.Context, queryTs *structured.QueryTs) (*Nam
 			outputCtx,
 			func() (fmt.Stringer, error) {
 				expr, err := queryTs.ToPromExprFor(outputCtx, output.Expression, promExprOption)
-				if err != nil || executionMode != uqMetric.NamedOutputsModeDirect {
+				if err != nil {
 					return expr, err
+				}
+				if executionMode != uqMetric.NamedOutputsModeDirect {
+					return expr, nil
 				}
 				vmExpand, err := query.ToVmExpandForExpression(outputCtx, queryRef, expr)
 				if err != nil {
 					return nil, err
 				}
+				expr = hideSystemLabels(outputCtx, expr, vmExpand)
+				systemLabelsSpanMetrics(outputCtx, vmExpand)
 				metadata.SetExpand(outputCtx, vmExpand)
 				return expr, nil
 			},
@@ -1598,4 +1609,36 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 		return nil, err
 	}
 	return resp, nil
+}
+
+// hideSystemLabels rewrites a VM-bound expression so the system label does not change its result (query/systemlabel)
+// and records on the request whether the result keeps the label: when the expression uses it itself, or was left as
+// written because the switch was off (the switch can be reloaded while the query runs). With the switch off nothing is
+// counted. vmExpand gives the conditions that replace the references (systemlabel.Rewrite).
+func hideSystemLabels(ctx context.Context, expr parser.Expr, vmExpand *metadata.VmExpand) parser.Expr {
+	var conditions map[string]string
+	if vmExpand != nil {
+		conditions = vmExpand.MetricFilterCondition
+	}
+	expr, res := systemlabel.Rewrite(expr, conditions)
+	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit || res.Off).SetSystemLabelRelabels(res.Relabels)
+	if res.Explicit {
+		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelExplicit)
+	}
+	if res.WithoutAdded > 0 {
+		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelWithoutAdded)
+	}
+	if res.IgnoringAdded > 0 {
+		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelIgnoringAdded)
+	}
+	return expr
+}
+
+// systemLabelsSpanMetrics marks the request when a reference's VM condition can select more than one metric: series of
+// two metrics can meet once a function drops the name, so the result path must not merge them as one entity.
+func systemLabelsSpanMetrics(ctx context.Context, vmExpand *metadata.VmExpand) {
+	if !systemlabel.Enabled() || vmExpand == nil || !systemlabel.SpansMetrics(vmExpand.MetricFilterCondition) {
+		return
+	}
+	metadata.GetQueryParams(ctx).SetSystemLabelRelabels(true)
 }

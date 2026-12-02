@@ -62,6 +62,7 @@ const (
 	StoragePrintHandlePathConfigPath              = "http.path.storage_print"
 	RelationSchemaPrintHandlePathConfigPath       = "http.path.relation_schema_print"
 	FeatureFlagHandlePathConfigPath               = "http.path.feature_flag_path"
+	CapabilitiesHandlePathConfigPath              = "http.path.capabilities"
 	ESHandlePathConfigPath                        = "http.path.es"
 	ProxyConfigPath                               = "http.path.proxy"
 	TSQueryRawMAXLimitConfigPath                  = "http.query.raw.max_limit"

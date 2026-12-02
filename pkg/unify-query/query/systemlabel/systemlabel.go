@@ -16,7 +16,8 @@
 // labels except le, so a vector mixing salted and unsalted buckets of one histogram splits it. Rewrite closes those
 // places on the expression; the result paths strip Salt from the series they return. On data without Salt both are
 // identities, so neither depends on whether an environment writes Salt yet. Where the package cannot tell that two
-// series are one entity, it joins them only the way VM joins series with equal labels, rather than guess.
+// series are one entity, it joins only the two halves the switch can cut one entity into, where they do not overlap in
+// time, rather than guess.
 package systemlabel
 
 import (
@@ -50,8 +51,8 @@ type Result struct {
 	// Relabels is set when the expression can make the labels of two different entities equal: label_replace,
 	// label_join, group_left/group_right carrying labels over from the other side, or a selector that does not name a
 	// single metric (two metrics meet once a function drops the name). Series with equal labels once Salt is stripped
-	// are then not known to be one entity, so the result paths join them only where they do not overlap in time
-	// (MergeMatrix).
+	// are then not known to be one entity, so the result paths only join a lone unsalted and salted pair that do not
+	// overlap in time, the switch's two halves of one entity (MergeMatrix).
 	Relabels bool
 }
 
@@ -60,7 +61,7 @@ type Result struct {
 // and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is free of Salt already
 // (saltFree). It changes expr in place and returns it. An expression that uses Salt itself (see
 // Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once. With the switch off
-// (Enabled) the expression is returned untouched with a zero Result.
+// (Enabled) the expression is returned untouched with only Result.Off set.
 func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 	var res Result
 	if !Enabled() {
@@ -399,12 +400,15 @@ func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
 // MergeMatrix merges a series that had the label with one that did not and has the same labels once it is stripped:
 // the same entity before and after the label started being written. salted[i] tells whether matrix[i] had the label.
 // The merged series has the union of the timestamps; at a timestamp both have, the salted one wins. With sameEntity
-// unset (Result.Relabels) equal labels do not show one entity, and this pairing is skipped. Any series still sharing
-// labels with a salted one are then joined only where VM joins series with equal labels itself (joinNonOverlapping):
-// that rejoins one entity cut in two by a change of salt key, or by the switch when the expression rewrote labels, and
-// keeps series that run side by side apart (an expression that split on the label without saying so: merging would
-// pick one group's numbers silently). Series with distinct labels are untouched, including entities whose rows never
-// get the label. The order of first appearance is kept; merged reports whether anything was merged. collisions counts
+// unset (Result.Relabels) equal labels do not show one entity, and this pairing is skipped. Series still sharing labels
+// with a salted one are then joined where they do not overlap in time, by the rule VM joins series with equal labels
+// (joinNonOverlapping): that rejoins one entity cut in two by a change of salt key, and keeps series that run side by
+// side apart (an expression that split on the label without saying so: merging would pick one group's numbers
+// silently). With sameEntity unset only a lone unsalted and salted pair is joined that way, the two halves the switch
+// cuts one entity into: two salted series can be two entities one after the other that the expression gave one name
+// (a rolling update folded into its workload), and they stay apart. Series with distinct labels are untouched,
+// including entities whose rows never get the label. The order of first appearance is kept; merged reports whether
+// anything was merged. collisions counts
 // the salted series whose labels equal an earlier salted series' once stripped (k-1 for k such series). The label is
 // derived from the series' own dimensions, so unless the expression rewrote labels (Result.Relabels: label_replace,
 // label_join, group_left/group_right include) this is a defect where the label is written, or a change of salt key;
@@ -420,16 +424,19 @@ func MergeMatrix(matrix promql.Matrix, salted []bool, sameEntity bool) (out prom
 		}
 		matrix, salted, merged = paired, pairedSalted, true
 	}
-	matrix, joined := joinNonOverlapping(matrix, salted)
+	matrix, joined := joinNonOverlapping(matrix, salted, sameEntity)
 	return matrix, merged || joined, collisions
 }
 
 // joinNonOverlapping joins series with equal labels, at least one of them salted, the way VM joins series that end up
 // with equal labels (app/vmselect/promql/binary_op.go, mergeNonOverlappingTimeseries): a series joins only if it
 // shares at most two timestamps with the ones joined so far (staleness adds a few at a series' end) and they are not
-// both two points or fewer (an instant result cannot show it). The unsalted series go first and the salted ones by
-// their last timestamp, so at a shared timestamp the newer series wins. A series that cannot join stays as it is.
-func joinNonOverlapping(matrix promql.Matrix, salted []bool) (promql.Matrix, bool) {
+// both two points or fewer (an instant result cannot show it; counted on the returned points, so this joins less often
+// than VM, which counts the steps of the range). The unsalted series go first, the label being only ever started, and
+// the salted ones by their last timestamp: at a shared timestamp a salted series wins over an unsalted one and a later
+// one over an earlier one. A series that cannot join stays as it is. With sameEntity unset only groups of one unsalted
+// and one salted series are joined (see MergeMatrix).
+func joinNonOverlapping(matrix promql.Matrix, salted []bool, sameEntity bool) (promql.Matrix, bool) {
 	groups := make([][]int, 0, len(matrix))
 	byHash := make(map[uint64][]int, len(matrix))
 	for i, s := range matrix {
@@ -454,6 +461,9 @@ func joinNonOverlapping(matrix promql.Matrix, salted []bool) (promql.Matrix, boo
 	into := make(map[int][]int, len(groups)) // first index of a joined set -> the indexes joined into it
 	for _, g := range groups {
 		if len(g) == 1 || !slices.ContainsFunc(g, func(i int) bool { return salted[i] }) {
+			continue
+		}
+		if !sameEntity && (len(g) != 2 || salted[g[0]] == salted[g[1]]) {
 			continue
 		}
 		g = slices.Clone(g)

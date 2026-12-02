@@ -115,7 +115,7 @@ func rewriteActions(res Result) string {
 		parts = append(parts, "histogram_quantile 参数包 sum without(bk_salt)")
 	}
 	if res.Relabels {
-		parts = append(parts, "不合并同标签序列")
+		parts = append(parts, "同标签序列只接开盐前后不重叠的一对")
 	}
 	if len(parts) == 0 {
 		return "语句不变"

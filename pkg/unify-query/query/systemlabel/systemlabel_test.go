@@ -290,6 +290,18 @@ func TestMergeMatrixJoinsWhereVMWould(t *testing.T) {
 	assert.False(t, merged)
 	assert.Equal(t, m, out)
 
+	// Under such an expression two salted series one after the other can be two entities given one name (a rolling
+	// update folded into its workload): apart, as is any group beyond one unsalted and one salted series.
+	m = promql.Matrix{{Metric: entity, Points: run(1, 5, 1)}, {Metric: entity, Points: run(6, 9, 2)}}
+	out, merged, collisions = MergeMatrix(m, []bool{true, true}, false)
+	assert.False(t, merged)
+	assert.Equal(t, 1, collisions)
+	assert.Equal(t, m, out)
+	m = promql.Matrix{{Metric: entity, Points: run(1, 3, 1)}, {Metric: entity, Points: run(4, 6, 2)}, {Metric: entity, Points: run(7, 9, 3)}}
+	out, merged, _ = MergeMatrix(m, []bool{false, true, true}, false)
+	assert.False(t, merged)
+	assert.Equal(t, m, out)
+
 	// Series the label was not stripped from are VM's own: left as they are.
 	m = promql.Matrix{{Metric: entity, Points: run(1, 5, 1)}, {Metric: entity, Points: run(6, 9, 2)}, {Metric: other, Points: run(1, 2, 3)}}
 	out, merged, _ = MergeMatrix(m, []bool{false, false, true}, false)

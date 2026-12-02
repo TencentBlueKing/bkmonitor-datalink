@@ -374,8 +374,8 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 
 // matrixFormat converts a range (or instant) result. Unless keep is set, the system label is stripped from the series
 // and series left with the same labels are merged (see systemlabel.MergeMatrix). relabeled (Result.Relabels) means
-// equal labels may belong to different entities: they are then merged only where they do not overlap in time, by the
-// rule VM joins series with equal labels, and a collision of two salted series is reported as the expression's.
+// equal labels may belong to different entities: only a lone unsalted and salted pair that do not overlap in time is
+// merged then, and a collision of two salted series is reported as the expression's.
 func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Matrix, partial bool, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-matrixFormat")
 	defer formatSpan.End(&err)

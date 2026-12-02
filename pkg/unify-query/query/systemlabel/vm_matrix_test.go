@@ -18,8 +18,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,7 +187,7 @@ func TestVMSwitchOverlapMeasure(t *testing.T) {
 		for _, q := range []string{prefix + "a / " + prefix + "b", prefix + "x * on (pod) group_left " + prefix + "y", prefix + "a"} {
 			expr, err := parser.ParseExpr(q)
 			require.NoError(t, err)
-			rewritten, _ := Rewrite(expr)
+			rewritten, _ := Rewrite(expr, nil)
 			sent := inDataset(t, rewritten.String(), "ovl")
 			for _, w := range windows {
 				r := vmQueryRange(t, base, sent, t0.Add(w.start), t0.Add(w.end))
@@ -200,6 +202,76 @@ func TestVMSwitchOverlapMeasure(t *testing.T) {
 		b, err := json.MarshalIndent(out, "", " ")
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "switch_overlap.json"), b, 0o644))
+	}
+}
+
+// The absent review's case on a real VM: VM gives absent's result the equality filters of its selector and takes a
+// label-free side as a scalar. Each query runs as written on the plain copy, and rewritten on both copies, with the
+// references a (pod p), c (no other label) and m (missing) replaced the way the gateway does it; all three give the same
+// non-empty result. ds stands in for result_table_id: one alternative carries it, two alternatives (or) carry nothing.
+func TestVMReviewAbsentCase(t *testing.T) {
+	base := vmURL(t)
+	t0 := time.Now().Truncate(time.Minute).Add(-time.Hour)
+	data := []oracleSeries{
+		{"ab", map[string]string{"pod": "p"}, "7", "7x30"},
+		{"ac", map[string]string{}, "7", "7x30"},
+	}
+	vmImport(t, base, "abplain", false, data, t0)
+	vmImport(t, base, "absalted", true, data, t0)
+	vmWaitFor(t, base, `count({ds="absalted"})`, t0.Add(10*time.Minute))
+	at := t0.Add(20 * time.Minute)
+
+	refs := func(missing string) func(ds string) map[string]string {
+		return func(ds string) map[string]string {
+			c := map[string]string{"a": `__name__="ab", ds="` + ds + `"`, "c": `__name__="ac", ds="` + ds + `"`}
+			if missing != "" {
+				c["m"] = strings.ReplaceAll(missing, "DS", ds)
+			}
+			return c
+		}
+	}
+	send := func(qs string, conditions map[string]string) string {
+		for ref, c := range conditions {
+			qs = regexp.MustCompile(`\b`+ref+`\b`).ReplaceAllString(qs, "{"+c+"}")
+		}
+		return qs
+	}
+	values := func(qs string) []float64 {
+		m, err := vmInstant(t, base, qs, at)
+		require.Empty(t, err, qs)
+		var out []float64
+		for _, s := range m {
+			out = append(out, s.Points[0].V)
+		}
+		sort.Float64s(out)
+		return out
+	}
+	for _, c := range []struct {
+		expr       string
+		conditions func(ds string) map[string]string
+		ignoring   bool
+	}{
+		{`a * absent(ab_missing)`, refs(""), false},
+		{`a * absent_over_time(ab_missing[5m])`, refs(""), false},
+		{`a * absent(ab_missing{ds="DS",pod="p"})`, refs(""), true},
+		{`c * absent(m)`, refs(`__name__="ab_missing", ds="DS"`), true},
+		{`c * absent_over_time(m[5m])`, refs(`__name__="ab_missing", ds="DS"`), true},
+		{`a * absent(m)`, refs(`__name__="ab_missing", ds="DS" or __name__="ab_missing", ds="none"`), false},
+		{`c * absent(m)`, refs(`__name__="ab_missing", ds="DS" or __name__="ab_missing", ds="none"`), false},
+	} {
+		t.Run(c.expr+" "+c.conditions("DS")["m"], func(t *testing.T) {
+			at := func(ds string) string { return strings.ReplaceAll(c.expr, "DS", ds) }
+			want := values(send(at("abplain"), c.conditions("abplain")))
+			require.Equal(t, []float64{7}, want, "as written, plain")
+			for _, ds := range []string{"abplain", "absalted"} {
+				expr, err := parser.ParseExpr(at(ds))
+				require.NoError(t, err)
+				rewritten, res := Rewrite(expr, c.conditions(ds))
+				require.Equal(t, c.ignoring, res.IgnoringAdded > 0, rewritten.String())
+				sent := send(rewritten.String(), c.conditions(ds))
+				require.Equal(t, want, values(sent), "rewritten on %s: %s", ds, sent)
+			}
+		})
 	}
 }
 
@@ -237,7 +309,7 @@ func TestVMReviewHistogramCase(t *testing.T) {
 
 	expr, err := parser.ParseExpr(q)
 	require.NoError(t, err)
-	rewritten, res := Rewrite(expr)
+	rewritten, res := Rewrite(expr, nil)
 	require.Equal(t, 1, res.HistogramWrapped)
 	got := value(rewritten.String(), "rvsalted")
 	t.Logf("rewritten, with the label: %v (%s)", got, rewritten)

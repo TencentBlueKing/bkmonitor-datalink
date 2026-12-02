@@ -257,7 +257,7 @@ func TestVMOracle(t *testing.T) {
 
 			expr, err := parser.ParseExpr(c.q)
 			require.NoError(t, err)
-			rewritten, res := Rewrite(expr)
+			rewritten, res := Rewrite(expr, nil)
 			got := vmQueryRange(t, base, inDataset(t, rewritten.String(), "salted"), start, end)
 			require.Empty(t, got.Err, "rewritten: %s", rewritten)
 			require.Equal(t, vmCanonical(dropDataset(want.Matrix)), vmCanonical(asQueryPath(dropDataset(got.Matrix), res.Explicit)), "rewritten: %s", rewritten)
@@ -284,7 +284,7 @@ func TestVMSwitchMoment(t *testing.T) {
 	require.Equal(t, vmCanonical(dropDataset(want.Matrix)), vmCanonical(asQueryPath(dropDataset(got.Matrix), false)), "raw series across the switch")
 
 	expr, _ := parser.ParseExpr(`sum without (pod) (sw)`)
-	rewritten, _ := Rewrite(expr)
+	rewritten, _ := Rewrite(expr, nil)
 	want = vmQueryRange(t, base, inDataset(t, `sum without (pod) (sw)`, "swplain"), start, end)
 	got = vmQueryRange(t, base, inDataset(t, rewritten.String(), "swsalted"), start, end)
 	require.Empty(t, got.Err)
@@ -307,7 +307,7 @@ func TestVMSwitchMoment(t *testing.T) {
 	}
 
 	expr, _ = parser.ParseExpr(`sw / sw2`)
-	rewritten, _ = Rewrite(expr)
+	rewritten, _ = Rewrite(expr, nil)
 	across := vmQueryRange(t, base, inDataset(t, rewritten.String(), "swsalted"), t0.Add(16*time.Minute), t0.Add(20*time.Minute))
 	t.Logf("one-to-one binary operation across the switch: err=%q series=%d", across.Err, len(across.Matrix))
 	after := vmQueryRange(t, base, inDataset(t, rewritten.String(), "swsalted"), t0.Add(22*time.Minute), end)
@@ -828,7 +828,7 @@ func TestVMRewriteCostOnUnsaltedData(t *testing.T) {
 	for _, c := range oracleQueries {
 		expr, err := parser.ParseExpr(c.q)
 		require.NoError(t, err)
-		rewritten, _ := Rewrite(expr)
+		rewritten, _ := Rewrite(expr, nil)
 		qs = append(qs, pair{inDataset(t, c.q, "costplain"), inDataset(t, rewritten.String(), "costplain")})
 	}
 	// one warm-up pass so the first round does not pay for cold index pages

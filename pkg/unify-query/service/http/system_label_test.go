@@ -491,6 +491,24 @@ func TestSystemLabelTouchesOnlyTheVMPath(t *testing.T) {
 	}
 }
 
+// The VM path hands the rewrite the conditions sent in place of the references: absent of one table's reference
+// carries its result_table_id, so the side has labels and the matching gets the label as usual.
+func TestSystemLabelAbsentReadsTheSentCondition(t *testing.T) {
+	ctx := metadata.InitHashID(context.Background())
+	mock.Init()
+	promql.MockEngine()
+	influxdb.MockSpaceRouter(ctx)
+	switchSystemLabel(t, true)
+	q := &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: "1744662513", End: "1744684113", Step: "60s", MetricMerge: "b * absent(a)",
+		QueryList: []*structured.Query{
+			{DataSource: structured.BkMonitor, TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total", ReferenceName: "a"},
+			{DataSource: structured.BkMonitor, TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "kube_pod_info", ReferenceName: "b"},
+		}}
+	_, stmt, _, err := queryTsToInstanceAndStmt(metadata.InitHashID(ctx), q)
+	require.NoError(t, err)
+	assert.Equal(t, `b * ignoring (bk_salt) absent(a)`, stmt)
+}
+
 // Named outputs bound for VM get the same rewrite as the main expression. The mocked VM answers only the rewritten
 // statements, so an output left as written reads no data.
 func TestNamedOutputsHideTheSystemLabel(t *testing.T) {
@@ -548,7 +566,7 @@ func TestSwitchTurnedOnMidQueryKeepsTheLabel(t *testing.T) {
 	ctx := metadata.InitHashID(context.Background())
 	expr, err := parser.ParseExpr(`sum without (pod) (a)`)
 	require.NoError(t, err)
-	assert.Equal(t, `sum without (pod) (a)`, hideSystemLabels(ctx, expr).String())
+	assert.Equal(t, `sum without (pod) (a)`, hideSystemLabels(ctx, expr, nil).String())
 	systemlabel.SetEnabled(true)
 	assert.True(t, metadata.GetQueryParams(ctx).KeepSystemLabels)
 }

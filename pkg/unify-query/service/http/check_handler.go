@@ -263,7 +263,7 @@ func vmCheckMetricql(ctx context.Context, q *structured.QueryTs, qr metadata.Que
 		return "", err
 	}
 	// The preview shows what the query path sends, the system-label rewrite included.
-	expr, _ = systemlabel.Rewrite(expr)
+	expr, _ = systemlabel.Rewrite(expr, vmExpand.MetricFilterCondition)
 	out := expr.String()
 
 	// 按词边界把 ref 换成 {MetricFilterCondition[ref]}；ref 名按长度降序，避免 a 误替换 ab

@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -59,10 +60,11 @@ type Result struct {
 // Rewrite adds Salt to every without grouping and to the ignored labels of every vector-to-vector binary operation that
 // does not match with on(...), except an unmodified arithmetic or comparison with a side free of labels (labelsWithin),
 // and wraps the bucket argument of histogram_quantile in sum without (Salt) unless it is free of Salt already
-// (saltFree). It changes expr in place and returns it. An expression that uses Salt itself (see
-// Explicit) is returned unchanged. Rewriting twice gives the same expression as rewriting once. With the switch off
-// (Enabled) the expression is returned untouched with only Result.Off set.
-func Rewrite(expr parser.Expr) (parser.Expr, Result) {
+// (saltFree). conditions maps a reference to the VM filter condition the gateway puts in its place
+// (VmExpand.MetricFilterCondition); nil reads the expression as written. It changes expr in place and returns it. An
+// expression that uses Salt itself (see Explicit) is returned unchanged. Rewriting twice gives the same expression as
+// rewriting once. With the switch off (Enabled) the expression is returned untouched with only Result.Off set.
+func Rewrite(expr parser.Expr, conditions map[string]string) (parser.Expr, Result) {
 	var res Result
 	if !Enabled() {
 		res.Off = true
@@ -115,7 +117,7 @@ func Rewrite(expr parser.Expr) (parser.Expr, Result) {
 			// has no on/ignoring/group modifier (app/vmselect/promql/binary_op.go, adjustBinaryOpTags): adding
 			// ignoring there would make a / sum(b) match nothing. Set operators (many-to-many) and modified operations
 			// have no such path, so they get Salt as usual.
-			if unmodified(n.VectorMatching) && (labelsWithin(n.LHS) || labelsWithin(n.RHS)) {
+			if unmodified(n.VectorMatching) && (labelsWithin(n.LHS, conditions) || labelsWithin(n.RHS, conditions)) {
 				return nil
 			}
 			if n.VectorMatching.On || slices.Contains(n.VectorMatching.MatchingLabels, Salt) {
@@ -161,21 +163,21 @@ func unmodified(m *parser.VectorMatching) bool {
 // labelsWithin reports whether every label of the expression's result is one of names; with no names, whether the
 // result has no labels at all. It answers false whenever it cannot tell, so a side that only turns out label-free at
 // run time (without listing all its labels, label_replace emptying them) still gets ignoring and loses VM's scalar
-// path.
-func labelsWithin(e parser.Expr, names ...string) bool {
+// path. conditions is Rewrite's.
+func labelsWithin(e parser.Expr, conditions map[string]string, names ...string) bool {
 	switch n := e.(type) {
 	case *parser.ParenExpr:
-		return labelsWithin(n.Expr, names...)
+		return labelsWithin(n.Expr, conditions, names...)
 	case *parser.UnaryExpr:
-		return labelsWithin(n.Expr, names...)
+		return labelsWithin(n.Expr, conditions, names...)
 	case *parser.StepInvariantExpr:
-		return labelsWithin(n.Expr, names...)
+		return labelsWithin(n.Expr, conditions, names...)
 	case *parser.SubqueryExpr:
-		return labelsWithin(n.Expr, names...)
+		return labelsWithin(n.Expr, conditions, names...)
 	case *parser.AggregateExpr:
 		switch n.Op {
 		case parser.TOPK, parser.BOTTOMK:
-			return labelsWithin(n.Expr, names...)
+			return labelsWithin(n.Expr, conditions, names...)
 		case parser.COUNT_VALUES:
 			return false
 		}
@@ -190,8 +192,8 @@ func labelsWithin(e parser.Expr, names ...string) bool {
 		return true
 	case *parser.BinaryExpr:
 		// Whatever the matching, the result's labels come from the two sides.
-		return (n.LHS.Type() != parser.ValueTypeVector || labelsWithin(n.LHS, names...)) &&
-			(n.RHS.Type() != parser.ValueTypeVector || labelsWithin(n.RHS, names...))
+		return (n.LHS.Type() != parser.ValueTypeVector || labelsWithin(n.LHS, conditions, names...)) &&
+			(n.RHS.Type() != parser.ValueTypeVector || labelsWithin(n.RHS, conditions, names...))
 	case *parser.Call:
 		if n.Func == nil {
 			return false
@@ -200,15 +202,26 @@ func labelsWithin(e parser.Expr, names ...string) bool {
 		case "vector":
 			return true
 		case "histogram_quantile":
-			return len(n.Args) == 2 && labelsWithin(n.Args[1], append(slices.Clip(names), labels.BucketLabel)...)
-		case "label_replace", "label_join", "absent", "absent_over_time":
+			return len(n.Args) == 2 && labelsWithin(n.Args[1], conditions, append(slices.Clip(names), labels.BucketLabel)...)
+		case "absent", "absent_over_time":
+			got, ok := absentLabels(n, conditions)
+			if !ok {
+				return false
+			}
+			for _, name := range got {
+				if !slices.Contains(names, name) {
+					return false
+				}
+			}
+			return true
+		case "label_replace", "label_join":
 			return false
 		}
 		// Every other function keeps (a subset of) its argument's labels.
 		for _, arg := range n.Args {
 			switch arg.Type() {
 			case parser.ValueTypeVector, parser.ValueTypeMatrix:
-				if !labelsWithin(arg, names...) {
+				if !labelsWithin(arg, conditions, names...) {
 					return false
 				}
 			}
@@ -216,6 +229,75 @@ func labelsWithin(e parser.Expr, names ...string) bool {
 		return true
 	}
 	return false
+}
+
+// absentLabels returns the labels VM gives the result of absent or absent_over_time (getAbsentTimeseries): the equality
+// filters, other than on the name, of a lone selector argument, read on the condition the gateway puts in place of a
+// reference when conditions has one. VM takes absent(x offset d), absent(x @ t) and a subquery argument as no selector,
+// and a condition of several alternatives (joined by or) as no filters; those results have no labels. ok is false when
+// the condition does not parse.
+func absentLabels(call *parser.Call, conditions map[string]string) (names []string, ok bool) {
+	if len(call.Args) != 1 {
+		return nil, false
+	}
+	arg := call.Args[0]
+	for {
+		p, isParen := arg.(*parser.ParenExpr)
+		if !isParen {
+			break
+		}
+		arg = p.Expr
+	}
+	var vs *parser.VectorSelector
+	switch n := arg.(type) {
+	case *parser.VectorSelector:
+		if call.Func.Name == "absent" && n.OriginalOffset == 0 && n.Timestamp == nil && n.StartOrEnd == 0 {
+			vs = n
+		}
+	case *parser.MatrixSelector:
+		if call.Func.Name == "absent_over_time" {
+			vs, _ = n.VectorSelector.(*parser.VectorSelector)
+		}
+	}
+	if vs == nil {
+		return nil, true
+	}
+	if c := conditions[referenceName(vs)]; c != "" {
+		e, err := metricsql.Parse("{" + c + "}")
+		me, isSelector := e.(*metricsql.MetricExpr)
+		if err != nil || !isSelector {
+			return nil, false
+		}
+		if len(me.LabelFilterss) != 1 {
+			return nil, true
+		}
+		for _, f := range me.LabelFilterss[0] {
+			if f.Label != labels.MetricName && !f.IsRegexp && !f.IsNegative {
+				names = append(names, f.Label)
+			}
+		}
+		return names, true
+	}
+	for _, m := range vs.LabelMatchers {
+		if m.Name != labels.MetricName && m.Type == labels.MatchEqual {
+			names = append(names, m.Name)
+		}
+	}
+	return names, true
+}
+
+// referenceName is the reference a selector stands for, resolved as ToVmExpandForExpression does: its name, or the
+// value of an equality or regular-expression match on __name__ (Query.IsRegexp).
+func referenceName(vs *parser.VectorSelector) string {
+	if vs.Name != "" {
+		return vs.Name
+	}
+	for _, m := range vs.LabelMatchers {
+		if m.Name == labels.MetricName && (m.Type == labels.MatchEqual || m.Type == labels.MatchRegexp) {
+			return m.Value
+		}
+	}
+	return ""
 }
 
 // saltFree reports whether no series of the expression's result can carry Salt, read on the rewritten expression. It

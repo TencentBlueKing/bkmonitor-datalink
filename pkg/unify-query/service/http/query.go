@@ -1014,14 +1014,14 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 	}
 
 	if directQuery {
-		// Only VM data carries the system label; the engine path (InfluxDB, Elasticsearch, Doris and BkSql, ...) is
-		// left as written even with the switch on.
-		expr = hideSystemLabels(ctx, expr)
 		var vmExpand *metadata.VmExpand
 		vmExpand, err = query.ToVmExpandForExpression(ctx, queryRef, expr)
 		if err != nil {
 			return instance, stmt, routeInfo, err
 		}
+		// Only VM data carries the system label; the engine path (InfluxDB, Elasticsearch, Doris and BkSql, ...) is
+		// left as written even with the switch on.
+		expr = hideSystemLabels(ctx, expr, vmExpand)
 		systemLabelsSpanMetrics(ctx, vmExpand)
 		metadata.SetExpand(ctx, vmExpand)
 		instance = prometheus.GetTsDbInstance(ctx, &metadata.Query{
@@ -1233,11 +1233,11 @@ func queryTsNamedOutputs(ctx context.Context, queryTs *structured.QueryTs) (*Nam
 				if executionMode != uqMetric.NamedOutputsModeDirect {
 					return expr, nil
 				}
-				expr = hideSystemLabels(outputCtx, expr)
 				vmExpand, err := query.ToVmExpandForExpression(outputCtx, queryRef, expr)
 				if err != nil {
 					return nil, err
 				}
+				expr = hideSystemLabels(outputCtx, expr, vmExpand)
 				systemLabelsSpanMetrics(outputCtx, vmExpand)
 				metadata.SetExpand(outputCtx, vmExpand)
 				return expr, nil
@@ -1614,9 +1614,13 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 // hideSystemLabels rewrites a VM-bound expression so the system label does not change its result (query/systemlabel)
 // and records on the request whether the result keeps the label: when the expression uses it itself, or was left as
 // written because the switch was off (the switch can be reloaded while the query runs). With the switch off nothing is
-// counted.
-func hideSystemLabels(ctx context.Context, expr parser.Expr) parser.Expr {
-	expr, res := systemlabel.Rewrite(expr)
+// counted. vmExpand gives the conditions that replace the references (systemlabel.Rewrite).
+func hideSystemLabels(ctx context.Context, expr parser.Expr, vmExpand *metadata.VmExpand) parser.Expr {
+	var conditions map[string]string
+	if vmExpand != nil {
+		conditions = vmExpand.MetricFilterCondition
+	}
+	expr, res := systemlabel.Rewrite(expr, conditions)
 	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit || res.Off).SetSystemLabelRelabels(res.Relabels)
 	if res.Explicit {
 		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelExplicit)

@@ -192,7 +192,7 @@ func TestOracleEmbeddedEngine(t *testing.T) {
 
 			expr, err := parser.ParseExpr(c.q)
 			require.NoError(t, err)
-			rewritten, res := Rewrite(expr)
+			rewritten, res := Rewrite(expr, nil)
 			require.False(t, res.Explicit)
 			got, err := rangeQuery(t, salted, rewritten.String(), start, end)
 			require.NoError(t, err)
@@ -212,7 +212,7 @@ func TestOracleExplicitUse(t *testing.T) {
 	qs := `sum by (bk_salt) (cpu)`
 	expr, err := parser.ParseExpr(qs)
 	require.NoError(t, err)
-	rewritten, res := Rewrite(expr)
+	rewritten, res := Rewrite(expr, nil)
 	require.True(t, res.Explicit)
 	got, err := rangeQuery(t, salted, rewritten.String(), start, end)
 	require.NoError(t, err)
@@ -254,7 +254,7 @@ func TestOracleSwitchMoment(t *testing.T) {
 	want, err = rangeQuery(t, plain, `sum without (pod) (sw)`, start, end)
 	require.NoError(t, err)
 	expr, _ := parser.ParseExpr(`sum without (pod) (sw)`)
-	rewritten, _ := Rewrite(expr)
+	rewritten, _ := Rewrite(expr, nil)
 	got, err = rangeQuery(t, salted, rewritten.String(), start, end)
 	require.NoError(t, err)
 	wantPts, gotPts := want[0].Points, asQueryPath(got, false)[0].Points
@@ -271,7 +271,7 @@ func TestOracleSwitchMoment(t *testing.T) {
 	// A one-to-one binary operation sees both series on each side while the old one is in the lookback, and fails;
 	// after that it returns the old result.
 	expr, _ = parser.ParseExpr(`sw / sw2`)
-	rewritten, _ = Rewrite(expr)
+	rewritten, _ = Rewrite(expr, nil)
 	_, err = rangeQuery(t, salted, rewritten.String(), time.Unix(16*60, 0), time.Unix(20*60, 0))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "many-to-many matching not allowed")

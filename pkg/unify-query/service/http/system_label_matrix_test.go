@@ -559,7 +559,7 @@ func TestSystemLabelMatrixHandlers(t *testing.T) {
 							offStmt, onStmt := statementOf(offReqs[i]), statementOf(onReqs[i])
 							offExpr, err := parser.ParseExpr(offStmt)
 							require.NoError(t, err, offStmt)
-							want, _ := systemlabel.Rewrite(offExpr)
+							want, _ := systemlabel.Rewrite(offExpr, nil)
 							require.Equal(t, prefix+want.String(), prefix+onStmt, "sent on: the rewrite of %s", offStmt)
 							if onStmt != offStmt {
 								rewrites++

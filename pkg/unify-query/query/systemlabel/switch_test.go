@@ -40,7 +40,7 @@ func TestSwitchOffLeavesEverythingAsWritten(t *testing.T) {
 		expr, err := parser.ParseExpr(c.q)
 		require.NoError(t, err)
 		want := expr.String()
-		got, res := Rewrite(expr)
+		got, res := Rewrite(expr, nil)
 		assert.Same(t, expr, got, c.q)
 		assert.Equal(t, want, got.String(), c.q)
 		assert.Equal(t, Result{Off: true}, res, c.q)
@@ -48,7 +48,7 @@ func TestSwitchOffLeavesEverythingAsWritten(t *testing.T) {
 	for _, explicit := range []string{`sum by (bk_salt) (a)`, `a / on (bk_salt) b`} {
 		expr, err := parser.ParseExpr(explicit)
 		require.NoError(t, err)
-		_, res := Rewrite(expr)
+		_, res := Rewrite(expr, nil)
 		assert.False(t, res.Explicit, "nothing is reported as explicit while off: %s", explicit)
 	}
 

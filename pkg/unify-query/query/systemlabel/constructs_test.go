@@ -177,7 +177,7 @@ func classifyCell(t *testing.T, c systemlabeltest.Construct, plain, salted func(
 	require.NoError(t, err)
 	expr, err := parser.ParseExpr(qs)
 	require.NoError(t, err)
-	rewritten, res := Rewrite(expr)
+	rewritten, res := Rewrite(expr, nil)
 	rqs := rewritten.String()
 
 	want, wantErr := plain(qs)

@@ -10,6 +10,7 @@
 package systemlabel
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -64,6 +65,18 @@ func TestRewrite(t *testing.T) {
 		{name: "aggregation by a label", in: `a / sum by (pod) (b)`, want: `a / ignoring (bk_salt) sum by (pod) (b)`, ignoring: 1},
 		{name: "label-free side with ignoring", in: `a / ignoring (pod) sum(b)`, want: `a / ignoring (pod, bk_salt) sum(b)`, ignoring: 1},
 		{name: "label-free side of a set operator", in: `a and sum(b)`, want: `a and ignoring (bk_salt) sum(b)`, ignoring: 1},
+		// absent: VM copies the equality matchers, other than on the name, of a lone selector argument
+		{name: "absent of a bare name", in: `a * absent(missing)`, want: `a * absent(missing)`},
+		{name: "absent_over_time of a bare name", in: `a * absent_over_time(missing[5m])`, want: `a * absent_over_time(missing[5m])`},
+		{name: "absent with an equality", in: `a * absent(x{pod="p"})`, want: `a * ignoring (bk_salt) absent(x{pod="p"})`, ignoring: 1},
+		{name: "absent in parentheses", in: `a * absent((x{pod="p"}))`, want: `a * ignoring (bk_salt) absent((x{pod="p"}))`, ignoring: 1},
+		{name: "absent of regexp and negative matchers", in: `a * absent(x{pod=~"p",job!="j"})`, want: `a * absent(x{job!="j",pod=~"p"})`},
+		{name: "absent with offset", in: `a * absent(x{pod="p"} offset 5m)`, want: `a * absent(x{pod="p"} offset 5m)`},
+		{name: "absent with @", in: `a * absent(x{pod="p"} @ 123)`, want: `a * absent(x{pod="p"} @ 123.000)`},
+		{name: "absent with @ start()", in: `a * absent(x{pod="p"} @ start())`, want: `a * absent(x{pod="p"} @ start())`},
+		{name: "absent of a function", in: `a * absent(rate(x{pod="p"}[5m]))`, want: `a * absent(rate(x{pod="p"}[5m]))`},
+		{name: "absent_over_time with an equality and offset", in: `a * absent_over_time(x{pod="p"}[5m] offset 1m)`, want: `a * ignoring (bk_salt) absent_over_time(x{pod="p"}[5m] offset 1m)`, ignoring: 1},
+		{name: "absent_over_time of a subquery", in: `a * absent_over_time(x{pod="p"}[5m:1m])`, want: `a * absent_over_time(x{pod="p"}[5m:1m])`},
 		// functions
 		{name: "rate", in: `rate(a[5m])`, want: `rate(a[5m])`},
 		{name: "histogram_quantile", in: `histogram_quantile(0.9, rate(a[5m]))`, want: `histogram_quantile(0.9, sum without (bk_salt) (rate(a[5m])))`, wrapped: 1},
@@ -89,20 +102,47 @@ func TestRewrite(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			expr, err := parser.ParseExpr(c.in)
 			require.NoError(t, err)
-			out, res := Rewrite(expr)
+			out, res := Rewrite(expr, nil)
 			assert.Equal(t, c.want, out.String())
 			assert.Equal(t, Result{Explicit: c.explicit, WithoutAdded: c.without, IgnoringAdded: c.ignoring, HistogramWrapped: c.wrapped, Relabels: c.relabels}, res)
 
 			// The rewritten expression is valid PromQL and rewriting it again changes nothing.
 			reparsed, err := parser.ParseExpr(out.String())
 			require.NoError(t, err)
-			again, res2 := Rewrite(reparsed)
+			again, res2 := Rewrite(reparsed, nil)
 			assert.Equal(t, c.want, again.String())
 			assert.Equal(t, 0, res2.WithoutAdded)
 			assert.Equal(t, 0, res2.IgnoringAdded)
 			assert.Equal(t, 0, res2.HistogramWrapped)
 			assert.Equal(t, c.explicit, res2.Explicit)
 			assert.Equal(t, c.relabels, res2.Relabels)
+		})
+	}
+}
+
+// absent of a reference reads the condition the gateway puts in its place: one alternative carries result_table_id, so
+// the result has labels; several alternatives (or) give none.
+func TestRewriteAbsentReadsReferenceConditions(t *testing.T) {
+	single := map[string]string{"b": `result_table_id="rt", __name__="b_value"`}
+	for _, c := range []struct {
+		in         string
+		conditions map[string]string
+		want       string
+	}{
+		{`a * absent(b)`, single, `a * ignoring (bk_salt) absent(b)`},
+		{`a * absent_over_time(b[5m])`, single, `a * ignoring (bk_salt) absent_over_time(b[5m])`},
+		{`a * absent({__name__=~"b"})`, single, `a * ignoring (bk_salt) absent({__name__=~"b"})`},
+		{`a * absent(b offset 5m)`, single, `a * absent(b offset 5m)`},
+		{`a * absent(b)`, map[string]string{"b": `result_table_id="rt", __name__="b_value" or result_table_id="rt1", __name__="b_value"`}, `a * absent(b)`},
+		{`a * absent(b)`, map[string]string{"b": `__name__="b_value", pod=~"p.*"`}, `a * absent(b)`},
+		{`a * absent(b)`, map[string]string{"c": `result_table_id="rt", __name__="c_value"`}, `a * absent(b)`},
+		{`a * absent(b)`, map[string]string{"b": `pod=`}, `a * ignoring (bk_salt) absent(b)`},
+	} {
+		t.Run(fmt.Sprintf("%s %v", c.in, c.conditions), func(t *testing.T) {
+			expr, err := parser.ParseExpr(c.in)
+			require.NoError(t, err)
+			out, _ := Rewrite(expr, c.conditions)
+			assert.Equal(t, c.want, out.String())
 		})
 	}
 }
@@ -114,7 +154,7 @@ func TestRewriteDoesNotWriteIntoSharedSlices(t *testing.T) {
 	backing[0] = "pod"
 	shared := backing[:2]
 	agg := &parser.AggregateExpr{Op: parser.SUM, Expr: &parser.VectorSelector{Name: "a"}, Grouping: backing, Without: true}
-	Rewrite(agg)
+	Rewrite(agg, nil)
 	assert.Equal(t, []string{"pod", Salt}, agg.Grouping)
 	assert.Equal(t, "", shared[1], "the grouping's backing array is untouched")
 
@@ -125,7 +165,7 @@ func TestRewriteDoesNotWriteIntoSharedSlices(t *testing.T) {
 		Op: parser.DIV, LHS: &parser.VectorSelector{Name: "a"}, RHS: &parser.VectorSelector{Name: "b"},
 		VectorMatching: &parser.VectorMatching{Card: parser.CardOneToOne, MatchingLabels: matching},
 	}
-	Rewrite(bin)
+	Rewrite(bin, nil)
 	assert.Equal(t, []string{"pod", Salt}, bin.VectorMatching.MatchingLabels)
 	assert.Equal(t, "", sharedMatching[1], "the matching list's backing array is untouched")
 }
@@ -135,23 +175,23 @@ func TestRewriteBuiltExpressions(t *testing.T) {
 	a := &parser.VectorSelector{Name: "a"}
 	b := &parser.VectorSelector{Name: "b"}
 	arith := &parser.BinaryExpr{Op: parser.DIV, LHS: a, RHS: b}
-	out, res := Rewrite(arith)
+	out, res := Rewrite(arith, nil)
 	assert.Equal(t, `a / ignoring (bk_salt) b`, out.String())
 	assert.Equal(t, parser.CardOneToOne, arith.VectorMatching.Card)
 	assert.Equal(t, 1, res.IgnoringAdded)
 
 	set := &parser.BinaryExpr{Op: parser.LAND, LHS: a, RHS: b}
-	Rewrite(set)
+	Rewrite(set, nil)
 	assert.Equal(t, parser.CardManyToMany, set.VectorMatching.Card)
 
 	// A set operator has no scalar path in VM, so a side without labels does not spare it.
 	total := &parser.AggregateExpr{Op: parser.SUM, Expr: b}
-	out, _ = Rewrite(&parser.BinaryExpr{Op: parser.LUNLESS, LHS: a, RHS: total})
+	out, _ = Rewrite(&parser.BinaryExpr{Op: parser.LUNLESS, LHS: a, RHS: total}, nil)
 	assert.Equal(t, `a unless ignoring (bk_salt) sum(b)`, out.String())
-	out, _ = Rewrite(&parser.BinaryExpr{Op: parser.DIV, LHS: a, RHS: total})
+	out, _ = Rewrite(&parser.BinaryExpr{Op: parser.DIV, LHS: a, RHS: total}, nil)
 	assert.Equal(t, `a / sum(b)`, out.String())
 
-	out, res = Rewrite(nil)
+	out, res = Rewrite(nil, nil)
 	assert.Nil(t, out)
 	assert.Equal(t, Result{}, res)
 }
@@ -365,7 +405,7 @@ func BenchmarkRewrite(b *testing.B) {
 		}
 		b.StartTimer()
 		for _, e := range exprs {
-			Rewrite(e)
+			Rewrite(e, nil)
 		}
 	}
 }
@@ -407,14 +447,14 @@ func TestRewriteHistogramQuantile(t *testing.T) {
 	} {
 		expr, err := parser.ParseExpr(c.in)
 		require.NoError(t, err, c.in)
-		got, res := Rewrite(expr)
+		got, res := Rewrite(expr, nil)
 		assert.Equal(t, c.want, got.String(), c.in)
 		assert.Equal(t, c.wrapped, res.HistogramWrapped, c.in)
 
 		// Idempotent: a second rewrite changes nothing more.
 		again, err := parser.ParseExpr(got.String())
 		require.NoError(t, err)
-		twice, res2 := Rewrite(again)
+		twice, res2 := Rewrite(again, nil)
 		assert.Equal(t, c.want, twice.String(), "twice: %s", c.in)
 		assert.Zero(t, res2.HistogramWrapped, "twice: %s", c.in)
 	}
@@ -422,7 +462,7 @@ func TestRewriteHistogramQuantile(t *testing.T) {
 	// Explicit: left as written, nothing wrapped.
 	expr, err := parser.ParseExpr(`histogram_quantile(0.5, sum by (le, bk_salt) (h))`)
 	require.NoError(t, err)
-	got, res := Rewrite(expr)
+	got, res := Rewrite(expr, nil)
 	assert.Equal(t, `histogram_quantile(0.5, sum by (le, bk_salt) (h))`, got.String())
 	assert.True(t, res.Explicit)
 	assert.Zero(t, res.HistogramWrapped)
@@ -447,7 +487,7 @@ func TestRewriteRelabels(t *testing.T) {
 	} {
 		expr, err := parser.ParseExpr(c.q)
 		require.NoError(t, err, c.q)
-		_, res := Rewrite(expr)
+		_, res := Rewrite(expr, nil)
 		assert.Equal(t, c.relabels, res.Relabels, c.q)
 	}
 }

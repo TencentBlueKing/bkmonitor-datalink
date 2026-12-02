@@ -21,6 +21,7 @@ import (
 	"github.com/mitchellh/mapstructure"
 	"github.com/pkg/errors"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api/cmdb"
@@ -105,7 +106,7 @@ func getServiceInstances(ctx context.Context, bkTenantId string, bkBizId int) ([
 			// CMDB 缺省按可重复的 create_time 排序，跨页会漏拉实例，随后 CleanGlobal 会把漏拉的实例当作已删除清掉
 			return cmdbApi.ListServiceInstanceDetail().SetContext(ctx).SetBody(map[string]any{"page": map[string]any{"start": page * cmdbApiPageSize, "limit": cmdbApiPageSize, "sort": "-id"}, "bk_biz_id": bkBizId})
 		},
-		10,
+		cfg.CmdbPageConcurrent,
 	)
 	if err != nil {
 		return nil, err

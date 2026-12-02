@@ -14,12 +14,18 @@ import (
 )
 
 var (
+	CmdbPageConcurrent      int
 	CmdbApiRateLimitQPS     float64
 	CmdbApiRateLimitBurst   int
 	CmdbApiRateLimitTimeout int
 )
 
 func initAlarmConfig() {
+	CmdbPageConcurrent = viper.GetInt("taskConfig.alarm.cmdb_page_concurrent")
+	if CmdbPageConcurrent <= 0 {
+		CmdbPageConcurrent = 10
+	}
+
 	// alarm config
 	CmdbApiRateLimitQPS = viper.GetFloat64("taskConfig.alarm.cmdb_api_rate_limit.qps")
 	CmdbApiRateLimitBurst = viper.GetInt("taskConfig.alarm.cmdb_api_rate_limit.burst")

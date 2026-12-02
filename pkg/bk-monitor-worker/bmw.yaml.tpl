@@ -150,6 +150,8 @@ taskConfig:
       bcsCcApiUrl: ""
   # alarm: 告警任务配置
   alarm:
+    # 每次 CMDB 缓存查询的后续分页最大并发数
+    cmdb_page_concurrent: 10
     cmdb_api_rate_limit:
       qps: 100
       burst: 100

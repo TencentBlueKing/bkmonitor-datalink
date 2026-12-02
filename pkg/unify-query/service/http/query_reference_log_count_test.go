@@ -32,6 +32,47 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/bksql/sql_expr"
 )
 
+func TestReferenceESCountWithoutKeepsQueryStart(t *testing.T) {
+	mock.Init()
+	promql.MockEngine()
+	const esURL = "http://count-without.example.test"
+	const index = "count_without"
+	const storageID = "reference-count-without"
+	tsdb.SetStorage(storageID, &tsdb.Storage{Type: metadata.ElasticsearchStorageType, Address: esURL})
+	registerRawESBatchMappingResponder(t, esURL, index)
+	httpmock.RegisterResponder(http.MethodPost, esURL+"/"+index+"/_search", func(r *http.Request) (*http.Response, error) {
+		var body struct{ Aggregations json.RawMessage }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		assert.JSONEq(t, `{"_value":{"value_count":{"field":"trace_id"}}}`, string(body.Aggregations))
+		return httpmock.NewStringResponse(http.StatusOK, `{"aggregations":{"_value":{"value":3}}}`), nil
+	})
+	for _, instant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("instant=%t", instant), func(t *testing.T) {
+			q := rawESBatchIntegrationQuery(storageID, "trace-a", rawESBatchIntegrationRoute{
+				referenceName: "a", tableID: "logs.count", index: index,
+			})
+			// 查询完全落在同一分钟内，起点晚于分钟边界。
+			const startMillis int64 = 1700000000000
+			q.Start = strconv.FormatInt(startMillis, 10)
+			q.End = strconv.FormatInt(startMillis+30000, 10)
+			q.Instant, q.Step, q.MetricMerge = instant, "1m", "a"
+			q.QueryList[0].DataSource = structured.BkLog
+			q.QueryList[0].FieldName = "trace_id"
+			q.QueryList[0].AggregateMethodList = structured.AggregateMethodList{{Method: "count", Window: "1m", Without: true}}
+			ctx := metadata.InitHashID(context.Background())
+			metadata.SetUser(ctx, &metadata.User{SpaceUID: q.SpaceUid})
+			data, err := queryReferenceWithPromEngine(ctx, q)
+			require.NoError(t, err)
+			require.Len(t, data.Tables, 1)
+			require.Len(t, data.Tables[0].Values, 1)
+			assert.EqualValues(t, startMillis, data.Tables[0].Values[0][0])
+			assert.EqualValues(t, 3, data.Tables[0].Values[0][1])
+		})
+	}
+}
+
 func TestReferenceLogTotalCountAcrossDorisAndES(t *testing.T) {
 	mock.Init()
 	promql.MockEngine()

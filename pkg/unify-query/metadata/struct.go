@@ -659,6 +659,11 @@ func (qRef QueryReference) GetMaxWindowAndTimezone() (time.Duration, string) {
 	)
 	qRef.Range("", func(q *Query) {
 		for _, a := range q.Aggregates {
+			// InfluxDB 和 ES 值聚合在 Without 时不生成时间桶。ES 显式 date_histogram 仍按窗口分桶。
+			if a.Without && (q.StorageType == InfluxDBStorageType ||
+				(q.StorageType == ElasticsearchStorageType && a.Name != "date_histogram")) {
+				continue
+			}
 			if a.Window > window {
 				window = a.Window
 				timezone = a.TimeZone

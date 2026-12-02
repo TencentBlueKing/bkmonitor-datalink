@@ -84,6 +84,24 @@ func TestRouteRefresh(t *testing.T) {
 			}
 		})
 	}
+	run("labels/unchanged_full_refresh_batches_reads", func(t *testing.T) {
+		mappings := make(map[string][]string)
+		for i := 0; i < 501; i++ {
+			label := fmt.Sprintf("label_%d", i)
+			mappings[label] = []string{"cpu.used"}
+			f.Server.HSet(cfg.DataLabelToResultTableKey, label, `["cpu.used"]`)
+		}
+		before := f.Server.CommandCount()
+		require.NoError(t, NewSpacePusher().pushDataLabelMappings(mappings, true))
+		require.Equal(t, 2, f.Server.CommandCount()-before)
+	})
+	run("details/fields_across_cursor_pages", func(t *testing.T) {
+		patch := gomonkey.ApplyGlobalVar(&cfg.QueryDbBatchSize, 1)
+		defer patch.Reset()
+		got, err := NewSpacePusher().composeTableIdFields("system", []string{"cpu.used", "vm.metric"})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{"cpu.used": {"usage"}, "vm.metric": {"requests"}}, got)
+	})
 	run("labels/direct_label_lookup_and_removed_label", func(t *testing.T) {
 		got, err := NewSpacePusher().getDataLabelTableIdMap("system", []string{"alpha", "removed", "legacy"})
 		require.NoError(t, err)

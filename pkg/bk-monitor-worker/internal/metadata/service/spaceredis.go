@@ -362,7 +362,7 @@ func (s *SpacePusher) PushDataLabelTableIds(bkTenantId string, tableIdList []str
 
 	}
 
-	return s.pushDataLabelMappings(dlRtsMap)
+	return s.pushDataLabelMappings(dlRtsMap, len(tableIdList) == 0)
 }
 
 // PushNamedDataLabels rebuilds the complete RT mapping for each requested label.
@@ -371,10 +371,10 @@ func (s *SpacePusher) PushNamedDataLabels(tenantID string, labels []string) erro
 	if err != nil {
 		return err
 	}
-	return s.pushDataLabelMappings(mappings)
+	return s.pushDataLabelMappings(mappings, false)
 }
 
-func (s *SpacePusher) pushDataLabelMappings(dlRtsMap map[string][]string) error {
+func (s *SpacePusher) pushDataLabelMappings(dlRtsMap map[string][]string, fullRefresh bool) error {
 	// 如果数据标签和结果表的映射关系为空，则直接返回
 	if len(dlRtsMap) == 0 {
 		logger.Infof("pushDataLabelMappings: data label and table id map is empty, skip push redis data_label_to_result_table,")
@@ -384,25 +384,33 @@ func (s *SpacePusher) pushDataLabelMappings(dlRtsMap map[string][]string) error 
 	client := redis.GetStorageRedisInstance()
 	// TODO: 待旁路没有问题，可以移除的逻辑
 	key := cfg.DataLabelToResultTableKey
-	for dl, rts := range dlRtsMap {
-		// 二段式补充
-		for idx, value := range rts {
-			rts[idx] = reformatTableId(value)
+	const labelBatchSize = 500
+	for _, labels := range slicex.ChunkSlice(mapx.GetMapKeys(dlRtsMap), labelBatchSize) {
+		var cached []any
+		if fullRefresh {
+			var err error
+			cached, err = client.HMGet(key, labels...)
+			if err != nil {
+				return errors.Wrap(err, "read cached data label mappings")
+			}
 		}
-
-		rtsStr, err := jsonx.MarshalString(rts)
-		if err != nil {
-			logger.Errorf("pushDataLabelMappings: marshal data_label_to_result_table dl->[%s], rts->[%s], error->[%s]", dl, rts, err)
-			return err
+		for i, label := range labels {
+			rts := dlRtsMap[label]
+			for idx, value := range rts {
+				rts[idx] = reformatTableId(value)
+			}
+			payload, err := jsonx.MarshalString(rts)
+			if err != nil {
+				return errors.Wrapf(err, "marshal data label %q", label)
+			}
+			if fullRefresh && cached[i] == payload {
+				continue
+			}
+			// 变化候选沿用单字段的最新值比较、JSON 等价判断和发布语义。
+			if _, err := client.HSetWithCompareAndPublish(key, label, payload, cfg.DataLabelToResultTableChannel, label); err != nil {
+				return errors.Wrapf(err, "push data label %q", label)
+			}
 		}
-		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Publish操作
-		logger.Infof("pushDataLabelMappings: start push redis data_label_to_result_table, key->[%s], data_label->[%s], result_table->[%s], channel_name->[%s],channel_key->[%s]", key, dl, rtsStr, cfg.DataLabelToResultTableChannel, dl)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, dl, rtsStr, cfg.DataLabelToResultTableChannel, dl)
-		if err != nil {
-			logger.Errorf("pushDataLabelMappings: push redis data_label_to_result_table error, dl->[%s], rts->[%s], error->[%s]", dl, rts, err)
-			return err
-		}
-		logger.Infof("pushDataLabelMappings: push redis data_label_to_result_table and publish, data_label->[%s], result_table->[%s], isSuccess->[%v]", dl, rtsStr, isSuccess)
 	}
 
 	logger.Infof("pushDataLabelMappings: push data_label table_id data successfully")
@@ -1204,25 +1212,26 @@ func (s *SpacePusher) composeTableIdFields(bkTenantId string, tableIds []string)
 
 	// 记录查询开始时间
 	startTime := time.Now()
-	offset := 0
+	var lastID uint
 	batchNum := 1
 	totalRecords := 0
 
 	for {
-		logger.Infof("composeTableIdFields: Querying ResultTableField batch %d, offset: %d, limit: %d", batchNum, offset, queryConfig.BatchSize)
+		logger.Infof("composeTableIdFields: Querying ResultTableField batch %d, after id: %d, limit: %d", batchNum, lastID, queryConfig.BatchSize)
 
-		// 执行当前批次的查询，使用 Limit 和 Offset 进行分页
+		// 执行当前批次的查询，按主键继续读取下一批
 		var batchRtfList []resulttable.ResultTableField
 		query := resulttable.NewResultTableFieldQuerySet(db).
-			Select(resulttable.ResultTableFieldDBSchema.TableID, resulttable.ResultTableFieldDBSchema.FieldName).
+			Select(resulttable.ResultTableFieldDBSchema.Id, resulttable.ResultTableFieldDBSchema.TableID, resulttable.ResultTableFieldDBSchema.FieldName).
 			TagEq(models.ResultTableFieldTagMetric).
 			TableIDIn(tableIds...).
 			BkTenantIdEq(bkTenantId).
-			Limit(queryConfig.BatchSize).
-			Offset(offset)
+			IdGt(lastID).
+			OrderAscById().
+			Limit(queryConfig.BatchSize)
 
 		if err := query.All(&batchRtfList); err != nil {
-			logger.Errorf("composeTableIdFields: Failed to query ResultTableField batch %d (offset: %d): %v", batchNum, offset, err)
+			logger.Errorf("composeTableIdFields: Failed to query ResultTableField batch %d (after id: %d): %v", batchNum, lastID, err)
 			return nil, err
 		}
 
@@ -1246,7 +1255,7 @@ func (s *SpacePusher) composeTableIdFields(bkTenantId string, tableIds []string)
 		}
 
 		// 准备下一批次
-		offset += queryConfig.BatchSize
+		lastID = batchRtfList[len(batchRtfList)-1].Id
 		batchNum++
 
 		// 批次间延迟

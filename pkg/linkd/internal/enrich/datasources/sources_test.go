@@ -25,11 +25,13 @@ func TestDatabaseReadersShareOneDatabase(t *testing.T) {
 	cwStrategy := sources.CWStrategy.(*CWStrategyClient)
 	business := sources.Business.(*BusinessClient)
 	alarmSource := sources.AlarmSource.(*AlarmSourceClient)
-	apmApplication := sources.APMApplication.(*APMApplicationClient)
 	metric := sources.Metric.(*MetricClient)
 	model := sources.Model.(*ModelClient)
-	if cwStrategy.db != database || business.db != database || alarmSource.db != database || apmApplication.db != database || metric.db != database || model.db != database {
+	if cwStrategy.db != database || business.db != database || alarmSource.db != database || metric.db != database || model.db != database {
 		t.Fatal("database readers do not share the enrich database")
+	}
+	if sources.APMApplication != nil {
+		t.Fatal("database sources must not provide an APM application reader")
 	}
 }
 

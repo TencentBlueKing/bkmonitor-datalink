@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -427,6 +428,7 @@ func HandlerSeries(c *gin.Context) {
 
 	var (
 		wg   sync.WaitGroup
+		mu   sync.Mutex
 		data = &SeriesData{
 			Measurement: "",
 			Keys:        make([]string, 0),
@@ -437,10 +439,16 @@ func HandlerSeries(c *gin.Context) {
 		seriesSet = set.New[string]()
 
 		paramsSet = set.New[string]()
+		// 指定 keys 时列固定为指定的 keys，最后去掉所有行都没有的列
+		presentSet = set.New[string]()
 	)
 
 	for _, k := range params.Keys {
 		paramsSet.Add(k)
+	}
+	if paramsSet.Size() > 0 {
+		data.Keys = paramsSet.ToArray()
+		sort.Strings(data.Keys)
 	}
 
 	qb := metadata.GetQueryParams(ctx)
@@ -451,7 +459,10 @@ func HandlerSeries(c *gin.Context) {
 			defer wg.Done()
 
 			seriesQuery := *qry
-			if params.Limit > 0 && len(data.Series) > params.Limit {
+			mu.Lock()
+			full := params.Limit > 0 && len(data.Series) > params.Limit
+			mu.Unlock()
+			if full {
 				return
 			}
 
@@ -470,6 +481,8 @@ func HandlerSeries(c *gin.Context) {
 				return
 			}
 
+			mu.Lock()
+			defer mu.Unlock()
 			for _, r := range res {
 				// 首先获取 series key，为了避免数据冲突，只获取一次
 				if keySet.Size() == 0 {
@@ -483,8 +496,10 @@ func HandlerSeries(c *gin.Context) {
 						}
 					}
 
-					data.Keys = keySet.ToArray()
-					sort.Strings(data.Keys)
+					if paramsSet.Size() == 0 {
+						data.Keys = keySet.ToArray()
+						sort.Strings(data.Keys)
+					}
 				}
 
 				var (
@@ -493,10 +508,13 @@ func HandlerSeries(c *gin.Context) {
 				)
 				for _, k := range data.Keys {
 					v, ok := r[k]
-					if !ok {
-						v = ""
+					if ok {
+						presentSet.Add(k)
 					}
 					series = append(series, v)
+					// 带长度前缀，避免 ["a", "bc"] 与 ["ab", "c"] 拼成同一个 key
+					buf.WriteString(strconv.Itoa(len(v)))
+					buf.WriteByte(':')
 					buf.WriteString(v)
 				}
 
@@ -510,9 +528,29 @@ func HandlerSeries(c *gin.Context) {
 	})
 
 	wg.Wait()
+	if paramsSet.Size() > 0 {
+		keep := make([]bool, len(data.Keys))
+		for i, k := range data.Keys {
+			keep[i] = presentSet.Existed(k)
+		}
+		data.Keys = filterByIndex(data.Keys, keep)
+		for i, series := range data.Series {
+			data.Series[i] = filterByIndex(series, keep)
+		}
+	}
 	data.TraceID = span.TraceID()
 
 	resp.success(ctx, data)
+}
+
+func filterByIndex(s []string, keep []bool) []string {
+	out := make([]string, 0, len(s))
+	for i, v := range s {
+		if keep[i] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // HandlerLabelValues

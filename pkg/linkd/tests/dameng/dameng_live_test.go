@@ -31,7 +31,7 @@ import (
 	"linkd/internal/sqldb"
 )
 
-// TestDamengExternalReadOnlyTables 面向真实达梦 DM8 实例端到端验证 Linkd 全部 16 张外部只读表、
+// TestDamengExternalReadOnlyTables 面向真实达梦 DM8 实例端到端验证 Linkd 全部 15 张外部只读表、
 // 3 个数据库连接入口（Enrich / Policy Target Metadata / DynamicConfig）以及达梦错误码识别。
 //
 // 运行方式：
@@ -91,7 +91,7 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 		_, _ = adminDB.ExecContext(cleanCtx, "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE")
 	})
 
-	// 2. 在测试 schema 中创建全部 16 张 Kingeye 外部表并灌入真实样例数据。
+	// 2. 在测试 schema 中创建全部 15 张 Kingeye 外部表并灌入真实样例数据。
 	setupDB, err := sqldb.OpenSQL(sqldb.Config{
 		Driver:       sqldb.DriverDM,
 		Address:      address,
@@ -109,7 +109,7 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 
 	seedAllKingeyeTables(t, ctx, setupDB)
 
-	// 3. 验证 Enrich 数据源入口（14 张表 / 11 个 Reader）。
+	// 3. 验证 Enrich 数据源入口（13 张表 / 10 个 Reader；APM 应用已于 #1644 改读 Redis 缓存）。
 	t.Run("enrich_datasources", func(t *testing.T) {
 		rt, err := datasources.Open(ctx, datasources.Config{
 			Database: &datasources.DatabaseConfig{
@@ -171,14 +171,9 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 			t.Fatalf("CloudResource = (%+v, found=%v, err=%v)", cloudRes, found, err)
 		}
 
-		// 3.7 kapm_namespace (global=false and global=true, is_deleted=false)
-		apps, err := sources.APMApplication.FindAPMApplications(ctx, "tenant-dm", 2, "payment-svc", false)
-		if err != nil || len(apps) != 1 || apps[0].Alias != "支付服务" {
-			t.Fatalf("APMApplication(biz) = (%+v, err=%v)", apps, err)
-		}
-		globalApps, err := sources.APMApplication.FindAPMApplications(ctx, "tenant-dm", 2, "payment_svc", true)
-		if err != nil || len(globalApps) != 1 || globalApps[0].ID != 501 {
-			t.Fatalf("APMApplication(global) = (%+v, err=%v)", globalApps, err)
+		// 3.7 APM 应用丰富已改读 Redis 缓存（#1644），数据库数据源不应装配 APMApplication Reader
+		if sources.APMApplication != nil {
+			t.Fatal("database datasources must not provide APMApplication reader")
 		}
 
 		// 3.8 metric + metric_object (OCTET_LENGTH, []byte JSON, space_uid IN ?, EXISTS subquery)
@@ -360,15 +355,6 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 			name VARCHAR(255) NOT NULL,
 			object_model_code VARCHAR(64) NOT NULL
 		)`,
-		`CREATE TABLE kapm_namespace (
-			namespace_id BIGINT PRIMARY KEY,
-			bk_tenant_id VARCHAR(64) NOT NULL,
-			bk_biz_id BIGINT NOT NULL,
-			namespace VARCHAR(128) NOT NULL,
-			normalized_name VARCHAR(128) NOT NULL,
-			namespace_alias VARCHAR(128) NOT NULL,
-			is_deleted BIT NOT NULL
-		)`,
 		`CREATE TABLE metric (
 			id BIGINT PRIMARY KEY,
 			bk_tenant_id VARCHAR(64) NOT NULL,
@@ -527,17 +513,7 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 		"cr-1", "tenant-dm", "cloud-1", "ins-001", "cvm", "生产节点-1", "cw-CVM",
 	)
 
-	// 6. kapm_namespace
-	mustExec(t, ctx, db,
-		`INSERT INTO kapm_namespace (namespace_id, bk_tenant_id, bk_biz_id, namespace, normalized_name, namespace_alias, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		501, "tenant-dm", 2, "payment-svc", "payment_svc", "支付服务", 0,
-	)
-	mustExec(t, ctx, db,
-		`INSERT INTO kapm_namespace (namespace_id, bk_tenant_id, bk_biz_id, namespace, normalized_name, namespace_alias, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		502, "tenant-dm", 2, "payment-svc", "payment_svc", "已删除服务", 1,
-	)
-
-	// 7. metric & metric_object
+	// 6. metric & metric_object
 	mustExec(t, ctx, db,
 		`INSERT INTO metric (id, bk_tenant_id, space_uid, metricset_code, model_id, metric_name, display_name, description, unit, kind, result_table_id, data_label, physical_field, value_mapping, dimensions, ref_metricset_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		42, "tenant-dm", "*", "plugin.cpu", "cw-Host", "usage", "CPU 使用率", "CPU usage", "percent", "native", "system.cpu", "cpu", "usage",

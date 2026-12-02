@@ -294,7 +294,7 @@ enrich:
 无丰富基线测试使用 `processors: []`。原临时顶层 `sleep_milliseconds` 已移入 datasource 分布配置。
 
 第三方只读资源统一由顶层 `resources` 配置：`mysql` 供 Kingeye 元数据 Reader 使用，
-`onemodel` 供统一实例、关联和业务拓扑查询使用，`kingeye_display` 供展示缓存转换使用，
+`onemodel` 供统一实例、关联和业务拓扑查询使用，`kingeye_display` 供展示缓存转换和 APM 应用查询使用，
 `dynamic_group` 供 monitor-resource 和 cmdb-access 从 Kingeye 已物化的 Redis hash 读取分组归属。
 KAC 兼容存储与处置凭据使用下节的 `plugins.kac`，不参与丰富查询。
 所有 EventSource、丰富预览及 OneModel 查询复用同一套资源定义；连接仍按实际依赖初始化，来源任务退出时关闭。
@@ -693,6 +693,12 @@ linkd run all-in-one --config /etc/linkd/linkd.yaml
 `mysql` 使用 `address/database/username/password`。各 Reader 共享同一个连接池，并在所配置数据库中
 查询各自的表；AlarmSource 按 `bk_tenant_id + EventSourceID` 查询
 `alarm_collect_alarmsource.name`。
+
+`apm`、`monitor-resource` 和已发布的 `built_in_bk` 旧 `strategy + resource` 链使用
+`resources.kingeye_display.redis` 查询 APM 应用。Lifecycle 与 Control Plane Enrich Preview
+都需要连接 Kingeye 发布缓存的 Redis 实例和逻辑库，并具备对 `kapm:linkd:application:v1:*`
+执行 `GET` 的权限。缺少连接、读取失败或应用未命中时，实际执行 APM 查询的事件沿用
+`apm_application` 依赖诊断。
 
 `resources.onemodel` 配置 Strategy/Resource Processor 使用的 OneModel
 只读后端；默认 Elasticsearch，Doris 配置见上文。ES 模式读取 `kingeye_all_instance` alias 和 `kingeye_topo` 投影边；

@@ -97,6 +97,15 @@ var (
 type resultData struct {
 	lock sync.RWMutex
 	data map[string]any
+	// fallback answers a key that has no data of its own; tests that cannot know every request beforehand set it.
+	fallback func(key string) (any, bool)
+}
+
+// SetFallback answers every key without data of its own with f; nil removes it.
+func (r *resultData) SetFallback(f func(key string) (any, bool)) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.fallback = f
 }
 
 func (r *resultData) Set(in map[string]any) {
@@ -118,8 +127,12 @@ func (r *resultData) Clear() {
 
 func (r *resultData) Get(k string) (any, bool) {
 	r.lock.RLock()
-	defer r.lock.RUnlock()
 	d, ok := r.data[k]
+	f := r.fallback
+	r.lock.RUnlock()
+	if !ok && f != nil {
+		return f(k)
+	}
 	return d, ok
 }
 

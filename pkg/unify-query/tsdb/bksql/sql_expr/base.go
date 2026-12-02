@@ -352,7 +352,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	// 对值进行转义处理。不要改写 c.Value，它可能与上游 Query 被多个并发路由共享。
 	values := make([]string, len(c.Value))
 	for i, v := range c.Value {
-		values[i] = d.valueTransform(v)
+		if values[i], err = d.valueTransform(c.DimensionName, v); err != nil {
+			return "", err
+		}
 	}
 
 	// 根据操作符类型生成不同的SQL表达式
@@ -438,25 +440,33 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0], d.valueTransform)
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	case metadata.ConditionGte:
 		op = ">="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0], d.valueTransform)
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	case metadata.ConditionLt:
 		op = "<"
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0], d.valueTransform)
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	case metadata.ConditionLte:
 		op = "<="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = comparisonLiteral(c.Value[0], d.valueTransform)
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	default:
 		return "", fmt.Errorf("unknown operator %s", c.Operator)
 	}
@@ -467,9 +477,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	return val, nil
 }
 
-// valueTransform 是值在单引号字面量里的写法：HDFS 和默认方言只翻倍单引号（ansiStringValue）。
-func (d *DefaultSQLExpr) valueTransform(s string) string {
-	return ansiStringValue(s)
+// valueTransform 是值在单引号字面量里的写法：HDFS 和默认方言只翻倍单引号（ansiLiteralContent）。
+func (d *DefaultSQLExpr) valueTransform(field, s string) (string, error) {
+	return ansiLiteralContent(field, s)
 }
 
 func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {

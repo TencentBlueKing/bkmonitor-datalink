@@ -17,6 +17,7 @@
 
 | 文档 | 内容 |
 |---|---|
+| [2026-11-30-validation-boundary-and-slimming-plan.md](2026-11-30-validation-boundary-and-slimming-plan.md) | `pkg/linkd` 校验边界梳理、过度校验盘点及 P0/P1/P2 分阶段瘦身计划 |
 | [2026-10-29-close-batches.md](2026-10-29-close-batches.md) | 筛选关闭的独立批次预算、窄字段 CAS/投影、5000 条协议验证与异步投影评估 |
 | [2026-10-26-alert-search-test.md](2026-10-26-alert-search-test.md) | test 控制面 DSL 检索、租户隔离、dry-run、分页关闭、幂等重试与测试数据收尾 |
 | [2026-10-26-active-alert-soft-limit-test.md](2026-10-26-active-alert-soft-limit-test.md) | test 隔离来源的真实 Kafka、生命周期、ES/Redis 软限流及故障修复验证 |

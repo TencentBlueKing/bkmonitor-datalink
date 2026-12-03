@@ -33,6 +33,31 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `Bk-Query-Source`       | string | 否   | 查询来源，格式：`username:goodman`         |
 | `X-Bk-Scope-Space-Uid`  | string | 是   | 空间 UID，用于多租户隔离（大部分接口必填） |
 | `X-Bk-Scope-Skip-Space` | string | 否   | 是否跳过空间验证                           |
+| `X-Bk-Query-Username` | string | 否 | 资源租户内已解析的 BKBase 查询执行账号 |
+| `X-Bk-Query-Signature` | string | 否 | 直连调用方签发的短时账号凭据 |
+
+对 BKBase 用户鉴权查询，调用方可同时传资源租户、来源和执行账号。例如 `Bk-Query-Source: strategy:1,2` 可对应同一租户中的一个后台账号。UQ 验证后使用该账号构造网关头和 BKBase 请求，不再查询 BKUser。缺少执行账号或直连凭据的旧请求沿用原有身份。Token 和独立存储客户端沿用原鉴权方式。
+
+网关请求采用通过应用、空间授权和用户核验的 JWT，只能使用其中已验证的用户名及其租户。仅应用认证或旧网关缺少已认证用户租户时按原逻辑查询。直连凭据不能代替入口要求的网关 JWT。
+
+直连凭据的格式为 `app_code:时间戳:签名`。以后台应用密钥为 HMAC-SHA256 的 key，对 UTF-8 字符串 `bk-monitor/uq-query-user/v1:<app_code>` 求 MAC，得到专用的 32 字节 key。用该 key 对以下 UTF-8 字段求 HMAC-SHA256，字段之间用一个换行符连接，末尾无换行，签名使用十六进制编码。
+
+```text
+bk-monitor/uq-query-user/v1
+app_code
+Unix 时间戳（秒）
+HTTP 方法（大写）
+实际 HTTP 请求的转义路径（不含查询串）
+X-Bk-Tenant-Id
+X-Bk-Query-Username
+Bk-Query-Source
+X-Bk-Scope-Space-Uid
+X-Bk-Scope-Skip-Space
+```
+
+缺省字段使用空字符串。凭据授权的是指定来源、租户和空间下的执行账号，有效期 60 秒，允许发送端时钟超前 5 秒。使用配置的直连接口路径；代理分发端点使用网关认证。请在受保护的服务网络中传送凭据，并避免记录或转发给其他主机。
+
+同一应用可用 UQ 实际调用 BKBase 的应用身份完成验证。不同应用若需要采用发送端账号，可通过 UQ 的 Secret 环境变量 `BK_QUERY_USER_VERIFY_KEY` 提供 `<app_code>:<专用 key 的 64 位十六进制>`，显式配置优先。不同应用间未配置绑定时沿用旧查询。已识别的应用签名无效或作用域冲突时，BKBase 用户鉴权查询失败。轮换凭据时同时核对签发与验证材料，并重启读取环境配置的实例。
 
 ### 1.3 通用响应格式
 

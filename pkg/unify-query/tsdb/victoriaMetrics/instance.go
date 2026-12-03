@@ -601,7 +601,7 @@ func (i *Instance) vmQuery(
 	params["prefer_storage"] = PreferStorage
 
 	// body 增加 bkdata auth 信息
-	auth, headers, err := bkapi.QueryAuth(ctx, i.bkData, user.TenantID, i.headers)
+	auth, headers, err := bkapi.QueryAuthForUser(ctx, i.bkData, user, i.headers)
 	if err != nil {
 		return err
 	}

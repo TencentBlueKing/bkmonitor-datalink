@@ -144,3 +144,30 @@ func TestLegacyBKUserGateway(t *testing.T) {
 	_, _, err := QueryAuth(context.Background(), api, "tenant", nil)
 	require.ErrorContains(t, err, "BKAPP_USER_API_BASE_URL or BK_COMPONENT_API_URL")
 }
+
+func TestVerifiedQueryUser(t *testing.T) {
+	api := &BkDataAPI{
+		bkAPI:      &BkAPI{authConfig: map[string]string{BkUserNameKey: AdminUserName}},
+		authConfig: map[string]string{BkDataAuthenticationMethodKey: "user"},
+		// The original lookup would return an error without a BKUser route.
+		adminLogin: "service-login",
+	}
+	ctx := WithVerifiedQueryUser(context.Background(), "resource", "", "", "resolved-user")
+	auth, headers, err := QueryAuth(ctx, api, "resource", nil)
+	require.NoError(t, err)
+	require.Equal(t, "resolved-user", auth[BkUserNameKey])
+	for _, key := range []string{BkAPIAuthorization, BkDataAuthorization} {
+		var decoded map[string]string
+		require.NoError(t, json.Unmarshal([]byte(headers[key]), &decoded))
+		require.Equal(t, auth[BkUserNameKey], decoded[BkUserNameKey])
+	}
+	_, _, err = QueryAuth(ctx, api, "another-resource", nil)
+	require.Error(t, err)
+	_, _, err = QueryAuth(context.Background(), api, "resource", nil)
+	require.ErrorContains(t, err, "BKUser admin lookup")
+
+	api.authConfig[BkDataAuthenticationMethodKey] = "token"
+	auth, _, err = QueryAuth(ctx, api, "another-resource", nil)
+	require.NoError(t, err)
+	require.Equal(t, AdminUserName, auth[BkUserNameKey])
+}

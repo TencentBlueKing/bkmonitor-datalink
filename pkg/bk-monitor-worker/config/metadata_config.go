@@ -148,6 +148,25 @@ var (
 
 	// InitialMaxWaitTime 初始最大等待时间
 	InitialMaxWaitTime string
+
+	// 指标元信息消费与写入配置（taskConfig.metadata.metricMeta.*）
+	MetadataMetricMetaEnabled                 = false
+	MetadataMetricMetaConsulKey               = "metricmetadata/kafka"
+	MetadataMetricMetaConsumerGroup           = "bkmonitor_metric_meta"
+	MetadataMetricMetaBatchSize               = 30000
+	MetadataMetricMetaBatchMaxBytes           = 16 << 20
+	MetadataMetricMetaBatchWait               = 30 * time.Second
+	MetadataMetricMetaMaxReportScopesPerGroup = 2000
+	MetadataMetricMetaMaxReportValuesPerGroup = 60000
+	MetadataMetricMetaMaxCachedGroups         = 512
+	MetadataMetricMetaCacheTTL                = 30 * time.Minute
+	MetadataMetricMetaQueueMaxMessages        = 128
+	MetadataMetricMetaDatabaseTimeout         = 20 * time.Second
+	MetadataMetricMetaDrainTimeout            = 25 * time.Second
+	MetadataMetricMetaRetryInterval           = 5 * time.Second
+	MetadataMetricMetaRouteRefreshInterval    = 5 * time.Minute
+	MetadataMetricMetaTouchInterval           = 24 * time.Hour
+	MetadataMetricMetaKafkaOffsetReset        = "newest"
 )
 
 func initMetadataVariables() {
@@ -198,6 +217,24 @@ func initMetadataVariables() {
 	BuildInResultTableDetailKey = GetValue("taskConfig.metadata.space.buildInResultTableDetailKey", fmt.Sprintf("%s:built_in_result_table_detail", SpaceRedisKey))
 	BkAppToSpaceKey = GetValue("taskConfig.metadata.space.bkAppSpace", fmt.Sprintf("%s:bk_app_to_space", SpaceRedisKey))
 	BkAppToSpaceChannelKey = GetValue("taskConfig.metadata.space.bkAppSpaceChannel", fmt.Sprintf("%s:bk_app_to_space:channel", SpaceRedisKey))
+
+	MetadataMetricMetaEnabled = GetValue("taskConfig.metadata.metricMeta.enabled", false)
+	MetadataMetricMetaConsulKey = GetValue("taskConfig.metadata.metricMeta.consulKey", "metricmetadata/kafka")
+	MetadataMetricMetaConsumerGroup = GetValue("taskConfig.metadata.metricMeta.consumerGroup", "bkmonitor_metric_meta")
+	MetadataMetricMetaBatchSize = GetValue("taskConfig.metadata.metricMeta.batchSize", 30000)
+	MetadataMetricMetaBatchMaxBytes = GetValue("taskConfig.metadata.metricMeta.batchMaxBytes", 16<<20)
+	MetadataMetricMetaBatchWait = GetValue("taskConfig.metadata.metricMeta.batchWait", 30*time.Second, viper.GetDuration)
+	MetadataMetricMetaMaxReportScopesPerGroup = GetValue("taskConfig.metadata.metricMeta.maxReportScopesPerGroup", 2000)
+	MetadataMetricMetaMaxReportValuesPerGroup = GetValue("taskConfig.metadata.metricMeta.maxReportValuesPerGroup", 60000)
+	MetadataMetricMetaMaxCachedGroups = GetValue("taskConfig.metadata.metricMeta.maxCachedGroups", 512)
+	MetadataMetricMetaCacheTTL = GetValue("taskConfig.metadata.metricMeta.cacheTTL", 30*time.Minute, viper.GetDuration)
+	MetadataMetricMetaQueueMaxMessages = GetValue("taskConfig.metadata.metricMeta.queueMaxMessages", 128)
+	MetadataMetricMetaDatabaseTimeout = GetValue("taskConfig.metadata.metricMeta.databaseTimeout", 20*time.Second, viper.GetDuration)
+	MetadataMetricMetaDrainTimeout = GetValue("taskConfig.metadata.metricMeta.drainTimeout", 25*time.Second, viper.GetDuration)
+	MetadataMetricMetaRetryInterval = GetValue("taskConfig.metadata.metricMeta.retryInterval", 5*time.Second, viper.GetDuration)
+	MetadataMetricMetaRouteRefreshInterval = GetValue("taskConfig.metadata.metricMeta.routeRefreshInterval", 5*time.Minute, viper.GetDuration)
+	MetadataMetricMetaTouchInterval = GetValue("taskConfig.metadata.metricMeta.touchInterval", 24*time.Hour, viper.GetDuration)
+	MetadataMetricMetaKafkaOffsetReset = GetValue("taskConfig.metadata.metricMeta.kafkaOffsetReset", "newest")
 
 	BkdataDefaultBizId = GetValue("taskConfig.metadata.bkdata.defaultBizId", 0)
 	BkdataProjectId = GetValue("taskConfig.metadata.bkdata.projectId", 1)

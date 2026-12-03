@@ -6,6 +6,7 @@
 | --- | --- |
 | Flink CLI | 见 [构建与运行](source_compile.md) |
 | Flink Web UI / REST API | 见 [作业提交](../../k8s-deploy/REST%20API%20Submit.md) |
+| Flink Kubernetes Operator | 见 [Operator 手工部署](../../k8s-deploy/Flink%20Kubernetes%20Operator.md) |
 | JobFlow 平台 | 见 [JobFlow 接入](../../k8s-deploy/K8sJobFlow%20Submit.md) |
 
 作业入口为 `com.tencent.bk.bkmonitor.rum.RumPrecomputeJob`，产物为 `target/rum-compute-1.0.jar`。

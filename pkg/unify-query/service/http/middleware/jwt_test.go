@@ -209,8 +209,9 @@ func TestGatewayQueryUser(t *testing.T) {
 	public, private, err := mockRSAKey()
 	require.NoError(t, err)
 	r := gin.New()
-	r.Use(MetaData(nil), DirectQueryIdentity("/proxy"), JwtAuthMiddleware(false, public, map[string][]string{"app": {"space"}, "global": {AuthAll}}))
-	r.GET("/query", func(c *gin.Context) {
+	group := r.Group("/")
+	group.Use(MetaData(nil), DirectQueryIdentity(group.Group("proxy").BasePath()), JwtAuthMiddleware(false, public, map[string][]string{"app": {"space"}, "global": {AuthAll}}))
+	query := func(c *gin.Context) {
 		ctx := c.Request.Context()
 		output, _, err := bkapi.QueryAuthForUser(ctx, bkapi.GetBkDataAPI(), *metadata.GetUser(ctx), nil)
 		if err != nil {
@@ -218,6 +219,17 @@ func TestGatewayQueryUser(t *testing.T) {
 			return
 		}
 		c.String(http.StatusOK, output[bkapi.BkUserNameKey])
+	}
+	group.GET("/query", query)
+	group.POST("proxy", query)
+	t.Run("direct proof on configured proxy", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/proxy", nil)
+		req.Header.Set(bkapi.QuerySignatureHeader, "unknown:bad")
+		req.Header.Set(metadata.QueryUsernameHeader, "resolved")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		require.Empty(t, req.Header.Values(bkapi.QuerySignatureHeader))
 	})
 	for _, tc := range []struct {
 		name, account, userTenant, app, token string
@@ -230,6 +242,8 @@ func TestGatewayQueryUser(t *testing.T) {
 		{name: "signed user", account: "resolved", userTenant: "target", app: "app", token: "signed", verified: true, want: "resolved"},
 		{name: "older claims", account: "resolved", app: "app", token: "signed", verified: true, want: bkapi.AdminUserName},
 		{name: "app only", account: "resolved", app: "app", token: "signed", want: bkapi.AdminUserName},
+		{name: "app only outside scope", account: "resolved", app: "app", token: "signed", skip: "true"},
+		{name: "empty JWT", account: "resolved", token: "empty"},
 		{name: "different signed tenant", account: "resolved", userTenant: "other", app: "app", token: "signed", verified: true},
 		{name: "different signed username", account: "other", userTenant: "target", app: "app", token: "signed", verified: true},
 		{name: "space denied with permissive JWT", account: "resolved", userTenant: "target", app: "other", token: "signed", verified: true},
@@ -259,7 +273,9 @@ func TestGatewayQueryUser(t *testing.T) {
 				}, []byte(private))
 				require.NoError(t, err)
 			}
-			if token != "" {
+			if token == "empty" {
+				req.Header.Set(JwtHeaderKey, "")
+			} else if token != "" {
 				req.Header.Set(JwtHeaderKey, token)
 			}
 			if tc.duplicate != "" {

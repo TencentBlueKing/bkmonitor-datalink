@@ -77,7 +77,7 @@ func setGatewayQueryUser(c *gin.Context, scope *metadata.User, p JwtPayLoad, aut
 	signedTenant, _ := p["user.tenant_id"].(string)
 	var username string
 	headers := c.Request.Header
-	if authorized && p.AppCode() != "" && p["app.verified"] == true && len(requested) == 1 && len(tenants) == 1 &&
+	if authorized && (!scope.IsSkipSpace() || allSpaces) && p.AppCode() != "" && p["app.verified"] == true && len(requested) == 1 && len(tenants) == 1 &&
 		len(headers.Values(JwtHeaderKey)) == 1 && len(headers.Values(metadata.SpaceUIDHeader)) <= 1 && len(headers.Values(metadata.SkipSpaceHeader)) <= 1 {
 		// Older and app-only JWTs carry no verified user/tenant pair.
 		if p["user.verified"] != true || (p.UserName() == requested[0] && signedTenant == "") {
@@ -86,9 +86,6 @@ func setGatewayQueryUser(c *gin.Context, scope *metadata.User, p JwtPayLoad, aut
 		if signedTenant == tenants[0] && p.UserName() == requested[0] {
 			username = p.UserName()
 		}
-	}
-	if scope.IsSkipSpace() && !allSpaces {
-		username = ""
 	}
 	c.Request = c.Request.WithContext(bkapi.WithVerifiedQueryUser(c.Request.Context(), signedTenant, scope.SpaceUID, scope.SkipSpace, username))
 }

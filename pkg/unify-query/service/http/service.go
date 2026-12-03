@@ -127,7 +127,7 @@ func newEngine() (engine *gin.Engine, public, private *gin.RouterGroup) {
 		middleware.MetaData(&middleware.Params{
 			SlowQueryThreshold: SlowQueryThreshold,
 		}),
-		middleware.DirectQueryIdentity(viper.GetString(ProxyConfigPath)),
+		middleware.DirectQueryIdentity(public.Group(viper.GetString(ProxyConfigPath)).BasePath()),
 		middleware.JwtAuthMiddleware(JwtEnabled, JwtPublicKey, JwtBkAppCodeSpaces),
 		middleware.QueryFlags(),
 	)

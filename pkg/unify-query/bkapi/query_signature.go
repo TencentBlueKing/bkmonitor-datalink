@@ -70,13 +70,16 @@ func DirectQueryUser(r *http.Request) context.Context {
 }
 
 func (v queryUserVerifier) bind(r *http.Request, proof []string, now int64) context.Context {
+	if len(proof) != 1 {
+		return WithVerifiedQueryUser(r.Context(), "", "", "", "")
+	}
 	app, rest, _ := strings.Cut(proof[0], ":")
 	if !v.explicit && (len(v.key) == 0 || v.appCode != app) {
 		return r.Context()
 	}
 	tenant, user := r.Header.Get(metadata.TenantIDHeader), r.Header.Get(metadata.QueryUsernameHeader)
 	space := r.Header.Get(metadata.SpaceUIDHeader)
-	if len(proof) != 1 || v.appCode == "" || v.appCode != app || len(v.key) == 0 || tenant == "" || user == "" ||
+	if v.appCode == "" || v.appCode != app || len(v.key) == 0 || tenant == "" || user == "" ||
 		!v.valid(r, rest, now) {
 		user = ""
 	}

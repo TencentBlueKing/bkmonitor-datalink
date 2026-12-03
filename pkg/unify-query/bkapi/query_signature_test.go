@@ -78,6 +78,7 @@ func TestDirectQuerySignature(t *testing.T) {
 	}{
 		{own, []string{proof}, now + 61}, {own, []string{proof}, now - 6},
 		{own, []string{proof, proof}, now}, {own, []string{"sample-app:bad"}, now},
+		{own, []string{"unknown:bad", proof}, now},
 		{newQueryUserVerifier("sample-app", "changed", ""), []string{proof}, now},
 		{newQueryUserVerifier("", "", "broken"), []string{proof}, now},
 		{newQueryUserVerifier("", "", "different-app:"+key), []string{proof}, now},

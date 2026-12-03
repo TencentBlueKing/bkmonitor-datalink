@@ -36,9 +36,8 @@ func initAlarmConfig() {
 		CmdbApiRateLimitQPS = 100
 	}
 
-	// burst should be greater than qps
-	if CmdbApiRateLimitBurst < int(CmdbApiRateLimitQPS)+1 {
-		CmdbApiRateLimitBurst = int(CmdbApiRateLimitQPS) + 1
+	if CmdbApiRateLimitBurst < 1 {
+		CmdbApiRateLimitBurst = 1
 	}
 
 	// set default value

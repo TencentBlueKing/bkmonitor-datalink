@@ -10,6 +10,7 @@
 package bkapi
 
 import (
+	"context"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -37,9 +38,22 @@ func TestDirectQuerySignature(t *testing.T) {
 		return r
 	}
 	scope := metadata.User{TenantID: "tenant-a", SpaceUID: "bkcc__1"}
+	capture := func(r *http.Request, proofs []string, at int64) context.Context {
+		for _, value := range proofs {
+			r.Header.Add(QuerySignatureHeader, value)
+		}
+		ctx := directQueryUserAt(r, at)
+		require.Empty(t, r.Header.Values(QuerySignatureHeader))
+		return ctx
+	}
 	for _, v := range []queryUserVerifier{own, trusted} {
-		ctx := v.bind(request(), []string{proof}, now)
-		account, err := (&BkDataAPI{}).executionUsername(ctx, scope, "legacy", true)
+		r := request()
+		ctx := capture(r, []string{proof}, now)
+		// Later handlers can mutate the request. The verifier uses the fields and time at ingress.
+		r.Header.Set(metadata.QueryUsernameHeader, "later-user")
+		r.URL.Path = "/later"
+		api := &BkDataAPI{queryUserVerifier: v}
+		account, err := api.executionUsername(ctx, scope, "legacy", true)
 		require.NoError(t, err)
 		require.Equal(t, "uid-a", account)
 		for _, changed := range []metadata.User{
@@ -47,7 +61,7 @@ func TestDirectQuerySignature(t *testing.T) {
 			{TenantID: scope.TenantID, SpaceUID: "another-space"},
 			{TenantID: scope.TenantID, SpaceUID: scope.SpaceUID, SkipSpace: "caller"},
 		} {
-			_, err := (&BkDataAPI{}).executionUsername(ctx, changed, "legacy", true)
+			_, err := api.executionUsername(ctx, changed, "legacy", true)
 			require.ErrorIs(t, err, errQueryUser)
 		}
 	}
@@ -67,7 +81,7 @@ func TestDirectQuerySignature(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := request()
 			tc.change(r)
-			_, err := (&BkDataAPI{}).executionUsername(own.bind(r, []string{proof}, now), scope, "legacy", true)
+			_, err := (&BkDataAPI{queryUserVerifier: own}).executionUsername(capture(r, []string{proof}, now), scope, "legacy", true)
 			require.ErrorIs(t, err, errQueryUser)
 		})
 	}
@@ -83,11 +97,11 @@ func TestDirectQuerySignature(t *testing.T) {
 		{newQueryUserVerifier("", "", "broken"), []string{proof}, now},
 		{newQueryUserVerifier("", "", "different-app:"+key), []string{proof}, now},
 	} {
-		_, err := (&BkDataAPI{}).executionUsername(tc.v.bind(request(), tc.proofs, tc.at), scope, "legacy", true)
+		_, err := (&BkDataAPI{queryUserVerifier: tc.v}).executionUsername(capture(request(), tc.proofs, tc.at), scope, "legacy", true)
 		require.ErrorIs(t, err, errQueryUser)
 	}
 	for _, v := range []queryUserVerifier{{}, newQueryUserVerifier("different-app", "another-secret", "")} {
-		account, err := (&BkDataAPI{}).executionUsername(v.bind(request(), []string{proof}, now), scope, "legacy", true)
+		account, err := (&BkDataAPI{queryUserVerifier: v}).executionUsername(capture(request(), []string{proof}, now), scope, "legacy", true)
 		require.NoError(t, err)
 		require.Equal(t, "legacy", account)
 	}

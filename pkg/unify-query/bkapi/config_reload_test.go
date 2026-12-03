@@ -40,10 +40,19 @@ func TestQueryAuthDuringConfigReload(t *testing.T) {
 		data := fmt.Sprintf("http:\n  multi_tenant_mode: %t\nbk_api:\n  code: app-%t\n  secret: secret-%t\nbk_data:\n  authentication_method: user\n  token: %q\n", multi, multi, multi, token)
 		require.NoError(t, os.WriteFile(config.CustomConfigFilePath, []byte(data), 0600))
 	}
-	write(false, "")
+	write(true, "before-first-bkbase-query")
 	require.NoError(t, config.InitConfigWithWriter(io.Discard))
+	// A signed HTTP request may only query an independent storage backend.
+	req := httptest.NewRequest(http.MethodPost, "/query/ts", nil)
+	req.Header.Set(QuerySignatureHeader, "another-app:assertion")
+	DirectQueryUser(req)
+	require.Empty(t, req.Header.Values(QuerySignatureHeader))
+	require.Nil(t, defaultBkDataAPI)
+	write(false, "")
+	require.NoError(t, config.ReloadConfigWithWriter(io.Discard))
 	client := GetBkDataAPI()
 	initialVerifier := newQueryUserVerifier("app-false", "secret-false", "")
+	require.Equal(t, initialVerifier, client.queryUserVerifier)
 	query := func() (string, error) {
 		auth, headers, err := QueryAuth(context.Background(), GetBkDataAPI(), "resource", nil)
 		if err != nil {

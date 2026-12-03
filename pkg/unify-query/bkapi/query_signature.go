@@ -54,55 +54,74 @@ func newQueryUserVerifier(code, secret, binding string) queryUserVerifier {
 	return queryUserVerifier{appCode: code, key: signatureMAC([]byte(secret), querySignaturePurpose+":"+code)}
 }
 
-// DirectQueryUser verifies a short-lived execution identity for this request's
-// source and resource scope. The signature is consumed before handlers trace
-// request headers. Unconfigured deployments keep their pre-existing identity.
+type directQuerySignature struct {
+	appCode, message string
+	mac              []byte
+}
+
+// DirectQueryUser consumes the header before handlers trace it. Only a BKBase
+// user query needs to initialize the backend client and verify this assertion.
 func DirectQueryUser(r *http.Request) context.Context {
+	return directQueryUserAt(r, time.Now().Unix())
+}
+
+func directQueryUserAt(r *http.Request, receivedAt int64) context.Context {
 	proof := r.Header.Values(QuerySignatureHeader)
 	r.Header.Del(QuerySignatureHeader)
 	ctx := r.Context()
 	if len(proof) == 0 {
 		return ctx
 	}
-	// BKBase pins its application credentials on first use. Verify against that
-	// same client even when a subsequent configuration reload changes bk_api.
-	return GetBkDataAPI().queryUserVerifier.bind(r, proof, time.Now().Unix())
-}
-
-func (v queryUserVerifier) bind(r *http.Request, proof []string, now int64) context.Context {
 	if len(proof) != 1 {
-		return WithVerifiedQueryUser(r.Context(), "", "", "", "")
+		return WithVerifiedQueryUser(ctx, "", "", "", "")
 	}
-	app, rest, _ := strings.Cut(proof[0], ":")
-	if !v.explicit && (len(v.key) == 0 || v.appCode != app) {
-		return r.Context()
-	}
-	tenant, user := r.Header.Get(metadata.TenantIDHeader), r.Header.Get(metadata.QueryUsernameHeader)
-	space := r.Header.Get(metadata.SpaceUIDHeader)
-	if v.appCode == "" || v.appCode != app || len(v.key) == 0 || tenant == "" || user == "" ||
-		!v.valid(r, rest, now) {
-		user = ""
-	}
-	return WithVerifiedQueryUser(r.Context(), tenant, space, r.Header.Get(metadata.SkipSpaceHeader), user)
+	return context.WithValue(ctx, queryUserKey{}, queryUser{
+		tenantID:  r.Header.Get(metadata.TenantIDHeader),
+		username:  r.Header.Get(metadata.QueryUsernameHeader),
+		space:     r.Header.Get(metadata.SpaceUIDHeader),
+		skipSpace: r.Header.Get(metadata.SkipSpaceHeader),
+		signature: readDirectSignature(r, proof[0], receivedAt),
+	})
 }
 
-func (v queryUserVerifier) valid(r *http.Request, proof string, now int64) bool {
-	timestamp, encoded, _ := strings.Cut(proof, ":")
+func readDirectSignature(r *http.Request, proof string, receivedAt int64) *directQuerySignature {
+	app, rest, _ := strings.Cut(proof, ":")
+	sig := &directQuerySignature{appCode: app}
+	timestamp, encoded, _ := strings.Cut(rest, ":")
 	issued, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil || issued < now-60 || issued > now+5 {
-		return false
+	if err != nil || issued < receivedAt-60 || issued > receivedAt+5 {
+		return sig
 	}
 	mac, err := hex.DecodeString(encoded)
 	if err != nil || len(mac) != sha256.Size {
-		return false
+		return sig
 	}
-	fields := []string{querySignaturePurpose, v.appCode, timestamp, r.Method, r.URL.EscapedPath()}
+	fields := []string{querySignaturePurpose, app, timestamp, r.Method, r.URL.EscapedPath()}
 	for _, name := range []string{metadata.TenantIDHeader, metadata.QueryUsernameHeader, metadata.BkQuerySourceHeader, metadata.SpaceUIDHeader, metadata.SkipSpaceHeader} {
 		values := r.Header.Values(name)
 		if len(values) > 1 {
-			return false
+			return sig
 		}
 		fields = append(fields, r.Header.Get(name))
 	}
-	return hmac.Equal(mac, signatureMAC(v.key, strings.Join(fields, "\n")))
+	sig.message, sig.mac = strings.Join(fields, "\n"), mac
+	return sig
+}
+
+// An unknown issuer without an explicit binding keeps the legacy identity.
+// An invalid assertion from a configured issuer must not fall back to it.
+func (v queryUserVerifier) verifiedUser(ctx context.Context) (queryUser, bool) {
+	user, ok := ctx.Value(queryUserKey{}).(queryUser)
+	if !ok || user.signature == nil {
+		return user, ok
+	}
+	sig := user.signature
+	if !v.explicit && (len(v.key) == 0 || sig.appCode != v.appCode) {
+		return queryUser{}, false
+	}
+	if v.appCode == "" || sig.appCode != v.appCode || len(v.key) == 0 ||
+		sig.mac == nil || !hmac.Equal(sig.mac, signatureMAC(v.key, sig.message)) {
+		user.username = ""
+	}
+	return user, true
 }

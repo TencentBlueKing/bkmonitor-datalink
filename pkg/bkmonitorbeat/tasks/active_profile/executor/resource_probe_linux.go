@@ -99,6 +99,80 @@ func (p *linuxResourceProbe) discoverCgroup() {
 	})
 }
 
+// ProcessMemoryAvailableBytes 返回 pid 还能用的内存：宿主 MemAvailable 与它所在 memory cgroup
+// 链路上最小可用量中的较小值，可用量的口径与资源保护判断 Beat 自身时一致。
+//
+// 它用来判断能否往目标的 tmpfs 里写文件，算多了会把业务容器挤到 OOM。所以与资源保护判断 Beat
+// 自身不同，定位或读取 cgroup 失败时返回错误，不退化为宿主可用量；只有进程确实不在任何 memory
+// cgroup 里（内核没有挂载 memory 控制器）时才用宿主可用量。
+func ProcessMemoryAvailableBytes(pid int32) (uint64, error) {
+	hostAvailable, err := readHostMemoryAvailable("/proc/meminfo")
+	if err != nil {
+		return 0, err
+	}
+	cgroupPath := filepath.Join("/proc", strconv.Itoa(int(pid)), "cgroup")
+	raw, err := os.ReadFile(cgroupPath)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", cgroupPath, err)
+	}
+	mounts, err := mountinfo.GetMounts(nil)
+	if err != nil {
+		return 0, fmt.Errorf("read mountinfo: %w", err)
+	}
+	location, err := processMemoryCgroup(string(raw), mounts)
+	if err != nil {
+		return 0, fmt.Errorf("pid %d: %w", pid, err)
+	}
+	if location == nil {
+		return hostAvailable, nil
+	}
+	// 某层的限制文件不存在按该层不设限制处理（见 readCgroupLevelLimit），所以目录本身不存在时
+	// 整条链路都会被当成没有限制，必须先确认它存在。
+	if info, err := os.Stat(location.path); err != nil || !info.IsDir() {
+		return 0, fmt.Errorf("pid %d: the memory cgroup %s is not accessible: %v", pid, location.path, err)
+	}
+	cgroupAvailable, limited, err := readCgroupMemoryAvailable(*location)
+	if err != nil {
+		return 0, fmt.Errorf("pid %d: %w", pid, err)
+	}
+	if limited && cgroupAvailable < hostAvailable {
+		return cgroupAvailable, nil
+	}
+	return hostAvailable, nil
+}
+
+// processMemoryCgroup 按 /proc/<pid>/cgroup 与 Beat 的挂载表定位进程的 memory cgroup。
+//
+// memory 控制器同一时间只挂在一个层级上：/proc/<pid>/cgroup 里有 cgroup v1 的 memory 层级时以
+// 它为准，hybrid 模式下同时出现的 cgroup2 统一层级里没有 memory 控制器，按它找会把限制全部
+// 读成"不设限"；没有 v1 memory 层级时才用 cgroup2。两者都没有时进程不受任何 memory cgroup
+// 限制，返回 nil。
+//
+// 路径带 ".."（目标在 Beat 的 cgroup namespace 之外，Beat 跑在容器里时常见），或在 Beat 的挂载表
+// 里找不到对应挂载时无法确认，返回错误。
+func processMemoryCgroup(raw string, mounts []*mountinfo.Info) (*cgroupMemoryLocation, error) {
+	v2Path, v1Path := parseSelfCgroup(raw)
+	version, path, fsType := 1, v1Path, "cgroup"
+	if path == "" {
+		version, path, fsType = 2, v2Path, "cgroup2"
+	}
+	if path == "" {
+		return nil, nil
+	}
+	if strings.Contains(path+"/", "/../") {
+		return nil, fmt.Errorf("the cgroup %s is outside the cgroup namespace of bkmonitorbeat", path)
+	}
+	for _, mount := range mounts {
+		if mount.FSType != fsType || (version == 1 && !commaListContains(mount.VFSOptions, "memory")) {
+			continue
+		}
+		if resolved, ok := resolveCgroupMountPath(mount, path); ok {
+			return &cgroupMemoryLocation{version: version, mountpoint: mount.Mountpoint, path: resolved}, nil
+		}
+	}
+	return nil, fmt.Errorf("no %s mount visible to bkmonitorbeat contains the memory cgroup %s", fsType, path)
+}
+
 func readHostMemoryAvailable(path string) (uint64, error) {
 	values, err := readMeminfo(path)
 	if err != nil {

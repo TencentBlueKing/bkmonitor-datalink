@@ -432,7 +432,7 @@ func TestRunJavaCollectsWithAsprofLoad(t *testing.T) {
 	if !strings.HasPrefix(start[2], "/tmp/"+javaLibraryDirPrefix) {
 		t.Fatalf("library path = %s", start[2])
 	}
-	if !strings.HasPrefix(start[4], "start,event=cpu,interval=10ms,jfr,file=/tmp/"+javaRecordingPrefix) ||
+	if !strings.HasPrefix(start[4], "start,event=ctimer,interval=10ms,jfr,file=/tmp/"+javaRecordingPrefix) ||
 		!strings.Contains(start[4], ",timeout=31,log=/tmp/"+javaLogPrefix) {
 		t.Fatalf("start options = %s", start[4])
 	}

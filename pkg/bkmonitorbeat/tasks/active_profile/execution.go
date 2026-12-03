@@ -350,12 +350,13 @@ func logExecutorResult(runKey string, result *executor.Result) {
 		return
 	}
 	logger.Infof(
-		"[active_profile] run=%s perf_version=%q script_fields=%q offset_mode=%s script_no_inline=%t",
+		"[active_profile] run=%s perf_version=%q script_fields=%q offset_mode=%s script_no_inline=%t poll_fix=%t",
 		runKey,
 		result.Preflight.PerfVersion,
 		result.Preflight.ScriptFields,
 		result.Preflight.OffsetMode,
 		result.Preflight.ScriptNoInline,
+		result.Preflight.PollFix,
 	)
 	logger.Infof(
 		"[active_profile] run=%s samples=%d unknown=%d/%d profile_bytes=%d perf_data_bytes=%d symbolization=%s backend=%s symbolized=%d inline=%d failures=%d skipped=%d unresolved=%d message=%s",

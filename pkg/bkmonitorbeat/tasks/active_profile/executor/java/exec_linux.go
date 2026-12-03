@@ -197,6 +197,12 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 	if err != nil {
 		return failedBeforeStart(outcome, err)
 	}
+	releaseTmpSpace, err := reserveTargetTmpSpace(process.PID, tmp, s.conf.CollectorConfig.DurationSec)
+	if err != nil {
+		return failedBeforeStart(outcome, err)
+	}
+	// 先于下面删除 JFR 的 defer 注册，因此在 JFR 从目标 /tmp 删除之后才释放预留。
+	defer releaseTmpSpace()
 	if library == "" {
 		if err := placeAsyncProfilerLibrary(tmp, s.bundle); err != nil {
 			return failedBeforeStart(outcome, err)
@@ -290,8 +296,14 @@ func (s *javaSession) afterFailedStart(
 	return outcome
 }
 
+// startOptions 生成 start 命令的 agent 选项。CPU 用 ctimer：每个线程一个 CPU 时间定时器
+// （timer_create + CLOCK_THREAD_CPUTIME_ID），按线程实际消耗的 CPU 采样，与 perf_events 的
+// cpu 事件口径相同。cpu 事件在拿得到 perf_events 时每个线程要占 JVM 一个 fd，线程多、
+// ulimit -n 小的业务 JVM 会被挤到 "Too many open files"；拿不到时（容器 seccomp、
+// perf_event_paranoid 过高）async-profiler 4.x 本来也退到 ctimer。固定用 ctimer，宿主与容器、
+// 各内核版本行为一致，代价是没有内核栈帧。
 func (s *javaSession) startOptions(recording string) string {
-	event := "event=cpu,interval=" + strconv.FormatInt(jfr.CPUInterval.Milliseconds(), 10) + "ms"
+	event := "event=ctimer,interval=" + strconv.FormatInt(jfr.CPUInterval.Milliseconds(), 10) + "ms"
 	if s.conf.CollectionType == configs.ActiveProfileTypeJavaAllocation {
 		event = "event=alloc,alloc=" + strconv.Itoa(jfr.AllocInterval)
 	}

@@ -21,10 +21,15 @@ func TestConverterAddressSpaceLimit(t *testing.T) {
 		cmd := exec.Command("/proc/self/exe", rlimitProbeFlag, strconv.Itoa(budget), strconv.Itoa(size))
 		return cmd.CombinedOutput()
 	}
-	if output, err := probe(512<<20, 64<<20); err != nil {
+	output, err := probe(512<<20, 64<<20)
+	if err != nil {
 		t.Fatalf("allocating within the budget failed: %v: %s", err, output)
 	}
-	output, err := probe(512<<20, 3<<29)
+	// 子进程无论父进程是否开启资源保护，都要先于业务进程被 OOM killer 选中。
+	if !strings.Contains(string(output), "oom_score_adj=1000\n") {
+		t.Fatalf("the converter must raise its own oom_score_adj to 1000, got %q", output)
+	}
+	output, err = probe(512<<20, 3<<29)
 	if err == nil || !strings.Contains(string(output), "out of memory") {
 		t.Fatalf("allocating beyond the budget must kill only the child, got %v: %s", err, output)
 	}

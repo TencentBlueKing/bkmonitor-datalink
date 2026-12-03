@@ -58,6 +58,9 @@ type PerfPreflight struct {
 	OffsetMode   ScriptOffsetMode
 	// ScriptNoInline 表示本机 perf script 接受 --no-inline。
 	ScriptNoInline bool
+	// PollFix 表示带 poll 垫片的探测通过，录制时预加载垫片。没有内嵌垫片、写入失败或带垫片
+	// 的探测不通过时为 false，录制按原样执行。
+	PollFix bool
 }
 
 // Result is the host-level execution result shared by the scheduled Gather and

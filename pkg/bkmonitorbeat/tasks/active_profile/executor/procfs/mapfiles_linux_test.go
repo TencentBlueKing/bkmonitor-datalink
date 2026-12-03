@@ -93,6 +93,56 @@ func TestReadMappedFilesOpensTheMappedFile(t *testing.T) {
 	}
 }
 
+func TestParseMapsFileIdentity(t *testing.T) {
+	file, ok := parseMapsFile("7f0b849da000-7f0b84b50000 r-xp 00029000 fd:01 1182271  /usr/lib64/libc.so.6")
+	want := FileID{Major: 0xfd, Minor: 0x01, Inode: 1182271}
+	if !ok || file.id != want || file.deleted || file.path != "/usr/lib64/libc.so.6" {
+		t.Fatalf("parseMapsFile() = %+v, %t, want id %+v", file, ok, want)
+	}
+	// 次设备号超过 255 时 maps 按十六进制完整打印。
+	file, ok = parseMapsFile("7f00-7f10 r-xp 00000000 103:1a3 42 /data/lib/libold.so (deleted)")
+	want = FileID{Major: 0x103, Minor: 0x1a3, Inode: 42}
+	if !ok || file.id != want || !file.deleted || file.path != "/data/lib/libold.so" {
+		t.Fatalf("parseMapsFile(deleted) = %+v, %t, want id %+v", file, ok, want)
+	}
+	// 设备号解析不了时身份留空，不会与任何真实文件一致。
+	if file, ok = parseMapsFile("7f00-7f10 r-xp 00000000 zz 42 /usr/lib/libbad.so"); !ok || file.id != (FileID{}) {
+		t.Fatalf("parseMapsFile(bad device) = %+v, %t", file, ok)
+	}
+}
+
+func TestReadMappedFileIDsMatchStat(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if executable, err = filepath.EvalSymlinks(executable); err != nil {
+		t.Fatal(err)
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(executable, &fs); err == nil && fs.Type == unix.OVERLAYFS_SUPER_MAGIC {
+		t.Skip("maps records the device of the underlying file on overlayfs")
+	}
+	files, err := ReadMappedFileIDs(int32(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, ok := files[executable]
+	if !ok || state.Deleted {
+		t.Fatalf("the test binary %s is not mapped: %+v", executable, state)
+	}
+	id, err := StatFileID(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != state.ID {
+		t.Fatalf("stat identity %+v differs from maps identity %+v", id, state.ID)
+	}
+	if _, err := ReadMappedFileIDs(1 << 30); !errors.Is(err, ErrExited) {
+		t.Fatalf("ReadMappedFileIDs(missing) error = %v, want ErrExited", err)
+	}
+}
+
 func TestMountNamespace(t *testing.T) {
 	var self unix.Stat_t
 	if err := unix.Stat("/proc/self/ns/mnt", &self); err != nil {

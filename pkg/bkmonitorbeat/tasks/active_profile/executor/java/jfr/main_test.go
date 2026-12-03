@@ -51,6 +51,9 @@ func runRLIMITProbe(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 3
 	}
+	if adj, err := os.ReadFile("/proc/self/oom_score_adj"); err == nil {
+		fmt.Printf("oom_score_adj=%s", adj)
+	}
 	data := make([]byte, size)
 	for i := 0; i < len(data); i += 4096 {
 		data[i] = 1

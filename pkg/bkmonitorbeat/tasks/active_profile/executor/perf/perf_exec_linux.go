@@ -25,6 +25,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/procfs"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
 const scriptNoInlineFlag = "--no-inline"
@@ -78,11 +79,20 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 		}()
 	}
 
-	preflight, err := runPreflight(ctx, conf)
+	// poll 垫片在 preflight 之前写好：探测与录制用同一份环境，带垫片的探测不通过时整次按原样
+	// 录制，垫片不会成为 perf 新的失败点。
+	pollFixEnv, removePollFix := preloadPollFix(conf.OutputDir)
+	defer removePollFix()
+
+	preflight, err := runPreflight(ctx, conf, pollFixEnv)
 	result.Preflight = preflight
 	if err != nil {
 		result.Message = err.Error()
 		return result, err
+	}
+	var recordEnv []string
+	if preflight.PollFix {
+		recordEnv = pollFixEnv
 	}
 
 	perfDataPath := filepath.Join(conf.OutputDir, "perf.data")
@@ -95,7 +105,6 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 	// 之前记下：采样窗口内退出的目标，录制结束后就读不到了。
 	conf.DSOLocator = newMountNamespaceLocator(preflight.AlivePIDs)
 	recordArgs := buildRecordArgs(conf, preflight.AlivePIDs, perfDataPath)
-	recordEnv, removePollFix := preloadPollFix(conf.OutputDir)
 	// 采样前后各读一次目标进程的 CPU 时间，只用于没有样本时说明原因。
 	cpuBefore := readTargetCPUTimes(preflight.AlivePIDs)
 	recordStarted := time.Now()
@@ -179,8 +188,9 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 }
 
 // runPreflight 检查 perf 可用性与权限，并把目标进程收敛为当前仍然可采集的集合。
-// 部分进程在解析之后退出属于预期结果，只有全部目标都不可用时才失败。
-func runPreflight(ctx context.Context, conf perfConfig) (executor.PerfPreflight, error) {
+// 部分进程在解析之后退出属于预期结果，只有全部目标都不可用时才失败。pollFixEnv 是预加载
+// poll 垫片的环境变量，为空表示不预加载；探测通过时 PollFix 为 true，录制才带上它。
+func runPreflight(ctx context.Context, conf perfConfig, pollFixEnv []string) (executor.PerfPreflight, error) {
 	result := executor.PerfPreflight{
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
@@ -254,20 +264,25 @@ func runPreflight(ctx context.Context, conf perfConfig) (executor.PerfPreflight,
 	}
 	result.OutputWritable = true
 	defer os.Remove(probePath)
+	// 再次录到同一个输出时，perf 会把已有内容改名为 .old。
+	defer os.Remove(probePath + ".old")
 
-	probeCtx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
-	defer cancel()
-	probeStderr, err := executor.RunCommand(
-		probeCtx,
-		resolved,
-		buildProbeArgs(conf, result.AlivePIDs, probePath),
-		io.Discard,
-	)
-	if err != nil {
+	probeArgs := buildProbeArgs(conf, result.AlivePIDs, probePath)
+	probeStderr, probeErr := probeEvent(ctx, resolved, probeArgs, pollFixEnv)
+	if probeErr == nil {
+		result.PollFix = len(pollFixEnv) > 0
+	} else if len(pollFixEnv) > 0 && ctx.Err() == nil {
+		// 垫片是对 perf 自身缺陷的补救，不能让它成为新的失败点：非 glibc 的 perf 加载不了它，
+		// 其他未知环境也可能出问题。带垫片的探测不通过就去掉垫片再探测一次，通过则本次按原样
+		// 录制，与没有垫片时完全一致，只是目标线程退出后 perf 仍会空转。
+		logger.Warnf("[active_profile] perf probe with the poll fix failed, recording without it: %s",
+			executor.ErrWithOutput(probeErr, probeStderr))
+		probeStderr, probeErr = probeEvent(ctx, resolved, probeArgs, nil)
+	}
+	if probeErr != nil {
 		return result, executor.MarkError(
 			executor.ErrPerfUnavailable,
-			fmt.Errorf("perf event probe failed: %w: %s",
-				preflightCommandError(ctx, probeCtx, err), strings.TrimSpace(probeStderr)),
+			fmt.Errorf("perf event probe failed: %w: %s", probeErr, strings.TrimSpace(probeStderr)),
 		)
 	}
 	result.EventProbe = true
@@ -332,6 +347,15 @@ func preflightCommandError(parent, command context.Context, err error) error {
 		return fmt.Errorf("timed out after %s", preflightCommandTimeout)
 	}
 	return err
+}
+
+// probeEvent 用一次极短的 perf record 探测事件是否可用，env 是追加给 perf 的环境变量，
+// 为空时原样继承。返回 perf 的 stderr 与归一化后的错误。
+func probeEvent(ctx context.Context, perfPath string, args, env []string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, preflightCommandTimeout)
+	defer cancel()
+	stderr, err := executor.RunCommandEnv(probeCtx, perfPath, args, env, io.Discard)
+	return stderr, preflightCommandError(ctx, probeCtx, err)
 }
 
 // targetsExitedEarly 判断 perf record 是否因为目标全部退出而提前结束：perf 停止录制后用 SIGTERM

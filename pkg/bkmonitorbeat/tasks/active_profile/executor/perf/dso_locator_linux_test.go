@@ -9,6 +9,7 @@ package perf
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/internal/executortest"
 )
@@ -52,13 +55,76 @@ func TestMountNamespaceLocatorHandlesExitedProcesses(t *testing.T) {
 	}
 }
 
-func TestMountNamespaceLocatorOpensMappedFileInOtherNamespace(t *testing.T) {
+// systemd PrivateTmp 一类的服务在独立的 mount namespace 里，但库与 Beat 看到的是同一个文件：
+// 存活时与退出后都按 perf 输出的路径打开、采信 perf 的符号，与 Beat 同一 namespace 的进程一样。
+func TestMountNamespaceLocatorTreatsNamespaceSharingHostFilesAsHost(t *testing.T) {
 	cmd, executable := startInOtherMountNamespace(t)
+	skipOnOverlay(t, executable)
+	pid := int32(cmd.Process.Pid)
+
+	locator := newMountNamespaceLocator([]int32{pid}).(*mountNamespaceLocator)
+	namespace := locator.namespaces[int64(pid)]
+	if namespace == locator.self || namespace == unknownMountNS {
+		t.Fatalf("the target must be recorded in another mount namespace, got %d", namespace)
+	}
+	if !locator.hostView[namespace] || locator.foreignTarget {
+		t.Fatalf("hostView = %v, foreignTarget = %t: the namespace maps the same files as the host",
+			locator.hostView, locator.foreignTarget)
+	}
+	want := dsoObject{path: executable}
+	if got := locator.locate(int64(pid), executable); got != want {
+		t.Fatalf("locate(alive) = %+v, want %+v", got, want)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if got := locator.locate(int64(pid), executable); got != want {
+		t.Fatalf("locate(exited) = %+v, want %+v", got, want)
+	}
+	// 录制期间才加载的库，以及读不到 namespace 的子进程，同样按 Beat 的视角处理。
+	if got := locator.locate(int64(pid), "/usr/lib64/libloaded-later.so"); got != (dsoObject{path: "/usr/lib64/libloaded-later.so"}) {
+		t.Fatalf("locate(unchecked path) = %+v, want the perf path", got)
+	}
+	if got := locator.locate(missingPID, executable); got != want {
+		t.Fatalf("locate(unknown child) = %+v, want %+v", got, want)
+	}
+}
+
+func TestMountNamespaceLocatorSameAsHost(t *testing.T) {
+	const checked, unchecked, foreign = uint64(10), uint64(11), uint64(12)
+	locator := &mountNamespaceLocator{
+		hostFiles: map[uint64]map[string]bool{
+			checked: {"/usr/lib64/libc.so.6": true, "/opt/app/libapp.so": false},
+			foreign: {"/usr/lib64/libc.so.6": false},
+		},
+		hostView: map[uint64]bool{checked: false, unchecked: true, foreign: false},
+	}
+	for _, test := range []struct {
+		namespace uint64
+		dso       string
+		want      bool
+	}{
+		{checked, "/usr/lib64/libc.so.6", true},
+		{checked, "/opt/app/libapp.so", false},
+		// 核对过的 namespace 里有不一致的文件时，没核对过的路径不能默认一致。
+		{checked, "/usr/lib64/libnew.so", false},
+		{unchecked, "/usr/lib64/libnew.so", true},
+		{unchecked, "/usr/lib64/libold.so (deleted)", false},
+		{foreign, "/usr/lib64/libc.so.6", false},
+		{unknownMountNS, "/usr/lib64/libc.so.6", false},
+	} {
+		if got := locator.sameAsHost(test.namespace, test.dso); got != test.want {
+			t.Errorf("sameAsHost(%d, %q) = %t, want %t", test.namespace, test.dso, got, test.want)
+		}
+	}
+}
+
+func TestMountNamespaceLocatorOpensMappedFileInOtherNamespace(t *testing.T) {
+	cmd, executable, mappedFile := startWithOtherFileInOtherMountNamespace(t)
 	pid := int32(cmd.Process.Pid)
 
 	locator := newMountNamespaceLocator([]int32{pid}).(*mountNamespaceLocator)
 	if !locator.foreignTarget {
-		t.Fatal("a target in another mount namespace must be recorded")
+		t.Fatal("a target that maps files the host does not see must be recorded as foreign")
 	}
 	object := locator.locate(int64(pid), executable)
 	if object.mountNS == 0 || object.mountNS == unknownMountNS || !strings.HasPrefix(object.path, "/proc/") {
@@ -68,12 +134,12 @@ func TestMountNamespaceLocatorOpensMappedFileInOtherNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original, err := os.Stat(executable)
+	original, err := os.Stat(mappedFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !os.SameFile(mapped, original) {
-		t.Fatalf("%s does not open the mapped executable %s", object.path, executable)
+		t.Fatalf("%s does not open the file %s mapped in the other namespace", object.path, mappedFile)
 	}
 	if again := locator.locate(int64(pid), executable); again != object {
 		t.Fatalf("second locate = %+v, want the cached %+v", again, object)
@@ -84,7 +150,7 @@ func TestMountNamespaceLocatorOpensMappedFileInOtherNamespace(t *testing.T) {
 }
 
 func TestMountNamespaceLocatorDistrustsTargetThatExitedDuringRecording(t *testing.T) {
-	cmd, executable := startInOtherMountNamespace(t)
+	cmd, executable, _ := startWithOtherFileInOtherMountNamespace(t)
 	pid := int32(cmd.Process.Pid)
 	// 录制之前记下 namespace，随后目标在采样窗口内退出。
 	locator := newMountNamespaceLocator([]int32{pid}).(*mountNamespaceLocator)
@@ -102,6 +168,7 @@ func TestMountNamespaceLocatorDistrustsTargetThatExitedDuringRecording(t *testin
 }
 
 // startInOtherMountNamespace 在新的 mount namespace 里拉起一个常驻进程，返回它与它的可执行文件路径。
+// 新 namespace 没有改动任何挂载，看到的文件与宿主相同。
 func startInOtherMountNamespace(t *testing.T) (*exec.Cmd, string) {
 	t.Helper()
 	executortest.RequireRoot(t)
@@ -122,6 +189,68 @@ func startInOtherMountNamespace(t *testing.T) (*exec.Cmd, string) {
 		_ = cmd.Wait()
 	})
 	return cmd, waitForExec(t, int32(cmd.Process.Pid))
+}
+
+// startWithOtherFileInOtherMountNamespace 模拟容器：在新的 mount namespace 里把另一份文件
+// bind mount 到可执行文件的路径上再执行它，同一路径在宿主上是另一个文件。先把新 namespace 的
+// 挂载设为私有，bind mount 不会传播回宿主。返回进程、它看到的可执行文件路径与实际映射的文件。
+func startWithOtherFileInOtherMountNamespace(t *testing.T) (*exec.Cmd, string, string) {
+	t.Helper()
+	executortest.RequireRoot(t)
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep is not available")
+	}
+	mount, err := exec.LookPath("mount")
+	if err != nil {
+		t.Skip("mount is not available")
+	}
+	content, err := os.ReadFile(sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	executable := filepath.Join(dir, "busy-target")
+	mappedFile := filepath.Join(dir, "container-copy")
+	for _, path := range []string{executable, mappedFile} {
+		if err := os.WriteFile(path, content, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := fmt.Sprintf("%s --make-rprivate / && %s --bind %s %s && exec %s 30",
+		mount, mount, mappedFile, executable, executable)
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
+	if err := cmd.Start(); err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skip("creating a mount namespace is not permitted here")
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	comm := filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "comm")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(comm); err == nil && strings.TrimSpace(string(raw)) == filepath.Base(executable) {
+			return cmd, executable, mappedFile
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pid %d did not exec %s in time", cmd.Process.Pid, executable)
+	return nil, "", ""
+}
+
+// skipOnOverlay 跳过 overlayfs 上的文件：maps 记的是底层文件的设备号，与 stat 看到的
+// overlay 设备号不同，核对必然不一致。生产上的宿主文件系统不受影响。
+func skipOnOverlay(t *testing.T, path string) {
+	t.Helper()
+	var stat unix.Statfs_t
+	if err := unix.Statfs(path, &stat); err == nil && stat.Type == unix.OVERLAYFS_SUPER_MAGIC {
+		t.Skipf("%s is on overlayfs", path)
+	}
 }
 
 // waitForExec 等目标完成 exec，返回它的可执行文件路径。

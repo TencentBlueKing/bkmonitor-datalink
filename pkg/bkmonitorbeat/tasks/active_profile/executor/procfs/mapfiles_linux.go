@@ -9,8 +9,11 @@ package procfs
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -54,31 +57,126 @@ func ReadMappedFiles(pid int32) (MappedFiles, error) {
 	return files, nil
 }
 
-// parseMapsLine 取出一行 maps 对应的 map_files 条目名与文件路径。路径可能含空格，所以跳过前
-// 五列之后余下的整段都是路径；匿名映射以及 [heap]、[vdso] 这类伪路径不是文件，不返回。
+// FileID 是文件的身份：所在设备的主、次设备号与 inode。maps 的每行都记着它，与 stat 的结果
+// 一致时说明两个视角下的同一路径是同一个文件。
+type FileID struct {
+	Major, Minor uint32
+	Inode        uint64
+}
+
+// MappedFileState 是映射的文件在 maps 里记下的身份。Deleted 表示映射的文件已被删除或替换，
+// 同一路径现在已经不是它。
+type MappedFileState struct {
+	ID      FileID
+	Deleted bool
+}
+
+// ReadMappedFileIDs 读取进程映射的全部文件在 maps 里的身份，键是去掉 (deleted) 标记的路径。
+// 同一路径多段映射的身份不一致（替换前后各映射过一次）时按已删除处理。maps 超过读取上限时
+// 返回错误：调用方据此判断"全部映射文件"，只读到一部分不能下结论。
+func ReadMappedFileIDs(pid int32) (map[string]MappedFileState, error) {
+	content, truncated, err := ReadBounded(pid, "maps", maxMapsBytes)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("pid %d: the memory map is larger than %d MB", pid, maxMapsBytes>>20)
+	}
+	files := make(map[string]MappedFileState)
+	for _, line := range strings.Split(string(content), "\n") {
+		file, ok := parseMapsFile(line)
+		if !ok {
+			continue
+		}
+		state := MappedFileState{ID: file.id, Deleted: file.deleted}
+		if existing, exists := files[file.path]; exists {
+			if existing != state {
+				existing.Deleted = true
+				files[file.path] = existing
+			}
+			continue
+		}
+		// 路径引用的是整份 maps 内容，留存前复制。
+		files[strings.Clone(file.path)] = state
+	}
+	return files, nil
+}
+
+// StatFileID 返回 path 在本进程视角下的身份，跟随符号链接。
+func StatFileID(path string) (FileID, error) {
+	var stat unix.Stat_t
+	if err := unix.Stat(path, &stat); err != nil {
+		return FileID{}, err
+	}
+	// Dev 与 Ino 在部分架构上不是 uint64。
+	dev := uint64(stat.Dev)
+	return FileID{Major: unix.Major(dev), Minor: unix.Minor(dev), Inode: uint64(stat.Ino)}, nil
+}
+
+// mapsFile 是 maps 里的一行文件映射。
+type mapsFile struct {
+	// entry 是 map_files 下对应的条目名。
+	entry string
+	// path 去掉了 (deleted) 标记。
+	path    string
+	id      FileID
+	deleted bool
+}
+
+// parseMapsLine 取出一行 maps 对应的 map_files 条目名与文件路径。
 func parseMapsLine(line string) (string, string, bool) {
+	file, ok := parseMapsFile(line)
+	return file.entry, file.path, ok
+}
+
+// parseMapsFile 解析一行文件映射。路径可能含空格，所以跳过前五列之后余下的整段都是路径；
+// 匿名映射以及 [heap]、[vdso] 这类伪路径不是文件，不返回。设备号或 inode 解析不了时身份
+// 留空，不会与任何真实文件一致。
+func parseMapsFile(line string) (mapsFile, bool) {
 	rest := line
-	var addresses string
-	for column := 0; column < 5; column++ {
+	var columns [5]string
+	for column := range columns {
 		rest = strings.TrimLeft(rest, " ")
 		end := strings.IndexByte(rest, ' ')
 		if end < 0 {
-			return "", "", false
+			return mapsFile{}, false
 		}
-		if column == 0 {
-			addresses = rest[:end]
-		}
+		columns[column] = rest[:end]
 		rest = rest[end:]
 	}
 	path := strings.TrimLeft(rest, " ")
 	if !strings.HasPrefix(path, "/") {
-		return "", "", false
+		return mapsFile{}, false
 	}
-	entry, ok := mapFilesEntry(addresses)
+	entry, ok := mapFilesEntry(columns[0])
 	if !ok {
-		return "", "", false
+		return mapsFile{}, false
 	}
-	return entry, strings.TrimSuffix(path, deletedSuffix), true
+	file := mapsFile{entry: entry}
+	file.path, file.deleted = strings.CutSuffix(path, deletedSuffix)
+	file.id, _ = parseFileID(columns[3], columns[4])
+	return file, true
+}
+
+// parseFileID 解析 maps 的设备列（十六进制的主:次设备号）与 inode 列（十进制）。
+func parseFileID(device, inode string) (FileID, bool) {
+	majorText, minorText, ok := strings.Cut(device, ":")
+	if !ok {
+		return FileID{}, false
+	}
+	major, err := strconv.ParseUint(majorText, 16, 32)
+	if err != nil {
+		return FileID{}, false
+	}
+	minor, err := strconv.ParseUint(minorText, 16, 32)
+	if err != nil {
+		return FileID{}, false
+	}
+	ino, err := strconv.ParseUint(inode, 10, 64)
+	if err != nil {
+		return FileID{}, false
+	}
+	return FileID{Major: uint32(major), Minor: uint32(minor), Inode: ino}, true
 }
 
 // mapFilesEntry 把 maps 的地址范围换成 map_files 下的条目名：maps 把地址补零到至少 8 位，

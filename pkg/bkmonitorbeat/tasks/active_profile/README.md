@@ -384,6 +384,20 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
      覆盖容器私有 mount namespace、chroot 前缀与 `(deleted)`。本版本的库被清理后会重新投放，
      glibc 按路径名认出已加载的那份；musl（如 Alpine 镜像）只按 inode 认，会装进第二份，这种
      JVM 跳过，要重启才能再采。
+   - 目标 `/tmp` 放得下本轮 JFR：按 `duration_sec × 256 KiB/s` 估算体积（至少 16 MiB，至多单个
+     JFR 上限 256 MiB；实测最密的 JDK 8 分配录制约 150 KiB/s），`statfs` 的非 root 可用空间在写入
+     估算体积后至少还剩 64 MiB。`/tmp` 是 tmpfs 时文件占的是内存、计入 JVM 所在的 memory cgroup，
+     还要求 JVM 还能用的内存（宿主 `MemAvailable` 与其 cgroup 链路可用量的较小值）同样放得下，
+     否则可能把业务容器挤到 OOM；定位或读取 JVM 的 memory cgroup 失败（如 Beat 在自己的 cgroup
+     namespace 里看不到它）时无法确认，同样跳过，不退化为宿主可用量。memory 控制器挂在 cgroup v1
+     层级上时以它为准，hybrid 模式下的 cgroup2 统一层级里没有 memory 控制器。容器可写层的
+     ephemeral-storage 配额由 kubelet 统计，Beat 看不到，只能靠体积估算兜底。
+   - 同一文件系统上的录制合计：宿主上的 JVM 都写宿主的 `/tmp`，同一容器的 JVM 共用容器的
+     `/tmp`，各自只看当时的剩余空间会一起放行。Beat 进程内有一本按文件系统记的账，预检通过时
+     记下估算体积，本轮 JFR 从目标 `/tmp` 删除后才释放；判断时先扣掉同一文件系统上其他在途录制
+     的预留，同时运行的多个执行共用这本账。文件系统按 `statfs` 的 `f_fsid` 区分（overlayfs 透传
+     上层文件系统的值，各容器的可写层按同一块盘合计），tmpfs 与 `f_fsid` 为 0 的按 `/tmp` 的设备号
+     区分。已写入的部分同时体现在剩余空间与预留里，判断偏保守；轻量 CLI 是独立进程，不共用这本账。
 2. **投放库文件**（复用已加载的 async-profiler 时跳过）到目标根目录下的
    `/tmp/bkmonitorbeat-asprof-<sha256 前 12 位>/`。目录 fd 从
    `/proc/<pid>/root` 起逐级打开，`tmp` 起每级都带 `O_NOFOLLOW`；目标 `/tmp` 必须属 root，可被
@@ -393,8 +407,10 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
    库目录按内容寻址、跨执行复用，不清理：被采过的 JVM 仍映射着它。
 3. **start / stop 都走 `asprof load <pid> <库路径> true <agent 选项>` 透传给内嵌的 jattach**，
    绕过 asprof 自己在可预测路径上的临时文件读写。两次用同一个库路径（内嵌库或已加载的那份）：
-   - start：`start,event=cpu,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，
-     Beat 崩溃时会话也会自己停下；
+   - start：`start,event=ctimer,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，
+     Beat 崩溃时会话也会自己停下。CPU 用 `ctimer`（每线程一个 CPU 时间定时器），不用 perf_events
+     的 `cpu`：后者每个线程占 JVM 一个 fd，线程多、`ulimit -n` 小的业务 JVM 会被挤到 "Too many
+     open files"，见「已知边界」；
    - stop：`stop,jfr,file=<同一 JFR>`，只给录制封口，不受取消影响（独立的 15 秒预算）；
    - 每条命令带随机名的 `log=/tmp/asprof-log.bkm-*`，返回后立即读取并删除。失败时日志、
      stderr 与 stdout 都进入错误详情：库加载失败（如目标 `/tmp` 为 noexec）时 agent 不会执行，
@@ -413,6 +429,9 @@ JFR 在目标 JVM 用户可写的目录里，jfr-parser 又会按文件里的计
 无法 recover，所以转换放在同一二进制的隐藏子命令 `-active-profile-jfr2pprof` 里：参数经
 stdin 传入，stdout 只有逐文件状态的摘要 JSON，解析器的任何故障都只会杀掉子进程。
 
+- 子进程启动后先把自己的 `oom_score_adj` 调到 1000：它只是 Beat 的辅助进程，内存紧张时必须先于
+  业务进程被 OOM killer 选中。父进程只在开启资源保护时调高子进程，关闭时子进程还会移出 Beat 的
+  cgroup、直接面对宿主内存，所以由子进程自己设置，与开关无关。
 - 子进程先把 `GOMAXPROCS` 压到 2，再按"当前已映射的虚拟内存 + 预算"设置 `RLIMIT_AS`，预算为
   16 × JFR 总大小、至少 512 MiB、至多 2 GiB。Go runtime 起步就保留了数百 MiB 虚拟地址空间，
   按小的固定值设上限会让它直接崩溃；子进程逐个文件读取、读完即释放，多 JVM 时按总大小放大会
@@ -471,7 +490,8 @@ Beat 进程内完成，实测内存放大为最终 pprof 的 38~49 倍（perf）
 - 内存低水位不低于 Beat 的保留余量 `max(64MB, cgroup 内存上限的 20%)`，没有 cgroup 上限时取
   64MB；`min_mem_level` 更高时以它为准，配成 0 也不关闭这项保护。可用内存的口径不变。
 - 启动时在低水位之上还要求 perf 128MB、Golang 32MB、Java 128MB 的余量，不够直接拒绝。Java
-  的转换不在 Beat 进程内，由子进程自己的 `RLIMIT_AS` 约束，开关关闭时同样生效，见「Java 采集」。
+  的转换不在 Beat 进程内，由子进程自己的 `RLIMIT_AS` 与 `oom_score_adj=1000` 约束，开关关闭时
+  同样生效，见「Java 采集」。
 - perf 转换在每秒复查之外，每新增 1024 个唯一样本同步复查一次，触发时与定时复查同样取消。
 - Golang 在 `ParseData` 之前按剩余内存限长解压，并在进程级账本里占住
   `20MB + 20 × 未压缩大小`，放不下就拒绝；并发执行按账本累计。
@@ -594,14 +614,19 @@ perf 的 sideband 线程（≥ 5.1）与主循环（≥ 5.9）有一个空转问
 立即返回，perf 最多占满两个核直到采样窗口结束。16 核 TencentOS 4（perf 6.6.119）实测：15 秒
 窗口里一个线程第 5 秒退出，perf 用掉 22.9 秒 CPU，主循环被唤醒 244 万次。目标全部退出时 perf
 自己结束录制，不会空转。上游修复是 perf-tools-next 的 `f94563fac269`，TencentOS 4 源里目前最新的
-perf 6.6.119-53.12 还不包含。Beat 在 linux amd64 / arm64 上给采样用的 perf record 预加载内嵌的
+perf 6.6.119-53.12 还不包含。Beat 在 linux amd64 / arm64 上给 perf record 预加载内嵌的
 poll 垫片（`executor/perf/pollfix`）：`poll()` 返回后把报了 `POLLHUP` / `POLLERR` 的条目置为 -1，
 perf 自己的过滤照常进行，效果与上游修复相同，BPF 事件照常记录；perf 已带修复时垫片不起作用。
 同一场景加垫片后 perf 用 0.25 秒 CPU、唤醒 2 次，两个线程都阻塞在 `poll()`。垫片只依赖 glibc
-导出的 `__poll`，写进运行目录、录制结束即删除；写入失败、perf 静态链接或带 file capabilities
-（动态加载器忽略 `LD_PRELOAD`）时不生效，perf 照常录制、仍会空转。musl 等非 glibc 的 perf 没有
-`__poll`，加载垫片时会直接启动失败（未实测）；Beat 支持的宿主发行版与 `centos:7` 镜像都是 glibc。sideband 线程不再空转后，
-perf 结束录制时要等它最多 1 秒的 `poll()` 超时才退出，带上游修复的 perf 也是如此。
+导出的 `__poll`，写进运行目录、录制结束即删除；排在 Beat 环境里已有的 `LD_PRELOAD` 之前，不覆盖
+perf 原本继承的预加载。
+
+垫片是对 perf 自身缺陷的补救，不能成为 perf 新的失败点：preflight 的事件探测（一次极短的
+perf record）带着垫片跑，不通过就去掉垫片再探测一次，通过则本次录制不预加载垫片，与没有垫片时
+完全一致，只是目标线程退出后 perf 仍会空转（执行日志 `poll_fix=false`）。这样 musl 等非 glibc
+的 perf（没有 `__poll`，加载垫片时启动失败）和其他未知环境都退回原样的 perf；写入失败、perf
+静态链接或带 file capabilities（动态加载器忽略 `LD_PRELOAD`）时垫片本来就不生效。sideband
+线程不再空转后，perf 结束录制时要等它最多 1 秒的 `poll()` 超时才退出，带上游修复的 perf 也是如此。
 
 ## 符号化
 
@@ -654,19 +679,34 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   因此这些帧既不用 Beat 符号化、也不采信 perf 的符号，记为未知；同一 namespace 里还有存活
   进程映射着同一文件时，借用它的文件符号化。容器进程存活但 Beat 没有 `CAP_SYS_ADMIN` 时，
   只保留 perf 自己解析的符号，没有内联展开。录制期间新建、转换时已经退出的子进程读不到
-  namespace：目标都与 Beat 同一 namespace 时按宿主进程处理，否则同样记为未知。
+  namespace：目标都在 Beat 的 namespace 或下一条所说"与 Beat 看到同样文件"的 namespace 里时
+  按宿主进程处理，否则同样记为未知。
+- 不同 mount namespace 不等于看到不同的文件。systemd 的 `PrivateTmp`、`ProtectSystem` 等只替换
+  少数挂载点，CentOS/RHEL 上的 httpd、php-fpm、mariadb 等服务都在独立的 mount namespace 里，
+  但库与 Beat 看到的是同一个文件。录制之前读目标的 maps，逐个用设备号与 inode 核对它映射的文件
+  与 Beat 视角下同一路径的文件：一致的路径与 Beat 同一 namespace 的进程完全一样处理（按 perf
+  输出的路径打开、采信 perf 的符号，进程在窗口内退出也一样）；映射的文件全部一致的 namespace，
+  录制期间才加载的库也按同样方式处理。标为 `(deleted)` 的文件、核对不一致或读不到 maps 的
+  namespace 仍按上一条处理。overlayfs 上 maps 记的是底层文件的设备号，与 stat 不同，核对不会
+  一致，只会更保守。3.8 以下内核没有 `/proc/<pid>/ns/mnt`，整套逻辑不启用，沿用 perf 输出的路径。
 - 外部符号化工具解析畸形或恶意 ELF/DWARF 时，其自身瞬时内存无法由 Beat 的 Go 缓存上限
   约束。正式开启默认 `auto` 前需用目标发行版工具做畸形文件和大 DWARF 压测。
 - 未增加 Beat 自身 RSS/堆的硬上限。perf 与 Go 的转换在 Beat 进程内完成，内存随唯一样本数
   增长：16 核上对 16 个满载 nginx worker 采 600 秒（52.8 万样本、25.2 万唯一样本），Beat 进程
   峰值约 434 MiB，默认 30 秒约 67 MiB；对约 9 核的 etcd 采 600 秒 `go_cpu` 约 153 MiB。开关
   关闭时，进程内转换过大仍可能让 Beat 被所在 cgroup OOM。
-- 复用 JVM 里已加载的 async-profiler 时，能力取决于对方的版本，实测 3.0 的 CPU 与分配在宿主上
-  都可用；但 3.x 在容器里拿不到 perf_events 时 CPU 不会像 4.x 那样降级到 ctimer，该 JVM 以
-  attach 失败跳过。对方正在录制（如持续 Profiling agent）时返回 "Profiler already started"，
-  同样跳过。已加载的库文件被删除或替换时要重启 JVM 才能再采。
-- 目标 `/tmp` 只读、noexec、不属 root，或可被他人写但没有 sticky 位时，该 JVM 以 attach 失败
-  跳过，`message` 给出具体原因。
+- 复用 JVM 里已加载的 async-profiler 时，能力取决于对方的版本：CPU 按 `ctimer` 录制，对方版本
+  不认识 `ctimer` 时 start 失败，该 JVM 以 attach 失败跳过（改用 `ctimer` 之前实测 3.0 的 `cpu`
+  与分配在宿主上都可用，`ctimer` 未在 3.0 上复测）。对方正在录制（如持续 Profiling agent）时返回
+  "Profiler already started"，同样跳过。已加载的库文件被删除或替换时要重启 JVM 才能再采。
+- Java CPU 用 `ctimer` 而不是 `cpu`（perf_events），没有内核栈帧。两者都按线程实际消耗的 CPU
+  采样：CentOS 7.8（内核 3.10、Kona 8u442、234 个线程）上对同一负载各采 20 秒，样本合计都是
+  19.99 秒（实际 CPU 20.25 / 20.03 秒），热点占比 88.2%/7.8% 与 88.2%/8.2%，业务吞吐都看不出
+  下降；但 `cpu` 每个线程占 JVM 一个 fd（多出 217 个），`ctimer` 只多 2 个。容器里 Docker 的
+  seccomp 拦掉 perf_events，`cpu` 本来也会退到 `ctimer`。
+- 目标 `/tmp` 只读、noexec、不属 root，可被他人写但没有 sticky 位，或放不下本轮 JFR（含同一
+  文件系统上其他在途录制的预留，以及 tmpfs 时 JVM 可用内存不足或读不到）时，该 JVM 以 attach
+  失败跳过，`message` 给出具体原因。体积按估算预留，实际增长超过估算时没有录制中的复查。
 - 没有捕获 SIGQUIT 且没有 attach socket 的 JVM（如 `-Xrs`）会被跳过，避免 attach 把它杀掉；
   4.1 以下内核上跨 PID namespace 的 JVM 拿不到容器内 PID，这种情况同样跳过。
 - 转换内存与单个 JFR 上限按实测定（TencentOS 4、Kona 8/11/17/21、Spring PetClinic 满载

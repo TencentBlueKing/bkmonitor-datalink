@@ -263,10 +263,28 @@ func TestRouteRefresh(t *testing.T) {
 	})
 	for _, tc := range []struct{ kind, id string }{{"bkcc", "1"}, {"bkci", "project"}, {"bksaas", "app"}} {
 		tc := tc
-		run("space/write_"+tc.kind, func(t *testing.T) {
-			require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", tc.kind, tc.id, nil))
-			require.NotEmpty(t, f.Redis.HGet(cfg.SpaceToResultTableKey, tc.kind+"__"+tc.id))
-		})
+		for _, multiTenant := range []bool{false, true} {
+			run(fmt.Sprintf("space/write_%s/multi_tenant_%t", tc.kind, multiTenant), func(t *testing.T) {
+				patch := gomonkey.ApplyGlobalVar(&cfg.EnableMultiTenantMode, multiTenant)
+				defer patch.Reset()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				sub := f.Redis.Client.Subscribe(ctx, cfg.SpaceToResultTableChannel)
+				defer sub.Close()
+				_, err := sub.Receive(ctx)
+				require.NoError(t, err)
+
+				require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", tc.kind, tc.id, nil))
+				msg, err := sub.ReceiveMessage(ctx)
+				require.NoError(t, err)
+				field := tc.kind + "__" + tc.id
+				if multiTenant {
+					field += "|system"
+				}
+				require.Equal(t, field, msg.Payload)
+				require.NotEmpty(t, f.Redis.HGet(cfg.SpaceToResultTableKey, msg.Payload))
+			})
+		}
 	}
 	run("prefetch/record_rules_old_and_v4_group_by_tenant", func(t *testing.T) {
 		var old []recordrule.RecordRule

@@ -373,21 +373,21 @@ Doris 将相同条件转换为类型明确的属性查询。
 
 **查询规则**
 
-- 先确认输入业务是否全局业务，再查同租户 `kapm_namespace` 的 `namespace=app_name OR normalized_name=app_name`，排除已删除记录。
-- 普通业务增加 `bk_biz_id` 条件；全局业务在租户内查，应用重名不能任选一个，资源业务取命中的应用记录。
-- 应用 ID 来自 `namespace_id`，不是直接使用输入的应用名称。
+- 先确认输入业务是否全局业务，再按原查找名从同租户 Kingeye Redis 查询应用。Kingeye 为有效应用的原名和 `normalized_name` 发布结果。
+- 普通业务读该 `bk_biz_id` 的 key。全局业务读租户内的全局 key，由 Kingeye 标记同名歧义，资源业务取命中应用的实际归属。
+- 应用 ID 来自 Redis 的 `application_id`，沿用 KAPM 应用主键。未命中时，普通业务可沿用旧 Event 的 `dimensions.apm_app_id`。
 
-依据：[应用解析](../../internal/enrich/processors/apm.go)、[APM 应用表](../../internal/enrich/datasources/apm_application_client.go)。
+依据：[应用解析](../../internal/enrich/processors/apm.go)、[APM 应用缓存 Reader](../../internal/enrich/datasources/apm_application_client.go)。
 
 ### 7.2 各模型的 model_inst_id
 
-以下 `namespace_id` 均指第 7.1 节取得的应用 ID；既有回退也可能提供该 ID。
+以下 `application_id` 均指第 7.1 节取得的应用 ID；既有回退也可能提供该 ID。
 
 | model_id | 所需字段 | model_inst_id |
 | --- | --- | --- |
-| `cw-application` | 应用 ID | `namespace_id` 的字符串形式 |
-| `cw-service` | 应用 ID、`service_name` | `namespace_id\|service_name` |
-| `cw-service_instance` | 应用 ID、`service_name`、`bk_instance_id` | `namespace_id\|service_name\|bk_instance_id` |
+| `cw-application` | 应用 ID | `application_id` 的字符串形式 |
+| `cw-service` | 应用 ID、`service_name` | `application_id\|service_name` |
+| `cw-service_instance` | 应用 ID、`service_name`、`bk_instance_id` | `application_id\|service_name\|bk_instance_id` |
 | `cw-interface` | 应用 ID、已有 `model_inst_id`，及可选服务范围 | 使用已有 `model_inst_id` 查 OneModel，并核对 `attributes.app_id`、已提供的 `service_name` |
 
 - 模型优先由策略、事件字段和指标库约束确定；都未确定时，才按服务实例 → 服务 → 应用判断。

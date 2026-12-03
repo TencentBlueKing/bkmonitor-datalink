@@ -23,7 +23,7 @@ func TestRuntimeOpensOnlyRequestedResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.dataSources != nil || runtime.display != nil || runtime.transport != nil {
+	if runtime.dataSources != nil || runtime.kingeyeCache != nil || runtime.transport != nil {
 		t.Fatal("unused dependencies opened")
 	}
 	if err := runtime.Close(); err != nil {
@@ -35,7 +35,7 @@ func TestRuntimeOpensOnlyRequestedResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = runtime.Close() }()
-	if runtime.dataSources != nil || runtime.display != nil || runtime.transport == nil || runtime.sources.CMDB == nil {
+	if runtime.dataSources != nil || runtime.kingeyeCache != nil || runtime.transport == nil || runtime.sources.CMDB == nil {
 		t.Fatal("CMDB initialized unrelated resources")
 	}
 }

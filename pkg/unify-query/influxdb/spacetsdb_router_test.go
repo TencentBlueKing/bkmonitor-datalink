@@ -229,6 +229,21 @@ func (s *TestSuite) TestLoadRouterCanceledCountsFailure() {
 	s.Equal(successBefore, successAfter, "canceled load should not increment success counter")
 }
 
+func (s *TestSuite) TestReloadTenantSpaceByChannel() {
+	MultiTenantMode = true
+	defer func() { MultiTenantMode = false }()
+	const spaceID = "bkcc__42"
+	const field = spaceID + "|tenant1"
+	s.Require().NoError(s.client.HSet(s.ctx, "bkmonitorv3:spaces:space_to_result_table", field,
+		`{"example.net":{"filters":[{"appid":"42"}]}}`).Err())
+	s.Require().NoError(s.router.ReloadByChannel(s.ctx, "bkmonitorv3:spaces:space_to_result_table:channel", field))
+	space := s.router.GetSpace(s.createContext("tenant1"), spaceID)
+	s.Require().Contains(space, "example.net")
+	s.Require().Len(space["example.net"].Filters, 1)
+	s.Equal("42", space["example.net"].Filters[0]["appid"])
+	s.NotContains(s.router.GetSpace(s.createContext("other"), spaceID), "example.net")
+}
+
 func (s *TestSuite) TestMultiTenantSupport() {
 	s.setupMultiTenantData()
 	s.testTenantDataIsolation()

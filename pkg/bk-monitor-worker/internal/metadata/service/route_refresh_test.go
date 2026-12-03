@@ -84,6 +84,24 @@ func TestRouteRefresh(t *testing.T) {
 			}
 		})
 	}
+	run("labels/unchanged_full_refresh_batches_reads", func(t *testing.T) {
+		mappings := make(map[string][]string)
+		for i := 0; i < 501; i++ {
+			label := fmt.Sprintf("label_%d", i)
+			mappings[label] = []string{"cpu.used"}
+			f.Server.HSet(cfg.DataLabelToResultTableKey, label, `["cpu.used"]`)
+		}
+		before := f.Server.CommandCount()
+		require.NoError(t, NewSpacePusher().pushDataLabelMappings(mappings, true))
+		require.Equal(t, 2, f.Server.CommandCount()-before)
+	})
+	run("details/fields_across_cursor_pages", func(t *testing.T) {
+		patch := gomonkey.ApplyGlobalVar(&cfg.QueryDbBatchSize, 1)
+		defer patch.Reset()
+		got, err := NewSpacePusher().composeTableIdFields("system", []string{"cpu.used", "vm.metric"})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{"cpu.used": {"usage"}, "vm.metric": {"requests"}}, got)
+	})
 	run("labels/direct_label_lookup_and_removed_label", func(t *testing.T) {
 		got, err := NewSpacePusher().getDataLabelTableIdMap("system", []string{"alpha", "removed", "legacy"})
 		require.NoError(t, err)
@@ -245,10 +263,28 @@ func TestRouteRefresh(t *testing.T) {
 	})
 	for _, tc := range []struct{ kind, id string }{{"bkcc", "1"}, {"bkci", "project"}, {"bksaas", "app"}} {
 		tc := tc
-		run("space/write_"+tc.kind, func(t *testing.T) {
-			require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", tc.kind, tc.id, nil))
-			require.NotEmpty(t, f.Redis.HGet(cfg.SpaceToResultTableKey, tc.kind+"__"+tc.id))
-		})
+		for _, multiTenant := range []bool{false, true} {
+			run(fmt.Sprintf("space/write_%s/multi_tenant_%t", tc.kind, multiTenant), func(t *testing.T) {
+				patch := gomonkey.ApplyGlobalVar(&cfg.EnableMultiTenantMode, multiTenant)
+				defer patch.Reset()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				sub := f.Redis.Client.Subscribe(ctx, cfg.SpaceToResultTableChannel)
+				defer sub.Close()
+				_, err := sub.Receive(ctx)
+				require.NoError(t, err)
+
+				require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", tc.kind, tc.id, nil))
+				msg, err := sub.ReceiveMessage(ctx)
+				require.NoError(t, err)
+				field := tc.kind + "__" + tc.id
+				if multiTenant {
+					field += "|system"
+				}
+				require.Equal(t, field, msg.Payload)
+				require.NotEmpty(t, f.Redis.HGet(cfg.SpaceToResultTableKey, msg.Payload))
+			})
+		}
 	}
 	run("prefetch/record_rules_old_and_v4_group_by_tenant", func(t *testing.T) {
 		var old []recordrule.RecordRule

@@ -71,7 +71,7 @@ public final class RumPrecomputeJob {
     // 前置条件:下游算子只读 input event,不可改写。当前 Sessionize/View 两个 ProcessFunction
     // 以及后续 ES sink 都满足该条件。
     env.getConfig().enableObjectReuse();
-    env.setParallelism(config.parallelism());
+    configureParallelism(env, config.parallelism());
     configureCheckpointStorage(env, config.checkpoint());
     // Checkpoint 调度由作业级参数管理；存储目录可由作业参数覆盖，其余存储策略由集群配置管理。
     env.enableCheckpointing(
@@ -95,7 +95,7 @@ public final class RumPrecomputeJob {
             + " sinkType={}, lateSinkType={},"
             + " shutdownTimeoutSeconds={}, shutdownSavepointPath={}",
         config.jobName(),
-        config.parallelism(),
+        env.getParallelism(),
         config.checkpoint().intervalMs(),
         config.checkpoint().timeoutMs(),
         config.checkpoint().tolerableFailures(),
@@ -140,6 +140,13 @@ public final class RumPrecomputeJob {
         LOG.error("rum precompute job terminated abnormally: jobName={}", jobName, e);
         throw e;
       }
+    }
+  }
+
+  static void configureParallelism(
+      StreamExecutionEnvironment env, @Nullable Integer parallelism) {
+    if (parallelism != null) {
+      env.setParallelism(parallelism);
     }
   }
 

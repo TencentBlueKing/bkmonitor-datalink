@@ -13,7 +13,8 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>11</maven.compiler.release>
         <flink.version>2.2.1</flink.version>
-        <flink.kafka.connector.version>5.0.0-2.2</flink.kafka.connector.version>
+        <!-- 使用 4.0.1-2.0（携带 kafka-clients 3.9.1）以兼容 Kafka 0.11 Broker；5.x 起升级到 kafka-clients 4.x（KIP-896 移除了 2.1 以下协议）。 -->
+        <flink.kafka.connector.version>4.0.1-2.0</flink.kafka.connector.version>
         <flink.elasticsearch.connector.version>4.0.0-2.0</flink.elasticsearch.connector.version>
         <jackson.version>2.17.2</jackson.version>
         <junit.version>5.10.3</junit.version>

@@ -161,6 +161,42 @@ class RumJobTopologyTest {
   }
 
   @Test
+  void leavesEnvironmentParallelismUntouchedWhenOmitted() {
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(3);
+
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(requiredParameters()));
+    RumPrecomputeJob.configureParallelism(env, config.parallelism());
+
+    assertThat(config.parallelism()).isNull();
+    assertThat(env.getParallelism()).isEqualTo(3);
+  }
+
+  @Test
+  void appliesExplicitParallelismWhenProvided() {
+    Map<String, String> values = requiredParameters();
+    values.put("parallelism", "6");
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+    env.setParallelism(3);
+
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(values));
+    RumPrecomputeJob.configureParallelism(env, config.parallelism());
+
+    assertThat(config.parallelism()).isEqualTo(6);
+    assertThat(env.getParallelism()).isEqualTo(6);
+  }
+
+  @Test
+  void rejectsBlankParallelism() {
+    Map<String, String> values = requiredParameters();
+    values.put("parallelism", "  ");
+
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(values)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("parallelism");
+  }
+
+  @Test
   void leavesClusterCheckpointStorageUntouchedWhenPathIsOmitted() {
     Map<String, String> values = requiredParameters();
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
@@ -197,6 +233,130 @@ class RumJobTopologyTest {
     values.put("kafka.partition.discovery.interval.ms", "0");
 
     assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(values)))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void leavesKafkaAuthDisabledByDefault() {
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(requiredParameters()));
+
+    assertThat(config.kafka().auth().isEnabled()).isFalse();
+    assertThat(config.kafka().auth().toClientProperties()).isEmpty();
+    assertThat(config.lateKafkaAuth().isEnabled()).isFalse();
+    assertThat(config.lateKafkaAuth().toClientProperties()).isEmpty();
+  }
+
+  @Test
+  void buildsPlainSaslConfigAndEscapesCredentialsAndInheritsToLateSink() {
+    Map<String, String> values = requiredParameters();
+    values.put("kafka.sasl.username", "rum\\user");
+    values.put("kafka.sasl.password", "p@ss\"word");
+
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(values));
+
+    assertThat(config.kafka().auth().isEnabled()).isTrue();
+    assertThat(config.kafka().auth().toClientProperties())
+        .containsEntry("security.protocol", "SASL_PLAINTEXT")
+        .containsEntry("sasl.mechanism", "PLAIN")
+        .containsEntry(
+            "sasl.jaas.config",
+            "org.apache.kafka.common.security.plain.PlainLoginModule required"
+                + " username=\"rum\\\\user\" password=\"p@ss\\\"word\";");
+    // 未显式指定 late.kafka.bootstrap.servers 时，迟到审计 Sink 继承主 Kafka 认证。
+    assertThat(config.lateKafkaAuth().toClientProperties())
+        .isEqualTo(config.kafka().auth().toClientProperties());
+  }
+
+  @Test
+  void buildsScramSaslConfigAndIsolatesIndependentLateKafkaCluster() {
+    Map<String, String> values = requiredParameters();
+    values.put("kafka.security.protocol", "sasl_ssl");
+    values.put("kafka.sasl.mechanism", "scram-sha-512");
+    values.put("kafka.sasl.username", "alice");
+    values.put("kafka.sasl.password", "secret");
+    values.put("late.kafka.bootstrap.servers", "audit-kafka:9092");
+
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(values));
+
+    assertThat(config.kafka().auth().toClientProperties())
+        .containsEntry("security.protocol", "SASL_SSL")
+        .containsEntry("sasl.mechanism", "SCRAM-SHA-512")
+        .containsEntry(
+            "sasl.jaas.config",
+            "org.apache.kafka.common.security.scram.ScramLoginModule required"
+                + " username=\"alice\" password=\"secret\";");
+    // 独立迟到集群不继承主集群凭据。
+    assertThat(config.lateKafkaAuth().isEnabled()).isFalse();
+  }
+
+  @Test
+  void supportsExplicitJaasConfigAndLateKafkaSaslOverride() {
+    Map<String, String> values = requiredParameters();
+    values.put("kafka.security.protocol", "SASL_PLAINTEXT");
+    values.put("kafka.sasl.mechanism", "GSSAPI");
+    values.put("kafka.sasl.jaas.config", "com.sun.security.auth.module.Krb5LoginModule required;");
+    values.put("late.kafka.bootstrap.servers", "audit-kafka:9092");
+    values.put("late.kafka.sasl.mechanism", "SCRAM-SHA-256");
+    values.put("late.kafka.sasl.username", "audit-user");
+    values.put("late.kafka.sasl.password", "audit-pass");
+
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(values));
+
+    assertThat(config.kafka().auth().toClientProperties())
+        .containsEntry("security.protocol", "SASL_PLAINTEXT")
+        .containsEntry("sasl.mechanism", "GSSAPI")
+        .containsEntry("sasl.jaas.config", "com.sun.security.auth.module.Krb5LoginModule required;");
+    assertThat(config.lateKafkaAuth().toClientProperties())
+        .containsEntry("security.protocol", "SASL_PLAINTEXT")
+        .containsEntry("sasl.mechanism", "SCRAM-SHA-256")
+        .containsEntry(
+            "sasl.jaas.config",
+            "org.apache.kafka.common.security.scram.ScramLoginModule required"
+                + " username=\"audit-user\" password=\"audit-pass\";");
+  }
+
+  @Test
+  void rejectsInvalidKafkaSaslCombinations() {
+    Map<String, String> badProtocol = requiredParameters();
+    badProtocol.put("kafka.security.protocol", "KERBEROS");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(badProtocol)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> plaintextWithSasl = requiredParameters();
+    plaintextWithSasl.put("kafka.security.protocol", "PLAINTEXT");
+    plaintextWithSasl.put("kafka.sasl.username", "alice");
+    plaintextWithSasl.put("kafka.sasl.password", "secret");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(plaintextWithSasl)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> missingPassword = requiredParameters();
+    missingPassword.put("kafka.sasl.username", "alice");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(missingPassword)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> ambiguousJaasAndUser = requiredParameters();
+    ambiguousJaasAndUser.put("kafka.sasl.jaas.config", "CustomLoginModule required;");
+    ambiguousJaasAndUser.put("kafka.sasl.username", "alice");
+    ambiguousJaasAndUser.put("kafka.sasl.password", "secret");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(ambiguousJaasAndUser)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> saslWithoutCredentials = requiredParameters();
+    saslWithoutCredentials.put("kafka.security.protocol", "SASL_PLAINTEXT");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(saslWithoutCredentials)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> unsupportedShorthand = requiredParameters();
+    unsupportedShorthand.put("kafka.sasl.mechanism", "GSSAPI");
+    unsupportedShorthand.put("kafka.sasl.username", "alice");
+    unsupportedShorthand.put("kafka.sasl.password", "secret");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(unsupportedShorthand)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> newlineInPassword = requiredParameters();
+    newlineInPassword.put("kafka.sasl.username", "alice");
+    newlineInPassword.put("kafka.sasl.password", "bad\npass");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(newlineInPassword)))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

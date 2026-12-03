@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | `config` | 不读取文件 | 文件路径，可选 | 仅通过 `--config <path>` 指定；同名命令行参数覆盖文件内容 |
 | `job.name` | `bk-monitor-datalink-rum-session-precompute` | 非空字符串 | Flink 作业名称；修改它不会自动修改消费组名称 |
-| `parallelism` | `4` | 正整数 | 作业显式设置的并行度，调整时使用本参数，并准备足够的集群 slot |
+| `parallelism` | 未设置 | 正整数，可选 | 显式覆盖作业并行度；未设置时不调用 `env.setParallelism`，沿用 Flink 提交参数（`-p` / Web UI / REST API）或集群 `parallelism.default` |
 
 ## 2. Kafka 输入
 
@@ -37,6 +37,11 @@
 | `kafka.receive.buffer.bytes` | `262144`（256 KiB） | 字节，正整数 | Consumer 网络接收缓冲区大小 |
 | `kafka.connections.max.idle.ms` | `540000`（9 分钟） | 毫秒，正整数 | Kafka 连接的空闲回收时长，不是 Session/View 的空闲关闭时间 |
 | `kafka.partition.discovery.interval.ms` | `300000`（5 分钟） | 毫秒，正整数 | KafkaSource 发现新增分区的间隔；本应用不接受用零或负数禁用 |
+| `kafka.security.protocol` | 未设置（默认 `PLAINTEXT`；配置任一 `kafka.sasl.*` 时默认 `SASL_PLAINTEXT`） | `PLAINTEXT` / `SSL` / `SASL_PLAINTEXT` / `SASL_SSL` | Kafka 安全协议 |
+| `kafka.sasl.mechanism` | 启用 SASL 时默认 `PLAIN` | 字符串，如 `PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` / `GSSAPI` | SASL 认证机制；忽略大小写并归一化为大写 |
+| `kafka.sasl.username` | 未设置 | 非空字符串，不含换行 | SASL 用户名（`PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` 简化配置，须与 `kafka.sasl.password` 同时提供，且不能与 `kafka.sasl.jaas.config` 混用） |
+| `kafka.sasl.password` | 未设置 | 非空字符串，不含换行 | SASL 密码，自动转义并生成对应 LoginModule 的 `sasl.jaas.config` |
+| `kafka.sasl.jaas.config` | 未设置 | 非空字符串 | 完整 JAAS 配置字符串；适用于 `GSSAPI` 等需要自定义 LoginModule 的场景，与 `username`/`password` 互斥 |
 
 | 启动模式 | 没有 Checkpoint/Savepoint 恢复状态时的行为 |
 | --- | --- |
@@ -85,6 +90,7 @@ Session/View 使用处理时间；watermark 不决定窗口关闭。
 | `late.sink.type` | `kafka` | `kafka` / `stdout` / `none` | Session 审计侧输出的目标；`none` 不注册审计 Sink |
 | `late.kafka.bootstrap.servers` | 继承输入 `kafka.bootstrap.servers` | 非空字符串 | 审计 Kafka 地址，可与输入 Kafka 不同 |
 | `late.kafka.topic` | `rum-events-late` | 非空字符串 | 审计 topic，需要可用的目标 topic |
+| `late.kafka.security.protocol` / `late.kafka.sasl.*` | 未显式配置 `late.kafka.bootstrap.servers` 时继承输入 `kafka.*` 认证，否则不启用 | 与输入 `kafka.*` 同构 | 支持 `late.kafka.security.protocol`、`late.kafka.sasl.mechanism`、`late.kafka.sasl.username`、`late.kafka.sasl.password`、`late.kafka.sasl.jaas.config` |
 
 审计来自 Session 分支，仅包含通过 Session ID 和时间过滤后缺少稳定身份的事件。View 没有独立的审计 Sink，解析失败或被上游过滤的数据不会自动进入该 topic。关闭后到达的事件会开启新窗口。
 

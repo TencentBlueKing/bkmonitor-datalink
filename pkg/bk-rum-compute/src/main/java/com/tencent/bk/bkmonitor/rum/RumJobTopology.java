@@ -27,7 +27,9 @@ import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
+import org.apache.flink.connector.kafka.sink.KafkaSinkBuilder;
 import org.apache.flink.connector.kafka.source.KafkaSource;
+import org.apache.flink.connector.kafka.source.KafkaSourceBuilder;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
@@ -35,6 +37,7 @@ import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.windowing.assigners.ProcessingTimeSessionWindows;
 import org.apache.flink.streaming.api.windowing.triggers.ContinuousProcessingTimeTrigger;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
+import org.apache.kafka.clients.producer.ProducerConfig;
 
 /**
  * RUM 作业拓扑装配层。
@@ -81,22 +84,25 @@ public final class RumJobTopology {
 
   private static KafkaSource<RumEvent> createSource(RumJobConfig.KafkaConfig config) {
     // 默认采用攒批 fetch，降低高 QPS 下的小请求和 broker CPU 开销；所有值已由 RumJobConfig 校验。
-    return KafkaSource.<RumEvent>builder()
-        .setBootstrapServers(config.bootstrapServers())
-        .setTopics(config.topic())
-        .setGroupId(config.groupId())
-        .setProperty("client.id.prefix", "rum-session-precompute-")
-        .setProperty("fetch.min.bytes", Long.toString(config.fetchMinBytes()))
-        .setProperty("fetch.max.wait.ms", Long.toString(config.fetchMaxWaitMs()))
-        .setProperty("max.partition.fetch.bytes", Long.toString(config.maxPartitionFetchBytes()))
-        .setProperty("max.poll.records", Integer.toString(config.maxPollRecords()))
-        .setProperty("receive.buffer.bytes", Integer.toString(config.receiveBufferBytes()))
-        .setProperty("connections.max.idle.ms", Long.toString(config.connectionsMaxIdleMs()))
-        .setProperty(
-            "partition.discovery.interval.ms", Long.toString(config.partitionDiscoveryIntervalMs()))
-        .setStartingOffsets(startingOffsets(config.startupMode()))
-        .setDeserializer(new RumEventDeserializationSchema())
-        .build();
+    KafkaSourceBuilder<RumEvent> builder =
+        KafkaSource.<RumEvent>builder()
+            .setBootstrapServers(config.bootstrapServers())
+            .setTopics(config.topic())
+            .setGroupId(config.groupId())
+            .setProperty("client.id.prefix", "rum-session-precompute-")
+            .setProperty("fetch.min.bytes", Long.toString(config.fetchMinBytes()))
+            .setProperty("fetch.max.wait.ms", Long.toString(config.fetchMaxWaitMs()))
+            .setProperty("max.partition.fetch.bytes", Long.toString(config.maxPartitionFetchBytes()))
+            .setProperty("max.poll.records", Integer.toString(config.maxPollRecords()))
+            .setProperty("receive.buffer.bytes", Integer.toString(config.receiveBufferBytes()))
+            .setProperty("connections.max.idle.ms", Long.toString(config.connectionsMaxIdleMs()))
+            .setProperty(
+                "partition.discovery.interval.ms",
+                Long.toString(config.partitionDiscoveryIntervalMs()))
+            .setStartingOffsets(startingOffsets(config.startupMode()))
+            .setDeserializer(new RumEventDeserializationSchema());
+    config.auth().toClientProperties().forEach(builder::setProperty);
+    return builder.build();
   }
 
   private static WatermarkStrategy<RumEvent> createWatermarkStrategy(
@@ -187,7 +193,7 @@ public final class RumJobTopology {
   private static void writeDedupAuditSink(
       RumJobConfig config, DataStream<RumEvent> audit) {
     if (config.lateSinkMode() == RumJobConfig.LateSinkMode.KAFKA) {
-      KafkaSink<RumEvent> sink =
+      KafkaSinkBuilder<RumEvent> builder =
           KafkaSink.<RumEvent>builder()
               .setBootstrapServers(config.lateKafkaBootstrapServers())
               .setRecordSerializer(
@@ -196,8 +202,11 @@ public final class RumJobTopology {
                       .setValueSerializationSchema(new RumEventSerializationSchema())
                       .build())
               .setDeliveryGuarantee(DeliveryGuarantee.AT_LEAST_ONCE)
-              .build();
-      audit.sinkTo(sink).name("late-events-kafka-sink").uid("late-events-kafka-sink");
+              // kafka-clients 3.x 默认开启 enable.idempotence，但 AT_LEAST_ONCE 审计 Sink 不需要幂等事务，
+              // 关闭它可兼容开启旧消息格式（log.message.format.version < 0.11.0）或未授予 IDEMPOTENT_WRITE 权限的 Kafka 0.11 集群。
+              .setProperty(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "false");
+      config.lateKafkaAuth().toClientProperties().forEach(builder::setProperty);
+      audit.sinkTo(builder.build()).name("late-events-kafka-sink").uid("late-events-kafka-sink");
       return;
     }
     if (config.lateSinkMode() == RumJobConfig.LateSinkMode.STDOUT) {

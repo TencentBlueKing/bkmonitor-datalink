@@ -80,7 +80,7 @@ flink run \
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `job.name` | `bk-monitor-datalink-rum-session-precompute` | Flink 作业名 |
-| `parallelism` | `4` | 作业设置的并行度 |
+| `parallelism` | 未设置 | 可选；显式覆盖作业并行度，未设置时沿用 Flink 提交参数或集群默认并行度 |
 | `kafka.bootstrap.servers` | 必填 | Kafka 地址 |
 | `kafka.topic` | 必填 | 输入 topic |
 | `kafka.group.id` | `rum-session-precompute` | 提交或读取 Kafka 位点的消费组 |

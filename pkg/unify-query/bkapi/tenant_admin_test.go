@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func TestLookupDoesNotHoldCanceledQuery(t *testing.T) {
@@ -170,4 +173,74 @@ func TestVerifiedQueryUser(t *testing.T) {
 	auth, _, err = QueryAuth(ctx, api, "another-resource", nil)
 	require.NoError(t, err)
 	require.Equal(t, AdminUserName, auth[BkUserNameKey])
+}
+
+func TestQueryUserSourceObservations(t *testing.T) {
+	provider := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	counts := func(t *testing.T) map[string]float64 {
+		t.Helper()
+		result := map[string]float64{}
+		families, err := prometheus.DefaultGatherer.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() == "unify_query_bkbase_query_user_auth_total" {
+				for _, metric := range family.Metric {
+					require.Len(t, metric.Label, 1)
+					require.Equal(t, "source", metric.Label[0].GetName())
+					result[metric.Label[0].GetValue()] = metric.Counter.GetValue()
+				}
+			}
+		}
+		return result
+	}
+	for _, tc := range []struct {
+		name, method, tenant, adminLogin, source string
+		withUser, wantError, standalone          bool
+	}{
+		{name: "caller", method: "user", tenant: "tenant", withUser: true, source: "caller"},
+		{name: "legacy", method: "user", tenant: "tenant", source: "legacy"},
+		{name: "token", method: "token", tenant: "tenant", withUser: true},
+		{name: "standalone body fields", method: "user", tenant: "tenant", withUser: true, standalone: true},
+		{name: "different tenant", method: "user", tenant: "other", withUser: true, wantError: true},
+		{name: "failed lookup", method: "user", tenant: "tenant", adminLogin: "login", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, span := provider.Tracer("test").Start(context.Background(), "query")
+			if tc.withUser {
+				ctx = WithVerifiedQueryUser(ctx, "tenant", "", "", "example-user")
+			}
+			api := &BkDataAPI{
+				bkAPI:      &BkAPI{authConfig: map[string]string{BkUserNameKey: AdminUserName}},
+				authConfig: map[string]string{BkDataAuthenticationMethodKey: tc.method},
+				adminLogin: tc.adminLogin,
+			}
+			if tc.standalone {
+				// Independent storage keeps its original request body, even in user mode.
+				config := GetBkDataAPI().authConfig
+				key := BkDataAuthenticationMethodKey
+				original := config[key]
+				config[key] = tc.method
+				t.Cleanup(func() { config[key] = original })
+				api = nil
+			}
+			before := counts(t)
+			auth, _, err := QueryAuth(ctx, api, tc.tenant, nil)
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.method, auth[BkDataAuthenticationMethodKey])
+			}
+			span.End()
+			attributes := span.(sdktrace.ReadOnlySpan).Attributes()
+			if tc.source == "" {
+				require.Empty(t, attributes)
+			} else {
+				require.Equal(t, []attribute.KeyValue{attribute.String("bkbase-query-user-source", tc.source)}, attributes)
+				before[tc.source]++
+			}
+			require.Equal(t, before, counts(t))
+		})
+	}
 }

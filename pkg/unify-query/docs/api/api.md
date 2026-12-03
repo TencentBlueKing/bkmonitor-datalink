@@ -38,6 +38,8 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 对 BKBase 用户鉴权查询，调用方可同时传资源租户、来源和执行账号。例如 `Bk-Query-Source: strategy:1,2` 可对应同一租户中的一个后台账号。UQ 验证后使用该账号构造网关头和 BKBase 请求，不再查询 BKUser。缺少执行账号或直连凭据的旧请求沿用原有身份。Token 和独立存储客户端沿用原鉴权方式。
 
+成功为 BKBase 网关选定一次 user 鉴权账号时，计数器 `unify_query_bkbase_query_user_auth_total` 对应来源的值增加一次，同一查询 trace 的 `bkbase-query-user-source` 记录该来源。`source="caller"` 表示采用调用方账号，`source="legacy"` 表示采用既有账号选择逻辑。一次上层查询可能产生多次下游鉴权。Token 鉴权、独立存储及账号选择失败均不计数。
+
 网关请求采用通过应用、空间授权和用户核验的 JWT，只能使用其中已验证的用户名及其租户。仅应用认证或旧网关缺少已认证用户租户时按原逻辑查询。直连凭据不能代替入口要求的网关 JWT。
 
 直连凭据的格式为 `app_code:时间戳:签名`。以后台应用密钥为 HMAC-SHA256 的 key，对 UTF-8 字符串 `bk-monitor/uq-query-user/v1:<app_code>` 求 MAC，得到专用的 32 字节 key。用该 key 对以下 UTF-8 字段求 HMAC-SHA256，字段之间用一个换行符连接，末尾无换行，签名使用十六进制编码。

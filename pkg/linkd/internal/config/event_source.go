@@ -120,17 +120,23 @@ func (c EnrichConfig) validate() error {
 }
 
 // SelectResources 按 Processor Chain 返回实际需要绑定的物理连接。
-// 全部 Processor 共享一个 MySQL 连接池；Strategy 和 Resource 额外共享 Elasticsearch Transport。
+// 全部 Processor 共享一个外部只读数据库连接池（resources.database 或兼容的 resources.mysql）；
+// Strategy 和 Resource 额外共享 Elasticsearch Transport。
 func (c EnrichConfig) SelectResources(configured ResourcesConfig) (ResourcesConfig, error) {
 	selected := ResourcesConfig{}
 	if err := c.validate(); err != nil {
 		return selected, err
 	}
-	if c.EffectiveContentMode() == ContentModeBKMonitorDescription {
-		if configured.MySQL == nil {
-			return selected, fmt.Errorf("resources.mysql is required by bkmonitor_description")
-		}
+	hasDatabase := configured.EffectiveDatabase() != nil
+	selectDatabase := func() {
+		selected.Database = configured.Database
 		selected.MySQL = configured.MySQL
+	}
+	if c.EffectiveContentMode() == ContentModeBKMonitorDescription {
+		if !hasDatabase {
+			return selected, fmt.Errorf("resources.database (or resources.mysql) is required by bkmonitor_description")
+		}
+		selectDatabase()
 	}
 	legacyMonitor := false
 	for _, processor := range c.Processors {
@@ -150,10 +156,10 @@ func (c EnrichConfig) SelectResources(configured ResourcesConfig) (ResourcesConf
 				selected.OneModel = configured.OneModel
 			}
 			if program.NeedsDisplay() {
-				if configured.MySQL == nil {
-					return ResourcesConfig{}, fmt.Errorf("resources.mysql required by display transform")
+				if !hasDatabase {
+					return ResourcesConfig{}, fmt.Errorf("resources.database (or resources.mysql) required by display transform")
 				}
-				selected.MySQL = configured.MySQL
+				selectDatabase()
 				if configured.KingeyeDisplay == nil {
 					return ResourcesConfig{}, fmt.Errorf("resources.kingeye_display required by display transform")
 				}
@@ -165,22 +171,23 @@ func (c EnrichConfig) SelectResources(configured ResourcesConfig) (ResourcesConf
 		case "test":
 			// 测试处理器只生成固定字段和等待，不需要外部连接。
 		case "strategy", "resource", "monitor-resource":
-			if configured.MySQL == nil {
-				return ResourcesConfig{}, fmt.Errorf("resources.mysql is required by configured enrich processors")
+			if !hasDatabase {
+				return ResourcesConfig{}, fmt.Errorf("resources.database (or resources.mysql) is required by configured enrich processors")
 			}
 			if configured.OneModel == nil {
 				return ResourcesConfig{}, fmt.Errorf("resources.onemodel is required by configured enrich processors")
 			}
-			selected.MySQL, selected.OneModel = configured.MySQL, configured.OneModel
+			selectDatabase()
+			selected.OneModel = configured.OneModel
 			// 冻结监控链仍使用 strategy/resource，其分组连接不能在升级后消失。
 			if processor.Type == "monitor-resource" || processor.Type == "resource" && legacyMonitor {
 				selected.DynamicGroup = configured.DynamicGroup
 			}
 		case "display", "metric", "source", "log", "cloud_resource", "k8s", "apm":
-			if configured.MySQL == nil {
-				return ResourcesConfig{}, fmt.Errorf("resources.mysql is required by configured enrich processors")
+			if !hasDatabase {
+				return ResourcesConfig{}, fmt.Errorf("resources.database (or resources.mysql) is required by configured enrich processors")
 			}
-			selected.MySQL = configured.MySQL
+			selectDatabase()
 		default:
 			return ResourcesConfig{}, fmt.Errorf("enrich processor type is not registered: %q", processor.Type)
 		}

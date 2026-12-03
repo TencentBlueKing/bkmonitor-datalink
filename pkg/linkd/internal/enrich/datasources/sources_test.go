@@ -15,10 +15,10 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestMySQLReadersShareOneDatabase(t *testing.T) {
+func TestDatabaseReadersShareOneDatabase(t *testing.T) {
 	t.Parallel()
 	database := &gorm.DB{}
-	sources, err := newMySQLSources(database)
+	sources, err := newDatabaseSources(database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,9 +28,30 @@ func TestMySQLReadersShareOneDatabase(t *testing.T) {
 	metric := sources.Metric.(*MetricClient)
 	model := sources.Model.(*ModelClient)
 	if cwStrategy.db != database || business.db != database || alarmSource.db != database || metric.db != database || model.db != database {
-		t.Fatal("mysql readers do not share the enrich database")
+		t.Fatal("database readers do not share the enrich database")
 	}
 	if sources.APMApplication != nil {
-		t.Fatal("MySQL must not provide an APM application reader")
+		t.Fatal("database sources must not provide an APM application reader")
+	}
+}
+
+func TestConfigEffectiveDatabase(t *testing.T) {
+	t.Parallel()
+	dmCfg, err := (Config{Database: &DatabaseConfig{Driver: "DM", Address: "127.0.0.1:5236", Database: "KINGEYE", Username: "SYSDBA"}}).effectiveDatabase()
+	if err != nil || dmCfg.Driver != "dm" {
+		t.Fatalf("effectiveDatabase(dm) = (%#v, %v)", dmCfg, err)
+	}
+	legacyCfg, err := (Config{MySQL: &MySQLConfig{Address: "127.0.0.1:3306", Database: "kingeye", Username: "reader"}}).effectiveDatabase()
+	if err != nil || legacyCfg.Driver != "mysql" || legacyCfg.Database != "kingeye" {
+		t.Fatalf("effectiveDatabase(mysql) = (%#v, %v)", legacyCfg, err)
+	}
+	if _, err := (Config{
+		Database: &DatabaseConfig{Address: "127.0.0.1:5236", Database: "KINGEYE", Username: "SYSDBA"},
+		MySQL:    &MySQLConfig{Address: "127.0.0.1:3306", Database: "kingeye", Username: "reader"},
+	}).effectiveDatabase(); err == nil {
+		t.Fatal("both database and mysql unexpectedly accepted")
+	}
+	if _, err := (Config{}).effectiveDatabase(); err == nil {
+		t.Fatal("empty config unexpectedly accepted")
 	}
 }

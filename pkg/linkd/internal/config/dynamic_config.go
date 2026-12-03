@@ -45,14 +45,34 @@ type DynamicBinding struct {
 
 // DynamicSourceConfig 定义独立来源连接，凭据不进入运行时快照。
 type DynamicSourceConfig struct {
-	Type                    string       `yaml:"type" json:"type"`
-	MySQL                   *MySQLConfig `yaml:"mysql,omitempty" json:"-"`
-	Redis                   *RedisConfig `yaml:"redis,omitempty" json:"-"`
-	Table                   string       `yaml:"table,omitempty" json:"table,omitempty"`
-	BKTenantID              string       `yaml:"bk_tenant_id" json:"bk_tenant_id"`
-	RedisKeyPrefix          string       `yaml:"redis_key_prefix,omitempty" json:"redis_key_prefix,omitempty"`
-	PollIntervalSeconds     int          `yaml:"poll_interval_seconds" json:"poll_interval_seconds"`
-	OperationTimeoutSeconds int          `yaml:"operation_timeout_seconds" json:"operation_timeout_seconds"`
+	Type                    string          `yaml:"type" json:"type"`
+	Database                *DatabaseConfig `yaml:"database,omitempty" json:"-"`
+	MySQL                   *MySQLConfig    `yaml:"mysql,omitempty" json:"-"`
+	Redis                   *RedisConfig    `yaml:"redis,omitempty" json:"-"`
+	Table                   string          `yaml:"table,omitempty" json:"table,omitempty"`
+	BKTenantID              string          `yaml:"bk_tenant_id" json:"bk_tenant_id"`
+	RedisKeyPrefix          string          `yaml:"redis_key_prefix,omitempty" json:"redis_key_prefix,omitempty"`
+	PollIntervalSeconds     int             `yaml:"poll_interval_seconds" json:"poll_interval_seconds"`
+	OperationTimeoutSeconds int             `yaml:"operation_timeout_seconds" json:"operation_timeout_seconds"`
+}
+
+// EffectiveDatabase 返回统一后的外部只读数据库连接（优先使用 Database，兼容旧配置 MySQL）。
+func (c DynamicSourceConfig) EffectiveDatabase() *DatabaseConfig {
+	if c.Database != nil {
+		value := *c.Database
+		value.Driver = value.EffectiveDriver()
+		return &value
+	}
+	if c.MySQL != nil {
+		return &DatabaseConfig{
+			Driver:   DatabaseDriverMySQL,
+			Address:  c.MySQL.Address,
+			Database: c.MySQL.Database,
+			Username: c.MySQL.Username,
+			Password: c.MySQL.Password,
+		}
+	}
+	return nil
 }
 
 // WithDefaults 补齐来源参数；返回值不共享连接配置。
@@ -74,6 +94,10 @@ func (c DynamicSourceConfig) WithDefaults() DynamicSourceConfig {
 	}
 	if c.OperationTimeoutSeconds == 0 {
 		c.OperationTimeoutSeconds = 3
+	}
+	if c.Database != nil {
+		v := *c.Database
+		c.Database = &v
 	}
 	if c.MySQL != nil {
 		v := *c.MySQL
@@ -114,6 +138,9 @@ func (c DynamicConfigConfig) Clone() DynamicConfigConfig {
 func (c DynamicConfigConfig) Redacted() DynamicConfigConfig {
 	r := c.Clone()
 	for k, v := range r.Sources {
+		if v.Database != nil && v.Database.Password != "" {
+			v.Database.Password = redactedSecret
+		}
 		if v.MySQL != nil && v.MySQL.Password != "" {
 			v.MySQL.Password = redactedSecret
 		}
@@ -150,8 +177,11 @@ func (c DynamicConfigConfig) Validate() error {
 	}
 	switch s.Type {
 	case DynamicSourceAlarmLevel:
-		if s.MySQL == nil || s.Redis != nil {
-			return fmt.Errorf("alarmlevel requires only mysql connection")
+		if s.Redis != nil || (s.Database == nil && s.MySQL == nil) {
+			return fmt.Errorf("alarmlevel requires only database or mysql connection")
+		}
+		if s.Database != nil && s.MySQL != nil {
+			return fmt.Errorf("alarmlevel database and mysql cannot both be configured")
 		}
 		if !dynamicTablePattern.MatchString(s.Table) {
 			return fmt.Errorf("invalid alarmlevel table")
@@ -159,9 +189,12 @@ func (c DynamicConfigConfig) Validate() error {
 		if b.Key != "" {
 			return fmt.Errorf("alarmlevel does not use a Redis key")
 		}
+		if s.Database != nil {
+			return s.Database.Validate()
+		}
 		return s.MySQL.Validate()
 	case DynamicSourceRedis:
-		if s.Redis == nil || s.MySQL != nil {
+		if s.Redis == nil || s.MySQL != nil || s.Database != nil {
 			return fmt.Errorf("dynamicconfig requires only redis connection")
 		}
 		if strings.ContainsAny(s.RedisKeyPrefix, "{}") || len(s.RedisKeyPrefix) > 256 {

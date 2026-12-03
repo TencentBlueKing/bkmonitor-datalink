@@ -17,6 +17,7 @@ import (
 	jwt "github.com/golang-jwt/jwt/v4"
 	"github.com/pkg/errors"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -65,6 +66,52 @@ func (j JwtPayLoad) UserName() string {
 		}
 	}
 	return ""
+}
+
+func setGatewayQueryUser(c *gin.Context, scope *metadata.User, p JwtPayLoad, authorized, allSpaces bool) {
+	requested := c.Request.Header.Values(metadata.QueryUsernameHeader)
+	if len(requested) == 0 {
+		return
+	}
+	tenants := c.Request.Header.Values(metadata.TenantIDHeader)
+	signedTenant, _ := p["user.tenant_id"].(string)
+	var username string
+	headers := c.Request.Header
+	if authorized && p.AppCode() != "" && p["app.verified"] == true && len(requested) == 1 && len(tenants) == 1 &&
+		len(headers.Values(JwtHeaderKey)) == 1 && len(headers.Values(metadata.SpaceUIDHeader)) <= 1 && len(headers.Values(metadata.SkipSpaceHeader)) <= 1 {
+		// Older and app-only JWTs carry no verified user/tenant pair.
+		if p["user.verified"] != true || (p.UserName() == requested[0] && signedTenant == "") {
+			return
+		}
+		if signedTenant == tenants[0] && p.UserName() == requested[0] {
+			username = p.UserName()
+		}
+	}
+	if scope.IsSkipSpace() && !allSpaces {
+		username = ""
+	}
+	c.Request = c.Request.WithContext(bkapi.WithVerifiedQueryUser(c.Request.Context(), signedTenant, scope.SpaceUID, scope.SkipSpace, username))
+}
+
+// DirectQueryIdentity runs before JWT enforcement. It cannot grant route
+// access, and gateway requests always use the gateway's own verified identity.
+func DirectQueryIdentity(proxyPath string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		req := c.Request
+		if len(req.Header.Values(bkapi.QuerySignatureHeader)) != 0 {
+			switch {
+			case len(req.Header.Values(JwtHeaderKey)) != 0:
+				req.Header.Del(bkapi.QuerySignatureHeader)
+			case c.FullPath() == proxyPath:
+				// The dispatch target of this endpoint is in its body, not in its signed path.
+				req.Header.Del(bkapi.QuerySignatureHeader)
+				c.Request = req.WithContext(bkapi.WithVerifiedQueryUser(req.Context(), "", "", "", ""))
+			default:
+				c.Request = req.WithContext(bkapi.DirectQueryUser(req))
+			}
+		}
+		c.Next()
+	}
 }
 
 func parseBKJWTToken(tokenString string, publicKey []byte) (jwt.MapClaims, error) {
@@ -125,8 +172,9 @@ func JwtAuthMiddleware(enabled bool, publicKey string, defaultAppCodeSpaces map[
 
 			payLoad = make(JwtPayLoad)
 
-			appCode  string
-			spaceUID = user.SpaceUID
+			appCode   string
+			allSpaces bool
+			spaceUID  = user.SpaceUID
 
 			tokenString = c.Request.Header.Get(JwtHeaderKey)
 		)
@@ -135,6 +183,9 @@ func JwtAuthMiddleware(enabled bool, publicKey string, defaultAppCodeSpaces map[
 		span.Set("enabled", enabled)
 
 		defer func() {
+			if len(c.Request.Header.Values(JwtHeaderKey)) != 0 {
+				setGatewayQueryUser(c, user, payLoad, err == nil, allSpaces)
+			}
 			// 当 JWT 鉴权未启用时，即使 token 解析失败也不应将 span 标记为 ERROR，
 			// 否则 trace 中会出现误导性的红色错误记录。
 			spanErr := err
@@ -224,6 +275,7 @@ func JwtAuthMiddleware(enabled bool, publicKey string, defaultAppCodeSpaces map[
 
 		// 如果配置了全局查询则，通过校验
 		if spaceUIDs.Existed(AuthAll) {
+			allSpaces = true
 			return
 		}
 

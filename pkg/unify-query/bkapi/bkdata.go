@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 )
 
 const (
@@ -38,11 +39,12 @@ var (
 )
 
 type BkDataAPI struct {
-	bkAPI        *BkAPI
-	adminLogin   string
-	userAPIURL   string
-	adminUsers   sync.Map // successful lookups by tenant for this configured login
-	adminLookups singleflight.Group
+	bkAPI             *BkAPI
+	queryUserVerifier queryUserVerifier
+	adminLogin        string
+	userAPIURL        string
+	adminUsers        sync.Map // successful lookups by tenant for this configured login
+	adminLookups      singleflight.Group
 
 	baseAddress string // 如果配置了 bk_data.address，则直接使用此地址，不再通过 bk_api.address 组装
 	uriPath     string
@@ -57,9 +59,10 @@ func GetBkDataAPI() *BkDataAPI {
 		settings := currentSettings.Load()
 		bkAPI := getBkAPI(settings)
 		defaultBkDataAPI = &BkDataAPI{
-			bkAPI:       bkAPI,
-			baseAddress: settings.dataAddress,
-			uriPath:     settings.dataURI,
+			bkAPI:             bkAPI,
+			queryUserVerifier: newQueryUserVerifier(bkAPI.GetCode(), bkAPI.authConfig[BkSecretKey], os.Getenv("BK_QUERY_USER_VERIFY_KEY")),
+			baseAddress:       settings.dataAddress,
+			uriPath:           settings.dataURI,
 			authConfig: map[string]string{
 				BkDataDataTokenKey:            settings.token,
 				BkDataAuthenticationMethodKey: settings.authMethod,
@@ -118,17 +121,20 @@ func (i *BkDataAPI) headersForAuth(headers, dataAuth map[string]string) map[stri
 // QueryAuth builds the body and gateway headers together. Standalone storage clients
 // historically send data authentication in the body and supply their own headers.
 func QueryAuth(ctx context.Context, api *BkDataAPI, tenantID string, headers map[string]string) (map[string]string, map[string]string, error) {
+	return QueryAuthForUser(ctx, api, metadata.User{TenantID: tenantID, SpaceUID: headers[metadata.SpaceUIDHeader], SkipSpace: headers[metadata.SkipSpaceHeader]}, headers)
+}
+
+// QueryAuthForUser checks the effective storage scope, including scrolls or
+// subqueries that restore a different space after the HTTP request was verified.
+func QueryAuthForUser(ctx context.Context, api *BkDataAPI, user metadata.User, headers map[string]string) (map[string]string, map[string]string, error) {
 	headers = maps.Clone(headers)
 	if api == nil {
 		return GetBkDataAPI().GetDataAuth(), headers, nil
 	}
 	settings := currentSettings.Load()
 	auth := api.dataAuth(settings)
-	if auth[BkDataAuthenticationMethodKey] == "user" && (settings.multiTenant || api.adminLogin != "") {
-		if !settings.multiTenant {
-			tenantID = "default"
-		}
-		username, err := api.queryUsername(ctx, tenantID, auth[BkUserNameKey])
+	if auth[BkDataAuthenticationMethodKey] == "user" {
+		username, err := api.executionUsername(ctx, user, auth[BkUserNameKey], settings.multiTenant)
 		if err != nil {
 			return nil, nil, err
 		}

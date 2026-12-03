@@ -19,12 +19,45 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 )
 
 var userAPIClient = &http.Client{
 	Timeout: 5 * time.Second,
 	// A redirect must not forward application credentials to another endpoint.
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type queryUserKey struct{}
+
+type queryUser struct {
+	tenantID, space, skipSpace, username string
+}
+
+// WithVerifiedQueryUser carries the authenticated account to BKBase. An empty
+// username records a rejected assertion without affecting other storage backends.
+func WithVerifiedQueryUser(ctx context.Context, tenantID, space, skipSpace, username string) context.Context {
+	return context.WithValue(ctx, queryUserKey{}, queryUser{tenantID, space, skipSpace, username})
+}
+
+var errQueryUser = errors.New("query execution account is not verified for the target tenant")
+
+func (i *BkDataAPI) executionUsername(ctx context.Context, scope metadata.User, legacy string, multiTenant bool) (string, error) {
+	tenantID := scope.TenantID
+	if user, ok := ctx.Value(queryUserKey{}).(queryUser); ok {
+		if tenantID == "" || user.tenantID != tenantID || user.space != scope.SpaceUID || user.skipSpace != scope.SkipSpace || user.username == "" {
+			return "", errQueryUser
+		}
+		return user.username, nil
+	}
+	if !multiTenant && i.adminLogin == "" {
+		return legacy, nil
+	}
+	if !multiTenant {
+		tenantID = "default"
+	}
+	return i.queryUsername(ctx, tenantID, legacy)
 }
 
 func userAPIBaseURL(apiAddress, dataURI string) string {

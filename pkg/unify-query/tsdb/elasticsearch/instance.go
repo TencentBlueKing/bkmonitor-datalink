@@ -139,7 +139,7 @@ func (i *Instance) getClient(ctx context.Context, connect Connect, options ...el
 	user := *metadata.GetUser(ctx)
 	if i.bkData != nil {
 		var err error
-		_, headers, err = bkapi.QueryAuth(ctx, i.bkData, user.TenantID, headers)
+		_, headers, err = bkapi.QueryAuthForUser(ctx, i.bkData, user, headers)
 		if err != nil {
 			return nil, err
 		}

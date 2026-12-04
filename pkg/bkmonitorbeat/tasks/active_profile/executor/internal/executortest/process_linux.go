@@ -30,7 +30,20 @@ func RequireRoot(t *testing.T) {
 // StartProcess 拉起一个常驻的目标进程，等它完成 exec 后返回，测试结束时回收。
 func StartProcess(t *testing.T, env []string, name string, args ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(name, args...)
+	return startProcess(t, exec.Command(name, args...), env)
+}
+
+// StartProcessAs 与 StartProcess 相同，但以 argv0 作为 argv[0] 执行 path：复制到别处、改了
+// 文件名的程序（如 busybox 的各个命令）仍按原名工作。
+func StartProcessAs(t *testing.T, env []string, path, argv0 string, args ...string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(path, args...)
+	cmd.Args[0] = argv0
+	return startProcess(t, cmd, env)
+}
+
+func startProcess(t *testing.T, cmd *exec.Cmd, env []string) *exec.Cmd {
+	t.Helper()
 	cmd.Env = append(os.Environ(), env...)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

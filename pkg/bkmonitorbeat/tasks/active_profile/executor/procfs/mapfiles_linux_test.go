@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -63,6 +64,68 @@ func TestParseMapsLine(t *testing.T) {
 	}
 }
 
+// 逐行读取只交出完整的行：超长的行整行丢弃，读满上限或没有换行的尾巴不交出。
+func TestScanLines(t *testing.T) {
+	long := strings.Repeat("x", mapsLineBuffer*2)
+	text := "a\n" + long + "\nb\npartial"
+	scan := func(limit int64) ([]string, bool) {
+		t.Helper()
+		var lines []string
+		truncated, err := scanLines(strings.NewReader(text), limit, func(line []byte) bool {
+			lines = append(lines, string(line))
+			return true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lines, truncated
+	}
+	if lines, truncated := scan(int64(len(text))); truncated || strings.Join(lines, ",") != "a,b" {
+		t.Fatalf("scanLines() = %q, truncated=%t, want a and b", lines, truncated)
+	}
+	if lines, truncated := scan(int64(len("a\n") + 1)); !truncated || strings.Join(lines, ",") != "a" {
+		t.Fatalf("scanLines(limit) = %q, truncated=%t, want only a and truncated", lines, truncated)
+	}
+}
+
+// 留存预算跨多次读取共用；一次读取超出时整次作废、退回已记的账，不会先建完整的表。
+func TestMappingBudget(t *testing.T) {
+	pid := int32(os.Getpid())
+	files, err := ReadMappedFiles(pid, nil)
+	if err != nil || len(files) == 0 {
+		t.Fatalf("ReadMappedFiles() = %d files, %v", len(files), err)
+	}
+	cost := 0
+	for path, value := range files {
+		cost += len(path) + len(value) + mappedEntryOverhead
+	}
+	budget := NewMappingBudget(cost)
+	if got, err := ReadMappedFiles(pid, budget); err != nil || len(got) != len(files) || budget.remaining != 0 {
+		t.Fatalf("ReadMappedFiles(exact budget) = %d files, %v, %d bytes left", len(got), err, budget.remaining)
+	}
+	budget = NewMappingBudget(cost - 1)
+	if got, err := ReadMappedFiles(pid, budget); !errors.Is(err, ErrMappingBudget) || got != nil || budget.remaining != cost-1 {
+		t.Fatalf("ReadMappedFiles(short budget) = %v, %v, %d bytes left, want the read dropped and refunded", got, err, budget.remaining)
+	}
+	if got, err := ReadMappedFileIDs(pid, NewMappingBudget(0)); !errors.Is(err, ErrMappingBudget) || got != nil {
+		t.Fatalf("ReadMappedFileIDs(no budget) = %v, %v, want ErrMappingBudget", got, err)
+	}
+}
+
+func TestExecutableMapping(t *testing.T) {
+	for line, want := range map[string]bool{
+		"7f00-7f10 r-xp 00000000 fd:01 42 /usr/lib64/libc.so.6": true,
+		"7f00-7f10 r--p 00000000 fd:01 42 /usr/lib64/libc.so.6": false,
+		"7f00-7f10 r--s 00000000 fd:01 43 /data/index/_0.cfs":   false,
+		"7f00-7f10 rwxp 00000000 00:00 0 ":                      true,
+		"garbage":                                               false,
+	} {
+		if got := executableMapping([]byte(line)); got != want {
+			t.Errorf("executableMapping(%q) = %t, want %t", line, got, want)
+		}
+	}
+}
+
 func TestReadMappedFilesOpensTheMappedFile(t *testing.T) {
 	executortest.RequireRoot(t)
 	executable, err := os.Executable()
@@ -72,7 +135,7 @@ func TestReadMappedFilesOpensTheMappedFile(t *testing.T) {
 	if executable, err = filepath.EvalSymlinks(executable); err != nil {
 		t.Fatal(err)
 	}
-	files, err := ReadMappedFiles(int32(os.Getpid()))
+	files, err := ReadMappedFiles(int32(os.Getpid()), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +186,7 @@ func TestReadMappedFileIDsMatchStat(t *testing.T) {
 	if err := unix.Statfs(executable, &fs); err == nil && fs.Type == unix.OVERLAYFS_SUPER_MAGIC {
 		t.Skip("maps records the device of the underlying file on overlayfs")
 	}
-	files, err := ReadMappedFileIDs(int32(os.Getpid()))
+	files, err := ReadMappedFileIDs(int32(os.Getpid()), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +201,7 @@ func TestReadMappedFileIDsMatchStat(t *testing.T) {
 	if id != state.ID {
 		t.Fatalf("stat identity %+v differs from maps identity %+v", id, state.ID)
 	}
-	if _, err := ReadMappedFileIDs(1 << 30); !errors.Is(err, ErrExited) {
+	if _, err := ReadMappedFileIDs(1<<30, nil); !errors.Is(err, ErrExited) {
 		t.Fatalf("ReadMappedFileIDs(missing) error = %v, want ErrExited", err)
 	}
 }

@@ -15,8 +15,13 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/procfs"
 )
 
-// unknownMountNS 标记读不到 mount namespace 的进程，它的帧不与任何真实 namespace 的帧共用 Location。
+// unknownMountNS 标记读不到 mount namespace 的进程。
 const unknownMountNS = math.MaxUint64
+
+// mappingBudgetBytes 是录制前核对与转换期间留存映射文件的字节上限，两者共用、跨所有进程计。
+// 只留可执行映射，一个进程通常几十到几百条；读到一半超出时这次读取作废，不会先建完整的表。
+// 录制前超出的 namespace 记为未核对，转换时超出的进程只用 perf 自己解析的符号。
+const mappingBudgetBytes = 16 << 20
 
 type dsoObjectKey struct {
 	mountNS uint64
@@ -29,24 +34,24 @@ type dsoObjectKey struct {
 //
 // 不同 mount namespace 不等于看到不同的文件：systemd 的 PrivateTmp、ProtectSystem 等只替换了
 // 少数挂载点，httpd、php-fpm 这类服务的库与 Beat 看到的是同一个文件。录制之前按 maps 记下的
-// 设备号与 inode 逐个核对目标映射的文件，核对一致的路径与 Beat 同一 namespace 的进程完全
-// 一样处理；映射的文件全部一致的 namespace，录制期间才加载的库也按同样方式处理。
+// 设备号与 inode 逐个核对目标可执行映射的文件，核对一致的路径与 Beat 同一 namespace 的进程
+// 完全一样处理；可执行映射全部一致的 namespace，录制期间才加载的库也按同样方式处理。
 //
-// 其他 namespace 的进程在转换时已经退出，就拿不到它映射的文件，perf 也只能按宿主上的同名路径
-// 解析，两边的符号都不可信，这些帧记为未知。录制期间新建、转换时已经退出的子进程读不到
-// namespace：目标都在 Beat 的 namespace 或与 Beat 看到同样文件的 namespace 里时按 Beat 同一
-// namespace 处理，否则同样记为未知。
+// 只在确认进程看到的文件与宿主不同时才偏离 perf 的结果。录制前记下 namespace、核对出不同文件
+// 的进程在转换时已经退出，就拿不到它映射的文件，perf 也只能按宿主上的同名路径解析，两边的
+// 符号都不可信，这些帧记为未知。录制期间新建、转换时已经退出的子进程读不到 namespace，无从
+// 判断它在宿主还是容器里，与改动之前一样沿用 perf 输出的路径和符号。
 type mountNamespaceLocator struct {
-	self uint64
-	// foreignTarget 表示有目标在看到不同文件的 namespace 里。
-	foreignTarget bool
-	namespaces    map[int64]uint64
+	self       uint64
+	namespaces map[int64]uint64
 	// hostFiles 是录制前按 namespace 核对过的路径：值表示该路径在 Beat 视角下是同一个文件。
 	hostFiles map[uint64]map[string]bool
-	// hostView 标记映射的文件全部核对一致的 namespace。
+	// hostView 标记可执行映射的文件全部核对一致的 namespace。
 	hostView map[uint64]bool
-	// mappedFiles 缓存进程在转换时映射的文件，进程已退出或 PID 已被其他 namespace 的进程复用时为 nil。
-	mappedFiles map[int64]procfs.MappedFiles
+	// processes 缓存进程在转换时是否存活与它映射的文件。
+	processes map[int64]processMappings
+	// budget 约束 hostFiles 与 processes 里留存的映射文件。
+	budget *procfs.MappingBudget
 	// objects 让同一 namespace 里的同一路径只对应一个文件，多个进程共用 ELF 解析器与符号缓存。
 	objects map[dsoObjectKey]dsoObject
 }
@@ -60,12 +65,13 @@ func newMountNamespaceLocator(targets []int32) dsoLocator {
 		return nil
 	}
 	locator := &mountNamespaceLocator{
-		self:        self,
-		namespaces:  make(map[int64]uint64, len(targets)),
-		hostFiles:   make(map[uint64]map[string]bool),
-		hostView:    make(map[uint64]bool),
-		mappedFiles: make(map[int64]procfs.MappedFiles),
-		objects:     make(map[dsoObjectKey]dsoObject),
+		self:       self,
+		namespaces: make(map[int64]uint64, len(targets)),
+		hostFiles:  make(map[uint64]map[string]bool),
+		hostView:   make(map[uint64]bool),
+		processes:  make(map[int64]processMappings),
+		budget:     procfs.NewMappingBudget(mappingBudgetBytes),
+		objects:    make(map[dsoObjectKey]dsoObject),
 	}
 	hostIDs := make(map[string]*procfs.FileID)
 	for _, pid := range targets {
@@ -73,16 +79,12 @@ func newMountNamespaceLocator(targets []int32) dsoLocator {
 			locator.recordHostFiles(pid, namespace, hostIDs)
 		}
 	}
-	for _, sameView := range locator.hostView {
-		if !sameView {
-			locator.foreignTarget = true
-		}
-	}
 	return locator
 }
 
 // recordHostFiles 核对 pid 映射的文件在 Beat 视角下是否是同一个文件。hostIDs 缓存 Beat 视角下
-// 各路径的身份，stat 失败时为 nil。读不到映射时无从确认，该 namespace 不算与 Beat 视角一致。
+// 各路径的身份，stat 失败时为 nil。读不到映射或超出留存预算时无从确认，该 namespace 不算与
+// Beat 视角一致。
 func (l *mountNamespaceLocator) recordHostFiles(pid int32, namespace uint64, hostIDs map[string]*procfs.FileID) {
 	files := l.hostFiles[namespace]
 	if files == nil {
@@ -90,7 +92,7 @@ func (l *mountNamespaceLocator) recordHostFiles(pid int32, namespace uint64, hos
 		l.hostFiles[namespace] = files
 		l.hostView[namespace] = true
 	}
-	mapped, err := procfs.ReadMappedFileIDs(pid)
+	mapped, err := procfs.ReadMappedFileIDs(pid, l.budget)
 	if err != nil || len(mapped) == 0 {
 		l.hostView[namespace] = false
 		return
@@ -118,7 +120,7 @@ func (l *mountNamespaceLocator) recordHostFiles(pid int32, namespace uint64, hos
 // 以核对结果为准，其他路径（录制期间才加载的库）按该 namespace 映射的文件是否全部一致判断。
 // 带 (deleted) 的 DSO 在宿主上的同名路径已经不是它。
 func (l *mountNamespaceLocator) sameAsHost(namespace uint64, dso string) bool {
-	if namespace == unknownMountNS || strings.HasSuffix(dso, " (deleted)") {
+	if strings.HasSuffix(dso, " (deleted)") {
 		return false
 	}
 	if same, checked := l.hostFiles[namespace][dso]; checked {
@@ -129,11 +131,8 @@ func (l *mountNamespaceLocator) sameAsHost(namespace uint64, dso string) bool {
 
 func (l *mountNamespaceLocator) locate(pid int64, dso string) dsoObject {
 	namespace := l.namespace(pid)
-	if namespace == l.self || (namespace == unknownMountNS && !l.foreignTarget) || l.sameAsHost(namespace, dso) {
+	if namespace == l.self || namespace == unknownMountNS || l.sameAsHost(namespace, dso) {
 		return dsoObject{path: dso}
-	}
-	if namespace == unknownMountNS {
-		return dsoObject{mountNS: unknownMountNS, perfSymbolUnreliable: true}
 	}
 	files, alive := l.processFiles(pid, namespace)
 	key := dsoObjectKey{mountNS: namespace, dso: dso}
@@ -163,15 +162,24 @@ func (l *mountNamespaceLocator) namespace(pid int64) uint64 {
 	return namespace
 }
 
-// processFiles 读取进程在转换时映射的文件，每个进程只读一次。进程已经退出、或 PID 已被其他
-// namespace 的进程复用时返回 false。
+// processMappings 是进程在转换时的状态。alive 表示进程仍在录制前记下的 namespace 里：已经退出、
+// 或 PID 已被其他 namespace 的进程复用时为 false。files 是它可执行映射的文件，读不到或超出留存
+// 预算时为 nil，此时不打开任何文件，只用 perf 自己解析的符号。
+type processMappings struct {
+	files procfs.MappedFiles
+	alive bool
+}
+
+// processFiles 读取进程在转换时映射的文件，每个进程只读一次。
 func (l *mountNamespaceLocator) processFiles(pid int64, namespace uint64) (procfs.MappedFiles, bool) {
-	files, ok := l.mappedFiles[pid]
+	process, ok := l.processes[pid]
 	if !ok {
-		if current, err := procfs.MountNamespace(int32(pid)); err == nil && current == namespace {
-			files, _ = procfs.ReadMappedFiles(int32(pid))
+		current, err := procfs.MountNamespace(int32(pid))
+		process.alive = err == nil && current == namespace
+		if process.alive {
+			process.files, _ = procfs.ReadMappedFiles(int32(pid), l.budget)
 		}
-		l.mappedFiles[pid] = files
+		l.processes[pid] = process
 	}
-	return files, files != nil
+	return process.files, process.alive
 }

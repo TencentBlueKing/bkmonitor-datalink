@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,15 +36,42 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/procfs"
 )
 
-// quitTrappingShell 是一个捕获 SIGQUIT 的目标，attach 安全检查据此放行。
+// quitTrappingShell 是一个捕获 SIGQUIT 的 shell，不是 JVM。
 func quitTrappingShell(t *testing.T, env []string, args ...string) *exec.Cmd {
 	t.Helper()
-	return executortest.StartProcess(t, env, "sh", append([]string{"-c", "trap : QUIT; while :; do sleep 1; done", "sh"}, args...)...)
+	return executortest.StartProcess(t, env, "sh", append([]string{"-c", quitTrappingScript, "sh"}, args...)...)
 }
 
-// loadedAsyncProfilerShell 是一个已经加载了另一份 async-profiler 的目标：内嵌库复制到别的
-// 路径，经 LD_PRELOAD 装进捕获 SIGQUIT 的 shell，返回目标与那份库的路径。
-func loadedAsyncProfilerShell(t *testing.T) (*exec.Cmd, string) {
+const quitTrappingScript = "trap : QUIT; while :; do sleep 1; done"
+
+// fakeJVM 启动一个冒充 JVM 的进程：把 program 复制成名为 libjvm.so 的文件来执行，maps 里就有
+// libjvm.so 的映射，预检据此认作 JVM。
+func fakeJVM(t *testing.T, env []string, program string, args ...string) *exec.Cmd {
+	t.Helper()
+	path, err := exec.LookPath(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jvm := filepath.Join(t.TempDir(), "libjvm.so")
+	if err := os.WriteFile(jvm, content, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return executortest.StartProcessAs(t, env, jvm, program, args...)
+}
+
+// quitTrappingJVM 是一个像 JVM 一样捕获 SIGQUIT 的目标，attach 安全检查据此放行。
+func quitTrappingJVM(t *testing.T, env []string, args ...string) *exec.Cmd {
+	t.Helper()
+	return fakeJVM(t, env, "sh", append([]string{"-c", quitTrappingScript, "sh"}, args...)...)
+}
+
+// loadedAsyncProfilerJVM 是一个已经加载了另一份 async-profiler 的目标：内嵌库复制到别的
+// 路径，经 LD_PRELOAD 装进捕获 SIGQUIT 的假 JVM，返回目标与那份库的路径。
+func loadedAsyncProfilerJVM(t *testing.T) (*exec.Cmd, string) {
 	t.Helper()
 	bundle, err := asyncprofiler.Load()
 	if err != nil {
@@ -53,7 +81,7 @@ func loadedAsyncProfilerShell(t *testing.T) (*exec.Cmd, string) {
 	if err := os.WriteFile(path, bundle.Library, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return quitTrappingShell(t, []string{"LD_PRELOAD=" + path}), path
+	return quitTrappingJVM(t, []string{"LD_PRELOAD=" + path}), path
 }
 
 func TestOtherAsyncProfiler(t *testing.T) {
@@ -89,13 +117,22 @@ func TestOtherAsyncProfiler(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			path, inode, deleted := otherAsyncProfiler([]byte(test.maps), own)
-			if path != test.want || inode != test.wantInode || deleted != test.wantDeleted {
-				t.Fatalf("otherAsyncProfiler() = %q, %d, %t, want %q, %d, %t",
-					path, inode, deleted, test.want, test.wantInode, test.wantDeleted)
+			maps := scanJVMMaps(test.maps, own)
+			if maps.other != test.want || maps.otherInode != test.wantInode || maps.otherDeleted != test.wantDeleted {
+				t.Fatalf("other async-profiler = %q, %d, %t, want %q, %d, %t",
+					maps.other, maps.otherInode, maps.otherDeleted, test.want, test.wantInode, test.wantDeleted)
 			}
 		})
 	}
+}
+
+// scanJVMMaps 把一段 maps 文本逐行交给 jvmMaps，与预检读 /proc/<pid>/maps 的方式相同。
+func scanJVMMaps(text, own string) jvmMaps {
+	maps := jvmMaps{own: own}
+	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		maps.add([]byte(line))
+	}
+	return maps
 }
 
 func TestBundledLibraryWouldDuplicate(t *testing.T) {
@@ -114,8 +151,8 @@ func TestBundledLibraryWouldDuplicate(t *testing.T) {
 		{name: "musl without the bundled library", maps: musl},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := bundledLibraryWouldDuplicate([]byte(test.maps), own); got != test.want {
-				t.Fatalf("bundledLibraryWouldDuplicate() = %t, want %t", got, test.want)
+			if got := scanJVMMaps(test.maps, own); got.bundledLibraryWouldDuplicate() != test.want {
+				t.Fatalf("bundledLibraryWouldDuplicate() = %t, want %t", !test.want, test.want)
 			}
 		})
 	}
@@ -156,27 +193,35 @@ func TestCheckJavaAttachSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tmp, err := procfs.OpenTmp(pid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer unix.Close(tmp)
-		return checkJavaAttachSafety(pid, identity, tmp, own)
+		return checkJavaAttachSafety(pid, identity, own)
 	}
 
-	if _, err := check(t, executortest.StartProcess(t, nil, "sleep", "30")); err == nil || !strings.Contains(err.Error(), "SIGQUIT") {
-		t.Fatalf("a process without a SIGQUIT handler or attach socket must be skipped, got %v", err)
+	// PID 已被复用成捕获 SIGQUIT 的非 JVM 进程（如 Go 程序，收到 SIGQUIT 会退出）：在同一次
+	// 身份检查里确认 libjvm.so，按已退出处理。
+	if _, err := check(t, quitTrappingShell(t, nil)); !errors.Is(err, procfs.ErrExited) || !strings.Contains(err.Error(), "libjvm.so") {
+		t.Fatalf("a process that is not a JVM must be treated as the target having exited, got %v", err)
 	}
-	if library, err := check(t, quitTrappingShell(t, nil)); err != nil || library != "" {
+	// 不捕获 SIGQUIT 时即使 attach socket 存在也跳过：jattach 找 socket 的规则与 Beat 不同，
+	// 找不到就会发 SIGQUIT。
+	sleeper := fakeJVM(t, nil, "sleep", "30")
+	listener, err := net.Listen("unix", filepath.Join("/tmp", ".java_pid"+strconv.Itoa(sleeper.Process.Pid)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if _, err := check(t, sleeper); err == nil || !strings.Contains(err.Error(), "SIGQUIT") {
+		t.Fatalf("a process without a SIGQUIT handler must be skipped even with an attach socket, got %v", err)
+	}
+	if library, err := check(t, quitTrappingJVM(t, nil)); err != nil || library != "" {
 		t.Fatalf("a process handling SIGQUIT must pass with the bundled library, got %q, %v", library, err)
 	}
-	disabled := quitTrappingShell(t, nil, "-XX:+DisableAttachMechanism")
+	disabled := quitTrappingJVM(t, nil, "-XX:+DisableAttachMechanism")
 	if _, err := check(t, disabled); err == nil || !strings.Contains(err.Error(), "DisableAttachMechanism") {
 		t.Fatalf("a JVM with attach disabled must be skipped, got %v", err)
 	}
 
 	// 已加载别的 async-profiler 时交给它；它的库文件被替换后按路径 load 可能装进第二份，只能跳过。
-	target, loaded := loadedAsyncProfilerShell(t)
+	target, loaded := loadedAsyncProfilerJVM(t)
 	if library, err := check(t, target); err != nil || library != loaded {
 		t.Fatalf("checkJavaAttachSafety() = %q, %v, want the loaded library %s", library, err, loaded)
 	}
@@ -192,6 +237,54 @@ func TestCheckJavaAttachSafety(t *testing.T) {
 	}
 	if _, err := check(t, target); err == nil || !strings.Contains(err.Error(), "deleted or replaced") {
 		t.Fatalf("a replaced library must not be reused, got %v", err)
+	}
+}
+
+// 排队等名额期间 PID 可能被复用：load 拿到名额后、启动 asprof 之前重新核对，不安全时不发
+// 命令，jattach 也就不会发 SIGQUIT。
+func TestLoadRechecksTheTargetBeforeRunningAsprof(t *testing.T) {
+	calls := filepath.Join(t.TempDir(), "calls")
+	asprof := filepath.Join(t.TempDir(), "asprof")
+	if err := os.WriteFile(asprof, []byte("#!/bin/sh\necho \"$@\" >> "+calls+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := &javaSession{ctx: context.Background(), asprof: asprof, commands: make(chan struct{}, 1)}
+	load := func(t *testing.T, cmd *exec.Cmd, mutate func(*procfs.Identity)) error {
+		t.Helper()
+		pid := int32(cmd.Process.Pid)
+		identity, err := procfs.Inspect(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp, err := procfs.OpenTmp(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(tmp)
+		mutate(&identity)
+		return session.load(context.Background(), pid, identity, tmp, "/tmp/libasyncProfiler.so", "stop,jfr,file=/tmp/x.jfr")
+	}
+
+	// starttime 对不上：PID 已被其他进程复用。
+	if err := load(t, quitTrappingShell(t, nil), func(identity *procfs.Identity) { identity.Starttime = "0" }); !errors.Is(err, procfs.ErrExited) {
+		t.Fatalf("load() on a reused pid = %v, want ErrExited", err)
+	}
+	// 以此刻的信号处置为准：没有捕获 SIGQUIT 时不发命令，即使 attach socket 存在。
+	sleeper := executortest.StartProcess(t, nil, "sleep", "30")
+	if err := load(t, sleeper, func(identity *procfs.Identity) { identity.SigQuitCaught = true }); err == nil || !strings.Contains(err.Error(), "SIGQUIT") {
+		t.Fatalf("load() on a target that does not handle SIGQUIT = %v, want it refused", err)
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("asprof must not run when the target fails the re-check, stat error = %v", err)
+	}
+	if err := sleeper.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("the target must not be signalled: %v", err)
+	}
+	if err := load(t, quitTrappingShell(t, nil), func(*procfs.Identity) {}); err != nil {
+		t.Fatalf("load() on a target that passes the re-check = %v", err)
+	}
+	if raw, _ := os.ReadFile(calls); len(strings.Split(strings.TrimSpace(string(raw)), "\n")) != 1 {
+		t.Fatalf("asprof calls = %q, want exactly the one that passed the re-check", raw)
 	}
 }
 
@@ -325,7 +418,12 @@ type javaRunFixture struct {
 func newJavaRunFixture(t *testing.T, recording []byte, durationSec int) *javaRunFixture {
 	t.Helper()
 	executortest.RequireRoot(t)
-	target := quitTrappingShell(t, nil)
+	// 目标的 /tmp 就是这里的 /tmp，在内存里时预检会跳过目标。
+	var tmpFS unix.Statfs_t
+	if err := unix.Statfs("/tmp", &tmpFS); err != nil || tmpFS.Type == unix.TMPFS_MAGIC {
+		t.Skipf("/tmp is tmpfs or unreadable here (%v), Java targets would be skipped", err)
+	}
+	target := quitTrappingJVM(t, nil)
 	pid := int32(target.Process.Pid)
 
 	conf := configs.NewActiveProfileTaskConfig()
@@ -446,7 +544,7 @@ func TestRunJavaCollectsWithAsprofLoad(t *testing.T) {
 // JVM 里已经有别的 async-profiler 时把命令交给它：不投放内嵌库，start 与 stop 都用它的路径。
 func TestRunJavaReusesTheLoadedAsyncProfiler(t *testing.T) {
 	f := newJavaRunFixture(t, loadJFRFixture(t), 1)
-	target, loaded := loadedAsyncProfilerShell(t)
+	target, loaded := loadedAsyncProfilerJVM(t)
 	f.req.JavaProcesses = []executor.JavaProcess{{PID: int32(target.Process.Pid), Comm: "sh"}}
 	bundle, err := asyncprofiler.Load()
 	if err != nil {
@@ -473,6 +571,25 @@ func TestRunJavaReusesTheLoadedAsyncProfiler(t *testing.T) {
 	}
 	if _, err := os.Stat(bundled); !os.IsNotExist(err) {
 		t.Fatalf("the bundled library must not be placed when one is loaded, stat error = %v", err)
+	}
+	assertNoTargetLeftovers(t)
+}
+
+// 选择器确认过的 PID 已被复用成捕获 SIGQUIT 的非 JVM 进程：预检确认不到 libjvm.so，不发任何
+// 命令，按采集开始前已退出处理。
+func TestRunJavaSkipsAPIDThatIsNoLongerAJVM(t *testing.T) {
+	f := newJavaRunFixture(t, loadJFRFixture(t), 1)
+	shell := quitTrappingShell(t, nil)
+	f.req.JavaProcesses = []executor.JavaProcess{{PID: int32(shell.Process.Pid), Comm: "sh"}}
+	_, err := RunJava(context.Background(), f.conf, f.req)
+	if !errors.Is(err, executor.ErrNoTargetProcess) || !strings.Contains(err.Error(), "exited before profiling started") {
+		t.Fatalf("RunJava() error = %v, want the target counted as exited before start", err)
+	}
+	if _, err := os.Stat(f.calls); !os.IsNotExist(err) {
+		t.Fatalf("asprof must not run against a process that is not a JVM, stat error = %v", err)
+	}
+	if err := shell.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("the process must not be signalled: %v", err)
 	}
 	assertNoTargetLeftovers(t)
 }
@@ -541,6 +658,28 @@ func TestRunJavaStopsAndDiscardsOnCancel(t *testing.T) {
 	raw, _ := os.ReadFile(f.calls)
 	if !bytes.Contains(raw, []byte(" stop,jfr,file=")) {
 		t.Fatalf("asprof calls = %q, the started session must still be stopped", raw)
+	}
+	assertNoTargetLeftovers(t)
+}
+
+// 录制期间 JFR 超出为它预留的体积时提前 stop 并删除，不等到采集时长结束、也不取回。
+func TestRunJavaStopsARecordingThatOutgrowsItsBudget(t *testing.T) {
+	interval := javaRecordingCheckInterval
+	javaRecordingCheckInterval = 100 * time.Millisecond
+	t.Cleanup(func() { javaRecordingCheckInterval = interval })
+	// 10 秒的录制按 16 MiB 预留，假 JFR 一启动就比它大。
+	f := newJavaRunFixture(t, make([]byte, estimateRecordingBytes(10)+1), 10)
+	started := time.Now()
+	_, err := RunJava(context.Background(), f.conf, f.req)
+	if !errors.Is(err, executor.ErrJavaAttach) || !strings.Contains(err.Error(), "stopped early") {
+		t.Fatalf("RunJava() error = %v, want an attach failure for the oversized recording", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("RunJava() took %s, the recording must be stopped before the window ends", elapsed)
+	}
+	raw, _ := os.ReadFile(f.calls)
+	if lines := strings.Split(strings.TrimSpace(string(raw)), "\n"); len(lines) != 2 || !strings.Contains(lines[1], " stop,jfr,file=") {
+		t.Fatalf("asprof calls = %q, want start and an early stop", lines)
 	}
 	assertNoTargetLeftovers(t)
 }

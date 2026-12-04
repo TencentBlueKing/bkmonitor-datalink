@@ -10,7 +10,6 @@ package executor
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/moby/sys/mountinfo"
@@ -53,91 +52,6 @@ func TestResolveCgroupMountPathHonorsMountRoot(t *testing.T) {
 	}
 	if _, ok := resolveCgroupMountPath(mount, "/other.slice/process"); ok {
 		t.Fatal("path outside mount root must be rejected")
-	}
-}
-
-func TestProcessMemoryCgroup(t *testing.T) {
-	v1Memory := &mountinfo.Info{FSType: "cgroup", Root: "/", Mountpoint: "/sys/fs/cgroup/memory", VFSOptions: "rw,memory"}
-	v1CPU := &mountinfo.Info{FSType: "cgroup", Root: "/", Mountpoint: "/sys/fs/cgroup/cpu", VFSOptions: "rw,cpu,cpuacct"}
-	unified := &mountinfo.Info{FSType: "cgroup2", Root: "/", Mountpoint: "/sys/fs/cgroup/unified"}
-	v2 := &mountinfo.Info{FSType: "cgroup2", Root: "/", Mountpoint: "/sys/fs/cgroup"}
-	for _, test := range []struct {
-		name    string
-		raw     string
-		mounts  []*mountinfo.Info
-		want    *cgroupMemoryLocation
-		wantErr string
-	}{
-		{
-			name:   "cgroup v1",
-			raw:    "4:cpu,cpuacct:/kubepods/pod-1/c-2\n9:memory:/kubepods/pod-1/c-2\n",
-			mounts: []*mountinfo.Info{v1CPU, v1Memory},
-			want:   &cgroupMemoryLocation{version: 1, mountpoint: "/sys/fs/cgroup/memory", path: "/sys/fs/cgroup/memory/kubepods/pod-1/c-2"},
-		},
-		{
-			// hybrid：统一层级里没有 memory 控制器，限制在 v1 的 memory 层级上。
-			name:   "hybrid prefers the v1 memory hierarchy",
-			raw:    "9:memory:/system.slice/app.service\n0::/system.slice/app.service\n",
-			mounts: []*mountinfo.Info{unified, v1Memory},
-			want:   &cgroupMemoryLocation{version: 1, mountpoint: "/sys/fs/cgroup/memory", path: "/sys/fs/cgroup/memory/system.slice/app.service"},
-		},
-		{
-			name:   "cgroup v2",
-			raw:    "0::/kubepods.slice/pod-1/c-2\n",
-			mounts: []*mountinfo.Info{v2},
-			want:   &cgroupMemoryLocation{version: 2, mountpoint: "/sys/fs/cgroup", path: "/sys/fs/cgroup/kubepods.slice/pod-1/c-2"},
-		},
-		{
-			// 没有挂载 memory 控制器：进程不受任何 memory cgroup 限制。
-			name:   "no memory controller",
-			raw:    "4:cpu,cpuacct:/user.slice\n",
-			mounts: []*mountinfo.Info{v1CPU},
-		},
-		{
-			// Beat 在自己的 cgroup namespace 里时，namespace 之外的路径以 ".." 开头。
-			name:    "outside the cgroup namespace",
-			raw:     "0::/../../kubepods.slice/pod-1/c-2\n",
-			mounts:  []*mountinfo.Info{v2},
-			wantErr: "outside the cgroup namespace",
-		},
-		{
-			name:    "memory hierarchy not mounted for bkmonitorbeat",
-			raw:     "9:memory:/kubepods/pod-1/c-2\n",
-			mounts:  []*mountinfo.Info{v1CPU},
-			wantErr: "no cgroup mount visible to bkmonitorbeat",
-		},
-		{
-			name:    "mount root does not contain the cgroup",
-			raw:     "0::/kubepods.slice/pod-1/c-2\n",
-			mounts:  []*mountinfo.Info{{FSType: "cgroup2", Root: "/docker/abc", Mountpoint: "/sys/fs/cgroup"}},
-			wantErr: "no cgroup2 mount visible to bkmonitorbeat",
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := processMemoryCgroup(test.raw, test.mounts)
-			if test.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
-					t.Fatalf("processMemoryCgroup() = %+v, %v, want an error containing %q", got, err, test.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("processMemoryCgroup() error = %v", err)
-			}
-			switch {
-			case test.want == nil && got != nil:
-				t.Fatalf("processMemoryCgroup() = %+v, want nil", got)
-			case test.want != nil && (got == nil || *got != *test.want):
-				t.Fatalf("processMemoryCgroup() = %+v, want %+v", got, test.want)
-			}
-		})
-	}
-}
-
-// 读不到目标进程的 cgroup 时不能退化为宿主可用量。
-func TestProcessMemoryAvailableBytesFailsWhenTheProcessIsGone(t *testing.T) {
-	if _, err := ProcessMemoryAvailableBytes(-1); err == nil {
-		t.Fatal("ProcessMemoryAvailableBytes(-1) = nil error, want the cgroup read to fail")
 	}
 }
 

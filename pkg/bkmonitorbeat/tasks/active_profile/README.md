@@ -366,14 +366,30 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
 ### 每个 JVM 一条流水线
 
 每个 JVM 独立执行 start → 等待 `duration_sec` → stop → 取回，各自计时；同时运行的 asprof
-进程最多 8 个，等待采样窗口不占名额，单条命令限 15 秒，超时只让该 JVM 失败。
+进程最多 8 个，等待采样窗口不占名额，单条命令限 15 秒，超时只让该 JVM 失败。等待采样窗口期间
+每 2 秒复查一次本轮 JFR 与目标 `/tmp`：JFR 超过为它预留的估算体积，或 `/tmp` 的余量低于 32 MiB
+（预检留出的 64 MiB 被吃掉一半）时提前 stop、删除本轮 JFR，该 JVM 以 attach 失败上报。预留因此
+是每个录制的上限，同一文件系统的合计才站得住；不限制 JVM 数量。
 
 1. **预检**，不通过就跳过该 JVM 且不发任何信号：
    - 缓存进程身份：`/proc/<pid>/stat` 第 22 列 `starttime` 的原始 clock ticks（不用只精确到
      秒的 `CreateTime`）、`euid`、`NStgid` 最后一项（4.1 以下内核跨 namespace 时视为未知）。
      start 前、stop 前与失败后都复核 `starttime`，不一致说明 PID 已被复用，**绝不执行 stop**。
-   - 目标没有捕获 SIGQUIT（如 `-Xrs`）且没有 attach socket 时跳过：jattach 会发 SIGQUIT 拉起
-     Attach Listener，这个信号会直接杀掉进程。
+   - 在同一次身份检查里再确认 `libjvm.so`：选择器确认之后只传下 PID，执行器稍后才取身份，期间
+     PID 可能已被复用成捕获 SIGQUIT 的非 JVM 进程（如 Go 程序，收到 SIGQUIT 会退出），复核
+     `starttime` 只会把它当作原目标。取身份之后读 maps（与下面查已加载 async-profiler 是同一次
+     扫描），随后核对 `starttime` 未变，这份 maps 就属于这个身份；不再映射 `libjvm.so` 的按采集
+     开始前已退出处理，之后每条命令的复核只认这个确认过是 JVM 的身份。
+   - 目标没有捕获 SIGQUIT（如 `-Xrs`）时一律跳过，即使已经有 attach socket：jattach 找不到
+     socket 时会发 SIGQUIT 拉起 Attach Listener，这个信号会直接杀掉不捕获它的进程。Beat 看到
+     socket 也不能放行：jattach 找 socket 的规则（先看 `JATTACH_PATH`，再跟随符号链接 stat
+     `/proc/<pid>/root/tmp` 下的文件）与 Beat 看到的未必是同一个，它也没有"只连 socket、绝不发
+     信号"的模式。OpenJDK 的 attach API 同样只向捕获 SIGQUIT 的进程发信号（JDK-8342449）。
+     每条 asprof 命令拿到执行名额、启动之前还会再核对一次 `starttime` 与此刻的 `SigCgt`，不通过
+     就不发命令：排队可能持续数十秒，stop 距预检更是隔着整段录制，期间 PID 可能被复用。只看
+     `SigCgt` 不够，Go 程序也捕获 SIGQUIT，收到后却会退出，所以还要核对 `starttime`。核对发生在
+     启动 asprof 之前，而不是 jattach 发信号的那一刻，中间隔着 asprof 启动的几毫秒，这期间 PID
+     被复用要求 PID 空间绕完一整圈；彻底消除要靠 pidfd（5.3+），3.x 内核上没有。
    - 按 `JAVA_TOOL_OPTIONS`、`JDK_JAVA_OPTIONS`、命令行、`_JAVA_OPTIONS` 的生效顺序识别
      `-XX:[+-]DisableAttachMechanism`，以最后一次出现为准，逐项完整比对。
    - maps 里已有不属于本版本的 `libasyncProfiler`（持续 Profiling agent、旧版本 Beat 等）时
@@ -384,20 +400,19 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
      覆盖容器私有 mount namespace、chroot 前缀与 `(deleted)`。本版本的库被清理后会重新投放，
      glibc 按路径名认出已加载的那份；musl（如 Alpine 镜像）只按 inode 认，会装进第二份，这种
      JVM 跳过，要重启才能再采。
+   - 目标 `/tmp` 在内存里（tmpfs、ramfs）时跳过：文件占的是 JVM 所在 memory cgroup 的内存，
+     准入时放得下，录制期间业务自己的内存涨上来，这份 JFR 仍可能把容器推到 OOM，而录制期间的
+     复查只看文件体积与 `/tmp` 余量。`/tmp` 在内存里的部署不多见，不为它在窗口内轮询 cgroup。
    - 目标 `/tmp` 放得下本轮 JFR：按 `duration_sec × 256 KiB/s` 估算体积（至少 16 MiB，至多单个
      JFR 上限 256 MiB；实测最密的 JDK 8 分配录制约 150 KiB/s），`statfs` 的非 root 可用空间在写入
-     估算体积后至少还剩 64 MiB。`/tmp` 是 tmpfs 时文件占的是内存、计入 JVM 所在的 memory cgroup，
-     还要求 JVM 还能用的内存（宿主 `MemAvailable` 与其 cgroup 链路可用量的较小值）同样放得下，
-     否则可能把业务容器挤到 OOM；定位或读取 JVM 的 memory cgroup 失败（如 Beat 在自己的 cgroup
-     namespace 里看不到它）时无法确认，同样跳过，不退化为宿主可用量。memory 控制器挂在 cgroup v1
-     层级上时以它为准，hybrid 模式下的 cgroup2 统一层级里没有 memory 控制器。容器可写层的
-     ephemeral-storage 配额由 kubelet 统计，Beat 看不到，只能靠体积估算兜底。
+     估算体积后至少还剩 64 MiB。容器可写层的 ephemeral-storage 配额由 kubelet 统计，Beat 看不到，
+     只能靠体积估算兜底。
    - 同一文件系统上的录制合计：宿主上的 JVM 都写宿主的 `/tmp`，同一容器的 JVM 共用容器的
      `/tmp`，各自只看当时的剩余空间会一起放行。Beat 进程内有一本按文件系统记的账，预检通过时
      记下估算体积，本轮 JFR 从目标 `/tmp` 删除后才释放；判断时先扣掉同一文件系统上其他在途录制
      的预留，同时运行的多个执行共用这本账。文件系统按 `statfs` 的 `f_fsid` 区分（overlayfs 透传
-     上层文件系统的值，各容器的可写层按同一块盘合计），tmpfs 与 `f_fsid` 为 0 的按 `/tmp` 的设备号
-     区分。已写入的部分同时体现在剩余空间与预留里，判断偏保守；轻量 CLI 是独立进程，不共用这本账。
+     上层文件系统的值，各容器的可写层按同一块盘合计），`f_fsid` 为 0 的按 `/tmp` 的设备号区分。
+     已写入的部分同时体现在剩余空间与预留里，判断偏保守；轻量 CLI 是独立进程，不共用这本账。
 2. **投放库文件**（复用已加载的 async-profiler 时跳过）到目标根目录下的
    `/tmp/bkmonitorbeat-asprof-<sha256 前 12 位>/`。目录 fd 从
    `/proc/<pid>/root` 起逐级打开，`tmp` 起每级都带 `O_NOFOLLOW`；目标 `/tmp` 必须属 root，可被
@@ -408,7 +423,7 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
 3. **start / stop 都走 `asprof load <pid> <库路径> true <agent 选项>` 透传给内嵌的 jattach**，
    绕过 asprof 自己在可预测路径上的临时文件读写。两次用同一个库路径（内嵌库或已加载的那份）：
    - start：`start,event=ctimer,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，
-     Beat 崩溃时会话也会自己停下。CPU 用 `ctimer`（每线程一个 CPU 时间定时器），不用 perf_events
+     Beat 崩溃时会话通常也会自己停下（不是硬截止，见「已知边界」）。CPU 用 `ctimer`（每线程一个 CPU 时间定时器），不用 perf_events
      的 `cpu`：后者每个线程占 JVM 一个 fd，线程多、`ulimit -n` 小的业务 JVM 会被挤到 "Too many
      open files"，见「已知边界」；
    - stop：`stop,jfr,file=<同一 JFR>`，只给录制封口，不受取消影响（独立的 15 秒预算）；
@@ -679,16 +694,22 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   因此这些帧既不用 Beat 符号化、也不采信 perf 的符号，记为未知；同一 namespace 里还有存活
   进程映射着同一文件时，借用它的文件符号化。容器进程存活但 Beat 没有 `CAP_SYS_ADMIN` 时，
   只保留 perf 自己解析的符号，没有内联展开。录制期间新建、转换时已经退出的子进程读不到
-  namespace：目标都在 Beat 的 namespace 或下一条所说"与 Beat 看到同样文件"的 namespace 里时
-  按宿主进程处理，否则同样记为未知。
+  namespace，无从判断在宿主还是容器里，与改动之前一样沿用 perf 输出的路径和符号：宿主子进程
+  的符号不受影响，容器子进程可能拿到宿主同名库的函数名。
 - 不同 mount namespace 不等于看到不同的文件。systemd 的 `PrivateTmp`、`ProtectSystem` 等只替换
   少数挂载点，CentOS/RHEL 上的 httpd、php-fpm、mariadb 等服务都在独立的 mount namespace 里，
-  但库与 Beat 看到的是同一个文件。录制之前读目标的 maps，逐个用设备号与 inode 核对它映射的文件
-  与 Beat 视角下同一路径的文件：一致的路径与 Beat 同一 namespace 的进程完全一样处理（按 perf
-  输出的路径打开、采信 perf 的符号，进程在窗口内退出也一样）；映射的文件全部一致的 namespace，
+  但库与 Beat 看到的是同一个文件。录制之前读目标的 maps，逐个用设备号与 inode 核对它可执行映射
+  的文件与 Beat 视角下同一路径的文件：一致的路径与 Beat 同一 namespace 的进程完全一样处理（按
+  perf 输出的路径打开、采信 perf 的符号，进程在窗口内退出也一样）；可执行映射全部一致的 namespace，
   录制期间才加载的库也按同样方式处理。标为 `(deleted)` 的文件、核对不一致或读不到 maps 的
   namespace 仍按上一条处理。overlayfs 上 maps 记的是底层文件的设备号，与 stat 不同，核对不会
   一致，只会更保守。3.8 以下内核没有 `/proc/<pid>/ns/mnt`，整套逻辑不启用，沿用 perf 输出的路径。
+- maps 逐行流式读取，Beat 的内存只与单行长度有关，不随映射表大小增长。录制前的核对与转换期间
+  留存的映射文件都只取可执行映射（perf 只为它们记录 mmap，mmap 了大量索引文件的 Elasticsearch
+  一类进程也只有几百条），两者共用 16 MiB 的字节预算，按路径与值的实际长度加每条固定开销、跨
+  所有进程合计。一次读取中途超出预算时整次作废、退回已计的字节：录制前核对因此失败的 namespace
+  视为未核对一致，按容器进程的规则处理；转换期间超出预算的进程不打开任何文件，只用 perf 自己
+  解析的符号。
 - 外部符号化工具解析畸形或恶意 ELF/DWARF 时，其自身瞬时内存无法由 Beat 的 Go 缓存上限
   约束。正式开启默认 `auto` 前需用目标发行版工具做畸形文件和大 DWARF 压测。
 - 未增加 Beat 自身 RSS/堆的硬上限。perf 与 Go 的转换在 Beat 进程内完成，内存随唯一样本数
@@ -704,11 +725,22 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   19.99 秒（实际 CPU 20.25 / 20.03 秒），热点占比 88.2%/7.8% 与 88.2%/8.2%，业务吞吐都看不出
   下降；但 `cpu` 每个线程占 JVM 一个 fd（多出 217 个），`ctimer` 只多 2 个。容器里 Docker 的
   seccomp 拦掉 perf_events，`cpu` 本来也会退到 `ctimer`。
-- 目标 `/tmp` 只读、noexec、不属 root，可被他人写但没有 sticky 位，或放不下本轮 JFR（含同一
-  文件系统上其他在途录制的预留，以及 tmpfs 时 JVM 可用内存不足或读不到）时，该 JVM 以 attach
-  失败跳过，`message` 给出具体原因。体积按估算预留，实际增长超过估算时没有录制中的复查。
-- 没有捕获 SIGQUIT 且没有 attach socket 的 JVM（如 `-Xrs`）会被跳过，避免 attach 把它杀掉；
-  4.1 以下内核上跨 PID namespace 的 JVM 拿不到容器内 PID，这种情况同样跳过。
+- 目标 `/tmp` 在内存里（tmpfs、ramfs）、只读、noexec、不属 root，可被他人写但没有 sticky 位，
+  或放不下本轮 JFR（含同一文件系统上其他在途录制的预留）时，该 JVM 以 attach 失败跳过，
+  `message` 给出具体原因。部分发行版（如 Fedora、Debian 13）默认把 `/tmp` 挂成 tmpfs，
+  `emptyDir`（`medium: Memory`）挂到 `/tmp` 的 Pod 也一样，这些 JVM 目前采不了；只看 `/tmp`
+  本身的文件系统类型，overlayfs 的可写层落在 tmpfs 上（极少见）时识别不出。体积按估算预留，
+  录制期间超过估算或 `/tmp` 余量见底时提前停下并删除，同样以 attach 失败上报；stop 时写入的
+  常量池（调用栈、方法名）由预检留出的余量承担。
+- 提前 stop 与其他命令共用 8 个执行名额排队；stop 失败时只记 Warn 日志，会话可能继续录制（见下文
+  `timeout` 一条），期间已删除的文件仍被 JVM 里的 profiler 持有、空间不释放。这要求超出估算与
+  stop 失败同时发生，不再额外处理。
+- 不捕获 SIGQUIT 的 JVM（如 `-Xrs`）一律跳过，即使已经有 attach socket，避免 attach 把它杀掉；
+  选择器之后 PID 被复用成非 JVM 进程的，按采集开始前已退出处理，不发任何命令。4.1 以下内核的
+  `/proc/<pid>/status` 没有 `NStgid`，Beat 不因此跳过：跨 PID namespace 时由 jattach 回退查找
+  容器内 PID（遍历 `/proc/<pid>/root/proc/*/sched`，找指回宿主 PID 的那一项），能否采集取决于
+  这个回退是否成功。回退失败时 attach 超时、该 JVM 以 attach 失败上报，JVM 收到的 SIGQUIT 会在
+  它的标准输出里打一份线程转储，进程不受影响（不捕获 SIGQUIT 的已在上面跳过）。
 - 转换内存与单个 JFR 上限按实测定（TencentOS 4、Kona 8/11/17/21、Spring PetClinic 满载
   压测）。CPU 录制随核数增长很慢：4 核上 600 秒 12.8 MB，16 核上单个 JVM 用满 13 核 600 秒
   28.7 MiB，转换子进程匿名内存峰值约 227 MiB，约为文件的 8 到 9 倍；4 个 JVM 合并转换 85 MiB
@@ -718,10 +750,15 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   JVM 合并时最小预算约为总大小的 3 倍，按此推算合计超过约 600 MiB 会撞上封顶，子进程以内存
   不足退出，这一轮取回的 JVM 都记为失败。
 - start 命令超时（如目标 JVM 正处于超过 15 秒的长 Safepoint）时，jattach 可能已经把命令交给
-  了 JVM。Beat 杀掉 asprof、结束这条流水线之后，JVM 仍会执行这条命令：会话录到
-  `duration_sec + 30` 秒自停，随机名的 JFR 与日志留在目标 `/tmp`，在此之前该 JVM 的下一轮
-  会因 "Profiler already started" 失败。Beat 不补发 stop：本轮文件没出现时无法确认会话属于
-  本轮，补发可能停掉其他任务或人工的会话。
+  了 JVM。Beat 杀掉 asprof、结束这条流水线之后，JVM 仍会执行这条命令：会话通常录到
+  `duration_sec + 30` 秒自停（见下一条），随机名的 JFR 与日志留在目标 `/tmp`，在此之前该 JVM
+  的下一轮会因 "Profiler already started" 失败。Beat 不补发 stop：本轮文件没出现时无法确认会话
+  属于本轮，补发可能停掉其他任务或人工的会话。
+- start 里的 `timeout` 不是硬截止。async-profiler 4.6 开始录制之后才用 JVMTI `RunAgentThread`
+  起一个 JVM 线程计时，线程没能启动（如 JVM 已经建不出线程）时只打印异常，start 照样返回成功，
+  会话会一直录到被 stop 或 JVM 退出。Beat 的正常路径总会发 stop，只有 stop 失败、start 超时或
+  Beat 崩溃时才依赖它；这几种情况同时遇上计时线程启动失败时，目标 `/tmp` 里的 JFR 会继续增长，
+  Beat 不再跟踪。
 
 ## 上报链路
 

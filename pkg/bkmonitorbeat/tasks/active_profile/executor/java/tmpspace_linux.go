@@ -8,8 +8,10 @@
 package java
 
 import (
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -25,7 +27,14 @@ const (
 	// javaTmpReserveBytes 是写完 JFR 之后目标 /tmp 至少还要剩下的空间：不能为了采集把业务的
 	// /tmp 写满。
 	javaTmpReserveBytes = 64 << 20
+	// javaTmpFloorBytes 是录制期间目标 /tmp 的余量底线，低于它就提前 stop 并删除本轮 JFR。预检
+	// 留出的 64 MiB 余量被吃掉一半，说明 JFR 或业务自己的写入超出了预期。
+	javaTmpFloorBytes = 32 << 20
 )
+
+// javaRecordingCheckInterval 是录制期间复查 JFR 体积与目标 /tmp 余量的间隔。按 256 KiB/s 的
+// 估算，两次复查之间多写的量远小于预检留出的余量；测试里调小。
+var javaRecordingCheckInterval = 2 * time.Second
 
 // estimateRecordingBytes 估算一次录制的 JFR 体积，封顶为单个 JFR 的上限：更大的录制取回时
 // 本来就会失败。
@@ -34,17 +43,16 @@ func estimateRecordingBytes(durationSec int) uint64 {
 	return min(max(estimate, javaRecordingEstimateFloor), maxJavaRecordingBytes)
 }
 
-// tmpSpaceKey 标识目标 /tmp 的空间归属，同一个 key 上的录制共用剩余空间。普通文件系统按
-// statfs 的 f_fsid：overlayfs 透传上层文件系统的 f_fsid，各容器的可写层落在同一块盘上，应当
-// 合计。tmpfs 每个挂载有各自的容量，旧内核上 f_fsid 又都是 0，因此按 /tmp 的设备号区分；
-// f_fsid 为 0 的其他文件系统同样退回设备号。
+// tmpSpaceKey 标识目标 /tmp 的空间归属，同一个 key 上的录制共用剩余空间。按 statfs 的
+// f_fsid：overlayfs 透传上层文件系统的 f_fsid，各容器的可写层落在同一块盘上，应当合计。
+// f_fsid 为 0 的文件系统退回 /tmp 的设备号。
 type tmpSpaceKey struct {
 	fsid unix.Fsid
 	dev  uint64
 }
 
 func newTmpSpaceKey(fs *unix.Statfs_t, dev uint64) tmpSpaceKey {
-	if fs.Type == unix.TMPFS_MAGIC || fs.Fsid == (unix.Fsid{}) {
+	if fs.Fsid == (unix.Fsid{}) {
 		return tmpSpaceKey{dev: dev}
 	}
 	return tmpSpaceKey{fsid: fs.Fsid}
@@ -53,8 +61,9 @@ func newTmpSpaceKey(fs *unix.Statfs_t, dev uint64) tmpSpaceKey {
 // tmpSpaceLedger 记录本进程里各目标 /tmp 已经预留给在途录制的空间。宿主上的 JVM 都写宿主的
 // /tmp，同一容器的 JVM 共用容器的 /tmp：各自只看当时的剩余空间，会一起通过预检、合起来写满
 // 文件系统。预留从预检通过开始，到本轮 JFR 从目标 /tmp 删除为止，同时运行的多个执行共用这
-// 一份账本。预留按估算体积计，录制中已经写入的部分同时体现在剩余空间与预留里，判断偏保守。
-// 轻量 CLI 是独立进程，不与常驻 Beat 共用账本。
+// 一份账本。预留按估算体积计，录制期间超出估算会被提前停下（见 checkRecordingGrowth），所以
+// 它是每个录制的上限；已经写入的部分同时体现在剩余空间与预留里，判断偏保守。轻量 CLI 是独立
+// 进程，不与常驻 Beat 共用账本。
 type tmpSpaceLedger struct {
 	mu       sync.Mutex
 	reserved map[tmpSpaceKey]uint64
@@ -92,67 +101,69 @@ func (l *tmpSpaceLedger) reserve(key tmpSpaceKey, bytes uint64, check func(reser
 // reserveTargetTmpSpace 在 attach 之前确认目标 /tmp 放得下本轮 JFR，并在账本里为它预留空间；
 // 放不下时跳过该 JVM：不发任何信号，也不投放库文件。返回的释放函数要在本轮 JFR 从目标 /tmp
 // 删除之后调用。
-func reserveTargetTmpSpace(pid int32, tmp int, durationSec int) (func(), error) {
+//
+// /tmp 在内存里（tmpfs、ramfs）时直接跳过。文件占的是 JVM 所在 memory cgroup 的内存：准入时
+// 放得下，录制期间业务自己的内存涨上来，这份 JFR 仍可能把容器推到 OOM，而录制期间的复查只看
+// 文件体积与 /tmp 余量。/tmp 在内存里的部署不多见，不为它在窗口内轮询 cgroup。
+func reserveTargetTmpSpace(tmp int, durationSec int) (func(), error) {
 	var fs unix.Statfs_t
 	if err := unix.Fstatfs(tmp, &fs); err != nil {
 		return nil, fmt.Errorf("statfs the target /tmp: %w", err)
+	}
+	// f_type 在 32 位平台上是 int32，按 uint32 比较才放得下 RAMFS_MAGIC。
+	if magic := uint32(fs.Type); magic == unix.TMPFS_MAGIC || magic == unix.RAMFS_MAGIC {
+		return nil, errors.New("the target /tmp is in memory (tmpfs), a recording there counts against the JVM's memory " +
+			"and could get it OOM-killed")
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(tmp, &stat); err != nil {
 		return nil, fmt.Errorf("stat the target /tmp: %w", err)
 	}
 	free := uint64(fs.Bavail) * uint64(fs.Bsize)
-	tmpfs := fs.Type == unix.TMPFS_MAGIC
-	memoryAvailable := func() (uint64, error) {
-		return executor.ProcessMemoryAvailableBytes(pid)
-	}
 	return targetTmpSpace.reserve(
 		newTmpSpaceKey(&fs, uint64(stat.Dev)),
 		estimateRecordingBytes(durationSec),
-		func(reserved uint64) error {
-			return tmpSpaceError(free, reserved, tmpfs, memoryAvailable, durationSec)
-		},
+		func(reserved uint64) error { return tmpSpaceError(free, reserved, durationSec) },
 	)
 }
 
-// tmpSpaceError 按目标 /tmp 的剩余空间判断能否录制，reserved 是同一文件系统上其他在途录制
-// 已经预留的空间：
-//   - 可用空间（非 root 可用的部分，JVM 一般不是 root）扣掉已有预留、写入估算体积之后，至少
-//     还剩 64 MiB；
-//   - /tmp 是 tmpfs 时文件占的是内存，计入 JVM 所在的 memory cgroup，写多了可能让业务容器
-//     被 OOM，所以 JVM 还能用的内存（宿主与其 cgroup 链路的较小值）也要同样放得下；读不到
-//     JVM 的 cgroup 可用量时无法确认，按放不下处理。
-//
-// 容器可写层的 ephemeral-storage 配额由 kubelet 统计，这里看不到，只能靠体积估算兜底。
-func tmpSpaceError(free, reserved uint64, tmpfs bool, memoryAvailable func() (uint64, error), durationSec int) error {
+// tmpSpaceError 按目标 /tmp 的剩余空间判断能否录制：可用空间（非 root 可用的部分，JVM 一般
+// 不是 root）扣掉同一文件系统上其他在途录制的预留 reserved、写入估算体积之后，至少还剩
+// 64 MiB。容器可写层的 ephemeral-storage 配额由 kubelet 统计，这里看不到，只能靠体积估算兜底。
+func tmpSpaceError(free, reserved uint64, durationSec int) error {
 	need := estimateRecordingBytes(durationSec) + javaTmpReserveBytes
-	if free < executor.SaturatingAdd(reserved, need) {
-		return fmt.Errorf("the target /tmp has %d MB free%s, less than the %d MB a %ds recording needs",
-			free>>20, afterReserved(free, reserved), need>>20, durationSec)
-	}
-	if !tmpfs {
+	if free >= executor.SaturatingAdd(reserved, need) {
 		return nil
 	}
-	available, err := memoryAvailable()
-	if err != nil {
-		return fmt.Errorf("the target /tmp is tmpfs and the memory available to the JVM cannot be read: %w", err)
+	var after string
+	if reserved > 0 {
+		left := uint64(0)
+		if free > reserved {
+			left = free - reserved
+		}
+		after = fmt.Sprintf(", %d MB after the %d MB reserved by other recordings writing to the same filesystem",
+			left>>20, reserved>>20)
 	}
-	if available < executor.SaturatingAdd(reserved, need) {
-		return fmt.Errorf("the target /tmp is tmpfs (in memory) and only %d MB of memory is available to the JVM%s, "+
-			"less than the %d MB a %ds recording needs", available>>20, afterReserved(available, reserved), need>>20, durationSec)
-	}
-	return nil
+	return fmt.Errorf("the target /tmp has %d MB free%s, less than the %d MB a %ds recording needs",
+		free>>20, after, need>>20, durationSec)
 }
 
-// afterReserved 在有其他录制预留时说明扣掉预留之后还剩多少，没有预留时为空串。
-func afterReserved(value, reserved uint64) string {
-	if reserved == 0 {
-		return ""
+// checkRecordingGrowth 在录制期间复查本轮 JFR：体积超过为它预留的 budget，或目标 /tmp 的余量
+// 低于 javaTmpFloorBytes 时返回错误。读不到时不作判断，取回时还有单个 JFR 的体积上限兜底。
+// stop 时 async-profiler 还要写入调用栈、方法名等常量池，这部分由预检留出的余量承担。
+func checkRecordingGrowth(tmp int, recording string, budget uint64) error {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(tmp, recording, &stat, unix.AT_SYMLINK_NOFOLLOW); err == nil && uint64(max(stat.Size, 0)) > budget {
+		// 向上取整：刚超出预留时也不会显示成与预留相同的 MB 数。
+		return fmt.Errorf("the JFR recording grew to %d MB during the window, more than the %d MB reserved for it "+
+			"in the target /tmp; stopped early", (stat.Size+1<<20-1)>>20, budget>>20)
 	}
-	left := uint64(0)
-	if value > reserved {
-		left = value - reserved
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(tmp, &fs); err == nil {
+		if free := uint64(fs.Bavail) * uint64(fs.Bsize); free < javaTmpFloorBytes {
+			return fmt.Errorf("the target /tmp has only %d MB free during the window, less than %d MB; "+
+				"stopped the recording early", free>>20, javaTmpFloorBytes>>20)
+		}
 	}
-	return fmt.Sprintf(", %d MB after the %d MB reserved by other recordings writing to the same filesystem",
-		left>>20, reserved>>20)
+	return nil
 }

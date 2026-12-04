@@ -28,8 +28,8 @@ func TestIsLibJVMMapping(t *testing.T) {
 		{path: "/opt/app/libjvm.sox", want: false},
 		{path: "[heap]", want: false},
 	} {
-		if got := isLibJVMMapping(prefix + test.path); got != test.want {
-			t.Fatalf("isLibJVMMapping(%q) = %t, want %t", test.path, got, test.want)
+		if got := executor.IsLibJVMMapping(prefix + test.path); got != test.want {
+			t.Fatalf("IsLibJVMMapping(%q) = %t, want %t", test.path, got, test.want)
 		}
 	}
 }

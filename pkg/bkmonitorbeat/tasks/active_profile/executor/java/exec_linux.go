@@ -36,8 +36,9 @@ const (
 	// javaCommandTimeout 是单条 asprof 命令的时间预算。jattach 拉起 Attach Listener 最长
 	// 轮询约 6 秒，socket 读写本身没有超时；超时只让该 JVM 失败，不拖垮整次执行。
 	javaCommandTimeout = 15 * time.Second
-	// javaSessionGrace 是会话自停时间在采集时长之外的余量。Beat 崩溃时 agent 也会在
-	// duration + grace 后自己停下，不会残留一个一直在录的会话。
+	// javaSessionGrace 是会话自停时间在采集时长之外的余量。Beat 崩溃时 agent 通常也会在
+	// duration + grace 后自己停下，但这不是硬截止：async-profiler 用 JVM 线程计时，线程没能
+	// 启动时 start 照样返回成功，会话会一直录下去。Beat 的正常路径总会发 stop，不依赖它。
 	javaSessionGrace = 30 * time.Second
 	// javaMaxConcurrentCommands 限制同时运行的 asprof 进程数，等待采样窗口不占用名额。
 	javaMaxConcurrentCommands = 8
@@ -193,11 +194,11 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 		return failedBeforeStart(outcome, err)
 	}
 	defer unix.Close(tmp)
-	library, err := checkJavaAttachSafety(process.PID, identity, tmp, javaLibraryPath(s.bundle))
+	library, err := checkJavaAttachSafety(process.PID, identity, javaLibraryPath(s.bundle))
 	if err != nil {
 		return failedBeforeStart(outcome, err)
 	}
-	releaseTmpSpace, err := reserveTargetTmpSpace(process.PID, tmp, s.conf.CollectorConfig.DurationSec)
+	releaseTmpSpace, err := reserveTargetTmpSpace(tmp, s.conf.CollectorConfig.DurationSec)
 	if err != nil {
 		return failedBeforeStart(outcome, err)
 	}
@@ -225,13 +226,22 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 		return s.afterFailedStart(outcome, identity, tmp, library, recording, err)
 	}
 
-	timer := time.NewTimer(time.Duration(s.conf.CollectorConfig.DurationSec) * time.Second)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-s.ctx.Done():
-		_ = s.stop(process.PID, identity, tmp, library, recording)
-		outcome.state = javaCancelled
+	if err := s.waitWindow(tmp, recording); err != nil {
+		// stop 失败时会话可能继续录制（见 javaSessionGrace），本轮 JFR 即使删了文件名也还占着
+		// 空间，单独记一条，不让它淹没在提前停录的原因里。
+		if stopErr := s.stop(process.PID, identity, tmp, library, recording); stopErr != nil && !errors.Is(stopErr, procfs.ErrExited) {
+			logger.Warnf("[active_profile] java pid=%d stop after %q failed, the session may keep recording "+
+				"(async-profiler stops it after %ds only if its timer thread is running): %v",
+				process.PID, err.Error(), s.conf.CollectorConfig.DurationSec+int(javaSessionGrace/time.Second), stopErr)
+		}
+		switch {
+		case s.ctx.Err() != nil:
+			outcome.state = javaCancelled
+		case !procfs.Same(process.PID, identity):
+			outcome.state = javaExitedDuringWindow
+		default:
+			outcome.state, outcome.reason = javaAttachFailed, err.Error()
+		}
 		return outcome
 	}
 
@@ -258,6 +268,29 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 	return outcome
 }
 
+// waitWindow 等待本 JVM 的采集时长，期间每隔 javaRecordingCheckInterval 复查本轮 JFR 与目标
+// /tmp：预检只按估算放行，JFR 的实际增长取决于业务负载。超出为它预留的体积或 /tmp 余量见底时
+// 返回错误，调用方提前 stop，本轮 JFR 随后删除，把空间还给业务。取消时返回取消原因。
+func (s *javaSession) waitWindow(tmp int, recording string) error {
+	budget := estimateRecordingBytes(s.conf.CollectorConfig.DurationSec)
+	timer := time.NewTimer(time.Duration(s.conf.CollectorConfig.DurationSec) * time.Second)
+	defer timer.Stop()
+	check := time.NewTicker(javaRecordingCheckInterval)
+	defer check.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return nil
+		case <-s.ctx.Done():
+			return executor.ContextCause(s.ctx)
+		case <-check.C:
+			if err := checkRecordingGrowth(tmp, recording, budget); err != nil {
+				return err
+			}
+		}
+	}
+}
+
 func failedBeforeStart(outcome javaTargetOutcome, err error) javaTargetOutcome {
 	if errors.Is(err, procfs.ErrExited) {
 		outcome.state = javaExitedBeforeStart
@@ -268,7 +301,7 @@ func failedBeforeStart(outcome javaTargetOutcome, err error) javaTargetOutcome {
 }
 
 // afterFailedStart 归类 start 失败。本轮的随机 JFR 已经出现，说明会话属于本轮，必须
-// stop，否则它会一直录到自停；其他任务或人工的会话（"Profiler already started"）不会生成
+// stop，否则它会一直录下去；其他任务或人工的会话（"Profiler already started"）不会生成
 // 本轮文件，因此绝不会被停掉。命令执行期间进程退出的，归为已退出而不是 attach 失败。
 func (s *javaSession) afterFailedStart(
 	outcome javaTargetOutcome,
@@ -312,7 +345,8 @@ func (s *javaSession) startOptions(recording string) string {
 }
 
 // stop 停掉本轮的会话。复核身份不一致时绝不执行：PID 可能已被复用，root 的 attach 落到
-// 无关进程上影响面更大。stop 不受取消影响，带上 jfr 选项只给录制封口，不会退化成文本 dump。
+// 无关进程上影响面更大；这里先查一次免得排队，拿到执行名额后 load 还会再查。stop 不受取消
+// 影响，带上 jfr 选项只给录制封口，不会退化成文本 dump。
 func (s *javaSession) stop(pid int32, identity procfs.Identity, tmp int, library, recording string) error {
 	if !procfs.Same(pid, identity) {
 		return fmt.Errorf("pid %d: %w", pid, procfs.ErrExited)
@@ -336,6 +370,11 @@ func (s *javaSession) load(parent context.Context, pid int32, identity procfs.Id
 		return executor.ContextCause(parent)
 	}
 	defer func() { <-s.commands }()
+	// 排队期间 PID 可能被复用：启动 asprof 之前再核对，jattach 的 SIGQUIT 握手只会落在预检过、
+	// 捕获 SIGQUIT 的那个 JVM 上。
+	if err := checkSignalSafety(pid, identity); err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(parent, javaCommandTimeout)
 	defer cancel()

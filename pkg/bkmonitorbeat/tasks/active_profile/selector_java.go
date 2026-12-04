@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
@@ -58,17 +57,9 @@ func isNonJVMProcess(pid int32) bool {
 	var lines int
 	for scanner.Scan() {
 		lines++
-		if isLibJVMMapping(scanner.Text()) {
+		if executor.IsLibJVMMapping(scanner.Text()) {
 			return false
 		}
 	}
 	return lines > 0 && scanner.Err() == nil
-}
-
-// isLibJVMMapping 判断一行 maps 是否映射了 libjvm.so。升级 JDK 后未重启的 JVM 仍映射着
-// 旧库：通常显示为 "libjvm.so (deleted)"，RPM 替换时在部分内核上显示为
-// "libjvm.so;<8 位十六进制> (deleted)"。
-func isLibJVMMapping(line string) bool {
-	path := strings.TrimSuffix(line, " (deleted)")
-	return strings.HasSuffix(path, "/libjvm.so") || strings.Contains(path, "/libjvm.so;")
 }

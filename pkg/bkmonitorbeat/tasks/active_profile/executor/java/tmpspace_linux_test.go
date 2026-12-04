@@ -8,8 +8,8 @@
 package java
 
 import (
-	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -34,42 +34,25 @@ func TestEstimateRecordingBytes(t *testing.T) {
 
 func TestTmpSpaceError(t *testing.T) {
 	const enough = uint64(1) << 30
-	memory := func(available uint64, err error) func() (uint64, error) {
-		return func() (uint64, error) { return available, err }
-	}
-	unused := func() (uint64, error) {
-		t.Fatal("memory must only be checked when /tmp is tmpfs")
-		return 0, nil
-	}
 	for _, test := range []struct {
 		name     string
 		free     uint64
 		reserved uint64
-		tmpfs    bool
-		memory   func() (uint64, error)
 		wantErr  string
 	}{
-		{name: "disk with room", free: enough, memory: unused},
+		{name: "room", free: enough},
 		// 30 秒录制按 16 MB 估算，写完还要剩 64 MB。
-		{name: "disk exactly enough", free: 80 << 20, memory: unused},
-		{name: "disk too small", free: 79 << 20, memory: unused, wantErr: "has 79 MB free, less than the 80 MB"},
+		{name: "exactly enough", free: 80 << 20},
+		{name: "too small", free: 79 << 20, wantErr: "has 79 MB free, less than the 80 MB"},
 		// 同一文件系统上其他录制的预留要先扣掉。
-		{name: "disk enough after reservations", free: 112 << 20, reserved: 32 << 20, memory: unused},
-		{name: "disk short after reservations", free: 111 << 20, reserved: 32 << 20, memory: unused,
-			wantErr: "has 111 MB free, 79 MB after the 32 MB reserved by other recordings"},
-		{name: "reservations exceed free space", free: 100 << 20, reserved: 200 << 20, memory: unused,
+		{name: "enough after reservations", free: 112 << 20, reserved: 32 << 20},
+		{name: "short after reservations", free: 111 << 20, reserved: 32 << 20,
+			wantErr: "has 111 MB free, 79 MB after the 32 MB reserved by other recordings writing to the same filesystem"},
+		{name: "reservations exceed free space", free: 100 << 20, reserved: 200 << 20,
 			wantErr: "has 100 MB free, 0 MB after the 200 MB reserved"},
-		{name: "tmpfs with memory", free: enough, tmpfs: true, memory: memory(enough, nil)},
-		{name: "tmpfs short of memory", free: enough, tmpfs: true, memory: memory(50<<20, nil),
-			wantErr: "tmpfs (in memory) and only 50 MB of memory is available"},
-		{name: "tmpfs memory short after reservations", free: enough, reserved: 32 << 20, tmpfs: true,
-			memory: memory(100<<20, nil), wantErr: "only 100 MB of memory is available to the JVM, 68 MB after the 32 MB"},
-		{name: "tmpfs memory unreadable", free: enough, tmpfs: true, memory: memory(0, errors.New("boom")),
-			wantErr: "cannot be read: boom"},
-		{name: "small tmpfs", free: 10 << 20, tmpfs: true, memory: unused, wantErr: "has 10 MB free"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			err := tmpSpaceError(test.free, test.reserved, test.tmpfs, test.memory, 30)
+			err := tmpSpaceError(test.free, test.reserved, 30)
 			switch {
 			case test.wantErr == "" && err != nil:
 				t.Fatalf("tmpSpaceError() = %v, want nil", err)
@@ -95,7 +78,7 @@ func TestReserveTargetTmpSpaceUsesTheDirectory(t *testing.T) {
 	key := newTmpSpaceKey(&fs, uint64(stat.Dev))
 	before := reservedOn(targetTmpSpace, key)
 	free := uint64(fs.Bavail) * uint64(fs.Bsize)
-	release, err := reserveTargetTmpSpace(int32(os.Getpid()), fd, 30)
+	release, err := reserveTargetTmpSpace(fd, 30)
 	if fs.Type != unix.TMPFS_MAGIC && free >= before+estimateRecordingBytes(30)+javaTmpReserveBytes && err != nil {
 		t.Fatalf("reserveTargetTmpSpace() = %v with %d MB free", err, free>>20)
 	}
@@ -112,8 +95,21 @@ func TestReserveTargetTmpSpaceUsesTheDirectory(t *testing.T) {
 			t.Fatalf("reserved %d MB after releasing twice, want %d MB", got>>20, before>>20)
 		}
 	}
-	if _, err := reserveTargetTmpSpace(int32(os.Getpid()), -1, 30); err == nil || !strings.Contains(err.Error(), "statfs") {
+	if _, err := reserveTargetTmpSpace(-1, 30); err == nil || !strings.Contains(err.Error(), "statfs") {
 		t.Fatalf("reserveTargetTmpSpace(bad fd) = %v, want a statfs error", err)
+	}
+}
+
+// /tmp 在内存里时直接跳过，不论空间与内存是否充足：录制期间业务内存上涨时这份 JFR 可能把它
+// 推到 OOM。
+func TestReserveTargetTmpSpaceSkipsTmpfs(t *testing.T) {
+	const shm = "/dev/shm"
+	var fs unix.Statfs_t
+	if err := unix.Statfs(shm, &fs); err != nil || fs.Type != unix.TMPFS_MAGIC {
+		t.Skipf("%s is not tmpfs here: %v", shm, err)
+	}
+	if _, err := reserveTargetTmpSpace(executortest.OpenDirFD(t, shm), 30); err == nil || !strings.Contains(err.Error(), "in memory (tmpfs)") {
+		t.Fatalf("reserveTargetTmpSpace(tmpfs) = %v, want the target skipped", err)
 	}
 }
 
@@ -129,9 +125,7 @@ func TestTmpSpaceLedgerSumsReservationsOnTheSameFilesystem(t *testing.T) {
 	host := tmpSpaceKey{fsid: unix.Fsid{Val: [2]int32{1, 2}}}
 	container := tmpSpaceKey{dev: 42}
 	const free = 300 << 20
-	check := func(reserved uint64) error {
-		return tmpSpaceError(free, reserved, false, nil, 600)
-	}
+	check := func(reserved uint64) error { return tmpSpaceError(free, reserved, 600) }
 	// 600 秒按 150 MB 估算，写完要剩 64 MB：单个需要 214 MB，300 MB 只放得下一个。
 	releaseFirst, err := ledger.reserve(host, estimateRecordingBytes(600), check)
 	if err != nil {
@@ -158,6 +152,29 @@ func TestTmpSpaceLedgerSumsReservationsOnTheSameFilesystem(t *testing.T) {
 	}
 }
 
+func TestCheckRecordingGrowth(t *testing.T) {
+	dir := t.TempDir()
+	fd := executortest.OpenDirFD(t, dir)
+	const name = "bkmonitorbeat-test.jfr"
+	if err := checkRecordingGrowth(fd, name, 1<<20); err != nil {
+		t.Fatalf("a recording not created yet must not stop the window: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil {
+		t.Fatal(err)
+	}
+	roomy := uint64(fs.Bavail)*uint64(fs.Bsize) >= javaTmpFloorBytes
+	if err := checkRecordingGrowth(fd, name, 1<<20); roomy && err != nil {
+		t.Fatalf("a recording within its budget must not stop the window: %v", err)
+	}
+	if err := checkRecordingGrowth(fd, name, 1<<20-1); err == nil || !strings.Contains(err.Error(), "more than the 0 MB reserved") {
+		t.Fatalf("checkRecordingGrowth() = %v, want the recording stopped for growing past its budget", err)
+	}
+}
+
 func TestNewTmpSpaceKey(t *testing.T) {
 	fsid := unix.Fsid{Val: [2]int32{7, 8}}
 	for _, test := range []struct {
@@ -167,8 +184,6 @@ func TestNewTmpSpaceKey(t *testing.T) {
 	}{
 		// overlayfs 透传上层文件系统的 f_fsid，多个容器的可写层按同一块盘合计。
 		{name: "disk", fs: unix.Statfs_t{Type: 0x794c7630, Fsid: fsid}, want: tmpSpaceKey{fsid: fsid}},
-		// tmpfs 每个挂载各有容量，按设备号区分，即使 f_fsid 非 0。
-		{name: "tmpfs", fs: unix.Statfs_t{Type: unix.TMPFS_MAGIC, Fsid: fsid}, want: tmpSpaceKey{dev: 9}},
 		{name: "no fsid", fs: unix.Statfs_t{Type: 0x58465342}, want: tmpSpaceKey{dev: 9}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

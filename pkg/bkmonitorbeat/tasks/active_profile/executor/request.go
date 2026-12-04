@@ -6,6 +6,7 @@
 package executor
 
 import (
+	"strings"
 	"time"
 )
 
@@ -40,6 +41,15 @@ type GoEndpointProcess struct {
 type JavaProcess struct {
 	PID  int32
 	Comm string
+}
+
+// IsLibJVMMapping 判断一行 /proc/<pid>/maps 是否映射了 libjvm.so。选择器据此剔除不是 JVM 的
+// 进程，Java 执行器在 attach 前的同一次身份检查里再确认一次。升级 JDK 后未重启的 JVM 仍映射着
+// 旧库：通常显示为 "libjvm.so (deleted)"，RPM 替换时在部分内核上显示为
+// "libjvm.so;<8 位十六进制> (deleted)"。
+func IsLibJVMMapping(line string) bool {
+	path := strings.TrimSuffix(line, " (deleted)")
+	return strings.HasSuffix(path, "/libjvm.so") || strings.Contains(path, "/libjvm.so;")
 }
 
 // SampleLabels 是写入 pprof 每个样本的执行定位标签。查询侧用业务、执行时间、

@@ -12,6 +12,7 @@ package victoriaMetrics
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -265,7 +266,7 @@ const storageCoverageReasonNames = 3
 // storageCoverageReason 把缺失的存储写进覆盖原因：成功的读取只有它能指出是哪个存储没有出现在
 // 响应里。原因前缀不变，按前缀分类的指标标签仍然有界。
 //
-// 覆盖原因只单独记录，不改变 partial 与 Status：partial 以 VM 后端的 isPartial 为准。缺失依据的是
+// 覆盖原因只单独记录，不改变 partial 与 Status：partial 以 VM 后端明确返回的部分成功信号为准。缺失依据的是
 // 元数据里的存储归属，归属可能滞后于实际放置；下游（如告警二次确认）会把 partial 当作整轮数据不可用。
 func storageCoverageReason(missing []string) string {
 	const reason = "vm_storage_coverage_mismatch"
@@ -771,15 +772,40 @@ func (i *Instance) DirectQueryRange(
 	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
 
 	var responseVMClusterList []string
-	if vmResp != nil && vmResp.Data.VmQueryCluster != nil {
+	if vmResp.Data.VmQueryCluster != nil {
 		responseVMClusterList = vmResp.Data.VmQueryCluster.StorageClusterList
 	}
 	missing := spanSetStorageListDiff(span, vmExpand.RtDetailList, responseVMClusterList)
-	if err == nil && len(missing) > 0 {
-		metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+	if err == nil {
+		isPartial = vmResp.queryPartial(ctx, isPartial)
+		if len(missing) > 0 {
+			metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+		}
 	}
 
 	return result, isPartial, err
+}
+
+// queryPartial combines the VM partial flag with BKBase's per-RT errors.
+func (resp *VmResponse) queryPartial(ctx context.Context, partial bool) bool {
+	rtErrors := resp.Data.ResultTableErrorMap
+	if len(rtErrors) == 0 {
+		return partial
+	}
+	const maxRTDetails = 3
+	tables := slices.Sorted(maps.Keys(rtErrors))
+	var reasons []string
+	if existing := metadata.GetStatus(ctx); existing != nil && existing.Message != "" {
+		reasons = append(reasons, existing.Message)
+	}
+	for _, rt := range tables[:min(len(tables), maxRTDetails)] {
+		reasons = append(reasons, rt+": "+rtErrors[rt])
+	}
+	if omitted := len(tables) - maxRTDetails; omitted > 0 {
+		reasons = append(reasons, fmt.Sprintf("+%d RT", omitted))
+	}
+	metadata.SetStatus(ctx, metadata.QueryTsPartial, strings.Join(reasons, "; "))
+	return true
 }
 
 // DirectQuery keeps the legacy instant-query interface and intentionally drops
@@ -853,12 +879,15 @@ func (i *Instance) DirectQueryWithPartial(
 	isPartial := len(vmResp.Data.List) > 0 && vmResp.Data.List[0].IsPartial
 
 	var responseVMClusterList []string
-	if vmResp != nil && vmResp.Data.VmQueryCluster != nil {
+	if vmResp.Data.VmQueryCluster != nil {
 		responseVMClusterList = vmResp.Data.VmQueryCluster.StorageClusterList
 	}
 	missing := spanSetStorageListDiff(span, vmExpand.RtDetailList, responseVMClusterList)
-	if err == nil && len(missing) > 0 {
-		metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+	if err == nil {
+		isPartial = vmResp.queryPartial(ctx, isPartial)
+		if len(missing) > 0 {
+			metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+		}
 	}
 
 	return result, isPartial, err

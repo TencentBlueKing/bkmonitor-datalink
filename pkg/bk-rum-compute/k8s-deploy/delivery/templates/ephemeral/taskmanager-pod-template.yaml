@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: taskmanager
+spec:
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: flink-main-container
+      volumeMounts:
+        - name: bk-monitor-datalink-flink-state
+          mountPath: /opt/flink/state
+  volumes:
+    - name: bk-monitor-datalink-flink-state
+      emptyDir: {}

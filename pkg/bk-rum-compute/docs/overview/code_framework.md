@@ -8,7 +8,7 @@
 | `RumJobConfig` | 解析并校验运行参数 |
 | `RumJobTopology` | 装配 Source、Session/View 分支及 Sink |
 | `serde` | Kafka 消息与 `RumEvent` 的转换 |
-| `process` | keyed state、窗口定时器、去重和侧输出 |
+| `process` | 窗口聚合与快照 |
 | `aggregation` | 事件分类及 Session/View 字段累计 |
 | `model` | 输入事件、聚合状态和输出对象 |
 | `precalculate` | 索引命名、分表选择及路由缓存 |

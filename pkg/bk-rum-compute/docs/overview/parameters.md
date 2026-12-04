@@ -8,7 +8,7 @@
 
 优先级从高到低：**命令行参数 → JSON 配置文件 → 代码默认值**。
 
-- 命令行使用 `--key value`，例如 `--dedup.ttl.minutes 420`。
+- 命令行使用 `--key value`，例如 `--kafka.startup.mode earliest`。
 - `--config <path>` 读取扁平 JSON 对象；所有值必须是字符串，包括数值和布尔值，如 `"120"`、`"false"`。不支持嵌套对象、数组、JSON 数字或 JSON 布尔值。
 - 文件扩展名不影响解析；即使命名为 `submit.ini`，内容也必须是 JSON。
 - 配置文件必须能被执行 `main` 的进程读取。Web UI / REST 提交时，需要放在 JobManager 可读取的位置。
@@ -66,7 +66,7 @@ Session/View 使用处理时间；watermark 不决定窗口关闭。
 
 两个分支使用处理时间 Session Window，每分钟检查是否有变化，有变化才输出累计值；连续 15 分钟无新事件时输出关闭快照并清理窗口。不再提供窗口时长、最大生命周期和关闭后保留期参数。
 
-`session.max.string.chars`（默认 512）限制部分 Session 展示字段长度。`dedup.ttl.minutes` 控制独立事件身份去重状态的保留期；默认值为 420 分钟。详见 [窗口与状态](architecture.md)。
+`session.max.string.chars`（默认 512）限制部分 Session 展示字段长度。作业不按事件身份去重。详见 [窗口与状态](architecture.md)。
 
 ## 5. Checkpoint
 
@@ -163,8 +163,7 @@ flink run \
   --kafka.topic rum-events \
   --kafka.startup.mode earliest \
   --sink.type stdout \
-  --late.sink.type stdout \
-  --dedup.ttl.minutes 420
+  --late.sink.type stdout
 ```
 
 ### 写入 ES 并保留审计

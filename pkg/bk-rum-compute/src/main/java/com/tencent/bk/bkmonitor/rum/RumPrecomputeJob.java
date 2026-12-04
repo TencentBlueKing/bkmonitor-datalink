@@ -42,12 +42,11 @@ import org.slf4j.LoggerFactory;
  *
  * <pre>
  *   Kafka(rum-events) -> watermark -> 过滤非法事件 / 缺身份事件
- *      -> RumEventDedupFunction(按事件身份 TTL 去重)
  *      -> keyBy(会话 / 视图 ID)
  *      -> ProcessingTimeSessionWindows + ContinuousProcessingTimeTrigger
  *      -> RumWindowProcessFunction（Session / View 聚合快照）
  *      -> 主输出:SessionSummary / ViewEventDocument -> ES / stdout
- *      -> side output:dedup 拒绝（缺身份）事件 -> Kafka / stdout / 丢弃
+ *      -> side output:缺身份事件 -> Kafka / stdout / 丢弃
  * </pre>
  *
  * <p>所有运行参数通过命令行 {@code --key value} 传入,默认值与说明见 README「关键参数」。

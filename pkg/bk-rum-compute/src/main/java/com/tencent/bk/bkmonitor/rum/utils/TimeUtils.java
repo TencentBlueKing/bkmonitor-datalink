@@ -33,7 +33,7 @@ public final class TimeUtils {
   /** 分钟转毫秒的乘法因子。 */
   public static final long MINUTE_TO_MS = 60L * SECOND_TO_MS;
 
-  /** 小时转毫秒的乘法因子，供 dedup TTL buffer 等大跨度时间换算共用。 */
+  /** 小时转毫秒的乘法因子，供大跨度时间换算共用。 */
   public static final long HOUR_TO_MS = 60L * MINUTE_TO_MS;
 
   /** 秒转微秒的乘法因子。 */

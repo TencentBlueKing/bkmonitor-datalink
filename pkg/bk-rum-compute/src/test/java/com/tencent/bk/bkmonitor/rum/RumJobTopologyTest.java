@@ -117,12 +117,6 @@ class RumJobTopologyTest {
     assertThatThrownBy(
         () -> RumJobConfig.from(ParameterTool.fromMap(invalidParallelism)))
         .isInstanceOf(IllegalArgumentException.class);
-
-    Map<String, String> invalidTtl = requiredParameters();
-    invalidTtl.put("dedup.ttl.minutes", "0");
-    assertThatThrownBy(
-        () -> RumJobConfig.from(ParameterTool.fromMap(invalidTtl)))
-        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test

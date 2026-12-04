@@ -11,10 +11,11 @@ package com.tencent.bk.bkmonitor.rum;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.SessionEvent;
 import com.tencent.bk.bkmonitor.rum.model.ViewEventDocument;
-import com.tencent.bk.bkmonitor.rum.process.dedup.RumEventDedupFunction;
 import com.tencent.bk.bkmonitor.rum.process.window.RumWindowProcessFunction;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.apache.flink.util.Collector;
+import org.apache.flink.util.OutputTag;
 import com.tencent.bk.bkmonitor.rum.serde.RumEventDeserializationSchema;
 import com.tencent.bk.bkmonitor.rum.serde.RumEventSerializationSchema;
 import com.tencent.bk.bkmonitor.rum.sink.PrecalculateElasticsearchSink;
@@ -45,7 +46,7 @@ import org.apache.kafka.clients.producer.ProducerConfig;
  * <p>两条分支共用同一架构：
  *
  * <pre>
- *   Kafka -> watermark -> 过滤非法 / 缺身份事件 -> dedup(事件身份 TTL)
+ *   Kafka -> watermark -> Session 过滤非法和缺身份事件，View 过滤缺 view.id
  *          -> keyBy(会话 / 视图 ID)
  *          -> processing-time Session Window（15 分钟空闲关闭，每分钟快照）
  * </pre>
@@ -53,6 +54,8 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 public final class RumJobTopology {
   private static final Duration SESSION_GAP = Duration.ofMinutes(15);
   private static final Duration SNAPSHOT_INTERVAL = Duration.ofMinutes(1);
+  static final OutputTag<RumEvent> AUDIT_EVENTS =
+      new OutputTag<>("missing-identity-events", TypeInformation.of(RumEvent.class));
 
   private RumJobTopology() {}
 
@@ -74,7 +77,7 @@ public final class RumJobTopology {
         .process(new SessionIdentityFilter())
         .name("drop-missing-identity")
         .uid("drop-missing-identity");
-    writeDedupAuditSink(config, sessionEvents.getSideOutput(RumEventDedupFunction.AUDIT_EVENTS));
+    writeDedupAuditSink(config, sessionEvents.getSideOutput(AUDIT_EVENTS));
     SingleOutputStreamOperator<SessionEvent> sessions = buildSessionStream(sessionEvents, config);
     writeSessionSink(config, sessions);
 
@@ -118,10 +121,6 @@ public final class RumJobTopology {
   private static SingleOutputStreamOperator<SessionEvent> buildSessionStream(
       DataStream<RumEvent> events, RumJobConfig config) {
     return events
-        .keyBy(RumEventIdentity::of)
-        .process(new RumEventDedupFunction(config.dedupTtlMs()))
-        .name("session-dedup")
-        .uid("session-dedup")
         .keyBy(event -> RumEntityKey.of(event.getSpan(), sessionIdOf(event)))
         .window(ProcessingTimeSessionWindows.withGap(SESSION_GAP))
         .trigger(ContinuousProcessingTimeTrigger.of(SNAPSHOT_INTERVAL))
@@ -138,13 +137,6 @@ public final class RumJobTopology {
         .filter(RumEventDedupTopologyFilters::hasViewIdAndTime)
         .name("filter-view-events")
         .uid("filter-view-events")
-        .filter(RumEventDedupTopologyFilters::hasFullEventIdentity)
-        .name("drop-missing-view-identity")
-        .uid("drop-missing-view-identity")
-        .keyBy(RumEventIdentity::of)
-        .process(new RumEventDedupFunction(config.dedupTtlMs()))
-        .name("view-dedup")
-        .uid("view-dedup")
         .keyBy(event -> RumEntityKey.of(event.getSpan(), viewIdOf(event)))
         .window(ProcessingTimeSessionWindows.withGap(SESSION_GAP))
         .trigger(ContinuousProcessingTimeTrigger.of(SNAPSHOT_INTERVAL))
@@ -233,18 +225,18 @@ public final class RumJobTopology {
     @Override
     public void processElement(RumEvent event, Context context, Collector<RumEvent> out) {
       if (!RumEventDedupTopologyFilters.hasFullEventIdentity(event)) {
-        context.output(RumEventDedupFunction.AUDIT_EVENTS, event);
+        context.output(AUDIT_EVENTS, event);
         return;
       }
       out.collect(event);
     }
   }
 
-  /** dedup 入口需要的几条简单过滤器：view.id 存在 / 事件身份完整。 */
+  /** 窗口入口过滤器：view.id 存在，或 Session 事件身份完整。 */
   static final class RumEventDedupTopologyFilters {
     private RumEventDedupTopologyFilters() {}
 
-    /** 事件身份（bkBizId + appName + traceId + spanId）全部存在，能进入前置 dedup。 */
+    /** 事件身份（bkBizId + appName + traceId + spanId）全部存在。缺任一字段的 Session 事件进入审计侧输出。 */
     static boolean hasFullEventIdentity(RumEvent event) {
       return RumEventIdentity.of(event) != null;
     }

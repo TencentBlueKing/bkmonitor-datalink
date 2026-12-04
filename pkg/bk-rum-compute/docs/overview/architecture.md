@@ -37,23 +37,21 @@ Kafka 消息由 `RumEventDeserializationSchema` 解析为 `RumEvent`，再由 `R
 ## 算子链（session / view 共用）
 
 ```
-Kafka -> 过滤非法和缺身份事件 -> 事件身份去重 -> keyBy(租户、应用、实体 ID)
+Kafka -> 过滤非法和缺身份事件 -> keyBy(租户、应用、实体 ID)
       -> ProcessingTimeSessionWindows（15 分钟 gap）
       -> ContinuousProcessingTimeTrigger（每分钟） -> 聚合快照
 ```
 
-Session 和 View 均使用 Flink 内置的处理时间 Session Window。活动窗口每分钟检查一次；有新事件时输出累计快照，无变化时跳过；连续 15 分钟没有通过去重的新事件时输出关闭快照并清理窗口。SDK 的 `phase=end` 不提前关窗，也没有最大生命周期。事件时间和 watermark 不决定窗口关闭。
+Session 和 View 均使用 Flink 内置的处理时间 Session Window。活动窗口每分钟检查一次；有新事件时输出累计快照，无变化时跳过；连续 15 分钟没有新事件时输出关闭快照并清理窗口。SDK 的 `phase=end` 不提前关窗，也没有最大生命周期。事件时间和 watermark 不决定窗口关闭。
 
 窗口通过 `ProcessWindowFunction` 遍历当前 Session 内的事件重建聚合结果。Session 的 view 数量按固定哈希桶近似统计。窗口开始的处理时间作为 `window_id`，同一窗口快照写入同一 ES 文档，关闭后重新打开使用新 ID。
 
 > 当前实现优先使用内置 Session Window 简化空闲关闭与计时逻辑。窗口保留事件并在每次触发时重算，因此活跃窗口的状态和 CPU 消耗高于只保存增量累加结果的实现；高吞吐部署应重点观测窗口状态大小、checkpoint 时长和聚合算子耗时。
 
-事件身份去重状态独立于窗口，按 `dedup.ttl.minutes` 过期；Session 分支中身份不完整的事件进入审计侧输出，View 分支过滤此类事件。TTL 过期后的重复事件可能再次累计。
-
-去重状态按事件身份保存，Session 和 View 各有一份。容量估算应分别使用各分支的唯一事件速率乘以 TTL，再结合实际状态后端测量每项占用及过期清理延迟；调整 TTL 会改变去重覆盖范围，需结合上游重试和恢复时长确定。
+作业不按事件身份保存去重状态。同一条 Span 被重复投递或在 checkpoint 之后重放时，会再次进入当前窗口并累计。Session 分支中身份不完整的事件进入审计侧输出；View 分支只要求 `view.id` 和事件时间。
 
 解析失败的 Kafka record 或 item 被跳过并计入 `serde.malformed_records` / `serde.malformed_items`。限频 WARN 包含 topic、partition、offset 和 item 下标，可在 Kafka 保留期内定位原始消息；日志不会覆盖每条错误，也不提供自动重放。Session/View 过滤掉的事件不包含在这两个解析指标中。
 
 ## 恢复与升级
 
-**生产聚合算子已切换为内置 Session Window，旧 keyed-process 窗口状态不能直接恢复。** 请从空状态启动并按实际需要规划 Kafka 回放及 ES 数据重建。处理时间生成的窗口 ID 在回放时可能不同：包括最近 checkpoint 之后创建的窗口，故障恢复后也可能产生新的 ES 文档。
+**生产聚合算子已切换为内置 Session Window，旧 keyed-process 窗口状态不能直接恢复。** 事件身份去重算子 `session-dedup` 和 `view-dedup` 已从作业图中删除，包含这两份状态的 Checkpoint/Savepoint 也不能直接恢复。请从空状态启动并按实际需要规划 Kafka 回放及 ES 数据重建。处理时间生成的窗口 ID 在回放时可能不同：包括最近 checkpoint 之后创建的窗口，故障恢复后也可能产生新的 ES 文档。同一条 Span 的重放会再次累计。

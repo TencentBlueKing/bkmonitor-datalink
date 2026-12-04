@@ -12,7 +12,7 @@ import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import javax.annotation.Nullable;
 
-/** Builds the stable identity used to deduplicate RUM events across checkpoint recovery. */
+/** Builds the span identity used to decide whether a session event can be aggregated. */
 public final class RumEventIdentity {
 
   private RumEventIdentity() {}
@@ -21,8 +21,7 @@ public final class RumEventIdentity {
    * Returns a collision-free encoding of {@code bk_biz_id + app_name + trace_id + span_id}.
    *
    * <p>Length prefixes keep the encoding unambiguous even when app names contain separators. A
-   * missing component returns {@code null}; such an event cannot safely participate in replay
-   * deduplication.
+   * missing component returns {@code null}; such a session event is audited instead of aggregated.
    */
   @Nullable
   public static String of(@Nullable RumEvent event) {

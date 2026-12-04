@@ -17,7 +17,7 @@ mvn -Pintegration-tests verify
 测试比较无故障执行与 TaskManager 故障恢复后的结果，检查：
 
 - 两个租户使用相同 Session/View ID 时的状态和文档隔离。
-- 已存在的活动窗口在 Checkpoint 恢复后的 Kafka 重放与事件去重。
+- 已存在的活动窗口在 Checkpoint 恢复后保持同一 `window_id`；checkpoint 之后的 Kafka 记录会重放一次。
 - `window_id`、ES `_id` 和索引日期。
 - Session/View 业务字段及缺身份 Session 事件的 Kafka 审计投递。
 - Session Window 每分钟有变化时输出快照，15 分钟空闲后输出关闭快照。

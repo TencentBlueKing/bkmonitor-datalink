@@ -65,9 +65,6 @@ public final class RumJobConfig {
   private final KafkaAuthConfig lateKafkaAuth;
   private final ShutdownConfig shutdown;
 
-  /** 前置去重状态的保留时间。 */
-  private final long dedupTtlMs;
-
   private RumJobConfig(
       ParameterTool rawParameters,
       String jobName,
@@ -81,8 +78,7 @@ public final class RumJobConfig {
       String lateKafkaBootstrapServers,
       String lateKafkaTopic,
       KafkaAuthConfig lateKafkaAuth,
-      ShutdownConfig shutdown,
-      long dedupTtlMs) {
+      ShutdownConfig shutdown) {
     this.rawParameters = rawParameters;
     this.jobName = jobName;
     this.parallelism = parallelism;
@@ -96,7 +92,6 @@ public final class RumJobConfig {
     this.lateKafkaTopic = lateKafkaTopic;
     this.lateKafkaAuth = lateKafkaAuth;
     this.shutdown = shutdown;
-    this.dedupTtlMs = dedupTtlMs;
   }
 
   /**
@@ -169,9 +164,6 @@ public final class RumJobConfig {
             ? parseKafkaAuth(parameters, "late.kafka.")
             : (hasExplicitLateBootstrap ? KafkaAuthConfig.none() : kafkaAuth);
 
-    long dedupTtlMs = multiplyExact(
-        "dedup.ttl.minutes", positiveLong(parameters, "dedup.ttl.minutes", 420L), TimeUtils.MINUTE_TO_MS);
-
     return new RumJobConfig(
         parameters,
         nonBlank(parameters.get("job.name", DEFAULT_JOB_NAME), "job.name"),
@@ -189,8 +181,7 @@ public final class RumJobConfig {
         lateKafkaAuth,
         new ShutdownConfig(
             positiveLong(parameters, "shutdown.timeout.seconds", 30L),
-            trimToNull(parameters.get("shutdown.savepoint.path", null))),
-        dedupTtlMs);
+            trimToNull(parameters.get("shutdown.savepoint.path", null))));
   }
 
   /** 严格解析启动模式，拼写错误不再静默退化为 latest。 */
@@ -431,15 +422,6 @@ public final class RumJobConfig {
     return value;
   }
 
-  /** 使用精确乘法转毫秒，避免极端参数溢出后变成负 timer。 */
-  private static long multiplyExact(String key, long value, long multiplier) {
-    try {
-      return Math.multiplyExact(value, multiplier);
-    } catch (ArithmeticException e) {
-      throw new IllegalArgumentException(key + " is too large: " + value, e);
-    }
-  }
-
   public ParameterTool rawParameters() {
     return rawParameters;
   }
@@ -492,11 +474,6 @@ public final class RumJobConfig {
 
   public ShutdownConfig shutdown() {
     return shutdown;
-  }
-
-  /** 前置 dedup 的事件身份状态 TTL（ms）。 */
-  public long dedupTtlMs() {
-    return dedupTtlMs;
   }
 
   /** 已校验的 checkpoint 调度参数。 */

@@ -135,8 +135,7 @@ class RumJobRecoveryIT {
                 long checkpointId = completedCheckpoint(cluster, jobId);
                 LOG.info("Recovery IT: scenario={}, checkpoint={} completed", topic, checkpointId);
 
-                // These writes reach ES and the audit topic, but their Kafka offsets are outside the checkpoint.
-                publish(producer, topic, 1);
+                // 这些写入会进 ES 和审计 topic，但 Kafka 位点还在这次 checkpoint 之外。
                 publish(producer, topic, 2);
                 publishAuditMarker(producer, topic, 2);
                 awaitDocuments(es, cluster, jobId, 2);
@@ -158,7 +157,6 @@ class RumJobRecoveryIT {
                     LOG.info("Recovery IT: restored checkpoint={} and observed Kafka replay", checkpointId);
                 }
 
-                publish(producer, topic, 2);
                 publish(producer, topic, 3);
                 publishAuditMarker(producer, topic, 3);
                 completedCheckpoint(cluster, jobId);

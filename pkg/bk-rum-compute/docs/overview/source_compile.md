@@ -92,7 +92,7 @@ flink run \
 
 ### 窗口
 
-Session 和 View 使用处理时间 Session Window，每分钟在有变化时输出累计值，连续 15 分钟无新事件后输出关闭快照。不再提供窗口时长和状态保留参数。`session.max.string.chars` 默认 `512`；事件身份去重保留期可通过 `dedup.ttl.minutes` 设置。详见 [窗口与状态](architecture.md)。
+Session 和 View 使用处理时间 Session Window，每分钟在有变化时输出累计值，连续 15 分钟无新事件后输出关闭快照。不再提供窗口时长和状态保留参数。`session.max.string.chars` 默认 `512`。作业不按事件身份去重。详见 [窗口与状态](architecture.md)。
 
 ### 输出
 

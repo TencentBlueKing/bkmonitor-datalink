@@ -392,6 +392,56 @@ func TestFinishedEventConfigMatchesCollectionMethodSchema(t *testing.T) {
 	}
 }
 
+// Java 的 collector_config 只有 duration_sec，perf 专有参数不出现；Java 按进程定位，
+// process_selector 照常写入。
+func TestFinishedEventConfigForJava(t *testing.T) {
+	for _, collectionType := range []string{configs.ActiveProfileTypeJavaCPU, configs.ActiveProfileTypeJavaAllocation} {
+		t.Run(collectionType, func(t *testing.T) {
+			conf := newTestJavaTaskConfig(t, collectionType)
+			startedAt := time.Unix(1786521405, 0)
+			event := newFinishedEvent(conf, "127.0.0.1", startedAt, startedAt, startedAt.Add(time.Second),
+				ExecutionOutcome{Status: StatusSucceed})
+
+			var content struct {
+				Config struct {
+					CollectorConfig map[string]any `json:"collector_config"`
+					ProcessSelector map[string]any `json:"process_selector"`
+				} `json:"config"`
+			}
+			if err := json.Unmarshal([]byte(eventContentOf(t, event)), &content); err != nil {
+				t.Fatalf("event.content is not valid JSON: %v", err)
+			}
+			collector := content.Config.CollectorConfig
+			if len(collector) != 1 || collector["duration_sec"] != float64(configs.ActiveProfileDefaultDurationSec) {
+				t.Errorf("collector_config = %+v, want only duration_sec", collector)
+			}
+			if content.Config.ProcessSelector["type"] != configs.ActiveProfileSelectorPID {
+				t.Errorf("process_selector = %+v, want the pid selector kept", content.Config.ProcessSelector)
+			}
+		})
+	}
+}
+
+// 部分 JVM 没有采集到时，其中有 attach 失败就归为 java_attach_failed，否则只是进程退出；
+// 两种情况都保留执行器写的逐 PID 原因。
+func TestJavaPartialOutcomeErrorType(t *testing.T) {
+	collected := []ProcessResult{{PID: 2341, ProcessName: "java"}}
+	for _, test := range []struct {
+		attachFailed bool
+		want         string
+	}{
+		{attachFailed: true, want: ErrorTypeJavaAttachFailed},
+		{attachFailed: false, want: ErrorTypeProcessesExited},
+	} {
+		result := &executor.Result{JavaAttachFailed: test.attachFailed, Message: "pid 2342 (java): reason"}
+		outcome := javaPartialOutcome(collected, result)
+		if outcome.Status != StatusPartialSucceed || outcome.ErrorType != test.want ||
+			outcome.ErrorMessage != result.Message || len(outcome.Processes) != 1 {
+			t.Errorf("attach failed=%t: outcome = %+v, want error_type %s", test.attachFailed, outcome, test.want)
+		}
+	}
+}
+
 // TestProcessDimensionsAlignNamesWithPIDs 覆盖进程维度的两个约束：进程名与 PID 按位置
 // 一一对应；进程名里的分隔符必须归一化，否则 split 后两边的位置会错开。
 func TestProcessDimensionsAlignNamesWithPIDs(t *testing.T) {
@@ -716,7 +766,7 @@ func TestRejectedTaskReportsFailedEveryOccurrence(t *testing.T) {
 		{
 			name: "collection method from a newer protocol",
 			mutate: func(c *configs.ActiveProfileTaskConfig) {
-				c.CollectionMethod, c.CollectionType = "java", "java_cpu"
+				c.CollectionMethod, c.CollectionType = "python", "python_cpu"
 			},
 			errorType:      ErrorTypeVersionUnsupported,
 			message:        "current bkmonitorbeat version is 3.9.0-test",
@@ -971,6 +1021,10 @@ func TestFailedOutcomeClassifiesErrorType(t *testing.T) {
 		"go endpoint": {
 			executor.MarkError(executor.ErrGoEndpoint, errors.New("connection refused")),
 			ErrorTypeGoEndpointFailed,
+		},
+		"java attach": {
+			executor.MarkError(executor.ErrJavaAttach, errors.New("the target /tmp is read-only")),
+			ErrorTypeJavaAttachFailed,
 		},
 		"memory limit": {executor.MarkError(executor.ErrMemoryLimit, errors.New("memory")), ErrorTypeMemoryLimit},
 		"disk limit":   {executor.MarkError(executor.ErrDiskLimit, errors.New("disk")), ErrorTypeDiskLimit},
@@ -1345,7 +1399,7 @@ func TestExecuteReturnsFinishedDeliveryError(t *testing.T) {
 	}
 
 	rejected := newTestTaskConfig(t)
-	rejected.CollectionMethod, rejected.CollectionType = "java", "java_cpu"
+	rejected.CollectionMethod, rejected.CollectionType = "python", "python_cpu"
 	if err := rejected.Clean(); err == nil || rejected.Rejection() == nil {
 		t.Fatal("expected reportable rejection")
 	}

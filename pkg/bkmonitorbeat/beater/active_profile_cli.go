@@ -15,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
@@ -39,6 +40,12 @@ var (
 		false,
 		"Match host processes by the process_selector read as JSON from stdin, printing the result as JSON",
 	)
+	// Java 采集把 JFR 转换放进同一二进制的子进程，解析器的任何故障都只会杀掉子进程。
+	activeProfileJFRConvert = flag.Bool(
+		strings.TrimPrefix(active_profile.JFRConvertFlag, "-"),
+		false,
+		"Internal: convert the JFR recordings of one java active profiling execution into pprof",
+	)
 )
 
 // HandleActiveProfileCLI 在 Beat 框架初始化之前处理轻量模式，处理完直接退出。
@@ -46,7 +53,7 @@ var (
 // 流水线（go build ... main.go）也能按 build tag 自动编入该入口。
 func HandleActiveProfileCLI() {
 	modes := 0
-	for _, enabled := range []bool{*activeProfileRun, *activeProfileCancel, *activeProfileMatch} {
+	for _, enabled := range []bool{*activeProfileRun, *activeProfileCancel, *activeProfileMatch, *activeProfileJFRConvert} {
 		if enabled {
 			modes++
 		}
@@ -55,12 +62,20 @@ func HandleActiveProfileCLI() {
 		return
 	}
 	if modes > 1 {
-		fmt.Println("active-profile-run, active-profile-cancel and active-profile-match are mutually exclusive")
+		fmt.Println("active-profile-run, active-profile-cancel, active-profile-match and active-profile-jfr2pprof are mutually exclusive")
 		os.Exit(1)
 	}
 
 	var err error
 	switch {
+	case *activeProfileJFRConvert:
+		// stdout 只能有转换摘要 JSON，日志全部丢弃；失败原因写到 stderr，由父进程纳入错误详情。
+		logger.SetOptions(logger.Options{DevNull: true})
+		if err := active_profile.JFRConvertCLI(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "active profile jfr conversion failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	case *activeProfileMatch:
 		// 结果要被 SaaS 直接解析，stdout 只能有 JSON，因此这一模式丢弃日志而不是让
 		// 单个进程的 WARN 混进结果里。失败由非 0 退出码表达，stdout 是失败原因的 JSON。

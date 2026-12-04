@@ -29,21 +29,24 @@ const (
 	guardKindPressure    = "pressure"
 	guardKindQuota       = "quota"
 	guardKindCheckFailed = "check_failed"
-	bytesPerMB           = uint64(1024 * 1024)
+	BytesPerMB           = uint64(1024 * 1024)
 )
 
 // Beat 自身的内存保留余量取 max(64MB, 内存上限的 20%)，没有 cgroup 上限时取 64MB。余量要
 // 容纳两次复查之间的增长和 pprof 序列化的瞬时分配，实测后者约为转换内存的 7%。
 const (
-	beatMemoryReserveFloor   = 64 * bytesPerMB
+	beatMemoryReserveFloor   = 64 * BytesPerMB
 	beatMemoryReserveDivisor = 5
 )
 
 // 启动采集时在保留余量之上还要求的可用内存。perf 路径要同时容纳 perf record、perf script
-// 与符号化工具的启动开销，Go 路径只有一次 HTTP 拉取和解析的固定开销。
+// 与符号化工具的启动开销，Go 路径只有一次 HTTP 拉取和解析的固定开销。Java 路径的 asprof
+// 很轻，余量留给默认时长下的 JFR 转换子进程。长时间录制的转换可能超出余量：超出时由运行期
+// 复查取消本次执行，子进程也是内核 OOM 的首选，不会挤掉 Beat。
 const (
-	perfStartHeadroomBytes = 128 * bytesPerMB
-	goStartHeadroomBytes   = 32 * bytesPerMB
+	perfStartHeadroomBytes = 128 * BytesPerMB
+	goStartHeadroomBytes   = 32 * BytesPerMB
+	javaStartHeadroomBytes = 128 * BytesPerMB
 )
 
 // ResourceGuardPolicy 是平台下发的资源保护策略。两项保护相互独立：内存是宿主
@@ -60,13 +63,13 @@ type ResourceGuardPolicy struct {
 	StartHeadroomBytes uint64
 }
 
-func (p ResourceGuardPolicy) memoryEnabled() bool { return p.MinFreeMemoryBytes > 0 || p.ProtectBeat }
+func (p ResourceGuardPolicy) MemoryEnabled() bool { return p.MinFreeMemoryBytes > 0 || p.ProtectBeat }
 
 func (p ResourceGuardPolicy) diskEnabled() bool {
 	return p.MaxDiskUsageBytes > 0 && p.RunDir != ""
 }
 
-func (p ResourceGuardPolicy) enabled() bool { return p.memoryEnabled() || p.diskEnabled() }
+func (p ResourceGuardPolicy) Enabled() bool { return p.MemoryEnabled() || p.diskEnabled() }
 
 // ResourceGuardError 是资源保护触发时的 context 取消原因。它只用于生成 finished
 // Event 的 message 与本机日志，不再定义执行阶段或结果码。
@@ -88,15 +91,15 @@ func (e *ResourceGuardError) Error() string {
 	case guardKindQuota:
 		return fmt.Sprintf(
 			"profiling temporary files reached the configured %d MB limit (used %d MB)",
-			e.Threshold/bytesPerMB,
-			e.Observed/bytesPerMB,
+			e.Threshold/BytesPerMB,
+			e.Observed/BytesPerMB,
 		)
 	default:
 		return fmt.Sprintf(
 			"host available %s %d MB reached the minimum %d MB",
 			e.Resource,
-			e.Observed/bytesPerMB,
-			e.Threshold/bytesPerMB,
+			e.Observed/BytesPerMB,
+			e.Threshold/BytesPerMB,
 		)
 	}
 }
@@ -116,7 +119,7 @@ func (e *ResourceGuardError) Unwrap() error {
 	return e.Cause
 }
 
-type resourceProbe interface {
+type ResourceProbe interface {
 	MemoryAvailableBytes() (uint64, error)
 	// MemoryLimitBytes 返回 Beat 所在 cgroup 链路上最小的有限内存上限，没有上限时为 0。
 	MemoryLimitBytes() uint64
@@ -147,7 +150,7 @@ func (directoryUsageProbe) DirectoryUsageBytes(path string) (uint64, error) {
 			return infoErr
 		}
 		if size := info.Size(); size > 0 {
-			total = saturatingAdd(total, uint64(size))
+			total = SaturatingAdd(total, uint64(size))
 		}
 		return nil
 	})
@@ -170,7 +173,7 @@ type guardedRun struct {
 // about runs registered in the current Beat/CLI process. It never scans or
 // terminates arbitrary host processes.
 type ResourceGuard struct {
-	probe    resourceProbe
+	probe    ResourceProbe
 	interval time.Duration
 
 	mu        sync.Mutex
@@ -190,10 +193,10 @@ type ResourceGuard struct {
 // NewResourceGuard creates the process-local guard used by daemon and the
 // lightweight CLI execution path.
 func NewResourceGuard() *ResourceGuard {
-	return newResourceGuard(newHostResourceProbe(), defaultResourceGuardCheckInterval)
+	return NewResourceGuardWithProbe(newHostResourceProbe(), defaultResourceGuardCheckInterval)
 }
 
-func newResourceGuard(probe resourceProbe, interval time.Duration) *ResourceGuard {
+func NewResourceGuardWithProbe(probe ResourceProbe, interval time.Duration) *ResourceGuard {
 	if interval <= 0 {
 		interval = defaultResourceGuardCheckInterval
 	}
@@ -206,17 +209,20 @@ func newResourceGuard(probe resourceProbe, interval time.Duration) *ResourceGuar
 	}
 }
 
-var defaultResourceGuard = NewResourceGuard()
+var DefaultResourceGuard = NewResourceGuard()
 
-// resourceGuardPolicyFromConfig 把平台下发的 MB 阈值转换为字节。开关关闭时整套
+// ResourceGuardPolicyFromConfig 把平台下发的 MB 阈值转换为字节。开关关闭时整套
 // 保护关闭，Beat 不写死非零默认值。
-func resourceGuardPolicyFromConfig(conf *configs.ActiveProfileTaskConfig, runDir string) ResourceGuardPolicy {
+func ResourceGuardPolicyFromConfig(conf *configs.ActiveProfileTaskConfig, runDir string) ResourceGuardPolicy {
 	if !conf.ResourceGuardConfig.AutoStopOnResourcePressure {
 		return ResourceGuardPolicy{}
 	}
 	startHeadroom := perfStartHeadroomBytes
-	if conf.CollectionMethod == configs.ActiveProfileMethodGolang {
+	switch conf.CollectionMethod {
+	case configs.ActiveProfileMethodGolang:
 		startHeadroom = goStartHeadroomBytes
+	case configs.ActiveProfileMethodJava:
+		startHeadroom = javaStartHeadroomBytes
 	}
 	return ResourceGuardPolicy{
 		RunDir:             runDir,
@@ -227,7 +233,7 @@ func resourceGuardPolicyFromConfig(conf *configs.ActiveProfileTaskConfig, runDir
 	}
 }
 
-func saturatingAdd(left, right uint64) uint64 {
+func SaturatingAdd(left, right uint64) uint64 {
 	if right > math.MaxUint64-left {
 		return math.MaxUint64
 	}
@@ -238,10 +244,10 @@ func megabytesToBytes(value int64) uint64 {
 	if value <= 0 {
 		return 0
 	}
-	if uint64(value) > math.MaxUint64/bytesPerMB {
+	if uint64(value) > math.MaxUint64/BytesPerMB {
 		return math.MaxUint64
 	}
-	return uint64(value) * bytesPerMB
+	return uint64(value) * BytesPerMB
 }
 
 // Register performs a fail-closed admission check and then registers a run for
@@ -253,7 +259,7 @@ func (g *ResourceGuard) Register(
 	policy ResourceGuardPolicy,
 	cancel context.CancelCauseFunc,
 ) (func(), error) {
-	if !policy.enabled() {
+	if !policy.Enabled() {
 		return func() {}, nil
 	}
 	if g == nil || g.probe == nil {
@@ -327,14 +333,14 @@ func (g *ResourceGuard) withBeatReserve(policy ResourceGuardPolicy) ResourceGuar
 // checkAdmission 只检查宿主可用内存。磁盘配额限制的是本次采集自身的产物占用，
 // 启动前必然为 0，因此没有启动前判据。
 func (g *ResourceGuard) checkAdmission(policy ResourceGuardPolicy) error {
-	if !policy.memoryEnabled() {
+	if !policy.MemoryEnabled() {
 		return nil
 	}
 	memoryAvailable, err := g.probe.MemoryAvailableBytes()
 	if err != nil {
 		return newResourceCheckError(resourceMemory, err)
 	}
-	threshold := saturatingAdd(policy.MinFreeMemoryBytes, policy.StartHeadroomBytes)
+	threshold := SaturatingAdd(policy.MinFreeMemoryBytes, policy.StartHeadroomBytes)
 	if memoryAvailable <= threshold {
 		return newResourcePressureError(resourceMemory, memoryAvailable, threshold)
 	}
@@ -343,19 +349,19 @@ func (g *ResourceGuard) checkAdmission(policy ResourceGuardPolicy) error {
 
 // memoryHeadroom 返回已登记的执行在内存低水位与进程内已占住的估算之上还能使用的内存。
 // 未登记或未开启内存保护时 protected 为 false。
-func (g *ResourceGuard) memoryHeadroom(runID string) (headroom uint64, protected bool, err error) {
+func (g *ResourceGuard) MemoryHeadroom(runID string) (headroom uint64, protected bool, err error) {
 	g.mu.Lock()
 	run, ok := g.runs[runID]
 	reserved := g.reservedMemory
 	g.mu.Unlock()
-	if !ok || !run.policy.memoryEnabled() {
+	if !ok || !run.policy.MemoryEnabled() {
 		return 0, false, nil
 	}
 	available, err := g.probe.MemoryAvailableBytes()
 	if err != nil {
 		return 0, true, newResourceCheckError(resourceMemory, err)
 	}
-	floor := saturatingAdd(run.policy.MinFreeMemoryBytes, reserved)
+	floor := SaturatingAdd(run.policy.MinFreeMemoryBytes, reserved)
 	if available <= floor {
 		return 0, true, newResourcePressureError(resourceMemory, available, floor)
 	}
@@ -364,28 +370,53 @@ func (g *ResourceGuard) memoryHeadroom(runID string) (headroom uint64, protected
 
 // checkMemory 供进程内的长耗时步骤在两次定时复查之间同步检查内存。触发时与定时复查一样
 // 取消本次执行，并返回取消原因。
-func (g *ResourceGuard) checkMemory(runID string) error {
-	_, _, err := g.memoryHeadroom(runID)
+func (g *ResourceGuard) CheckMemory(runID string) error {
+	_, _, err := g.MemoryHeadroom(runID)
 	if err != nil && g.cancelRun(runID, err) {
 		logger.Warnf("[active_profile] run %s stopped by resource guard: %v", runID, err)
 	}
 	return err
 }
 
+// CheckDiskQuota 供一次性写入运行目录之前预检磁盘配额：已用量加上即将写入的字节数达到
+// 配额时，与定时复查一样取消本次执行并返回取消原因。未开启磁盘配额时不检查。
+func (g *ResourceGuard) CheckDiskQuota(runID string, incoming uint64) error {
+	g.mu.Lock()
+	run, ok := g.runs[runID]
+	g.mu.Unlock()
+	if !ok || !run.policy.diskEnabled() {
+		return nil
+	}
+	used, err := g.probe.DirectoryUsageBytes(run.policy.RunDir)
+	var guardErr *ResourceGuardError
+	switch {
+	case err != nil:
+		guardErr = newResourceCheckError(resourceDisk, err)
+	case SaturatingAdd(used, incoming) >= run.policy.MaxDiskUsageBytes:
+		guardErr = newResourceQuotaError(resourceDisk, SaturatingAdd(used, incoming), run.policy.MaxDiskUsageBytes)
+	default:
+		return nil
+	}
+	if g.cancelRun(runID, guardErr) {
+		logger.Warnf("[active_profile] run %s stopped by resource guard: %v", runID, guardErr)
+	}
+	return guardErr
+}
+
 // reserveMemory 在一次性分配之前占住估算的内存：可用内存扣掉低水位与其他执行已占住的
 // 部分后放不下时拒绝。返回的释放函数幂等。未开启内存保护时不占用。
-func (g *ResourceGuard) reserveMemory(runID string, bytes uint64) (func(), error) {
+func (g *ResourceGuard) ReserveMemory(runID string, bytes uint64) (func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	run, ok := g.runs[runID]
-	if !ok || !run.policy.memoryEnabled() {
+	if !ok || !run.policy.MemoryEnabled() {
 		return func() {}, nil
 	}
 	available, err := g.probe.MemoryAvailableBytes()
 	if err != nil {
 		return func() {}, newResourceCheckError(resourceMemory, err)
 	}
-	needed := saturatingAdd(saturatingAdd(run.policy.MinFreeMemoryBytes, g.reservedMemory), bytes)
+	needed := SaturatingAdd(SaturatingAdd(run.policy.MinFreeMemoryBytes, g.reservedMemory), bytes)
 	if available <= needed {
 		return func() {}, newResourcePressureError(resourceMemory, available, needed)
 	}
@@ -439,7 +470,7 @@ func (g *ResourceGuard) checkRunning() {
 // hostMemory 只在确有 run 需要内存保护时读取宿主内存。
 func (g *ResourceGuard) hostMemory(runs []*guardedRun) (uint64, error) {
 	for _, run := range runs {
-		if run.policy.memoryEnabled() {
+		if run.policy.MemoryEnabled() {
 			return g.probe.MemoryAvailableBytes()
 		}
 	}
@@ -447,7 +478,7 @@ func (g *ResourceGuard) hostMemory(runs []*guardedRun) (uint64, error) {
 }
 
 func (g *ResourceGuard) evaluateRun(run *guardedRun, memoryAvailable uint64, memoryErr error) *ResourceGuardError {
-	if run.policy.memoryEnabled() {
+	if run.policy.MemoryEnabled() {
 		if memoryErr != nil {
 			return newResourceCheckError(resourceMemory, memoryErr)
 		}
@@ -549,7 +580,7 @@ func newResourceCheckError(resource string, cause error) *ResourceGuardError {
 	}
 }
 
-func resourceGuardError(err error) *ResourceGuardError {
+func AsResourceGuardError(err error) *ResourceGuardError {
 	var guardErr *ResourceGuardError
 	if errors.As(err, &guardErr) {
 		return guardErr

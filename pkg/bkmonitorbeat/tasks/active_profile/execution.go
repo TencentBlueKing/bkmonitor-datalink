@@ -112,17 +112,10 @@ func collect(
 	ip string,
 	sink reportSink,
 ) ExecutionOutcome {
-	// Go 采集没有 process_selector：目标由 pprof endpoint 决定，进程只是采集后
-	// 尽力反查出来的标签来源，反查不到不影响本次执行。
-	var processes []ProcessResult
-	var err error
-	if conf.IsGolang() {
-		processes = resolveGoEndpointProcess(ctx, conf.CollectorConfig.IPAddress, conf.CollectorConfig.Port)
-	} else {
-		processes, err = resolveProcesses(&conf.ProcessSelector)
-		if err != nil {
-			return failedOutcome(ctx, err, nil)
-		}
+	method := collectors[conf.CollectionMethod]
+	processes, err := method.targets(ctx, conf)
+	if err != nil {
+		return failedOutcome(ctx, err, nil)
 	}
 
 	req := executor.Request{
@@ -131,20 +124,7 @@ func collect(
 		RunDir:      run.Dir,
 		IP:          ip,
 	}
-	var result *executor.Result
-	if conf.IsGolang() {
-		if len(processes) == 1 {
-			req.GoEndpointProcess = &executor.GoEndpointProcess{
-				PID:  processes[0].PID,
-				Comm: processes[0].ProcessName,
-			}
-		}
-		result, err = executor.RunGoPprof(ctx, conf, req)
-		logGoExecutorResult(run.Key, result)
-	} else {
-		result, err = executor.RunCPU(ctx, conf, req)
-		logExecutorResult(run.Key, result)
-	}
+	result, err := method.run(ctx, conf, req, processes, run.Key)
 	if err != nil {
 		return failedOutcome(ctx, err, processes)
 	}
@@ -154,21 +134,10 @@ func collect(
 		return failedOutcome(ctx, reportErr, collected)
 	}
 
-	// 单次 perf record 覆盖全部目标进程，无法逐进程判定成败；能观察到的失败是
-	// 解析之后、采集之前退出的进程。至少一个进程被采集就保留合并产物。
 	if len(collected) < len(processes) {
-		return ExecutionOutcome{
-			Status:    StatusPartialSucceed,
-			Processes: collected,
-			ErrorType: ErrorTypeProcessesExited,
-			ErrorMessage: fmt.Sprintf(
-				"%d of %d matched processes were no longer available when profiling started",
-				len(processes)-len(collected),
-				len(processes),
-			),
-		}
+		return method.partial(collected, processes, result)
 	}
-	return ExecutionOutcome{Status: StatusSucceed, Processes: collected}
+	return ExecutionOutcome{Status: StatusSucceed, Processes: collected, ErrorMessage: result.Notice}
 }
 
 // finish 发送 finished Event 与终态运营指标。取消场景下调度 context 已被取消，
@@ -260,6 +229,8 @@ func errorTypeFor(err error) string {
 		return ErrorTypePerfUnavailable
 	case errors.Is(err, executor.ErrGoEndpoint):
 		return ErrorTypeGoEndpointFailed
+	case errors.Is(err, executor.ErrJavaAttach):
+		return ErrorTypeJavaAttachFailed
 	case errors.Is(err, executor.ErrMemoryLimit):
 		return ErrorTypeMemoryLimit
 	case errors.Is(err, executor.ErrDiskLimit):
@@ -273,6 +244,45 @@ func errorTypeFor(err error) string {
 	default:
 		return ErrorTypeCollectFailed
 	}
+}
+
+// processesExitedOutcome 收敛 perf 与 golang 的部分成功：单次 perf record 覆盖全部目标
+// 进程，无法逐进程判定成败；能观察到的失败是解析之后、采集之前退出的进程。至少一个进程
+// 被采集就保留合并产物。
+func processesExitedOutcome(collected, processes []ProcessResult) ExecutionOutcome {
+	return ExecutionOutcome{
+		Status:    StatusPartialSucceed,
+		Processes: collected,
+		ErrorType: ErrorTypeProcessesExited,
+		ErrorMessage: fmt.Sprintf(
+			"%d of %d matched processes were no longer available when profiling started",
+			len(processes)-len(collected),
+			len(processes),
+		),
+	}
+}
+
+// javaPartialOutcome 收敛部分 JVM 没有采集到的执行：其中有 attach 失败时归为
+// java_attach_failed，否则只是进程退出。逐 PID 的原因由执行器写在 Message 里。
+func javaPartialOutcome(collected []ProcessResult, result *executor.Result) ExecutionOutcome {
+	errorType := ErrorTypeProcessesExited
+	if result.JavaAttachFailed {
+		errorType = ErrorTypeJavaAttachFailed
+	}
+	return ExecutionOutcome{
+		Status:       StatusPartialSucceed,
+		Processes:    collected,
+		ErrorType:    errorType,
+		ErrorMessage: result.Message,
+	}
+}
+
+func javaProcesses(processes []ProcessResult) []executor.JavaProcess {
+	targets := make([]executor.JavaProcess, 0, len(processes))
+	for _, process := range processes {
+		targets = append(targets, executor.JavaProcess{PID: process.PID, Comm: process.ProcessName})
+	}
+	return targets
 }
 
 // collectedProcesses 保留实际交给 perf 的进程，顺序与解析结果一致。
@@ -322,18 +332,31 @@ func logGoExecutorResult(runKey string, result *executor.Result) {
 	)
 }
 
+// logJavaExecutorResult 记录 Java 产物统计。Java 没有 perf 的字段探测与符号化过程，
+// 逐 JVM 的原因只进本机日志与 message，不进入 Event 维度。
+func logJavaExecutorResult(runKey string, result *executor.Result) {
+	if result == nil {
+		return
+	}
+	logger.Infof(
+		"[active_profile] run=%s java_targets=%d collected=%d samples=%d profile_bytes=%d message=%s",
+		runKey, result.JavaTargets, len(result.CollectedPIDs), result.SampleCount, result.ProfileBytes, result.Message,
+	)
+}
+
 // logExecutorResult 把符号化与产物统计留在本机日志。这些内部诊断信息不进入 Event。
 func logExecutorResult(runKey string, result *executor.Result) {
 	if result == nil {
 		return
 	}
 	logger.Infof(
-		"[active_profile] run=%s perf_version=%q script_fields=%q offset_mode=%s script_no_inline=%t",
+		"[active_profile] run=%s perf_version=%q script_fields=%q offset_mode=%s script_no_inline=%t poll_fix=%t",
 		runKey,
 		result.Preflight.PerfVersion,
 		result.Preflight.ScriptFields,
 		result.Preflight.OffsetMode,
 		result.Preflight.ScriptNoInline,
+		result.Preflight.PollFix,
 	)
 	logger.Infof(
 		"[active_profile] run=%s samples=%d unknown=%d/%d profile_bytes=%d perf_data_bytes=%d symbolization=%s backend=%s symbolized=%d inline=%d failures=%d skipped=%d unresolved=%d message=%s",

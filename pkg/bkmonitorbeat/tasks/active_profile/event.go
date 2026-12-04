@@ -45,6 +45,7 @@ const (
 	ErrorTypeEmptyProfile       = "empty_profile"
 	ErrorTypePerfUnavailable    = "perf_unavailable"
 	ErrorTypeGoEndpointFailed   = "go_endpoint_failed"
+	ErrorTypeJavaAttachFailed   = "java_attach_failed"
 	ErrorTypeMemoryLimit        = "memory_limit"
 	ErrorTypeDiskLimit          = "disk_limit"
 	ErrorTypeReportFailed       = "report_failed"
@@ -416,6 +417,8 @@ func newCollectorContent(conf *configs.ActiveProfileTaskConfig) collectorContent
 			FrequencyHz: collector.FrequencyHz,
 			StackUnwind: collector.StackUnwind,
 		}
+	case configs.ActiveProfileMethodJava:
+		return collectorContent{DurationSec: collector.DurationSec}
 	default:
 		// 本 Beat 不认识的采集方式不知道其参数 Schema，不能用 perf 字段冒充。
 		return collectorContent{}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 )
 
 var userAPIClient = &http.Client{
@@ -50,15 +51,22 @@ func (i *BkDataAPI) executionUsername(ctx context.Context, scope metadata.User, 
 		if tenantID == "" || user.tenantID != tenantID || user.space != scope.SpaceUID || user.skipSpace != scope.SkipSpace || user.username == "" {
 			return "", errQueryUser
 		}
+		metric.BKBaseQueryUserSelected(ctx, true)
 		return user.username, nil
 	}
-	if !multiTenant && i.adminLogin == "" {
-		return legacy, nil
+	username := legacy
+	if multiTenant || i.adminLogin != "" {
+		if !multiTenant {
+			tenantID = "default"
+		}
+		var err error
+		username, err = i.queryUsername(ctx, tenantID, legacy)
+		if err != nil {
+			return "", err
+		}
 	}
-	if !multiTenant {
-		tenantID = "default"
-	}
-	return i.queryUsername(ctx, tenantID, legacy)
+	metric.BKBaseQueryUserSelected(ctx, false)
+	return username, nil
 }
 
 func userAPIBaseURL(apiAddress, dataURI string) string {

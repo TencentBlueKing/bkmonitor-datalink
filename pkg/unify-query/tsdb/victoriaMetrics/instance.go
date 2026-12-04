@@ -792,9 +792,17 @@ func (resp *VmResponse) queryPartial(ctx context.Context, partial bool) bool {
 	if len(rtErrors) == 0 {
 		return partial
 	}
-	reasons := make([]string, 0, len(rtErrors))
-	for _, rt := range slices.Sorted(maps.Keys(rtErrors)) {
+	const maxRTDetails = 3
+	tables := slices.Sorted(maps.Keys(rtErrors))
+	var reasons []string
+	if existing := metadata.GetStatus(ctx); existing != nil && existing.Message != "" {
+		reasons = append(reasons, existing.Message)
+	}
+	for _, rt := range tables[:min(len(tables), maxRTDetails)] {
 		reasons = append(reasons, rt+": "+rtErrors[rt])
+	}
+	if omitted := len(tables) - maxRTDetails; omitted > 0 {
+		reasons = append(reasons, fmt.Sprintf("+%d RT", omitted))
 	}
 	metadata.SetStatus(ctx, metadata.QueryTsPartial, strings.Join(reasons, "; "))
 	return true

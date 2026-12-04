@@ -28,3 +28,13 @@ func TestConfigParamsFromEnv(t *testing.T) {
 	os.Setenv("BMW_SERVICE_NAME", expectedValue)
 	assert.Equal(t, expectedValue, strconv.Itoa(viper.GetInt(serviceNamePath)))
 }
+
+func TestCMDBRateLimitBurst(t *testing.T) {
+	const key = "taskConfig.alarm.cmdb_api_rate_limit.burst"
+	cfg := viper.New()
+	assert.Equal(t, 1, cmdbRateLimitBurst(cfg))
+	for _, tc := range []struct{ configured, want int }{{0, 1}, {5, 5}} {
+		cfg.Set(key, tc.configured)
+		assert.Equal(t, tc.want, cmdbRateLimitBurst(cfg))
+	}
+}

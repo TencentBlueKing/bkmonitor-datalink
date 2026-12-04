@@ -83,7 +83,7 @@ func getCmdbApi(tenantId string) (*cmdb.Client, error) {
 	client, err := cmdb.New(
 		config,
 		bkapi.OptJsonBodyProvider(),
-		OptRateLimitResultProvider(cfg.CmdbApiRateLimitQPS, cfg.CmdbApiRateLimitBurst, cfg.CmdbApiRateLimitTimeout),
+		bkapi.OptJsonResultProvider(),
 		api.NewHeaderProvider(map[string]string{"X-Bk-Tenant-Id": tenantId}),
 	)
 	if err != nil {

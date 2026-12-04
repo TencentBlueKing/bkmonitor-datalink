@@ -28,7 +28,7 @@ func initAlarmConfig() {
 
 	// alarm config
 	CmdbApiRateLimitQPS = viper.GetFloat64("taskConfig.alarm.cmdb_api_rate_limit.qps")
-	CmdbApiRateLimitBurst = viper.GetInt("taskConfig.alarm.cmdb_api_rate_limit.burst")
+	CmdbApiRateLimitBurst = cmdbRateLimitBurst(viper.GetViper())
 	CmdbApiRateLimitTimeout = viper.GetInt("taskConfig.alarm.cmdb_api_rate_limit.timeout")
 
 	// set default value
@@ -36,13 +36,16 @@ func initAlarmConfig() {
 		CmdbApiRateLimitQPS = 100
 	}
 
-	// burst should be greater than qps
-	if CmdbApiRateLimitBurst < int(CmdbApiRateLimitQPS)+1 {
-		CmdbApiRateLimitBurst = int(CmdbApiRateLimitQPS) + 1
-	}
-
 	// set default value
 	if CmdbApiRateLimitTimeout == 0 {
 		CmdbApiRateLimitTimeout = 10
 	}
+}
+
+func cmdbRateLimitBurst(cfg *viper.Viper) int {
+	burst := cfg.GetInt("taskConfig.alarm.cmdb_api_rate_limit.burst")
+	if burst < 1 {
+		return 1
+	}
+	return burst
 }

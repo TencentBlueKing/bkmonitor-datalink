@@ -152,9 +152,10 @@ taskConfig:
   alarm:
     # 每次 CMDB 缓存查询的后续分页最大并发数
     cmdb_page_concurrent: 10
+    # 同一个 Worker 进程内所有租户和 CMDB 接口共享的发送额度
     cmdb_api_rate_limit:
       qps: 100
-      burst: 100
+      burst: 1
       timeout: 10
   # metadata: metadata任务配置
   metadata:

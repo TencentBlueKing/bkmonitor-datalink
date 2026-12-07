@@ -252,6 +252,10 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 		if err != nil || !found || modelDef.CMDBObjectID != "host" || len(modelDef.AttributeTypes) != 2 {
 			t.Fatalf("Directory.Model = (%+v, found=%v, err=%v)", modelDef, found, err)
 		}
+		nullModel, found, err := dir.Model(ctx, "tenant-dm", "custom-NullCMDB")
+		if err != nil || !found || nullModel.CMDBObjectID != "" || len(nullModel.AttributeTypes) != 1 {
+			t.Fatalf("Directory.Model(custom-NullCMDB) = (%+v, found=%v, err=%v)", nullModel, found, err)
+		}
 		cmdbModels, err := dir.CMDBModels(ctx, "tenant-dm")
 		if err != nil || len(cmdbModels) != 1 || cmdbModels[0].ModelID != "cw-Host" {
 			t.Fatalf("Directory.CMDBModels = (%+v, err=%v)", cmdbModels, err)
@@ -600,12 +604,12 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 	mustExec(t, ctx, db,
 		`INSERT INTO object_model_v2 (object_model_id, bk_tenant_id, model_id, model_name, datasource, bk_cmdb_obj_id, display_fields, inst_display_name, host_related_field, attribute_config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		1002, "tenant-dm", "custom-App", "自定义应用", "cmdb", "",
-		`[]`, "name", "", `{"config":[]}`,
+		`[]`, "name", "bk_host_id", `{"config":[]}`,
 	)
 	mustExec(t, ctx, db,
 		`INSERT INTO object_model_v2 (object_model_id, bk_tenant_id, model_id, model_name, datasource, bk_cmdb_obj_id, display_fields, inst_display_name, host_related_field, attribute_config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		1003, "tenant-dm", "custom-NullCMDB", "空映射模型", "cmdb", nil,
-		`[]`, "name", "", `{"config":[]}`,
+		`[]`, "name", "bk_host_id", `{"config":[{"bk_property_id":"env","bk_property_type":"string"}]}`,
 	)
 
 	// 9. core_v1alpha1_collect

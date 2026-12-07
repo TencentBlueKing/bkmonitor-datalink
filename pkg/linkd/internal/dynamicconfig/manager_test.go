@@ -359,7 +359,7 @@ func TestSourceIdentitySupportsDatabaseAndDameng(t *testing.T) {
 func TestAlarmLevelQuery(t *testing.T) {
 	t.Parallel()
 	if got, want := alarmLevelQuery(config.DatabaseDriverMySQL, "alarm_alarmlevel"),
-		"SELECT name, priority FROM `alarm_alarmlevel` WHERE bk_tenant_id = ? ORDER BY priority, name LIMIT 257"; got != want {
+		"SELECT name, priority FROM `alarm_alarmlevel` WHERE bk_tenant_id = CAST(? AS BINARY) ORDER BY priority, name LIMIT 257"; got != want {
 		t.Fatalf("mysql query =\n  %s\nwant:\n  %s", got, want)
 	}
 	if got, want := alarmLevelQuery(config.DatabaseDriverDM, "alarm_alarmlevel"),

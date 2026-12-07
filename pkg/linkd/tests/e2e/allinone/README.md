@@ -43,7 +43,7 @@ LINKD_E2E=1 go test -count=1 -run '^TestAllInOneElasticsearchE2E$' -v ./tests/e2
 ## 可靠 KAC 后台投递
 
 [`TestAllInOneKACDeliveryE2E`](kac_delivery_test.go) 启动真实 all-in-one 进程，以显式投递凭据启用
-projection-producer/projection-delivery/action-enqueue/action-delivery，使用真实 ES/MySQL、Redis、
+projection-producer/projection-delivery/action-enqueue/action-delivery，使用真实 Elasticsearch、Redis、
 来源发布 API 和实际 HTTP 发送器。接收端是本测试的协议模拟，不是 KAC。
 
 ```bash
@@ -78,7 +78,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout 15m \
 
 ## 策略控制与可靠投递组合
 
-[`TestAllInOneKACPolicyDeliveryE2E`](kac_policy_delivery_test.go) 使用真实 ES/MySQL、Redis、来源与
+[`TestAllInOneKACPolicyDeliveryE2E`](kac_policy_delivery_test.go) 使用真实 Elasticsearch、Redis、来源与
 策略发布、Enrich/策略引擎及正式 all-in-one 控制任务。全部触发、恢复 Event 走 Kafka/Cleaner/Worker，
 Worker 按 opening Release 自动绑定目标，关闭走管理 API；HTTP 接收端只模拟协议受理。
 
@@ -155,14 +155,14 @@ OneModel 固定实例索引名由测试代理映射到本轮独立索引，查�
 元数据为独立数据库内的最小表和合成实例。不会修改已有 Kingeye 数据库或共享 OneModel 别名。
 此用例验证 Linkd 自动任务和现行 KAC Kafka Hook，不代表 KAC 接收端集成或可靠投影任务已装配。
 
-沿用上面的连接环境变量，独立运行（`run.sh` 仍只运行基础两套 rawgen 用例）：
+沿用上面的连接环境变量，独立运行（`run.sh` 仍只运行基础 `TestAllInOneElasticsearchE2E` 用例）：
 
 ```bash
 LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneEnabledPoliciesE2E$'
 ```
 
-可在表达式末尾加 `/elasticsearch` 选择子用例（当前内部仓储已统一收口至 Elasticsearch）。单轮最多运行八分钟；等待真实定时任务、
+该用例在 Elasticsearch Repository 上运行，单轮最多运行八分钟；等待真实定时任务、
 窗口和 ES 刷新，不在测试中直接调用裁决/解屏/解除关系方法，也不强制刷新业务索引。
 结束时停止进程并清理该部署的所有来源 Stream、策略 Redis 状态、来源/策略索引、topic 和临时数据库。
 2026-10-05 补充抑制运行态读取后，ES 7.17.7 / MySQL 9.5.0 后端分别约 267/168 秒通过，每后端核对
@@ -203,7 +203,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneMergeRequestsE2E$'
 ```
 
-连接变量、单后端选择和隔离资源规则与上文一致。2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上分别约
+连接变量和隔离资源规则与上文一致。2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上分别约
 67/42 秒通过；本次两后端的父关闭检查均实际得到 advanced/progressed。关闭进程后核对 Kafka 消息，
 退出时仅清理本次部署资源，包含专属 merge-requests 租约。这里不代表 KAC 接收端已消费这些消息。
 
@@ -330,7 +330,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneDependencyShieldE2E$'
 ```
 
-同样支持在表达式末尾添加 `/elasticsearch`，单轮八分钟预算；`run.sh` 不自动运行此用例。
+该用例在 Elasticsearch Repository 上运行，单轮八分钟预算；`run.sh` 不自动运行此用例。
 2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上通过，两个后端分别约 187 秒和 96 秒；资源退出时按测试作用域清理。
 
 ## 依赖关系与解除分页容量
@@ -377,7 +377,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneTargetShieldE2E$'
 ```
 
-连接环境变量、单后端选择和每后端八分钟预算与前面的用例相同。测试代理只重写统一实例别名，
+连接环境变量和八分钟预算与前面的用例相同。测试代理只重写统一实例别名，
 拓扑路径直接使用本轮独立前缀；全部 PIT/Scroll/SQL 由真实服务执行。仅修改/删除测试专属数据并在退出时清理。
 这不覆盖服务实例 CMDB 实时来源、主机拓扑 CMDB 回源、大规模目标容量或生产 Kingeye 进程集成。
 2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上通过，两个 Repository 后端分别约 103 秒和 66 秒。

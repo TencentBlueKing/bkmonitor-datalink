@@ -120,11 +120,15 @@ func (d *DMDialector) QuoteTo(writer clause.Writer, str string) {
 	for i := 0; i < len(str); i++ {
 		switch str[i] {
 		case '"':
-			if inQuotes && i+1 < len(str) && str[i+1] == '"' {
-				i++
-				continue
+			if inQuotes {
+				if i+1 < len(str) && str[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuotes = false
+			} else if i == segStart {
+				inQuotes = true
 			}
-			inQuotes = !inQuotes
 		case '.':
 			if !inQuotes {
 				writeSegment(str[segStart:i])

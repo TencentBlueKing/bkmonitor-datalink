@@ -196,6 +196,7 @@ func TestDMDialectorQuotingAndDryRunSQL(t *testing.T) {
 		{in: `"a.b"`, want: `"a.b"`},
 		{in: `"a""b".col`, want: `"a""b"."COL"`},
 		{in: `a"b`, want: `"A""B"`},
+		{in: `a"b.col`, want: `"A""B"."COL"`},
 	}
 	for _, tc := range quoteCases {
 		var buf strings.Builder

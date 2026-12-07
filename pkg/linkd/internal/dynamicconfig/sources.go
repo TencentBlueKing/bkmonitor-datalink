@@ -70,9 +70,9 @@ type alarmLevelSource struct {
 
 func alarmLevelQuery(driver, table string) string {
 	quotedTable := sqldb.QuoteIdentifier(driver, table)
-	whereTenant := "bk_tenant_id = ?"
+	// 无论 MySQL 默认 _ci collation 还是达梦 CASE_SENSITIVE=0，均在排序和 LIMIT 之前执行精确大小写租户过滤。
+	whereTenant := "bk_tenant_id = CAST(? AS BINARY)"
 	if sqldb.NormalizeDriver(driver) == sqldb.DriverDM {
-		// 达梦在 CASE_SENSITIVE=0 下普通等值比较不区分大小写，使用 BINARY 在排序和 LIMIT 之前精确匹配租户。
 		whereTenant = "BINARY bk_tenant_id = ?"
 	}
 	return "SELECT name, priority FROM " + quotedTable + " WHERE " + whereTenant + " ORDER BY priority, name LIMIT 257"

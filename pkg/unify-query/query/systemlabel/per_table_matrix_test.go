@@ -94,7 +94,7 @@ type matrixInterface struct {
 
 // The construct matrix with a dimension for the state of the tables (016 §11.6). Unsalted and disabled: the request does
 // not decide on the label, so the expression goes out as written, as before the system label existed - except for an
-// expression with @ or a negative offset, which can read any time and so decides on it once a table has any switchover.
+// expression with @, which can read any time and so decides on it once a table has any switchover.
 // Salted and switching: the request decides on it, and the #1637 criterion holds (classifyCell). Mixed: the request
 // decides for the whole expression though only one table is salted, and the rewritten statement on that data equals
 // the statement as written on an unsalted copy.
@@ -104,7 +104,7 @@ func perTableMatrix(t *testing.T, t0 time.Time, ifaces []matrixInterface) {
 			qs, err := c.Expand(matrixNames)
 			require.NoError(t, err)
 			metrics := metricsOf(t, qs)
-			readsAnyTime := strings.Contains(qs, "@") || strings.Contains(qs, "offset -")
+			readsAnyTime := strings.Contains(qs, "@")
 			for _, state := range []string{stateUnsalted, stateSalted, stateSwitching, stateDisabled, stateMixed} {
 				if state == stateMixed && len(metrics) < 2 {
 					continue

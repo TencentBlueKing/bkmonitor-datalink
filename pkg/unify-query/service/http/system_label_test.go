@@ -780,3 +780,44 @@ func TestCapabilitiesListsTheTablesSwitchovers(t *testing.T) {
 		assert.Equal(t, []any{}, got)
 	})
 }
+
+// A structured query with an aligned time aggregation is rendered with offset -(step-1ms) (align_influxdb_result, on by
+// default). The offset only reads a step later: a table disabled long before the query does not decide on the label
+// because of it, and a salted one still does.
+func TestStructuredTimeAggregationDecidesPerTable(t *testing.T) {
+	setSystemLabel(t, true)
+	influxdb.MockSpaceRouter(metadata.InitHashID(context.Background()))
+	old := AlignInfluxdbResult
+	AlignInfluxdbResult = true
+	t.Cleanup(func() { AlignInfluxdbResult = old })
+
+	decide := func(t *testing.T) (string, bool) {
+		t.Helper()
+		ctx := metadata.InitHashID(context.Background())
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		q := &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: "1741056443", End: "1741060043", Step: "1m",
+			MetricMerge: "a", QueryList: []*structured.Query{{
+				TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total",
+				ReferenceName:       "a",
+				TimeAggregation:     structured.TimeAggregation{Function: "count_over_time", Window: "1m"},
+				AggregateMethodList: structured.AggregateMethodList{{Method: "sum", Without: true, Dimensions: []string{"pod"}}},
+			}}}
+		_, stmt, _, err := queryTsToInstanceAndStmt(ctx, q)
+		require.NoError(t, err)
+		return stmt, metadata.GetQueryParams(ctx).SystemLabelActive
+	}
+	t.Run("disabled long before", func(t *testing.T) {
+		disabledAt := int64(1720000300)
+		saltTables(t, saltedSince2023, routerInfluxdb.SaltSwitchover{Kind: "disable", From: 1720000000, To: &disabledAt, Applied: true})
+		stmt, active := decide(t)
+		assert.Contains(t, stmt, "offset -", "the aligned rendering")
+		assert.False(t, active)
+		assert.NotContains(t, stmt, "bk_salt")
+	})
+	t.Run("salted", func(t *testing.T) {
+		saltTables(t, saltedSince2023)
+		stmt, active := decide(t)
+		assert.True(t, active)
+		assert.Contains(t, stmt, "bk_salt")
+	})
+}

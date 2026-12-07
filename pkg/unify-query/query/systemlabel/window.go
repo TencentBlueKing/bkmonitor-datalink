@@ -31,44 +31,68 @@ type Window struct {
 	Unbounded bool
 }
 
+// defaultSubqueryStep is a subquery's step when neither it nor the query gives one (Prometheus' default evaluation
+// interval).
+const defaultSubqueryStep = time.Minute
+
 // ReadWindow is the time expr reads when evaluated over [start, end] with step (0 for an instant query) and the given
-// lookback delta. A range query's start is first taken down to a multiple of step and one step further back. Each
-// selector then reaches back by its own range and offset plus the range and offset of every subquery around it - added
-// up, not the largest of them: max_over_time(rate(x[1h])[1d:5m]) reads 1d + 1h back - the deepest reach of all
-// selectors is taken, and the lookback delta is added on top. An @ modifier or a negative offset on a selector or a
-// subquery lets the expression read outside [start, end] in either direction, so the window is then unbounded.
+// lookback delta. It errs on the wide side of what VictoriaMetrics reads:
+//   - a range query's start is taken down to a multiple of step and one step further back, and its end one step further
+//     on (VM rounds the end up to the step when it returns many points);
+//   - each selector reaches back by its own range and offset plus, for every subquery around it, that subquery's range,
+//     offset and two of its steps (VM starts a subquery one of its steps early, and a selector without a range inside it
+//     reads back one subquery step) - added up, not the largest of them: max_over_time(rate(x[1h])[1d:5m]) reads
+//     1d + 1h + 10m back - and the deepest reach of all selectors is taken, with the lookback delta on top;
+//   - a negative offset reads after the evaluation time, so the window's end moves on by the largest such offset (offsets
+//     add up through subqueries too). Structured queries get one routinely: aligned time aggregations are rendered with
+//     offset -(step-1ms);
+//   - an @ modifier (a timestamp, start() or end()) on a selector or a subquery evaluates it at a fixed time, which may
+//     lie anywhere, so the window is then unbounded.
 func ReadWindow(expr parser.Expr, start, end time.Time, step, lookbackDelta time.Duration) Window {
 	w := Window{Start: start, End: end}
 	if ms := step.Milliseconds(); ms > 0 {
 		w.Start = time.UnixMilli(start.UnixMilli() - start.UnixMilli()%ms).In(start.Location()).Add(-step)
+		w.End = end.Add(step)
 	}
-	var reach time.Duration
+	subqueryStep := func(s *parser.SubqueryExpr) time.Duration {
+		switch {
+		case s.Step > 0:
+			return s.Step
+		case step > 0:
+			return step
+		}
+		return defaultSubqueryStep
+	}
+	var back, forward time.Duration
 	if expr != nil {
 		parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
 			switch n := node.(type) {
 			case *parser.SubqueryExpr:
-				if n.Timestamp != nil || n.StartOrEnd != 0 || n.OriginalOffset < 0 {
+				if n.Timestamp != nil || n.StartOrEnd != 0 {
 					w.Unbounded = true
 				}
 			case *parser.VectorSelector:
-				if n.Timestamp != nil || n.StartOrEnd != 0 || n.OriginalOffset < 0 {
+				if n.Timestamp != nil || n.StartOrEnd != 0 {
 					w.Unbounded = true
 				}
-				back := n.OriginalOffset
+				reach, offset := time.Duration(0), n.OriginalOffset
 				for _, ancestor := range path {
 					switch a := ancestor.(type) {
 					case *parser.MatrixSelector:
-						back += a.Range
+						reach += a.Range
 					case *parser.SubqueryExpr:
-						back += a.Range + a.OriginalOffset
+						reach += a.Range + 2*subqueryStep(a)
+						offset += a.OriginalOffset
 					}
 				}
-				reach = max(reach, back)
+				back = max(back, reach+offset)
+				forward = max(forward, -offset)
 			}
 			return nil
 		})
 	}
-	w.Start = w.Start.Add(-reach - lookbackDelta)
+	w.Start = w.Start.Add(-back - lookbackDelta)
+	w.End = w.End.Add(forward)
 	return w
 }
 
@@ -76,8 +100,10 @@ func ReadWindow(expr parser.Expr, start, end time.Time, step, lookbackDelta time
 // window ends no earlier than the first switchover's From less the late margin: Salt is written as the data arrives,
 // so a point that comes late (a host buffer, a resend, the backlog replayed after the switchover) carries a timestamp
 // before From. An attempt that did not take effect counts as well, since it may have written part of its data. The one
-// exception is a table whose last switchover is a disable that took effect, read from no earlier than its To plus the
-// clock skew margin. An unbounded window may always hold Salt once the table has a switchover.
+// exception is a table whose last switchover (by From) is a disable that took effect, with every switchover closed, read
+// from no earlier than the latest To of them all plus the clock skew margin: attempts can overlap, and one that closes
+// after the disable (a failed rekey) or has not closed may write Salt after it. An unbounded window may always hold Salt
+// once the table has a switchover.
 func MaySalt(switchovers []Switchover, w Window) bool {
 	if len(switchovers) == 0 {
 		return false
@@ -97,9 +123,19 @@ func MaySalt(switchovers []Switchover, w Window) bool {
 	if w.End.Before(time.Unix(first.From, 0).Add(-LateMargin())) {
 		return false
 	}
-	if last.Kind == KindDisable && last.Applied && last.To != nil &&
-		!w.Start.Before(time.Unix(*last.To, 0).Add(ClockSkewMargin())) {
-		return false
+	if last.Kind == KindDisable && last.Applied {
+		var latestTo int64
+		for i, s := range switchovers {
+			if s.To == nil {
+				return true
+			}
+			if i == 0 || *s.To > latestTo {
+				latestTo = *s.To
+			}
+		}
+		if !w.Start.Before(time.Unix(latestTo, 0).Add(ClockSkewMargin())) {
+			return false
+		}
 	}
 	return true
 }

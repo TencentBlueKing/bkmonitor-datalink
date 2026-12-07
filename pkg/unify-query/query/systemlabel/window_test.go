@@ -19,8 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The expectations below are written out by hand from the rules (start taken down to the step and one step back,
-// reaches added up through subqueries, the lookback delta on top), not computed with the code under test.
+// The expectations below are written out by hand from the rules (a range query's start taken down to the step and one
+// step back and its end one step on, reaches added up through subqueries with two subquery steps each, the largest
+// negative offset moving the end, the lookback delta on top), not computed with the code under test.
 
 const lookback = 5 * time.Minute
 
@@ -44,35 +45,41 @@ func window(t *testing.T, q string, start, end time.Time, step time.Duration) Wi
 }
 
 func TestReadWindowReachesBack(t *testing.T) {
+	prevDay := func(clock string) time.Time { return at(clock).AddDate(0, 0, -1) }
 	for _, c := range []struct {
-		name, q    string
-		start, end time.Time
-		step       time.Duration
-		want       time.Time
+		name, q            string
+		start, end         time.Time
+		step               time.Duration
+		wantStart, wantEnd time.Time
 	}{
-		{"instant selector", `x`, at("12:00:00"), at("12:00:00"), 0, at("11:55:00")},
-		{"range query start down to the step and one step back", `x`, at("12:00:30"), at("13:00:00"), time.Minute, at("11:54:00")},
-		{"range selector", `rate(x[1h])`, at("12:00:00"), at("12:00:00"), 0, at("10:55:00")},
-		{"subquery reaches add up, not the largest", `max_over_time(rate(x[1h])[1d:5m])`, at("12:00:00"), at("12:00:00"), 0, at("10:55:00").AddDate(0, 0, -1)},
-		{"selector offset", `x offset 1d`, at("12:00:00"), at("12:00:00"), 0, at("11:55:00").AddDate(0, 0, -1)},
-		{"range selector offset", `rate(x[5m] offset 1d)`, at("12:00:00"), at("12:00:00"), 0, at("11:50:00").AddDate(0, 0, -1)},
-		{"subquery offset", `max_over_time(x[1h:5m] offset 2h)`, at("12:00:00"), at("12:00:00"), 0, at("08:55:00")},
-		{"deepest selector", `rate(a[5m]) + rate(b[2h])`, at("12:00:00"), at("12:00:00"), 0, at("09:55:00")},
+		{"instant selector", `x`, at("12:00:00"), at("12:00:00"), 0, at("11:55:00"), at("12:00:00")},
+		{"range query: start down to the step and one step back, end one step on", `x`, at("12:00:30"), at("13:00:00"), time.Minute, at("11:54:00"), at("13:01:00")},
+		{"range selector", `rate(x[1h])`, at("12:00:00"), at("12:00:00"), 0, at("10:55:00"), at("12:00:00")},
+		{"subquery reaches add up, not the largest", `max_over_time(rate(x[1h])[1d:5m])`, at("12:00:00"), at("12:00:00"), 0, prevDay("10:45:00"), at("12:00:00")},
+		{"selector offset", `x offset 1d`, at("12:00:00"), at("12:00:00"), 0, prevDay("11:55:00"), at("12:00:00")},
+		{"range selector offset", `rate(x[5m] offset 1d)`, at("12:00:00"), at("12:00:00"), 0, prevDay("11:50:00"), at("12:00:00")},
+		{"subquery offset", `max_over_time(x[1h:5m] offset 2h)`, at("12:00:00"), at("12:00:00"), 0, at("08:45:00"), at("12:00:00")},
+		{"deepest selector", `rate(a[5m]) + rate(b[2h])`, at("12:00:00"), at("12:00:00"), 0, at("09:55:00"), at("12:00:00")},
+		{"negative offset moves the end", `x offset -1h`, at("12:00:00"), at("12:00:00"), 0, at("11:55:00"), at("13:00:00")},
+		// What a structured query with an aligned time aggregation renders: offset -(step-1ms).
+		{"aligned time aggregation", `count_over_time(x[1m] offset -59s999ms)`, at("12:00:30"), at("13:00:00"), time.Minute,
+			at("11:53:59").Add(999 * time.Millisecond), at("13:01:59").Add(999 * time.Millisecond)},
+		{"subquery negative offset", `max_over_time(x[1h:5m] offset -5m)`, at("12:00:00"), at("12:00:00"), 0, at("10:50:00"), at("12:05:00")},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := window(t, c.q, c.start, c.end, c.step)
 			assert.False(t, w.Unbounded)
-			assert.Equal(t, c.want, w.Start)
-			assert.Equal(t, c.end, w.End)
+			assert.Equal(t, c.wantStart, w.Start)
+			assert.Equal(t, c.wantEnd, w.End)
 		})
 	}
 }
 
-// An @ modifier or a negative offset can read before the start or after the end, so the window is unbounded.
-func TestReadWindowUnboundedByAtAndNegativeOffset(t *testing.T) {
+// An @ modifier evaluates its selector or subquery at a fixed time, which may lie anywhere, so the window is unbounded.
+func TestReadWindowUnboundedByAt(t *testing.T) {
 	for _, q := range []string{
-		`x offset -1h`, `x @ end()`, `x @ start()`, `x @ 1767261600`, `rate(x[5m] @ end())`,
-		`max_over_time(x[1h:] @ end())`, `max_over_time(x[1h:5m] offset -5m)`, `sum(x) + y @ 1767261600`,
+		`x @ end()`, `x @ start()`, `x @ 1767261600`, `rate(x[5m] @ end())`,
+		`max_over_time(x[1h:] @ end())`, `sum(x) + y @ 1767261600`,
 	} {
 		w := window(t, q, at("12:00:00"), at("13:00:00"), time.Minute)
 		assert.True(t, w.Unbounded, q)
@@ -87,6 +94,16 @@ func enabledAt10() []Switchover {
 // Enabled at 10:00, disabled at 12:00 (closed 12:05); applied tells whether the disable took effect.
 func disabledAt12(applied bool) []Switchover {
 	return append(enabledAt10(), Switchover{Kind: KindDisable, From: secs(at("12:00:00")), To: ptr(secs(at("12:05:00"))), Applied: applied})
+}
+
+// Enabled at 10:00, a rekey from 11:00 that did not take effect and closed at rekeyTo (nil: still open), disabled at
+// 12:00 (closed 12:05, applied).
+func overlapping(rekeyTo *int64) []Switchover {
+	return []Switchover{
+		enabledAt10()[0],
+		{Kind: "rekey", From: secs(at("11:00:00")), To: rekeyTo},
+		disabledAt12(true)[1],
+	}
 }
 
 func TestMaySalt(t *testing.T) {
@@ -111,6 +128,11 @@ func TestMaySalt(t *testing.T) {
 		{"an enable that failed still counts", []Switchover{{Kind: "enable", From: secs(at("10:00:00")), To: ptr(secs(at("10:05:00")))}}, Window{Start: at("11:00:00"), End: at("12:00:00")}, true},
 		{"enabled again after an applied disable", append(disabledAt12(true), Switchover{Kind: "enable", From: secs(at("14:00:00")), To: ptr(secs(at("14:05:00"))), Applied: true}), Window{Start: at("12:30:00"), End: at("13:00:00")}, true},
 		{"the last by from, not by position", []Switchover{disabledAt12(true)[1], enabledAt10()[0]}, Window{Start: at("12:15:00"), End: at("13:00:00")}, false},
+		// A rekey from 11:00 that failed and closed only at 13:00, after the disable closed: it may have written Salt
+		// until 13:00, so reads are free of it from 13:10 on, not 12:15.
+		{"an attempt closing after the disable", overlapping(ptr(secs(at("13:00:00")))), Window{Start: at("12:15:00"), End: at("13:00:00")}, true},
+		{"after the latest to plus S", overlapping(ptr(secs(at("13:00:00")))), Window{Start: at("13:10:00"), End: at("14:00:00")}, false},
+		{"an attempt still open", overlapping(nil), Window{Start: at("15:00:00"), End: at("16:00:00")}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			assert.Equal(t, c.want, MaySalt(c.switchovers, c.w))

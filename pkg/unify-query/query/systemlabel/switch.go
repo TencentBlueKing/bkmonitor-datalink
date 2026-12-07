@@ -45,10 +45,6 @@ const EnabledConfigPath = "query.system_label.bk_salt.enabled"
 // its own earlier timestamp. A point later than this shows as one more series with Salt. Default 1h.
 const LateMarginConfigPath = "query.system_label.bk_salt.late_margin"
 
-// ClockSkewMarginConfigPath is how far a data source's clock may run ahead: a table whose last switchover is a disable
-// that took effect is read as free of Salt only from that switchover's To plus this margin. Default 10m.
-const ClockSkewMarginConfigPath = "query.system_label.bk_salt.clock_skew_margin"
-
 // Capability is the name under which the capabilities endpoint reports the handling, so that the side turning Salt on
 // for a table can check every query instance first.
 const Capability = "bk_salt_system_label"
@@ -62,9 +58,8 @@ const (
 )
 
 var (
-	enabled         atomic.Bool
-	lateMargin      atomic.Int64
-	clockSkewMargin atomic.Int64
+	enabled    atomic.Bool
+	lateMargin atomic.Int64
 )
 
 // Enabled reports the switch. Off, Active is false for every request, so nothing in this package changes a query.
@@ -76,14 +71,8 @@ func SetEnabled(on bool) { enabled.Store(on) }
 // LateMargin is LateMarginConfigPath's value.
 func LateMargin() time.Duration { return time.Duration(lateMargin.Load()) }
 
-// ClockSkewMargin is ClockSkewMarginConfigPath's value.
-func ClockSkewMargin() time.Duration { return time.Duration(clockSkewMargin.Load()) }
-
-// SetMargins sets both margins; LoadConfig calls it from the configuration, tests call it directly.
-func SetMargins(late, clockSkew time.Duration) {
-	lateMargin.Store(int64(late))
-	clockSkewMargin.Store(int64(clockSkew))
-}
+// SetLateMargin sets the late margin; LoadConfig calls it from the configuration, tests call it directly.
+func SetLateMargin(late time.Duration) { lateMargin.Store(int64(late)) }
 
 // CapabilityState is the value the capabilities endpoint reports for Capability.
 func CapabilityState() string {
@@ -93,34 +82,27 @@ func CapabilityState() string {
 	return Disabled
 }
 
-const (
-	defaultLateMargin      = time.Hour
-	defaultClockSkewMargin = 10 * time.Minute
-)
+const defaultLateMargin = time.Hour
 
 func setDefaultConfig() {
 	viper.SetDefault(EnabledConfigPath, true)
 	viper.SetDefault(LateMarginConfigPath, defaultLateMargin)
-	viper.SetDefault(ClockSkewMarginConfigPath, defaultClockSkewMargin)
 }
 
-// LoadConfig reads the switch and the margins from the configuration (file, environment or default). A margin that is
-// not a positive duration falls back to its default: a zero margin would read late points as free of Salt.
+// LoadConfig reads the switch and the late margin from the configuration (file, environment or default). A margin that
+// is not a positive duration falls back to the default: a zero margin would read late points as free of Salt.
 func LoadConfig() {
 	SetEnabled(viper.GetBool(EnabledConfigPath))
-	late, skew := viper.GetDuration(LateMarginConfigPath), viper.GetDuration(ClockSkewMarginConfigPath)
+	late := viper.GetDuration(LateMarginConfigPath)
 	if late <= 0 {
 		late = defaultLateMargin
 	}
-	if skew <= 0 {
-		skew = defaultClockSkewMargin
-	}
-	SetMargins(late, skew)
+	SetLateMargin(late)
 }
 
 func init() {
-	// The margins hold their defaults before any configuration is read (and in tests that never read one).
-	SetMargins(defaultLateMargin, defaultClockSkewMargin)
+	// The late margin holds its default before any configuration is read (and in tests that never read one).
+	SetLateMargin(defaultLateMargin)
 	if err := eventbus.EventBus.Subscribe(eventbus.EventSignalConfigPreParse, setDefaultConfig); err != nil {
 		fmt.Printf("failed to subscribe event->[%s] for system label default config.", eventbus.EventSignalConfigPreParse)
 	}

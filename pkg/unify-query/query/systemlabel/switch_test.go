@@ -71,30 +71,23 @@ func TestSwitchFollowsTheConfiguration(t *testing.T) {
 	assert.True(t, Enabled())
 }
 
-// The margins default to 1h and 10m, follow the configuration, and fall back to the default when not positive.
-func TestMarginsFollowTheConfiguration(t *testing.T) {
-	oldLate, oldSkew := viper.Get(LateMarginConfigPath), viper.Get(ClockSkewMarginConfigPath)
+// The late margin defaults to 1h, follows the configuration, and falls back to the default when not positive.
+func TestLateMarginFollowsTheConfiguration(t *testing.T) {
+	old := viper.Get(LateMarginConfigPath)
 	t.Cleanup(func() {
-		viper.Set(LateMarginConfigPath, oldLate)
-		viper.Set(ClockSkewMarginConfigPath, oldSkew)
-		SetMargins(time.Hour, 10*time.Minute)
+		viper.Set(LateMarginConfigPath, old)
+		SetLateMargin(time.Hour)
 	})
 	setDefaultConfig()
 	viper.Set(LateMarginConfigPath, nil)
-	viper.Set(ClockSkewMarginConfigPath, nil)
 	LoadConfig()
 	assert.Equal(t, time.Hour, LateMargin())
-	assert.Equal(t, 10*time.Minute, ClockSkewMargin())
 
 	viper.Set(LateMarginConfigPath, "30m")
-	viper.Set(ClockSkewMarginConfigPath, "2m")
 	LoadConfig()
 	assert.Equal(t, 30*time.Minute, LateMargin())
-	assert.Equal(t, 2*time.Minute, ClockSkewMargin())
 
 	viper.Set(LateMarginConfigPath, "0s")
-	viper.Set(ClockSkewMarginConfigPath, "-1m")
 	LoadConfig()
 	assert.Equal(t, time.Hour, LateMargin())
-	assert.Equal(t, 10*time.Minute, ClockSkewMargin())
 }

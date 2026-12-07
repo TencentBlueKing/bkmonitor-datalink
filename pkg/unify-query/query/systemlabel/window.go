@@ -21,9 +21,6 @@ import (
 // (result_table_detail.salt_switchovers): From and To are Unix seconds, To is nil until the attempt is closed.
 type Switchover = influxdb.SaltSwitchover
 
-// KindDisable is the switchover that stops the ingestion writing Salt.
-const KindDisable = "disable"
-
 // Window is the time a query reads from storage: [Start, End], or all time when Unbounded.
 type Window struct {
 	Start     time.Time
@@ -96,14 +93,12 @@ func ReadWindow(expr parser.Expr, start, end time.Time, step, lookbackDelta time
 	return w
 }
 
-// MaySalt tells whether a table with these switchovers may hold Salt in w. It may once it has a switchover and the
-// window ends no earlier than the first switchover's From less the late margin: Salt is written as the data arrives,
-// so a point that comes late (a host buffer, a resend, the backlog replayed after the switchover) carries a timestamp
-// before From. An attempt that did not take effect counts as well, since it may have written part of its data. The one
-// exception is a table whose last switchover (by From) is a disable that took effect, with every switchover closed, read
-// from no earlier than the latest To of them all plus the clock skew margin: attempts can overlap, and one that closes
-// after the disable (a failed rekey) or has not closed may write Salt after it. An unbounded window may always hold Salt
-// once the table has a switchover.
+// MaySalt tells whether a table with these switchovers may hold Salt in w: once it has a switchover, unless the window
+// ends before the first switchover's From less the late margin. Salt is written as the data arrives, so a point that
+// comes late (a host buffer, a resend, the backlog replayed after the switchover) carries a timestamp before From.
+// Every switchover counts, a disable included and an attempt that did not take effect too: data salted before a disable
+// stays salted, and rewriting a statement over data without Salt does not change its result, so there is nothing to
+// gain from deciding a table free of Salt again. An unbounded window may hold Salt once the table has a switchover.
 func MaySalt(switchovers []Switchover, w Window) bool {
 	if len(switchovers) == 0 {
 		return false
@@ -111,33 +106,11 @@ func MaySalt(switchovers []Switchover, w Window) bool {
 	if w.Unbounded {
 		return true
 	}
-	first, last := switchovers[0], switchovers[0]
+	first := switchovers[0].From
 	for _, s := range switchovers[1:] {
-		if s.From < first.From {
-			first = s
-		}
-		if s.From >= last.From {
-			last = s
-		}
+		first = min(first, s.From)
 	}
-	if w.End.Before(time.Unix(first.From, 0).Add(-LateMargin())) {
-		return false
-	}
-	if last.Kind == KindDisable && last.Applied {
-		var latestTo int64
-		for i, s := range switchovers {
-			if s.To == nil {
-				return true
-			}
-			if i == 0 || *s.To > latestTo {
-				latestTo = *s.To
-			}
-		}
-		if !w.Start.Before(time.Unix(latestTo, 0).Add(ClockSkewMargin())) {
-			return false
-		}
-	}
-	return true
+	return !w.End.Before(time.Unix(first, 0).Add(-LateMargin()))
 }
 
 // Active is the decision a request makes once: the switch is on and at least one of the tables it reads may hold Salt

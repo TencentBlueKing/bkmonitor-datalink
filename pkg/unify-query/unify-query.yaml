@@ -69,15 +69,14 @@ query:
   # bk_salt 系统标签。每个请求开始时按它读到的表判一次：只有某张表在读窗口内可能有盐（路由里有这张表的盐值切换区间），
   # 整条请求才改写、去盐、合并；其余请求原样执行，没有切换区间的环境与不处理系统标签时完全相同。
   # enabled 是紧急关断：关掉后任何请求都不改写，已开盐表上的 bk_salt 变回普通标签（without 按盐值拆开、两表二元运算可能匹配不上），
-  # 只在 UQ 自身出缺陷时使用。late_margin：迟到余量，切换前这么久的点也按可能有盐处理；clock_skew_margin：数据源时钟超前的余量，
-  # 已生效的关盐之后再过这么久才按无盐处理。
+  # 只在 UQ 自身出缺陷时使用。late_margin：迟到余量，切换前这么久的点也按可能有盐处理。表一旦有过切换区间（关盐也算），
+  # 之后的请求都按可能有盐处理：在无盐数据上改写不改变结果。
   # 开盐（或改盐值键）时新旧序列在时间上重叠的那段，二元运算和 group_left 一侧会被 VM 报重复序列，跨过重叠段的区间查询整段失败、
   # 过后恢复；旧序列仍在回看窗口内时 sum、count 等聚合偏大。这些是已接受的已知问题，详见 query/systemlabel/switch.go。
   system_label:
     bk_salt:
       enabled: true
       late_margin: 1h
-      clock_skew_margin: 10m
   down_sampled:
     enable: true
     bucket:

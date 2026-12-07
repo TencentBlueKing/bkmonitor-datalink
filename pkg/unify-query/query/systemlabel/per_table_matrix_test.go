@@ -11,7 +11,6 @@ package systemlabel
 
 import (
 	"sort"
-	"strings"
 	"testing"
 	"time"
 
@@ -28,7 +27,7 @@ const (
 	stateUnsalted  = "unsalted"  // no switchover
 	stateSalted    = "salted"    // enabled long before the read window
 	stateSwitching = "switching" // enabling within the read window, not closed yet
-	stateDisabled  = "disabled"  // enabled, then disabled (applied) long before the read window
+	stateDisabled  = "disabled"  // enabled, then disabled (applied) long before the read window: still decides on it
 	stateMixed     = "mixed"     // one table the expression reads is salted, the others have no switchover
 )
 
@@ -46,7 +45,7 @@ func switchoversIn(state string, t0 time.Time) []Switchover {
 	case stateDisabled:
 		return []Switchover{
 			{Kind: "enable", From: at(-10 * day), To: ptr(at(-10*day + 300)), Applied: true},
-			{Kind: KindDisable, From: at(-5 * day), To: ptr(at(-5*day + 300)), Applied: true},
+			{Kind: "disable", From: at(-5 * day), To: ptr(at(-5*day + 300)), Applied: true},
 		}
 	}
 	return nil
@@ -71,6 +70,17 @@ func metricsOf(t *testing.T, qs string) []string {
 	return out
 }
 
+// keptLabels is a result as the query path returns it for a request that did not decide on the label: each series'
+// labels built with keep set.
+func keptLabels(m promql.Matrix) promql.Matrix {
+	out := make(promql.Matrix, 0, len(m))
+	for _, s := range m {
+		ls, _ := Labels(s.Metric.Map(), true)
+		out = append(out, promql.Series{Metric: ls, Points: s.Points})
+	}
+	return out
+}
+
 // mixedData is matrixData with only metric's series carrying the label.
 func mixedData(metric string) []oracleSeries {
 	out := make([]oracleSeries, 0, len(matrixData))
@@ -92,19 +102,17 @@ type matrixInterface struct {
 	step       time.Duration
 }
 
-// The construct matrix with a dimension for the state of the tables (016 §11.6). Unsalted and disabled: the request does
-// not decide on the label, so the expression goes out as written, as before the system label existed - except for an
-// expression with @, which can read any time and so decides on it once a table has any switchover.
-// Salted and switching: the request decides on it, and the #1637 criterion holds (classifyCell). Mixed: the request
-// decides for the whole expression though only one table is salted, and the rewritten statement on that data equals
-// the statement as written on an unsalted copy.
+// The construct matrix with a dimension for the state of the tables (016 §11.6). Unsalted: the request does not decide
+// on the label, so the expression goes out as written and its result keeps every label, exactly as before the system
+// label existed. Salted, switching and disabled (a table once salted stays decided on): the request decides on it, and
+// the #1637 criterion holds (classifyCell). Mixed: the request decides for the whole expression though only one table
+// is salted, and the rewritten statement on that data equals the statement as written on an unsalted copy.
 func perTableMatrix(t *testing.T, t0 time.Time, ifaces []matrixInterface) {
 	for _, iface := range ifaces {
 		for _, c := range systemlabeltest.Constructs() {
 			qs, err := c.Expand(matrixNames)
 			require.NoError(t, err)
 			metrics := metricsOf(t, qs)
-			readsAnyTime := strings.Contains(qs, "@")
 			for _, state := range []string{stateUnsalted, stateSalted, stateSwitching, stateDisabled, stateMixed} {
 				if state == stateMixed && len(metrics) < 2 {
 					continue
@@ -124,15 +132,20 @@ func perTableMatrix(t *testing.T, t0 time.Time, ifaces []matrixInterface) {
 					active := Active(tables, ReadWindow(expr, iface.start, iface.end, iface.step, 5*time.Minute))
 
 					// An expression reading no table (pi(), time(), scalar arithmetic) cannot read the label.
-					wantActive := len(metrics) > 0 && (state == stateSalted || state == stateSwitching || state == stateMixed ||
-						(state == stateDisabled && readsAnyTime))
+					wantActive := len(metrics) > 0 && state != stateUnsalted
 					require.Equal(t, wantActive, active)
 					on := func(data string) func(string) (promql.Matrix, string) {
 						return func(q string) (promql.Matrix, string) { return iface.run(t, data, q) }
 					}
 					switch {
 					case !active:
-						// Sent as written: the statement is the one sent before the system label existed.
+						// Sent as written, every label kept: on the unsalted data the result is the statement's own,
+						// as before the system label existed.
+						want, wantErr := iface.run(t, "plain", qs)
+						if wantErr != "" {
+							return
+						}
+						require.Equal(t, canonical(want), canonical(keptLabels(want)), qs)
 					case state == stateMixed:
 						want, wantErr := iface.run(t, "plain", qs)
 						if wantErr != "" {

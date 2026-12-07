@@ -939,3 +939,27 @@ func TestUndecidedRequestsAnswerAsWithTheSwitchOff(t *testing.T) {
 		})
 	}
 }
+
+// /check from the routes, through checkQueryTsData: the preview of a query over a table without a switchover is the
+// statement as written, over a salted table it is rewritten, as the query path sends them.
+func TestCheckPreviewFromTheRoutes(t *testing.T) {
+	setSystemLabel(t, true)
+	influxdb.MockSpaceRouter(metadata.InitHashID(context.Background()))
+	preview := func(t *testing.T) string {
+		t.Helper()
+		ctx := metadata.InitHashID(context.Background())
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		q := &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: "1741056443", End: "1741060043", Step: "1m",
+			MetricMerge: "sum without (pod) (a)", QueryList: []*structured.Query{{
+				TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total", ReferenceName: "a",
+			}}}
+		_, _, err := checkQueryTsData(ctx, q)
+		require.NoError(t, err)
+		return metadata.GetCheckPreviewMetricQL(ctx)
+	}
+	plain := preview(t)
+	assert.Contains(t, plain, "sum without (pod) (")
+	assert.NotContains(t, plain, systemlabel.Salt)
+	saltTables(t, saltedSince2023)
+	assert.Contains(t, preview(t), "sum without (pod, bk_salt) (")
+}

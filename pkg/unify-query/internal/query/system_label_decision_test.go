@@ -53,7 +53,7 @@ func TestSystemLabelDecisionCoversTheWholeRequest(t *testing.T) {
 
 	expand, active := decide(t, `a / b`)
 	assert.True(t, active, "one salted table decides for the whole expression")
-	assert.Equal(t, []string{"t.salted"}, expand.SaltTables)
+	assert.Equal(t, []string{"rt_a"}, expand.SaltTables)
 
 	expand, active = decide(t, `sum(b)`)
 	assert.False(t, active, "the salted table is not read")
@@ -62,5 +62,77 @@ func TestSystemLabelDecisionCoversTheWholeRequest(t *testing.T) {
 	systemlabel.SetEnabled(false)
 	expand, active = decide(t, `a / b`)
 	assert.False(t, active, "the switch is the emergency stop")
-	assert.Equal(t, []string{"t.salted"}, expand.SaltTables)
+	assert.Equal(t, []string{"rt_a"}, expand.SaltTables)
+}
+
+// A metric with a separate table is queried through the main table's TableID with its own vm_rt and switchovers
+// (structured SpaceFilter.GetMetricSepRT). Only the separate table is salted (the main table's switchover comes after the
+// query): the request decides on the label, whichever of the two comes last.
+func TestSystemLabelDecisionKeepsSeparateTablesApart(t *testing.T) {
+	metadata.InitMetadata()
+	old := systemlabel.Enabled()
+	systemlabel.SetEnabled(true)
+	t.Cleanup(func() { systemlabel.SetEnabled(old) })
+
+	start, end := time.Unix(1741056000, 0), time.Unix(1741059600, 0)
+	main := &metadata.Query{TableID: "t.main", VmRt: "rt_main", VmCondition: `__name__="m_value", result_table_id="rt_main"`,
+		SaltSwitchovers: []metadata.SaltSwitchover{{Kind: "enable", From: end.Unix() + 3*3600}}}
+	separate := &metadata.Query{TableID: "t.main", VmRt: "rt_sep", VmCondition: `__name__="m_value", result_table_id="rt_sep"`,
+		SaltSwitchovers: []metadata.SaltSwitchover{{Kind: "enable", From: start.Unix() - 86400}}}
+	for _, order := range [][]*metadata.Query{{separate, main}, {main, separate}} {
+		ctx := metadata.InitHashID(context.Background())
+		metadata.GetQueryParams(ctx).SetTime(start, start, end, time.Minute, "s", "UTC").SetLookBackDelta(5 * time.Minute)
+		expr, err := parser.ParseExpr(`a`)
+		require.NoError(t, err)
+		expand, err := ToVmExpandForExpression(ctx, metadata.QueryReference{"a": {{QueryList: order}}}, expr)
+		require.NoError(t, err)
+		assert.True(t, metadata.GetQueryParams(ctx).SystemLabelActive, "first %s", order[0].VmRt)
+		assert.Equal(t, []string{"rt_sep"}, expand.SaltTables)
+	}
+}
+
+// Alias tables share a vm_rt; metadata publishes the vm_rt's switchovers to each of them. Either alias, or both, decide
+// on the label.
+func TestSystemLabelDecisionOnAliasTablesSharingAVmRt(t *testing.T) {
+	metadata.InitMetadata()
+	old := systemlabel.Enabled()
+	systemlabel.SetEnabled(true)
+	t.Cleanup(func() { systemlabel.SetEnabled(old) })
+
+	start, end := time.Unix(1741056000, 0), time.Unix(1741059600, 0)
+	switchovers := []metadata.SaltSwitchover{{Kind: "enable", From: start.Unix() - 86400}}
+	alias := func(table, ref string) *metadata.Query {
+		return &metadata.Query{TableID: table, VmRt: "rt_shared", VmCondition: metadata.VmCondition(`__name__="` + ref + `_value", result_table_id="rt_shared"`),
+			SaltSwitchovers: switchovers}
+	}
+	qr := metadata.QueryReference{
+		"a": {{QueryList: []*metadata.Query{alias("t.alias_a", "a")}}},
+		"b": {{QueryList: []*metadata.Query{alias("t.alias_b", "b")}}},
+	}
+	for _, q := range []string{`a`, `b`, `a / b`} {
+		ctx := metadata.InitHashID(context.Background())
+		metadata.GetQueryParams(ctx).SetTime(start, start, end, time.Minute, "s", "UTC").SetLookBackDelta(5 * time.Minute)
+		expr, err := parser.ParseExpr(q)
+		require.NoError(t, err)
+		expand, err := ToVmExpandForExpression(ctx, qr, expr)
+		require.NoError(t, err)
+		assert.True(t, metadata.GetQueryParams(ctx).SystemLabelActive, q)
+		assert.Equal(t, []string{"rt_shared"}, expand.SaltTables, q)
+	}
+}
+
+// A request without its time range set reads anything: a table whose switchover is far in the future still decides.
+func TestSystemLabelDecisionWithoutTimeRange(t *testing.T) {
+	metadata.InitMetadata()
+	old := systemlabel.Enabled()
+	systemlabel.SetEnabled(true)
+	t.Cleanup(func() { systemlabel.SetEnabled(old) })
+
+	ctx := metadata.InitHashID(context.Background())
+	expr, err := parser.ParseExpr(`a`)
+	require.NoError(t, err)
+	_, err = ToVmExpandForExpression(ctx, metadata.QueryReference{"a": {{QueryList: []*metadata.Query{{TableID: "t", VmRt: "rt",
+		VmCondition: `__name__="a_value", result_table_id="rt"`, SaltSwitchovers: []metadata.SaltSwitchover{{Kind: "enable", From: 4102444800}}}}}}}, expr)
+	require.NoError(t, err)
+	assert.True(t, metadata.GetQueryParams(ctx).SystemLabelActive)
 }

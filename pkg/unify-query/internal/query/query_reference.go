@@ -105,6 +105,8 @@ func decideSystemLabel(ctx context.Context, expr parser.Expr, expand *metadata.V
 		return
 	}
 	window := systemlabel.ReadWindow(expr, params.Start, params.End, params.Step, params.LookBackDelta)
+	// A request without its time range set reads anything.
+	window.Unbounded = window.Unbounded || params.Start.IsZero() || params.End.IsZero()
 	expand.SaltTables = nil
 	for table, switchovers := range expand.SaltSwitchovers {
 		if systemlabel.MaySalt(switchovers, window) {
@@ -158,8 +160,13 @@ func ToVmExpand(ctx context.Context, qr metadata.QueryReference) *metadata.VmExp
 					StorageName: query.StorageName,
 				}
 				if len(query.SaltSwitchovers) > 0 {
-					// By table, not vm_rt: the route is per table (and tenant), and tables can share a vm_rt.
-					saltSwitchovers[query.TableID] = query.SaltSwitchovers
+					// By vm_rt, where the ingestion writes Salt, as a union of what each query brings. metadata
+					// publishes the same switchovers to every table_id sharing a vm_rt (alias tables); the union only
+					// backs that up within one request. A metric's separate table (structured
+					// SpaceFilter.GetMetricSepRT) keeps its main table's TableID with its own vm_rt and switchovers,
+					// and stays apart. Since a table may hold Salt from its earliest switchover on, deciding on the
+					// union is deciding on each query and taking the or.
+					saltSwitchovers[query.VmRt] = append(saltSwitchovers[query.VmRt], query.SaltSwitchovers...)
 				}
 			}
 

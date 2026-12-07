@@ -28,4 +28,10 @@ type VmExpand struct {
 	// use StorageName as the comparison subject and include TableID as an
 	// explanatory field.
 	RtDetailList map[string]RtDetail
+
+	// SaltSwitchovers maps vm_rt → the table's salt switchover intervals, for the tables that have any.
+	SaltSwitchovers map[string][]SaltSwitchover
+	// SaltTables lists the vm_rts that may hold the system label in the request's read window (query/systemlabel
+	// MaySalt), sorted; the request hides the system label when it is not empty and the switch is on.
+	SaltTables []string
 }

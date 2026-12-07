@@ -1407,6 +1407,7 @@ func (q *Query) BuildMetadataQuery(
 	query.DB = tsDB.DB
 	query.PhysicalTables = tsDB.PhysicalTables
 	query.VmRt = tsDB.VmRt
+	query.SaltSwitchovers = tsDB.SaltSwitchovers
 	query.CmdbLevelVmRt = tsDB.CmdbLevelVmRt
 	query.StorageName = tsDB.StorageName
 	query.TimeField = tsDB.TimeField

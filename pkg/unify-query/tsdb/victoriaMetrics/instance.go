@@ -769,7 +769,7 @@ func (i *Instance) DirectQueryRange(
 		return nil, false, err
 	}
 
-	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
+	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels)
 
 	var responseVMClusterList []string
 	if vmResp.Data.VmQueryCluster != nil {
@@ -875,7 +875,7 @@ func (i *Instance) DirectQueryWithPartial(
 		return nil, false, err
 	}
 
-	result, err := i.vectorFormat(ctx, vmResp, span, metadata.GetQueryParams(ctx).KeepSystemLabels, metadata.GetQueryParams(ctx).SystemLabelRelabels)
+	result, err := i.vectorFormat(ctx, vmResp, span, keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels)
 	isPartial := len(vmResp.Data.List) > 0 && vmResp.Data.List[0].IsPartial
 
 	var responseVMClusterList []string
@@ -943,8 +943,9 @@ func (i *Instance) QuerySeries(ctx context.Context, query *metadata.Query, start
 	}
 
 	series, err = i.seriesFormat(ctx, resp, span)
-	// The system label is listed only when the request names it (query.Source carries the requested keys).
-	if systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
+	// The system label is listed only when the request names it (query.Source carries the requested keys), and hidden
+	// only for a table that may hold it in the requested range.
+	if listingMaySalt(query, start, end) && systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
 		for _, s := range series {
 			delete(s, systemlabel.Salt)
 		}
@@ -1007,8 +1008,26 @@ func (i *Instance) QueryLabelNames(ctx context.Context, query *metadata.Query, s
 	if err != nil {
 		return nil, err
 	}
-	// The system label is not a dimension users pick; it is listed only by asking for its values explicitly.
+	// The system label is not a dimension users pick; it is listed only by asking for its values explicitly. A table that
+	// cannot hold it in the requested range lists its labels as they are.
+	if !listingMaySalt(query, start, end) {
+		return names, nil
+	}
 	return systemlabel.WithoutSalt(names), nil
+}
+
+// keepSystemLabels tells the result paths to leave the system label in: the request decided it away
+// (QueryParams.SystemLabelActive unset) or its expression uses the label itself.
+func keepSystemLabels(ctx context.Context) bool {
+	params := metadata.GetQueryParams(ctx)
+	return !params.SystemLabelActive || params.KeepSystemLabels
+}
+
+// listingMaySalt decides for a series or label listing of one table: the switch is on and the table may hold the system
+// label in [start, end]. A listing without a time range reads all of the table's time.
+func listingMaySalt(query *metadata.Query, start, end time.Time) bool {
+	window := systemlabel.Window{Start: start, End: end, Unbounded: start.IsZero() || end.IsZero()}
+	return systemlabel.Active(map[string][]systemlabel.Switchover{query.VmRt: query.SaltSwitchovers}, window)
 }
 
 func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, name string, start, end time.Time) (res []string, err error) {

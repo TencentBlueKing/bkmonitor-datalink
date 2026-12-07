@@ -96,6 +96,8 @@ type TsDBV2 struct {
 	Measurement   string   `json:"measurement,omitempty"`
 	VmRt          string   `json:"vm_rt,omitempty"`
 	CmdbLevelVmRt string   `json:"cmdb_level_vm_rt,omitempty"`
+	// SaltSwitchovers 是这张表的盐值切换区间，从路由的 result_table_detail 拷来。
+	SaltSwitchovers []metadata.SaltSwitchover `json:"salt_switchovers,omitempty"`
 
 	// 补充检索的元信息
 	MetricName        string   `json:"metric_name,omitempty"`

@@ -79,6 +79,9 @@ func SelectDorisQueryBackend(flags EffectiveQueryFlags, hasPhysicalTable, hasBKB
 // PhysicalTable 与 Redis 路由保持同一协议。
 type PhysicalTable = router.PhysicalTable
 
+// SaltSwitchover 是表的一次盐值切换区间，与 Redis 路由（result_table_detail.salt_switchovers）同一协议。
+type SaltSwitchover = router.SaltSwitchover
+
 func PhysicalTableSQL(t PhysicalTable) string {
 	return "`" + strings.ReplaceAll(t.Database, "`", "``") + "`.`" + strings.ReplaceAll(t.Table, "`", "``") + "`"
 }

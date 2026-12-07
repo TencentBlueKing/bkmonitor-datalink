@@ -21,6 +21,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
 
@@ -63,13 +64,17 @@ func ToVmExpandForExpression(ctx context.Context, qr metadata.QueryReference, ex
 		expand := ToVmExpand(ctx, qr)
 		if expand != nil {
 			expand.RtDetailList = nil
+			// Nothing is read from these tables, so none of them can bring the system label in.
+			expand.SaltSwitchovers = nil
 		}
+		decideSystemLabel(ctx, expr, expand)
 		return expand, nil
 	}
 	expand := ToVmExpand(ctx, used)
 	if expand == nil {
 		return nil, nil
 	}
+	decideSystemLabel(ctx, expr, expand)
 	var unbound []string
 	for ref := range used {
 		if expand.MetricFilterCondition[ref] != "" {
@@ -89,6 +94,33 @@ func ToVmExpandForExpression(ctx context.Context, qr metadata.QueryReference, ex
 	return expand, nil
 }
 
+// decideSystemLabel makes the request's one decision on the system label: the switch is on and a table the expression
+// reads may hold it within the expression's read window (query/systemlabel ReadWindow, MaySalt). It records the tables
+// that may on the expand and the decision on the query params, which every later step of the request reads instead of
+// the switch. A request reading no VM table never gets here and keeps the decision unset.
+func decideSystemLabel(ctx context.Context, expr parser.Expr, expand *metadata.VmExpand) {
+	params := metadata.GetQueryParams(ctx)
+	if expand == nil {
+		params.SetSystemLabelActive(false)
+		return
+	}
+	window := systemlabel.ReadWindow(expr, params.Start, params.End, params.Step, params.LookBackDelta)
+	expand.SaltTables = nil
+	for table, switchovers := range expand.SaltSwitchovers {
+		if systemlabel.MaySalt(switchovers, window) {
+			expand.SaltTables = append(expand.SaltTables, table)
+		}
+	}
+	sort.Strings(expand.SaltTables)
+	active := systemlabel.Enabled() && len(expand.SaltTables) > 0
+	params.SetSystemLabelActive(active)
+	if len(expand.SaltTables) > 0 {
+		span := trace.SpanFromContext(ctx)
+		span.Set("system-label-tables", strings.Join(expand.SaltTables, ","))
+		span.Set("system-label-active", active)
+	}
+}
+
 // unboundReferenceName 以 "__" 开头，属于 Prometheus 保留的指标名，不会有真实序列。
 const unboundReferenceName = "__unify_query_unbound_reference__"
 
@@ -102,6 +134,7 @@ func ToVmExpand(ctx context.Context, qr metadata.QueryReference) *metadata.VmExp
 	vmResultTable := set.New[string]()
 	metricFilterCondition := make(map[string]string)
 	rtDetailList := make(map[string]metadata.RtDetail)
+	saltSwitchovers := make(map[string][]metadata.SaltSwitchover)
 
 	for referenceName, references := range qr {
 		if len(references) == 0 {
@@ -124,6 +157,9 @@ func ToVmExpand(ctx context.Context, qr metadata.QueryReference) *metadata.VmExp
 					TableID:     query.TableID,
 					StorageName: query.StorageName,
 				}
+				if len(query.SaltSwitchovers) > 0 {
+					saltSwitchovers[query.VmRt] = query.SaltSwitchovers
+				}
 			}
 
 			filterCondition := ""
@@ -145,6 +181,9 @@ func ToVmExpand(ctx context.Context, qr metadata.QueryReference) *metadata.VmExp
 		MetricFilterCondition: metricFilterCondition,
 		ResultTableList:       vmResultTable.ToArray(),
 		RtDetailList:          rtDetailList,
+	}
+	if len(saltSwitchovers) > 0 {
+		vmExpand.SaltSwitchovers = saltSwitchovers
 	}
 	sort.Strings(vmExpand.ResultTableList)
 

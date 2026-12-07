@@ -764,12 +764,15 @@ func (i *Instance) DirectQueryRange(
 		return nil, false, err
 	}
 
+	// Taken before the storage call: the query params live in a cache whose entries expire (a minute by default), and a
+	// query running longer would read fresh, empty params afterwards.
+	keepLabels, relabels := keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels
 	err = i.vmQuery(ctx, string(sql), vmResp, span)
 	if err != nil {
 		return nil, false, err
 	}
 
-	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels)
+	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, keepLabels, relabels)
 
 	var responseVMClusterList []string
 	if vmResp.Data.VmQueryCluster != nil {
@@ -870,12 +873,14 @@ func (i *Instance) DirectQueryWithPartial(
 		return nil, false, err
 	}
 
+	// Taken before the storage call, as in DirectQueryRange.
+	keepLabels, relabels := keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels
 	err = i.vmQuery(ctx, string(sql), vmResp, span)
 	if err != nil {
 		return nil, false, err
 	}
 
-	result, err := i.vectorFormat(ctx, vmResp, span, keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels)
+	result, err := i.vectorFormat(ctx, vmResp, span, keepLabels, relabels)
 	isPartial := len(vmResp.Data.List) > 0 && vmResp.Data.List[0].IsPartial
 
 	var responseVMClusterList []string
@@ -944,8 +949,8 @@ func (i *Instance) QuerySeries(ctx context.Context, query *metadata.Query, start
 
 	series, err = i.seriesFormat(ctx, resp, span)
 	// The system label is listed only when the request names it (query.Source carries the requested keys), and hidden
-	// only for a table that may hold it in the requested range.
-	if listingMaySalt(query, start, end) && systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
+	// only for a table that has had a switchover.
+	if listingMaySalt(query) && systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
 		for _, s := range series {
 			delete(s, systemlabel.Salt)
 		}
@@ -1008,9 +1013,9 @@ func (i *Instance) QueryLabelNames(ctx context.Context, query *metadata.Query, s
 	if err != nil {
 		return nil, err
 	}
-	// The system label is not a dimension users pick; it is listed only by asking for its values explicitly. A table that
-	// cannot hold it in the requested range lists its labels as they are.
-	if !listingMaySalt(query, start, end) {
+	// The system label is not a dimension users pick; it is listed only by asking for its values explicitly. A table
+	// that never had a switchover lists its labels as they are.
+	if !listingMaySalt(query) {
 		return names, nil
 	}
 	return systemlabel.WithoutSalt(names), nil
@@ -1023,17 +1028,11 @@ func keepSystemLabels(ctx context.Context) bool {
 	return !params.SystemLabelActive || params.KeepSystemLabels
 }
 
-// listingMaySalt decides for a series or label listing of one table: the switch is on and the table may hold the system
-// label in what the listing reads. VictoriaMetrics answers these listings from its per-day index, so [start, end] is
-// widened to whole UTC days: a label written earlier on the day the range starts is listed too. A listing without a
-// time range reads all of the table's time.
-func listingMaySalt(query *metadata.Query, start, end time.Time) bool {
-	window := systemlabel.Window{Unbounded: start.IsZero() || end.IsZero()}
-	if !window.Unbounded {
-		window.Start = start.UTC().Truncate(24 * time.Hour)
-		window.End = end.UTC().Truncate(24 * time.Hour).Add(24*time.Hour - time.Millisecond)
-	}
-	return systemlabel.Active(map[string][]systemlabel.Switchover{query.TableID: query.SaltSwitchovers}, window)
+// listingMaySalt decides for a series or label listing of one table: the switch is on and the table has a salt
+// switchover. The time range is not looked at: VictoriaMetrics answers these listings from per-day or, over more than
+// 40 days, global indexes, which reach outside the range asked for.
+func listingMaySalt(query *metadata.Query) bool {
+	return systemlabel.Enabled() && len(query.SaltSwitchovers) > 0
 }
 
 func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, name string, start, end time.Time) (res []string, err error) {

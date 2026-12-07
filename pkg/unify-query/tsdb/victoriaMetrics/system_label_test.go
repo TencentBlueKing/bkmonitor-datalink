@@ -163,9 +163,9 @@ func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
 // saltedFromStart is a table that has had Salt since before the tests' time ranges (Unix 0 on).
 var saltedFromStart = []metadata.SaltSwitchover{{Kind: "enable", From: -86400, Applied: true}}
 
-// A listing decides by its own table and range, widened to whole days as VM's index reads it: a table without a
-// switchover lists bk_salt as an ordinary label, with the switch on; one whose switchover comes the day after does too;
-// with no range the table's whole time counts.
+// A listing decides by its own table alone: a table without a switchover lists bk_salt as an ordinary label, with the
+// switch on; a table with any switchover - later than the range, or long disabled - hides it whatever the range, as
+// VM's indexes reach outside it; the switch off, every label is listed.
 func TestQueryLabelNamesDecidePerTable(t *testing.T) {
 	switchSystemLabel(t, true)
 	instance, _ := serveVM(t, "names-per-table", map[string]any{"result": true, "code": OK, "data": map[string]any{
@@ -177,21 +177,16 @@ func TestQueryLabelNamesDecidePerTable(t *testing.T) {
 		require.NoError(t, err)
 		return got
 	}
-	all := []string{"__name__", "bk_salt", "namespace"}
-	later := []metadata.SaltSwitchover{{Kind: "enable", From: 86400 + 2*3600}}
-	assert.Equal(t, all, names(nil, time.Unix(0, 0), time.Unix(600, 0)))
-	assert.Equal(t, all, names(later, time.Unix(0, 0), time.Unix(600, 0)))
-	assert.Equal(t, []string{"__name__", "namespace"}, names(later, time.Time{}, time.Time{}), "no range: all time")
-	// Disabled at 00:10 on day two (applied); a listing of 02:00-02:10 that day still reads the label from VM's index of
-	// the whole day, so it stays hidden; the next day it is listed again.
-	day2 := int64(86400)
-	disabledAt := day2 + 600
+	all, hidden := []string{"__name__", "bk_salt", "namespace"}, []string{"__name__", "namespace"}
+	disabledAt := int64(86400 + 600)
+	later := []metadata.SaltSwitchover{{Kind: "enable", From: 30 * 86400}}
 	disabled := []metadata.SaltSwitchover{
 		{Kind: "enable", From: -86400, Applied: true},
-		{Kind: "disable", From: day2, To: &disabledAt, Applied: true},
+		{Kind: "disable", From: 86400, To: &disabledAt, Applied: true},
 	}
-	assert.Equal(t, []string{"__name__", "namespace"}, names(disabled, time.Unix(day2+7200, 0), time.Unix(day2+7800, 0)), "same day")
-	assert.Equal(t, all, names(disabled, time.Unix(2*day2+7200, 0), time.Unix(2*day2+7800, 0)), "the next day")
+	assert.Equal(t, all, names(nil, time.Unix(0, 0), time.Unix(600, 0)))
+	assert.Equal(t, hidden, names(later, time.Unix(0, 0), time.Unix(600, 0)), "a switchover after the range")
+	assert.Equal(t, hidden, names(disabled, time.Unix(10*86400, 0), time.Unix(10*86400+600, 0)), "long disabled")
 	switchSystemLabel(t, false)
 	assert.Equal(t, all, names(saltedFromStart, time.Unix(0, 0), time.Unix(600, 0)), "the switch is the emergency stop")
 }
@@ -389,4 +384,47 @@ func TestRelabeledResultIsNotMerged(t *testing.T) {
 	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, matrix), span, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, []float64{2}, values(got))
+}
+
+// The result paths take the request's decision before the storage call: the query params live in a cache whose entries
+// expire after a minute, and a query running longer would read fresh, empty params when VM answers. Here the params are
+// emptied while VM answers; the salted series still comes back without the label.
+func TestDecisionIsTakenBeforeTheStorageCall(t *testing.T) {
+	switchSystemLabel(t, true)
+	mock.Init()
+	matrix := map[string]any{"result": true, "code": OK, "data": map[string]any{"list": []any{map[string]any{"data": Data{
+		ResultType: MatrixType,
+		Result:     []Series{{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Values: []Value{{60, "1"}}}},
+	}}}}}
+	vector := map[string]any{"result": true, "code": OK, "data": map[string]any{"list": []any{map[string]any{"data": Data{
+		ResultType: VectorType,
+		Result:     []Series{{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{60, "1"}}},
+	}}}}}
+	for name, body := range map[string]any{"range": matrix, "instant": vector} {
+		t.Run(name, func(t *testing.T) {
+			ctx := metadata.InitHashID(context.Background())
+			metadata.SetExpand(ctx, &metadata.VmExpand{ResultTableList: []string{"2_rt"}, MetricFilterCondition: map[string]string{"a": `__name__="a_value"`}})
+			metadata.GetQueryParams(ctx).SetSystemLabelActive(true)
+			target := "http://system-label-expiry-" + name + ".test/query_sync"
+			httpmock.RegisterResponder(http.MethodPost, target, func(*http.Request) (*http.Response, error) {
+				metadata.GetQueryParams(ctx).SetSystemLabelActive(false)
+				return httpmock.NewJsonResponse(http.StatusOK, body)
+			})
+			instance := &Instance{url: target, timeout: 5 * time.Second, curl: &curl.HttpCurl{}}
+			var ls labels.Labels
+			if name == "range" {
+				m, _, err := instance.DirectQueryRange(ctx, `a`, time.Unix(0, 0), time.Unix(600, 0), time.Minute)
+				require.NoError(t, err)
+				require.Len(t, m, 1)
+				ls = m[0].Metric
+			} else {
+				v, _, err := instance.DirectQueryWithPartial(ctx, `a`, time.Unix(60, 0))
+				require.NoError(t, err)
+				require.Len(t, v, 1)
+				ls = v[0].Metric
+			}
+			assert.Equal(t, "", ls.Get("bk_salt"))
+			assert.Equal(t, "p1", ls.Get("pod"))
+		})
+	}
 }

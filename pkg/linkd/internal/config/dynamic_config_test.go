@@ -106,6 +106,23 @@ func TestDynamicConfigDatabaseDamengSupportAndMutualExclusion(t *testing.T) {
 	if err := dmConfig.Validate(); err != nil {
 		t.Fatalf("Validate(dm): %v", err)
 	}
+	// 显式外层双引号单段表名允许在 CASE_SENSITIVE=1 下指向混合大小写表。
+	quotedTableCfg := dmConfig.Clone()
+	qSrc := quotedTableCfg.Sources["levels"]
+	qSrc.Table = `"AlarmLevels"`
+	quotedTableCfg.Sources["levels"] = qSrc
+	if err := quotedTableCfg.Validate(); err != nil {
+		t.Fatalf("Validate(dm explicit quoted table): %v", err)
+	}
+	for _, invalidTable := range []string{`"AlarmLevels`, `AlarmLevels"`, `""`, `"Alarm.Levels"`, `"Alarm""Levels"`, `Alarm"Levels`} {
+		badTable := dmConfig.Clone()
+		src := badTable.Sources["levels"]
+		src.Table = invalidTable
+		badTable.Sources["levels"] = src
+		if err := badTable.Validate(); err == nil {
+			t.Fatalf("invalid table %q unexpectedly accepted", invalidTable)
+		}
+	}
 	redacted := dmConfig.Redacted()
 	if redacted.Sources["levels"].Database.Password != redactedSecret {
 		t.Fatalf("dynamic config database password not redacted")

@@ -40,16 +40,13 @@ LINKD_E2E=1 go test -count=1 -run '^TestAllInOneElasticsearchE2E$' -v ./tests/e2
 
 连接可由 `LINKD_E2E_ELASTICSEARCH_URL`、`LINKD_E2E_REDIS_ADDRESS`、`LINKD_E2E_REDIS_PASSWORD`、`LINKD_E2E_REDIS_DATABASE`、`LINKD_E2E_KAFKA_BROKER` 覆盖；涉及外部元数据 MySQL（`resources.mysql`）的策略用例还可使用 `LINKD_E2E_MYSQL_ADDRESS`、`LINKD_E2E_MYSQL_USERNAME` 和 `LINKD_E2E_MYSQL_PASSWORD`。
 
-## 可靠 KAC 后台投递
+## 可靠 KAC 后台投递（历史验收记录）
 
-[`TestAllInOneKACDeliveryE2E`](kac_delivery_test.go) 启动真实 all-in-one 进程，以显式投递凭据启用
+> 注：本节至“合并父告警的可靠投递”所记载的 5 个 `TestAllInOneKAC*` 用例及对应 `kac_*_test.go` 文件已随架构演进移除，以下保留原始验收范围与带日期的历史实测记录供追溯，不再提供对应现行测试入口。
+
+`TestAllInOneKACDeliveryE2E`（历史用例）启动真实 all-in-one 进程，以显式投递凭据启用
 projection-producer/projection-delivery/action-enqueue/action-delivery，使用真实 ES/MySQL、Redis、
-来源发布 API 和实际 HTTP 发送器。接收端是本测试的协议模拟，不是 KAC。
-
-```bash
-LINKD_E2E=1 go test -race -count=1 -timeout 15m \
-  -run '^TestAllInOneKACDeliveryE2E$' -v ./tests/e2e/allinone
-```
+来源发布 API 和实际 HTTP 发送器。接收端是该测试的协议模拟，不是 KAC。
 
 连接环境变量同上。初始 Event/Alert 由显式测试 Processor 创建并注入目标绑定，故意在即时动作入队前
 中断；后台仅凭持久意图完成入队。测试验证投影 503 时无动作发送、来源改地址/移除目标后原任务仍走
@@ -62,7 +59,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout 15m \
 初始绑定为明确夹具，因此本用例不证明 Worker 自动目标绑定、所有策略组合的动作入队、
 实际 KAC 接入或 Console 生产时序图已完成验收。
 
-`TestAllInOneKACWorkerRecorderE2E` 则不配置投递凭据，并核对四个后台循环均停用。初始 fixture
+`TestAllInOneKACWorkerRecorderE2E`（历史用例）则不配置投递凭据，并核对四个后台循环均停用。初始 fixture
 保存已绑定 Alert 和未完成动作意图；后续升级来自真实 Kafka/Cleaner/Worker，必须补齐原动作并创建
 升级动作；人工关闭返回时第三条动作已可排序读取。所有任务保持 pending/attempts=0，证明即时
 入队不依赖后台补扫或接收端凭据。fixture 没有共享近期缓存，发送下一 Event 前先等待 ES 活动查询
@@ -71,14 +68,9 @@ LINKD_E2E=1 go test -race -count=1 -timeout 15m \
 旧 KAC action topic 必须没有消息，普通 Kafka V1 状态 topic 在 2026-10-29 移除该 Hook 后也不再产生消息；此前快照数量仅为历史验证结果。
 这同时验证后续来源配置不能绕过已有 Alert 的动作归属，未选择目标迁移规则。
 
-```bash
-LINKD_E2E=1 go test -race -count=1 -timeout 15m \
-  -run '^TestAllInOneKACWorkerRecorderE2E$' -v ./tests/e2e/allinone
-```
+## 策略控制与可靠投递组合（历史验收记录）
 
-## 策略控制与可靠投递组合
-
-[`TestAllInOneKACPolicyDeliveryE2E`](kac_policy_delivery_test.go) 使用真实 ES/MySQL、Redis、来源与
+`TestAllInOneKACPolicyDeliveryE2E`（历史用例）使用真实 ES/MySQL、Redis、来源与
 策略发布、Enrich/策略引擎及正式 all-in-one 控制任务。全部触发、恢复 Event 走 Kafka/Cleaner/Worker，
 Worker 按 opening Release 自动绑定目标，关闭走管理 API；HTTP 接收端只模拟协议受理。
 
@@ -93,14 +85,9 @@ Worker 按 opening Release 自动绑定目标，关闭走管理 API；HTTP 接�
 最终五条已绑定 Alert 对应五条终态投影和六条可靠动作；合并父暂用普通 KAC Hook，单独检查其
 firing/close 两条消息。合并父可靠目标和依赖屏蔽由以下独立用例验证；HTTP 接收端为协议模拟。
 
-```bash
-LINKD_E2E=1 go test -race -count=1 -timeout 15m \
-  -run '^TestAllInOneKACPolicyDeliveryE2E$' -v ./tests/e2e/allinone
-```
+## 依赖屏蔽与可靠投递组合（历史验收记录）
 
-## 依赖屏蔽与可靠投递组合
-
-[`TestAllInOneKACDependencyDeliveryE2E`](kac_dependency_delivery_test.go) 分别验证自定义依赖与 CMDB
+`TestAllInOneKACDependencyDeliveryE2E`（历史用例）分别验证自定义依赖与 CMDB
 依赖。每类使用自己的租户、两个跨来源主告警和两个由 Worker 自动绑定可靠目标的子告警。子实例均不属于主
 目标集合；CMDB 场景使用反向存储的真实 OneModel 关系边。所有初始 Event 经实际 Kafka/Cleaner/Worker。
 
@@ -113,14 +100,9 @@ LINKD_E2E=1 go test -race -count=1 -timeout 15m \
 触发与终结的八条消息。该用例的主来源保留旧 Hook，HTTP 接收端仍为协议模拟。
 共享的凭据/子告警测试装配显式传入租户，前述时间屏蔽与合并组合仍独立验证。
 
-```bash
-LINKD_E2E=1 go test -race -count=1 -timeout 25m \
-  -run '^TestAllInOneKACDependencyDeliveryE2E$' -v ./tests/e2e/allinone
-```
+## 合并父告警的可靠投递（历史验收记录）
 
-## 合并父告警的可靠投递
-
-[`TestAllInOneKACMergeParentDeliveryE2E`](kac_merge_parent_delivery_test.go) 让真实跨来源子 Event 进入
+`TestAllInOneKACMergeParentDeliveryE2E`（历史用例）让真实跨来源子 Event 进入
 周期窗口，由正式控制任务裁决、渲染并发布内部父 Event。正式 Worker 按内置来源的 opening Release
 自动绑定目标；合并任务补齐父子关系并放行父告警，可靠动作通过
 正式投影门槛后受理。用例分别核对一名成员恢复时父仍活动、全部成员恢复后父产生一次系统恢复动作，
@@ -130,15 +112,10 @@ LINKD_E2E=1 go test -race -count=1 -timeout 25m \
 未放行子告警只同步状态，原 KAC action topic 没有消息。
 HTTP 接收端仍为协议模拟，实际 KAC 接入另行验证。
 
-```bash
-LINKD_E2E=1 go test -race -count=1 -timeout 22m \
-  -run '^TestAllInOneKACMergeParentDeliveryE2E$' -v ./tests/e2e/allinone
-```
-
 ## 启用告警策略的自动流程
 
 [`TestAllInOneEnabledPoliciesE2E`](policies_test.go) 通过管理 API 发布实际启用的策略，并启动两个普通来源及
-内置合并来源。两个 Repository 后端均连接真实 Kafka、Redis、MySQL 元数据和 Elasticsearch OneModel：
+内置合并来源。Elasticsearch Repository 后端连接真实 Kafka、Redis、外部只读 MySQL 元数据和 Elasticsearch OneModel：
 
 - 防抖第 N 条创建 Alert；活动 Alert 升级直接绕过抑制，保留 opening Event 的内容与丰富；恢复后重新计数，其他租户独立。
 - 独立终态清理记录：Alert 恢复、未生成 Alert 的恢复 Event、人工关闭聚合主均从正式管理 API 核对持久确认；结果包含原子删除的窗口/代次，区分两类登记，原 action 数量不增加。
@@ -155,14 +132,14 @@ OneModel 固定实例索引名由测试代理映射到本轮独立索引，查�
 元数据为独立数据库内的最小表和合成实例。不会修改已有 Kingeye 数据库或共享 OneModel 别名。
 此用例验证 Linkd 自动任务和现行 KAC Kafka Hook，不代表 KAC 接收端集成或可靠投影任务已装配。
 
-沿用上面的连接环境变量，独立运行（`run.sh` 仍只运行基础两套 rawgen 用例）：
+沿用上面的连接环境变量，独立运行（`run.sh` 仍只运行基础 `TestAllInOneElasticsearchE2E` 用例）：
 
 ```bash
 LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneEnabledPoliciesE2E$'
 ```
 
-可在表达式末尾加 `/elasticsearch` 或 `/mysql` 选择后端。每个后端最多运行八分钟；等待真实定时任务、
+该用例在 Elasticsearch Repository 上运行，单轮最多运行八分钟；等待真实定时任务、
 窗口和 ES 刷新，不在测试中直接调用裁决/解屏/解除关系方法，也不强制刷新业务索引。
 结束时停止进程并清理该部署的所有来源 Stream、策略 Redis 状态、来源/策略索引、topic 和临时数据库。
 2026-10-05 补充抑制运行态读取后，ES 7.17.7 / MySQL 9.5.0 后端分别约 267/168 秒通过，每后端核对
@@ -170,7 +147,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
 
 ## 抑制受控对账
 
-[`TestAllInOneSuppressionReconcileE2E`](policies_test.go) 复用真实两后端、Kafka、Redis 和控制面任务，
+[`TestAllInOneSuppressionReconcileE2E`](policies_test.go) 复用真实 Elasticsearch Repository、Kafka、Redis 和控制面任务，
 独立执行防抖/聚合部分，包含阈值、活动绕过、恢复/关闭清理明细，以及带固定 owner/代次的显式对账。
 普通计数及有效活动主保留；另在本次专属 Redis 命名空间登记终态 owner 残留和仍在期限内的候选，
 分别验证真实 API/后台任务清理和 retained/candidate_pending。两个异常/中间状态来自合成夹具，
@@ -190,7 +167,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
 ## 合并显式请求
 
 [`TestAllInOneMergeRequestsE2E`](policies_test.go) 单独验证已有合并裁决/关系的正式控制点、持久命令、
-后台执行和重复提交。真实 Linkd all-in-one 连接 Kafka、Redis、ES/MySQL，使用默认自动任务周期：
+后台执行和重复提交。真实 Linkd all-in-one 连接 Kafka、Redis、Elasticsearch，使用默认自动任务周期：
 
 - 已就绪且成员活动的关系返回 unchanged/no_progress，实际调用正式检查但不更改进度或处置。
 - 人工关闭父后按关闭前的关系版本提交新请求；人工与自动任务共用窗口租约。人工先推进则 advanced，
@@ -203,7 +180,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneMergeRequestsE2E$'
 ```
 
-连接变量、单后端选择和隔离资源规则与上文一致。2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上分别约
+连接变量和隔离资源规则与上文一致。2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上分别约
 67/42 秒通过；本次两后端的父关闭检查均实际得到 advanced/progressed。关闭进程后核对 Kafka 消息，
 退出时仅清理本次部署资源，包含专属 merge-requests 租约。这里不代表 KAC 接收端已消费这些消息。
 
@@ -230,7 +207,7 @@ Event 与 Alert 搜索可见性分别等待，不用 Event 已处理来推断 ES
 ## 三类策略组合准入
 
 [`TestAllInOnePolicyAdmissionE2E`](policy_admission_test.go) 同时发布防抖/关联聚合、时间屏蔽、合并三类策略，
-使用真实静态主机目标、两个来源及默认后台任务，分别运行 ES/MySQL Repository。
+使用真实静态主机目标、两个来源及默认后台任务，运行 Elasticsearch Repository。
 
 - 每个来源第一次触发只计防抖，第二次形成被屏蔽 Alert；被屏蔽 Alert 不成为聚合主，也不提前创建合并窗口。
 - 无 Event 的定时解除保持 active、尚未准入且没有合并等待；下一次触发复用该 Alert，绕过新告警抑制后入窗。
@@ -250,7 +227,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
 ## 满窗口合并容量
 
 [`TestAllInOneMergeCapacityE2E`](merge_capacity_test.go) 在默认控制面扫描周期、执行预算和 ES 刷新周期下，
-分别运行 ES/MySQL Repository。先通过两个来源发送 255 个不同指纹的成员，只满足第一个条件组；再发送
+运行 Elasticsearch Repository。先通过两个来源发送 255 个不同指纹的成员，只满足第一个条件组；再发送
 第 256 个成员满足第二组，验证完整快照、模板成员数、真实父建立、256 个成员关系及父获准处置。随后输入
 256 条恢复 Event，等待父自动恢复、关系全部解除，并核对仅有父的两条 KAC action 消息。
 
@@ -297,14 +274,14 @@ LINKD_E2E=1 LINKD_E2E_MERGE_PROFILE=1 go test -count=1 -timeout=40m -v \
 ```bash
 LINKD_E2E=1 LINKD_E2E_MERGE_PROFILE=1 LINKD_E2E_MERGE_RESTART=1 \
   go test -count=1 -timeout=30m -v ./tests/e2e/allinone \
-  -run '^TestAllInOneMergeScaleE2E$/(elasticsearch|mysql)/5000/'
+  -run '^TestAllInOneMergeScaleE2E$/elasticsearch/5000/'
 ```
 
 ## 依赖屏蔽自动流程
 
 [`TestAllInOneDependencyShieldE2E`](dependency_test.go) 复用启用策略的隔离环境，分别验证自定义依赖和
-CMDB 依赖；业务空间、模型映射、静态目标、主机/交换机实例及双向关系使用本轮独立 MySQL/ES 数据。
-两个来源经真实 Kafka、Cleaner、Lifecycle 和控制面定时任务处理，分别运行 ES 与 MySQL Repository。
+CMDB 依赖；业务空间、模型映射、静态目标、主机/交换机实例及双向关系使用本轮独立外部只读 MySQL 元数据与 ES 数据。
+两个来源经真实 Kafka、Cleaner、Lifecycle 和控制面定时任务处理，运行 Elasticsearch Repository。
 
 - 首次子 Alert 固定绑定已放行主 A；主 B 出现后，新子选择较新的 B，已有绑定经过真实定时复查仍保持 A。
 - CMDB 子目标通过 `switch_connect_host` 关系匹配，分别覆盖主到子、子到主两个存储方向。
@@ -330,7 +307,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneDependencyShieldE2E$'
 ```
 
-同样支持在表达式末尾添加 `/elasticsearch` 或 `/mysql`，每个后端八分钟预算；`run.sh` 不自动运行此用例。
+该用例在 Elasticsearch Repository 上运行，单轮八分钟预算；`run.sh` 不自动运行此用例。
 2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上通过，两个后端分别约 187 秒和 96 秒；资源退出时按测试作用域清理。
 
 ## 依赖关系与解除分页容量
@@ -350,7 +327,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=35m -v \
   ./tests/e2e/allinone -run '^TestAllInOneDependencyCapacityE2E$'
 ```
 
-两种业务 Repository 分别运行，每种最多 15 分钟；不强制刷新业务索引，不手工调用提示执行器。
+Elasticsearch Repository 最多运行 15 分钟；不强制刷新业务索引，不手工调用提示执行器。
 实例/关系来自测试合成数据和真实 ES 查询，不是实时 CMDB API。65 个子告警用于覆盖多个满页和尾页，
 不代表单主的最大容量或生产吞吐承诺；4096 主候选、4097 超限、32 MiB 和末页失败在 runtime 单测验证。
 
@@ -360,7 +337,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=35m -v \
 
 ## 拓扑与动态分组屏蔽
 
-[`TestAllInOneTargetShieldE2E`](targets_test.go) 使用真实 MySQL 目标定义和 ES OneModel 数据，分别在 ES/MySQL
+[`TestAllInOneTargetShieldE2E`](targets_test.go) 使用真实外部只读 MySQL 目标定义和 ES OneModel 数据，在 Elasticsearch
 Repository 上运行。每种目标准备 205 个实例以跨越 200 条分页边界；通过真实 Kafka 输入建立屏蔽，
 随后修改本轮专属元数据/拓扑成员，让独立定时任务重新检查，不直接调用解除函数。
 额外使用只读 SDK 核对完整拓扑目标恰为 205 个，以便区分依赖解析与生命周期故障。
@@ -377,7 +354,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
   ./tests/e2e/allinone -run '^TestAllInOneTargetShieldE2E$'
 ```
 
-连接环境变量、单后端选择和每后端八分钟预算与前面的用例相同。测试代理只重写统一实例别名，
+连接环境变量和八分钟预算与前面的用例相同。测试代理只重写统一实例别名，
 拓扑路径直接使用本轮独立前缀；全部 PIT/Scroll/SQL 由真实服务执行。仅修改/删除测试专属数据并在退出时清理。
 这不覆盖服务实例 CMDB 实时来源、主机拓扑 CMDB 回源、大规模目标容量或生产 Kingeye 进程集成。
 2026-10-05 在 ES 7.17.7 / MySQL 9.5.0 上通过，两个 Repository 后端分别约 103 秒和 66 秒。
@@ -385,7 +362,7 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
 ## 混合目标与全局业务
 
 [`TestAllInOneTargetCombinationE2E`](target_combination_test.go) 将静态实例、拓扑和动态分组放入同一策略，
-使用真实 MySQL 定义、ES 业务/实例/拓扑数据以及正式双仓储流程。只读 SDK 先验证六种 selector 顺序
+使用真实外部只读 MySQL 定义、ES 业务/实例/拓扑数据以及 Elasticsearch Repository 正式流程。只读 SDK 先验证六种 selector 顺序
 得到相同排序并集，逐项计数保留重叠，静态重复实例去重；全局业务从当前租户展开为业务 2/3，固定
 业务组只在业务 2 执行，全局组受策略范围约束，拓扑分别覆盖绑定和不绑定业务的情况。
 没有业务的租户得到完整空集合，不借用其他租户；具体业务策略中的越界显式实例使解析失败。
@@ -434,25 +411,25 @@ go run ./tests/tools/rawgen \
 
 ## 自动出口绑定与实时 CMDB 目标
 
-`TestAllInOneKACTargetBindingE2E` 通过实际 Kafka/Cleaner/Worker 验证 opening Release 绑定，包含
+`TestAllInOneKACTargetBindingE2E`（历史用例，已随架构演进移除）曾通过实际 Kafka/Cleaner/Worker 验证 opening Release 绑定，包含
 空绑定不补绑、每租户相同 target ID 隔离、纯状态目标、来源移除后的原发布重试和新生命周期重新选择。
 
-`TestAllInOneCMDBTargetsE2E` 的 APIGW/用户管理接收端为协议模拟，元数据 MySQL、业务 ES/MySQL、Redis、Kafka
+`TestAllInOneCMDBTargetsE2E` 的 APIGW/用户管理接收端为协议模拟，外部只读元数据 MySQL、业务 Elasticsearch、Redis、Kafka
 及 Linkd 进程为真实本地服务。配置全局 `blueking` 与 `resources.cmdb: {}`，不向 OneModel 写入服务或主机成员，
 验证显式服务、服务拓扑、主机回源、故障保留、完整零成员定时解除和下一 Event 再准入。
 
 ```bash
 LINKD_E2E=1 go test -race -count=1 -timeout 25m \
-  -run '^TestAllInOne(KACTargetBinding|CMDBTargets)E2E$' -v ./tests/e2e/allinone
+  -run '^TestAllInOneCMDBTargetsE2E$' -v ./tests/e2e/allinone
 ```
 
-CMDB 用例分别覆盖单租户和多租户，在两套业务存储上执行。单租户断言用户查询为零；多租户先注入
+CMDB 用例分别覆盖单租户和多租户，在 Elasticsearch Repository 上执行。单租户断言用户查询为零；多租户先注入
 bk_admin 空结果验证策略跳过，再恢复查询验证失败不缓存与两个运行时的成功缓存复用。所有调用核对
 同一应用凭据、原租户头和正确用户名，CMDB 仅接受 APIGW 路径。这不是实际蓝鲸部署权限联调。
 
-### 全局 KAC 兼容插件验证（2026-10-08）
+### 全局 KAC 兼容插件验证（2026-10-08 历史记录）
 
-KAC 可靠投递相关用例已改为全局 `plugins.kac`，不再发布 kac_targets 或按租户配置凭据。
+KAC 可靠投递相关用例（历史验收入口，现已移除）当时已改为全局 `plugins.kac`，不再发布 kac_targets 或按租户配置凭据。
 `TestAllInOneKACTargetBindingE2E` 验证两个来源、三个租户无需出口声明即自动生效；
 `TestAllInOneKACDeliveryE2E` 验证直接写入故障阻挡处置、恢复重试和终态；策略、依赖屏蔽及合并父用例
 继续验证处置资格与状态同步。每项覆盖 ES/MySQL 两种 Linkd Repository。
@@ -463,6 +440,6 @@ KAC 可靠投递相关用例已改为全局 `plugins.kac`，不再发布 kac_tar
 
 ### 策略模拟与统计隔离
 
-`TestAllInOnePolicyDiagnosticsE2E` 覆盖 ES/MySQL 两套仓储：Kafka输入产生已丰富Event，查询真实
+`TestAllInOnePolicyDiagnosticsE2E` 在 Elasticsearch Repository 上运行：Kafka 输入产生已丰富 Event，查询真实
 逐策略观察，通过模拟API读取已保存Event并在私有内存达到阈值；核对生产计数/TTL、业务记录及观察
 未被模拟修改，再发送真实Event验证正常放行。该用例不连接KAC页面或动作接收API。

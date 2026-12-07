@@ -76,12 +76,22 @@ func ValidateDriver(driver string) error {
 }
 
 // QuoteIdentifier 按目标数据库方言为已通过白名单校验的单个标识符加引号。
+// 达梦方言对普通未加引号标识符按 DM8 默认 CASE_SENSITIVE=1 与 dmDjango 约定转大写并加 ANSI 双引号
+// （兼容 CASE_SENSITIVE=0）；若传入一对显式外层双引号（如 `"AlarmLevels"`），则原样保留内部大小写。
 func QuoteIdentifier(driver, ident string) string {
+	explicitQuoted := len(ident) >= 2 && strings.HasPrefix(ident, `"`) && strings.HasSuffix(ident, `"`)
+	raw := ident
+	if explicitQuoted {
+		raw = ident[1 : len(ident)-1]
+	}
 	switch NormalizeDriver(driver) {
 	case DriverDM:
-		return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+		if !explicitQuoted {
+			raw = strings.ToUpper(raw)
+		}
+		return `"` + strings.ReplaceAll(raw, `"`, `""`) + `"`
 	default:
-		return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+		return "`" + strings.ReplaceAll(raw, "`", "``") + "`"
 	}
 }
 

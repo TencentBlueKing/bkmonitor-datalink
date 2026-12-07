@@ -23,7 +23,7 @@ const (
 	DynamicSourceRedis = "kingeye_dynamicconfig"
 )
 
-var dynamicTablePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`)
+var dynamicTablePattern = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]{0,63}|"[a-zA-Z_][a-zA-Z0-9_]{0,63}")$`)
 
 // DynamicConfigConfig 显式启用选定配置的同步；禁用时不校验或访问来源和快照存储。
 type DynamicConfigConfig struct {

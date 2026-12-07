@@ -97,7 +97,7 @@ func (c *CollectConfigClient) GetCollectConfig(ctx context.Context, tenantID, ta
 			"JSON_TYPE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS task_id_type").
 		Where("bk_tenant_id = ? AND active = ?", tenantID, true).
 		Where(taskIDExpr+" = ?", taskID).
-		Where("COALESCE("+deleteStatusExpr+", '') NOT IN (?, ?)", "deleting", "deleted").
+		Where("("+deleteStatusExpr+" IS NULL OR "+deleteStatusExpr+" NOT IN (?, ?))", "deleting", "deleted").
 		Limit(2).Find(&rows).Error
 	if err != nil {
 		return models.CollectConfig{}, false, fmt.Errorf("query collect config: %w", err)

@@ -51,7 +51,8 @@ func TestCollectConfigClientGetCollectConfigUsesSchemaFields(t *testing.T) {
 		if !strings.HasPrefix(query, "SELECT uid, bk_tenant_id, bk_object_code, bk_inst_id, final_biz_id, CASE JSON_UNQUOTE(JSON_EXTRACT(spec, '$.remote_collect_info.is_remote_collect')) WHEN 'true' THEN 1 ELSE 0 END AS remote_collect, JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS bk_collect_task_id, JSON_TYPE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS task_id_type FROM core_v1alpha1_collect ") ||
 			!strings.Contains(query, "bk_tenant_id = ? AND active = ?") ||
 			!strings.Contains(query, "JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id')) = ?") ||
-			!strings.Contains(query, "delete_status") || !strings.Contains(query, "LIMIT ") {
+			!strings.Contains(query, "(JSON_UNQUOTE(JSON_EXTRACT(status, '$.delete_status')) IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(status, '$.delete_status')) NOT IN (?, ?))") ||
+			strings.Contains(query, "COALESCE(") || !strings.Contains(query, "LIMIT ") {
 			t.Errorf("unexpected query: %s", query)
 		}
 		if len(args) < 5 || args[0].Value != "tenant-a" || args[1].Value != true || args[2].Value != "0017" ||
@@ -241,10 +242,11 @@ func TestCollectConfigClientUsesJSONValueOnDamengDialector(t *testing.T) {
 	if _, _, err := client.GetCollectConfig(context.Background(), "tenant-dm", "12345"); err != nil {
 		t.Fatalf("dry-run GetCollectConfig(dm): %v", err)
 	}
-	if !strings.Contains(gotSQL, `FROM "core_v1alpha1_collect"`) ||
+	if !strings.Contains(gotSQL, `FROM "CORE_V1ALPHA1_COLLECT"`) ||
 		!strings.Contains(gotSQL, "JSON_VALUE(spec, '$.remote_collect_info.is_remote_collect')") ||
 		!strings.Contains(gotSQL, "JSON_VALUE(status, '$.bk_collect_task_id')") ||
-		!strings.Contains(gotSQL, "COALESCE(JSON_VALUE(status, '$.delete_status'), '')") ||
+		!strings.Contains(gotSQL, "(JSON_VALUE(status, '$.delete_status') IS NULL OR JSON_VALUE(status, '$.delete_status') NOT IN (?, ?))") ||
+		strings.Contains(gotSQL, "COALESCE(") ||
 		strings.Contains(gotSQL, "JSON_UNQUOTE") {
 		t.Fatalf("unexpected DM collect config SQL: %s", gotSQL)
 	}

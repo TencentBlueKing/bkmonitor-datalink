@@ -68,11 +68,20 @@ type alarmLevelSource struct {
 	driver, table, tenant string
 }
 
+func alarmLevelQuery(driver, table string) string {
+	quotedTable := sqldb.QuoteIdentifier(driver, table)
+	// 无论 MySQL 默认 _ci collation 还是达梦 CASE_SENSITIVE=0，均在排序和 LIMIT 之前执行精确大小写租户过滤。
+	whereTenant := "bk_tenant_id = CAST(? AS BINARY)"
+	if sqldb.NormalizeDriver(driver) == sqldb.DriverDM {
+		whereTenant = "BINARY bk_tenant_id = ?"
+	}
+	return "SELECT name, priority FROM " + quotedTable + " WHERE " + whereTenant + " ORDER BY priority, name LIMIT 257"
+}
+
 func (s *alarmLevelSource) Read(ctx context.Context) (json.RawMessage, error) {
-	// table 已由配置限定为普通标识符；业务租户始终绑定参数。完整 SELECT 同时观察
+	// table 已由配置限定为单段标识符白名单；业务租户始终绑定参数。完整 SELECT 同时观察
 	// 新增、删除和 bulk_update 的排序变化，不能依赖可能不更新的 updated_at。
-	quotedTable := sqldb.QuoteIdentifier(s.driver, s.table)
-	rows, err := s.db.QueryContext(ctx, "SELECT name, priority FROM "+quotedTable+" WHERE bk_tenant_id = ? ORDER BY priority, name LIMIT 257", s.tenant) //nolint:gosec // G202: 表名经标识符白名单验证，租户使用绑定参数。
+	rows, err := s.db.QueryContext(ctx, alarmLevelQuery(s.driver, s.table), s.tenant)
 	if err != nil {
 		return nil, err
 	}

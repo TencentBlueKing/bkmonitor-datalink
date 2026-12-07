@@ -1323,15 +1323,34 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 				}
 				z.Labels[za0008] = za0009
 			}
-		case "Options":
+		case "SaltSwitchovers":
 			var zb0008 uint32
-			zb0008, err = dc.ReadMapHeader()
+			zb0008, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "SaltSwitchovers")
+				return
+			}
+			if cap(z.SaltSwitchovers) >= int(zb0008) {
+				z.SaltSwitchovers = (z.SaltSwitchovers)[:zb0008]
+			} else {
+				z.SaltSwitchovers = make([]SaltSwitchover, zb0008)
+			}
+			for za0010 := range z.SaltSwitchovers {
+				err = z.SaltSwitchovers[za0010].DecodeMsg(dc)
+				if err != nil {
+					err = msgp.WrapError(err, "SaltSwitchovers", za0010)
+					return
+				}
+			}
+		case "Options":
+			var zb0009 uint32
+			zb0009, err = dc.ReadMapHeader()
 			if err != nil {
 				err = msgp.WrapError(err, "Options")
 				return
 			}
-			for zb0008 > 0 {
-				zb0008--
+			for zb0009 > 0 {
+				zb0009--
 				field, err = dc.ReadMapKeyPtr()
 				if err != nil {
 					err = msgp.WrapError(err, "Options")
@@ -1339,14 +1358,14 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 				}
 				switch msgp.UnsafeString(field) {
 				case "TimeField":
-					var zb0009 uint32
-					zb0009, err = dc.ReadMapHeader()
+					var zb0010 uint32
+					zb0010, err = dc.ReadMapHeader()
 					if err != nil {
 						err = msgp.WrapError(err, "Options", "TimeField")
 						return
 					}
-					for zb0009 > 0 {
-						zb0009--
+					for zb0010 > 0 {
+						zb0010--
 						field, err = dc.ReadMapKeyPtr()
 						if err != nil {
 							err = msgp.WrapError(err, "Options", "TimeField")
@@ -1406,9 +1425,9 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 21
+	// map header, size 22
 	// write "PhysicalTables"
-	err = en.Append(0xde, 0x0, 0x15, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
+	err = en.Append(0xde, 0x0, 0x16, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
 	if err != nil {
 		return
 	}
@@ -1664,6 +1683,23 @@ func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
 			return
 		}
 	}
+	// write "SaltSwitchovers"
+	err = en.Append(0xaf, 0x53, 0x61, 0x6c, 0x74, 0x53, 0x77, 0x69, 0x74, 0x63, 0x68, 0x6f, 0x76, 0x65, 0x72, 0x73)
+	if err != nil {
+		return
+	}
+	err = en.WriteArrayHeader(uint32(len(z.SaltSwitchovers)))
+	if err != nil {
+		err = msgp.WrapError(err, "SaltSwitchovers")
+		return
+	}
+	for za0010 := range z.SaltSwitchovers {
+		err = z.SaltSwitchovers[za0010].EncodeMsg(en)
+		if err != nil {
+			err = msgp.WrapError(err, "SaltSwitchovers", za0010)
+			return
+		}
+	}
 	// write "Options"
 	err = en.Append(0xa7, 0x4f, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x73)
 	if err != nil {
@@ -1722,9 +1758,9 @@ func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *ResultTableDetail) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 21
+	// map header, size 22
 	// string "PhysicalTables"
-	o = append(o, 0xde, 0x0, 0x15, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
+	o = append(o, 0xde, 0x0, 0x16, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
 	o = msgp.AppendMapHeader(o, uint32(len(z.PhysicalTables)))
 	for za0001, za0002 := range z.PhysicalTables {
 		o = msgp.AppendString(o, za0001)
@@ -1811,6 +1847,16 @@ func (z *ResultTableDetail) MarshalMsg(b []byte) (o []byte, err error) {
 	for za0008, za0009 := range z.Labels {
 		o = msgp.AppendString(o, za0008)
 		o = msgp.AppendString(o, za0009)
+	}
+	// string "SaltSwitchovers"
+	o = append(o, 0xaf, 0x53, 0x61, 0x6c, 0x74, 0x53, 0x77, 0x69, 0x74, 0x63, 0x68, 0x6f, 0x76, 0x65, 0x72, 0x73)
+	o = msgp.AppendArrayHeader(o, uint32(len(z.SaltSwitchovers)))
+	for za0010 := range z.SaltSwitchovers {
+		o, err = z.SaltSwitchovers[za0010].MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "SaltSwitchovers", za0010)
+			return
+		}
 	}
 	// string "Options"
 	o = append(o, 0xa7, 0x4f, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x73)
@@ -2082,15 +2128,34 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				}
 				z.Labels[za0008] = za0009
 			}
-		case "Options":
+		case "SaltSwitchovers":
 			var zb0008 uint32
-			zb0008, bts, err = msgp.ReadMapHeaderBytes(bts)
+			zb0008, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "SaltSwitchovers")
+				return
+			}
+			if cap(z.SaltSwitchovers) >= int(zb0008) {
+				z.SaltSwitchovers = (z.SaltSwitchovers)[:zb0008]
+			} else {
+				z.SaltSwitchovers = make([]SaltSwitchover, zb0008)
+			}
+			for za0010 := range z.SaltSwitchovers {
+				bts, err = z.SaltSwitchovers[za0010].UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "SaltSwitchovers", za0010)
+					return
+				}
+			}
+		case "Options":
+			var zb0009 uint32
+			zb0009, bts, err = msgp.ReadMapHeaderBytes(bts)
 			if err != nil {
 				err = msgp.WrapError(err, "Options")
 				return
 			}
-			for zb0008 > 0 {
-				zb0008--
+			for zb0009 > 0 {
+				zb0009--
 				field, bts, err = msgp.ReadMapKeyZC(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "Options")
@@ -2098,14 +2163,14 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				}
 				switch msgp.UnsafeString(field) {
 				case "TimeField":
-					var zb0009 uint32
-					zb0009, bts, err = msgp.ReadMapHeaderBytes(bts)
+					var zb0010 uint32
+					zb0010, bts, err = msgp.ReadMapHeaderBytes(bts)
 					if err != nil {
 						err = msgp.WrapError(err, "Options", "TimeField")
 						return
 					}
-					for zb0009 > 0 {
-						zb0009--
+					for zb0010 > 0 {
+						zb0010--
 						field, bts, err = msgp.ReadMapKeyZC(bts)
 						if err != nil {
 							err = msgp.WrapError(err, "Options", "TimeField")
@@ -2198,6 +2263,10 @@ func (z *ResultTableDetail) Msgsize() (s int) {
 			_ = za0009
 			s += msgp.StringPrefixSize + len(za0008) + msgp.StringPrefixSize + len(za0009)
 		}
+	}
+	s += 16 + msgp.ArrayHeaderSize
+	for za0010 := range z.SaltSwitchovers {
+		s += z.SaltSwitchovers[za0010].Msgsize()
 	}
 	s += 8 + 1 + 10 + 1 + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Name) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Type) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Unit) + 12 + msgp.BoolSize
 	return
@@ -2440,6 +2509,224 @@ func (z ResultTableList) Msgsize() (s int) {
 	for zb0003 := range z {
 		s += msgp.StringPrefixSize + len(z[zb0003])
 	}
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *SaltSwitchover) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "Kind":
+			z.Kind, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "Kind")
+				return
+			}
+		case "From":
+			z.From, err = dc.ReadInt64()
+			if err != nil {
+				err = msgp.WrapError(err, "From")
+				return
+			}
+		case "To":
+			if dc.IsNil() {
+				err = dc.ReadNil()
+				if err != nil {
+					err = msgp.WrapError(err, "To")
+					return
+				}
+				z.To = nil
+			} else {
+				if z.To == nil {
+					z.To = new(int64)
+				}
+				*z.To, err = dc.ReadInt64()
+				if err != nil {
+					err = msgp.WrapError(err, "To")
+					return
+				}
+			}
+		case "Applied":
+			z.Applied, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "Applied")
+				return
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *SaltSwitchover) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 4
+	// write "Kind"
+	err = en.Append(0x84, 0xa4, 0x4b, 0x69, 0x6e, 0x64)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.Kind)
+	if err != nil {
+		err = msgp.WrapError(err, "Kind")
+		return
+	}
+	// write "From"
+	err = en.Append(0xa4, 0x46, 0x72, 0x6f, 0x6d)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt64(z.From)
+	if err != nil {
+		err = msgp.WrapError(err, "From")
+		return
+	}
+	// write "To"
+	err = en.Append(0xa2, 0x54, 0x6f)
+	if err != nil {
+		return
+	}
+	if z.To == nil {
+		err = en.WriteNil()
+		if err != nil {
+			return
+		}
+	} else {
+		err = en.WriteInt64(*z.To)
+		if err != nil {
+			err = msgp.WrapError(err, "To")
+			return
+		}
+	}
+	// write "Applied"
+	err = en.Append(0xa7, 0x41, 0x70, 0x70, 0x6c, 0x69, 0x65, 0x64)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.Applied)
+	if err != nil {
+		err = msgp.WrapError(err, "Applied")
+		return
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *SaltSwitchover) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 4
+	// string "Kind"
+	o = append(o, 0x84, 0xa4, 0x4b, 0x69, 0x6e, 0x64)
+	o = msgp.AppendString(o, z.Kind)
+	// string "From"
+	o = append(o, 0xa4, 0x46, 0x72, 0x6f, 0x6d)
+	o = msgp.AppendInt64(o, z.From)
+	// string "To"
+	o = append(o, 0xa2, 0x54, 0x6f)
+	if z.To == nil {
+		o = msgp.AppendNil(o)
+	} else {
+		o = msgp.AppendInt64(o, *z.To)
+	}
+	// string "Applied"
+	o = append(o, 0xa7, 0x41, 0x70, 0x70, 0x6c, 0x69, 0x65, 0x64)
+	o = msgp.AppendBool(o, z.Applied)
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *SaltSwitchover) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "Kind":
+			z.Kind, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Kind")
+				return
+			}
+		case "From":
+			z.From, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "From")
+				return
+			}
+		case "To":
+			if msgp.IsNil(bts) {
+				bts, err = msgp.ReadNilBytes(bts)
+				if err != nil {
+					return
+				}
+				z.To = nil
+			} else {
+				if z.To == nil {
+					z.To = new(int64)
+				}
+				*z.To, bts, err = msgp.ReadInt64Bytes(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "To")
+					return
+				}
+			}
+		case "Applied":
+			z.Applied, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Applied")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *SaltSwitchover) Msgsize() (s int) {
+	s = 1 + 5 + msgp.StringPrefixSize + len(z.Kind) + 5 + msgp.Int64Size + 3
+	if z.To == nil {
+		s += msgp.NilSize
+	} else {
+		s += msgp.Int64Size
+	}
+	s += 8 + msgp.BoolSize
 	return
 }
 

@@ -10,8 +10,9 @@
 package bksql
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/csv"
 	"os/exec"
 	"strings"
 	"testing"
@@ -44,19 +45,27 @@ func TestEventMissingGroupBeforeLimit(t *testing.T) {
 	f := NewQueryFactory(ctx, q).WithFieldsMap(fields).WithRangeTime(start, end).WithShardKeyTimeBucket(false)
 	query, err := f.SQL()
 	require.NoError(t, err)
+	// 此用例的 UTC 毫秒时间戳都是整数，旧版 SQLite 缺少 FLOOR，直接使用等值的整型表达式。
+	query = strings.Replace(query, "FLOOR(dtEventTimeStamp + 0)", "(dtEventTimeStamp + 0)", 1)
 	const setup = "ATTACH ':memory:' AS logs; CREATE TABLE logs.events(dtEventTimeStamp INTEGER, service TEXT, tokens INTEGER); INSERT INTO logs.events VALUES "
 	for name, rows := range map[string]string{
 		"NULL first":  "(1700000040000,NULL,2),(1700000040000,' ',5),(1700000040000,'api',6)",
 		"space first": "(1700000040000,' ',5),(1700000040000,NULL,2),(1700000040000,'api',6)",
 	} {
 		t.Run(name, func(t *testing.T) {
-			cmd := exec.Command(sqlite, "-batch", "-bail", "-json", ":memory:")
+			// 旧版 SQLite CLI 支持 CSV 输出，保留列名供结果格式化使用。
+			cmd := exec.Command(sqlite, "-batch", "-bail", "-header", "-csv", ":memory:")
 			cmd.Stdin = strings.NewReader(setup + rows + ";\n" + query + ";")
 			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s\n%s", query, out)
-			var result []map[string]any
-			require.NoError(t, json.Unmarshal(out, &result))
-			res, err := f.FormatDataToQueryResult(ctx, result)
+			records, err := csv.NewReader(bytes.NewReader(out)).ReadAll()
+			require.NoError(t, err)
+			require.Len(t, records, 2, "expected a header and one row after LIMIT 1")
+			row := make(map[string]any, len(records[0]))
+			for i, name := range records[0] {
+				row[name] = records[1][i]
+			}
+			res, err := f.FormatDataToQueryResult(ctx, []map[string]any{row})
 			require.NoError(t, err)
 			require.Len(t, res.Timeseries, 1)
 			series := res.Timeseries[0]

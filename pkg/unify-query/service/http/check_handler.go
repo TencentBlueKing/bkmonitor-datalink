@@ -262,8 +262,14 @@ func vmCheckMetricql(ctx context.Context, q *structured.QueryTs, qr metadata.Que
 	if err != nil {
 		return "", err
 	}
-	// The preview shows what the query path sends, the system-label rewrite included.
-	expr, _ = systemlabel.Rewrite(expr, vmExpand.MetricFilterCondition)
+	// The preview shows what the query path sends, the system-label rewrite included when the request decides on it: the
+	// same decision the query path makes (queryTsToInstanceAndStmt), from this expression and the tables it reads.
+	if _, err = query.ToVmExpandForExpression(ctx, qr, expr); err != nil {
+		return "", err
+	}
+	if metadata.GetQueryParams(ctx).SystemLabelActive {
+		expr, _ = systemlabel.Rewrite(expr, vmExpand.MetricFilterCondition)
+	}
 	out := expr.String()
 
 	// 按词边界把 ref 换成 {MetricFilterCondition[ref]}；ref 名按长度降序，避免 a 误替换 ab

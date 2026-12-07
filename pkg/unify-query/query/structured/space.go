@@ -81,6 +81,7 @@ func (s *SpaceFilter) getTsDBWithResultTableDetail(t query.TsDBV2, d *routerInfl
 	t.PhysicalTables = d.PhysicalTables
 	t.Measurement = d.Measurement
 	t.VmRt = d.VmRt
+	t.SaltSwitchovers = d.SaltSwitchovers
 	t.CmdbLevelVmRt = d.CmdbLevelVmRt
 	t.StorageName = d.StorageName
 	t.TimeField = metadata.TimeField{

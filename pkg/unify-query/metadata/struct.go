@@ -213,6 +213,8 @@ type Query struct {
 	// vm 的 rt
 	VmRt          string `json:"vm_rt,omitempty"`
 	CmdbLevelVmRt string `json:"cmdb_level_vm_rt,omitempty"`
+	// SaltSwitchovers 是这张 VM 表的盐值切换区间（随路由下发），query/systemlabel 据此判断读窗口里可能有没有盐。
+	SaltSwitchovers []SaltSwitchover `json:"salt_switchovers,omitempty"`
 
 	// 兼容 InfluxDB 结构体
 	RetentionPolicy string     `json:"retention_policy,omitempty"` // 存储 RP

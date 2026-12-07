@@ -113,6 +113,16 @@ type Record struct {
 	EnableTime int64 `json:"enable_time,omitempty"`
 }
 
+// SaltSwitchover 是 result_table_detail.salt_switchovers 的一条：一次开盐（enable）、关盐（disable）或换盐值键（rekey）
+// 的切换区间，由 metadata 按表记录并随路由下发。From、To 是 Unix 秒；To 在这次切换收尾前为 nil。Applied 表示这次切换
+// 是否已生效；没生效的尝试也可能已经写了一部分带盐的数据，查询侧照样算。
+type SaltSwitchover struct {
+	Kind    string `json:"kind"`
+	From    int64  `json:"from"`
+	To      *int64 `json:"to"`
+	Applied bool   `json:"applied"`
+}
+
 //go:generate msgp -tests=false
 type ResultTableDetail struct {
 	PhysicalTables        map[string]PhysicalTable `json:"physical_tables,omitempty"`
@@ -135,7 +145,9 @@ type ResultTableDetail struct {
 	DataId                int64                    `json:"bk_data_id"`
 	SourceType            string                   `json:"source_type"`
 	Labels                map[string]string        `json:"labels"` // 表标签，用于 __bk_query_label_selector_* / table_id_conditions 路由过滤
-	Options               struct {
+	// SaltSwitchovers 是这张表的全部盐值切换区间，按 From 升序；只有开过盐的 VM 指标表才带，其余表没有这个字段。
+	SaltSwitchovers []SaltSwitchover `json:"salt_switchovers,omitempty"`
+	Options         struct {
 		// 自定义时间聚合字段
 		TimeField TimeField `json:"time_field"`
 		// db 是否拼接时间格式

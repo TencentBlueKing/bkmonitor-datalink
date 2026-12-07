@@ -509,6 +509,53 @@ func MockSpaceRouter(ctx context.Context) {
 	})
 }
 
+// mockResultTableIDs lists the tables MockSpaceRouter wrote, for MockSaltSwitchovers.
+var mockResultTableIDs []string
+
+// MockSaltSwitchovers gives mocked tables salt switchovers, as if metadata had published them with the route, and
+// returns a function that puts each table back as it was. A nil switchover list leaves that table without any.
+func MockSaltSwitchovers(ctx context.Context, tables map[string][]ir.SaltSwitchover) (restore func()) {
+	sr, err := GetSpaceTsDbRouter()
+	if err != nil {
+		panic(err)
+	}
+	saved := make(map[string]ir.ResultTableDetail, len(tables))
+	for tableID, switchovers := range tables {
+		value, ok := sr.Get(ctx, ir.ResultTableDetailKey, tableID, false, false).(*ir.ResultTableDetail)
+		if !ok || value == nil {
+			panic(fmt.Sprintf("mock router has no table %s", tableID))
+		}
+		saved[tableID] = *value
+		detail := *value
+		detail.SaltSwitchovers = switchovers
+		if err = sr.Add(ctx, ir.ResultTableDetailKey, tableID, &detail); err != nil {
+			panic(err)
+		}
+	}
+	return func() {
+		for tableID, detail := range saved {
+			if err := sr.Add(ctx, ir.ResultTableDetailKey, tableID, &detail); err != nil {
+				panic(err)
+			}
+		}
+	}
+}
+
+// MockSaltAllVMTables gives every mocked VM table (one with a vm_rt) the same salt switchovers; see MockSaltSwitchovers.
+func MockSaltAllVMTables(ctx context.Context, switchovers []ir.SaltSwitchover) (restore func()) {
+	sr, err := GetSpaceTsDbRouter()
+	if err != nil {
+		panic(err)
+	}
+	tables := make(map[string][]ir.SaltSwitchover)
+	for _, tableID := range mockResultTableIDs {
+		if value, ok := sr.Get(ctx, ir.ResultTableDetailKey, tableID, false, true).(*ir.ResultTableDetail); ok && value != nil && value.VmRt != "" {
+			tables[tableID] = switchovers
+		}
+	}
+	return MockSaltSwitchovers(ctx, tables)
+}
+
 func setSpaceTsDbMockData(ctx context.Context, bkAppSpace ir.BkAppSpace, spaceInfo ir.SpaceInfo, rtInfo ir.ResultTableDetailInfo, fieldInfo ir.FieldToResultTable, dataLabelInfo ir.DataLabelToResultTable) {
 	mockRedisOnce.Do(func() {
 		setRedisClient(ctx)
@@ -538,6 +585,7 @@ func setSpaceTsDbMockData(ctx context.Context, bkAppSpace ir.BkAppSpace, spaceIn
 		if err != nil {
 			panic(err)
 		}
+		mockResultTableIDs = append(mockResultTableIDs, rid)
 	}
 
 	for dataLabel, rts := range dataLabelInfo {

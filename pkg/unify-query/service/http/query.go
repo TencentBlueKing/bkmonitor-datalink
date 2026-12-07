@@ -1612,16 +1612,21 @@ func QueryTsClusterMetrics(ctx context.Context, query *structured.QueryTs) (any,
 }
 
 // hideSystemLabels rewrites a VM-bound expression so the system label does not change its result (query/systemlabel)
-// and records on the request whether the result keeps the label: when the expression uses it itself, or was left as
-// written because the switch was off (the switch can be reloaded while the query runs). With the switch off nothing is
-// counted. vmExpand gives the conditions that replace the references (systemlabel.Rewrite).
+// and records on the request whether the result keeps the label, when the expression uses it itself. It does nothing
+// for a request that decided the label away (QueryParams.SystemLabelActive, set when its VmExpand was built): the
+// switch is off or no table it reads may hold the label, and the expression runs as written, uncounted. vmExpand gives
+// the conditions that replace the references (systemlabel.Rewrite).
 func hideSystemLabels(ctx context.Context, expr parser.Expr, vmExpand *metadata.VmExpand) parser.Expr {
+	params := metadata.GetQueryParams(ctx)
+	if !params.SystemLabelActive {
+		return expr
+	}
 	var conditions map[string]string
 	if vmExpand != nil {
 		conditions = vmExpand.MetricFilterCondition
 	}
 	expr, res := systemlabel.Rewrite(expr, conditions)
-	metadata.GetQueryParams(ctx).SetKeepSystemLabels(res.Explicit || res.Off).SetSystemLabelRelabels(res.Relabels)
+	params.SetKeepSystemLabels(res.Explicit).SetSystemLabelRelabels(res.Relabels)
 	if res.Explicit {
 		uqMetric.SystemLabelAdd(ctx, uqMetric.SystemLabelExplicit)
 	}
@@ -1637,7 +1642,7 @@ func hideSystemLabels(ctx context.Context, expr parser.Expr, vmExpand *metadata.
 // systemLabelsSpanMetrics marks the request when a reference's VM condition can select more than one metric: series of
 // two metrics can meet once a function drops the name, so the result path must not merge them as one entity.
 func systemLabelsSpanMetrics(ctx context.Context, vmExpand *metadata.VmExpand) {
-	if !systemlabel.Enabled() || vmExpand == nil || !systemlabel.SpansMetrics(vmExpand.MetricFilterCondition) {
+	if !metadata.GetQueryParams(ctx).SystemLabelActive || vmExpand == nil || !systemlabel.SpansMetrics(vmExpand.MetricFilterCondition) {
 		return
 	}
 	metadata.GetQueryParams(ctx).SetSystemLabelRelabels(true)

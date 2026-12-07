@@ -58,8 +58,8 @@ func HandlerCapabilities(c *gin.Context) {
 	}
 	if tableID := c.Query("table_id"); tableID != "" {
 		tenantID := c.Query("bk_tenant_id")
-		// The endpoint is not authenticated and the lookup caches what it finds, a miss included: only a well-formed
-		// name reaches the router.
+		// The endpoint is not authenticated: only a well-formed name reaches the router, and the lookup does not cache a
+		// table the router does not have (GetResultTableIfPresent).
 		if !capabilityTableIDPattern.MatchString(tableID) || !capabilityTenantIDPattern.MatchString(tenantID) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid table_id or bk_tenant_id"})
 			return
@@ -77,8 +77,8 @@ var (
 	capabilityTenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{0,128}$`)
 )
 
-// saltSwitchoverFroms resolves the table the way a query does (influxdb.SpaceTsDbRouter.GetResultTable: the local KV
-// behind the memory cache, kept up by the route channel) and lists its switchovers' From.
+// saltSwitchoverFroms resolves the table the way a query does (the local KV behind the memory cache, kept up by the
+// route channel; only a miss is not cached) and lists its switchovers' From.
 func saltSwitchoverFroms(ctx context.Context, tableID, tenantID string) []int64 {
 	froms := make([]int64, 0)
 	router, err := influxdb.GetSpaceTsDbRouter()
@@ -87,7 +87,7 @@ func saltSwitchoverFroms(ctx context.Context, tableID, tenantID string) []int64 
 	}
 	ctx = metadata.InitHashID(ctx)
 	metadata.SetUser(ctx, &metadata.User{TenantID: tenantID})
-	if detail := router.GetResultTable(ctx, tableID, true); detail != nil {
+	if detail := router.GetResultTableIfPresent(ctx, tableID); detail != nil {
 		for _, switchover := range detail.SaltSwitchovers {
 			froms = append(froms, switchover.From)
 		}

@@ -458,7 +458,7 @@ func (s *TestSuite) TestCacheFillDoesNotOverwriteAConcurrentUpdate() {
 
 	s.Empty(read(), "this read saw the store before the update")
 	<-updated
-	time.Sleep(100 * time.Millisecond) // let the cache apply its buffered writes
+	waitForCache(s, router)
 	got := read()
 	s.Require().Len(got, 1, "the update, not the old value filled back")
 	s.Equal(int64(1765000000), got[0].From)
@@ -492,13 +492,15 @@ func (s *TestSuite) TestCacheFillDoesNotOutliveAConcurrentDelete() {
 
 	s.NotNil(router.GetResultTable(s.ctx, table, true), "this read saw the store before the delete")
 	<-deleted
-	time.Sleep(100 * time.Millisecond) // let the cache apply its buffered writes
+	waitForCache(s, router)
 	s.Nil(router.GetResultTable(s.ctx, table, true), "the delete, not the old route filled back")
 }
 
-// The write count goes up before the cache entry is dropped. A miss that read the store before an update and fills the
-// cache while the update is held right between the two sees the count changed and undoes its fill; the next read gets
-// the update.
+// The write count goes up before the cache entry is dropped. A miss that read the store before an update fills the cache
+// while the update is held right between the two; the next read gets the update. This case checks the writer's order: a
+// writer that dropped the entry before counting leaves the fill behind. The reader's own undo is not needed here (the
+// writer's delete after the hold removes the fill either way); TestCacheFillDoesNotOverwriteAConcurrentUpdate and
+// TestCacheFillDoesNotOutliveAConcurrentDelete check it.
 func (s *TestSuite) TestCacheFillBetweenCountAndDelete() {
 	globalSpaceTsDbRouter = nil
 	router, err := SetSpaceTsDbRouter(s.ctx, filepath.Join(s.T().TempDir(), "race_order.db"), "race_order_test", "bkmonitorv3:spaces", 100, true)
@@ -539,8 +541,39 @@ func (s *TestSuite) TestCacheFillBetweenCountAndDelete() {
 	s.Empty(read(), "this read saw the store before the update and filled the cache while the update was held")
 	close(release)
 	<-updated
-	time.Sleep(100 * time.Millisecond) // let the cache apply its buffered writes
+	waitForCache(s, router)
 	got := read()
 	s.Require().Len(got, 1, "the update, not the old value filled back")
 	s.Equal(int64(1765000000), got[0].From)
+}
+
+// waitForCache lets the router's cache apply its buffered sets and deletes.
+func waitForCache(s *TestSuite, router *SpaceTsDbRouter) {
+	w, ok := router.cache.(interface{ Wait() })
+	s.Require().True(ok, "the router's cache applies writes from a buffer and can be waited on")
+	w.Wait()
+}
+
+// /capabilities looks tables up from unauthenticated requests (GetResultTableIfPresent): a table the store does not
+// have is not cached, one it has is, as on the query path; the query path (GetResultTable) still caches a miss.
+func (s *TestSuite) TestResultTableLookupForUnauthenticatedRequests() {
+	globalSpaceTsDbRouter = nil
+	router, err := SetSpaceTsDbRouter(s.ctx, filepath.Join(s.T().TempDir(), "present.db"), "present_test", "bkmonitorv3:spaces", 100, true)
+	s.Require().NoError(err)
+	cached := func(table string) bool {
+		waitForCache(s, router)
+		_, ok := router.cache.Get(fmt.Sprintf("%s:%s", routerInfluxdb.ResultTableDetailKey, getRedisRouterKey(s.ctx, table)))
+		return ok
+	}
+
+	s.Nil(router.GetResultTableIfPresent(s.ctx, "no_such.table_a"))
+	s.False(cached("no_such.table_a"), "a name the router does not have is not cached")
+	s.Nil(router.GetResultTable(s.ctx, "no_such.table_b", true))
+	s.True(cached("no_such.table_b"), "the query path caches a miss, as before")
+
+	const table = "script_hhb_test.present"
+	s.client.HSet(s.ctx, "bkmonitorv3:spaces:result_table_detail", table, `{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm"}`)
+	s.Require().NoError(router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelKey, table))
+	s.NotNil(router.GetResultTableIfPresent(s.ctx, table))
+	s.True(cached(table), "a table the router has is cached")
 }

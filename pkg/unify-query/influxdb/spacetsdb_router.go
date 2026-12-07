@@ -248,6 +248,11 @@ func (r *SpaceTsDbRouter) Delete(ctx context.Context, stoPrefix string, stoKey s
 
 // Get a space data from db
 func (r *SpaceTsDbRouter) Get(ctx context.Context, stoPrefix string, stoKey string, cached bool, ignoreKeyNotFound bool) influxdb.GenericValue {
+	return r.get(ctx, stoPrefix, stoKey, cached, ignoreKeyNotFound, true)
+}
+
+// get is Get; fillMiss says whether a key the local store does not have is cached too (as nil).
+func (r *SpaceTsDbRouter) get(ctx context.Context, stoPrefix string, stoKey string, cached bool, ignoreKeyNotFound bool, fillMiss bool) influxdb.GenericValue {
 	stoKey = fmt.Sprintf("%s:%s", stoPrefix, stoKey)
 	stoVal, err := influxdb.NewGenericValue(stoPrefix)
 	if err != nil {
@@ -306,7 +311,7 @@ func (r *SpaceTsDbRouter) Get(ctx context.Context, stoPrefix string, stoKey stri
 		}
 	}
 	// 添加缓存
-	if cached && r.isCache {
+	if cached && r.isCache && (stoVal != nil || fillMiss) {
 		// NOTE: 暂时使用 20 作为随机
 		expiredTime := viper.GetInt64(memcache.RistrettoExpiredTimePath) + rand.Int63n(viper.GetInt64(memcache.RistrettoExpiredTimeFluxValuePath))
 		r.cache.SetWithTTL(stoKey, stoVal, 0, time.Duration(expiredTime)*time.Minute)
@@ -568,6 +573,16 @@ func (r *SpaceTsDbRouter) GetSpace(ctx context.Context, spaceID string) influxdb
 }
 
 // GetResultTable 获取 RT 详情
+// GetResultTableIfPresent is GetResultTable for table ids taken from unauthenticated requests (/capabilities): a table
+// the local store does not have is not cached, so such requests cannot fill the cache with names.
+func (r *SpaceTsDbRouter) GetResultTableIfPresent(ctx context.Context, tableID string) *influxdb.ResultTableDetail {
+	key := getRedisRouterKey(ctx, tableID)
+	if ret := r.get(ctx, influxdb.ResultTableDetailKey, key, true, true, false); ret != nil {
+		return ret.(*influxdb.ResultTableDetail)
+	}
+	return nil
+}
+
 func (r *SpaceTsDbRouter) GetResultTable(ctx context.Context, tableID string, ignoreKeyNotFound bool) *influxdb.ResultTableDetail {
 	key := getRedisRouterKey(ctx, tableID)
 	genericRet := r.Get(ctx, influxdb.ResultTableDetailKey, key, true, ignoreKeyNotFound)

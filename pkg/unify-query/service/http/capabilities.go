@@ -13,6 +13,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"regexp"
 
 	"github.com/gin-gonic/gin"
 
@@ -56,11 +57,25 @@ func HandlerCapabilities(c *gin.Context) {
 		CommitID:     config.CommitHash,
 	}
 	if tableID := c.Query("table_id"); tableID != "" {
-		froms := saltSwitchoverFroms(c.Request.Context(), tableID, c.Query("bk_tenant_id"))
+		tenantID := c.Query("bk_tenant_id")
+		// The endpoint is not authenticated and the lookup caches what it finds, a miss included: only a well-formed
+		// name reaches the router.
+		if !capabilityTableIDPattern.MatchString(tableID) || !capabilityTenantIDPattern.MatchString(tenantID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid table_id or bk_tenant_id"})
+			return
+		}
+		froms := saltSwitchoverFroms(c.Request.Context(), tableID, tenantID)
 		resp.SaltTable = &froms
 	}
 	c.JSON(http.StatusOK, resp)
 }
+
+// The names /capabilities looks up: a table id as the routes write it (letters, digits, "_", ".", ":", "-") and a
+// tenant id, possibly empty.
+var (
+	capabilityTableIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,256}$`)
+	capabilityTenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{0,128}$`)
+)
 
 // saltSwitchoverFroms resolves the table the way a query does (influxdb.SpaceTsDbRouter.GetResultTable: the local KV
 // behind the memory cache, kept up by the route channel) and lists its switchovers' From.

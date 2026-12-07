@@ -32,7 +32,7 @@ Bulk update，只修改 `related_alert_ids` 和 `processing`。公共 Event 查�
 组级进度只局部提交变化字段，成员批次不争用同一个 Relation/Decision CAS；解除完成后直接收尾。
 MergeChange/PolicyChange 确认保留版本条件，只清除相应字段，不重写业务版本、时间或完整载荷。
 批次诊断使用 `linkd.merge.batch.phase_duration`：`batch.*` 是每批墙钟，`member.*` 是并行成员的独立样本，不能相加；
-`http.*` 拆分客户端请求，`es.bulk_took` 记录 ES 返回值，`sql.*` 拆分短事务。
+`http.*` 拆分客户端请求，`es.bulk_took` 记录 ES 返回值。
 `linkd.merge.pool.waits` / `wait_duration` 是共享连接池累计值的 gauge，跨采样取差值，不重复相加。
 启用 debug 日志可获得每个实际成员批的起止及阶段耗时；容量测试保存这些记录，计算真实执行区间、峰值和有效批次并发，避免一秒状态轮询造成误判。
 详细故障边界与容量验收见[策略扩展方案第 12 节](../design/policy-runtime-scaling.md#12-cas-与底层批处理改造2026-10-16)。

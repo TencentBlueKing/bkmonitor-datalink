@@ -1306,6 +1306,8 @@ BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提�
 | `table_id` | 可选。给出时响应多一个 `salt_table` |
 | `bk_tenant_id` | 可选。多租户部署下 `table_id` 所属的租户 |
 
+`table_id` 只接受字母、数字和 `_.:-`，长度 1-256；`bk_tenant_id` 只接受字母、数字和 `_-`，长度不超过 128。其余返回 400。
+
 **响应示例**:
 
 ```json

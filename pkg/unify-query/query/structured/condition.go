@@ -691,6 +691,8 @@ func ConvertToPromBuffer(totalBuffer [][]ConditionField) ([][]promql.ConditionFi
 
 			// existed、nexisted 改写成 "k"!='' 和 "k"=''：InfluxDB 把缺失的 tag 当作空值
 			item.existenceToEmptyMatch()
+			// in、notin 是 contains、ncontains 的别名
+			item.Operator = promOperatorAlias(item.Operator)
 			// contain和notcontiain，对应将operator转为eq和neq就行了,实际的信息以value为准即可
 			if item.Operator == Contains {
 				item.Operator = "eq"

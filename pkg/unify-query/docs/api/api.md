@@ -1418,6 +1418,7 @@ BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提�
 - `nreq`: 非正则匹配
 - `contains`: 包含（多值匹配，转换为正则表达式 `^(value1|value2|...)$`）
 - `ncontains`: 不包含（多值匹配，转换为非正则表达式）
+- `in`、`notin`: 在 VictoriaMetrics、InfluxDB 和 PromQL 上分别等同 `contains`、`ncontains`
 - `existed`: 存在（字段存在）
 - `nexisted`: 不存在（字段不存在）
 - `exact`: 精确匹配（等同于 `eq`）

@@ -1024,9 +1024,15 @@ func keepSystemLabels(ctx context.Context) bool {
 }
 
 // listingMaySalt decides for a series or label listing of one table: the switch is on and the table may hold the system
-// label in [start, end]. A listing without a time range reads all of the table's time.
+// label in what the listing reads. VictoriaMetrics answers these listings from its per-day index, so [start, end] is
+// widened to whole UTC days: a label written earlier on the day the range starts is listed too. A listing without a
+// time range reads all of the table's time.
 func listingMaySalt(query *metadata.Query, start, end time.Time) bool {
-	window := systemlabel.Window{Start: start, End: end, Unbounded: start.IsZero() || end.IsZero()}
+	window := systemlabel.Window{Unbounded: start.IsZero() || end.IsZero()}
+	if !window.Unbounded {
+		window.Start = start.UTC().Truncate(24 * time.Hour)
+		window.End = end.UTC().Truncate(24 * time.Hour).Add(24*time.Hour - time.Millisecond)
+	}
 	return systemlabel.Active(map[string][]systemlabel.Switchover{query.TableID: query.SaltSwitchovers}, window)
 }
 

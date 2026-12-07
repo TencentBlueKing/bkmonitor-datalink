@@ -163,8 +163,9 @@ func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
 // saltedFromStart is a table that has had Salt since before the tests' time ranges (Unix 0 on).
 var saltedFromStart = []metadata.SaltSwitchover{{Kind: "enable", From: -86400, Applied: true}}
 
-// A listing decides by its own table and range: a table without a switchover lists bk_salt as an ordinary label, with
-// the switch on; one with a switchover after the range does too; with no range the table's whole time counts.
+// A listing decides by its own table and range, widened to whole days as VM's index reads it: a table without a
+// switchover lists bk_salt as an ordinary label, with the switch on; one whose switchover comes the day after does too;
+// with no range the table's whole time counts.
 func TestQueryLabelNamesDecidePerTable(t *testing.T) {
 	switchSystemLabel(t, true)
 	instance, _ := serveVM(t, "names-per-table", map[string]any{"result": true, "code": OK, "data": map[string]any{
@@ -177,10 +178,20 @@ func TestQueryLabelNamesDecidePerTable(t *testing.T) {
 		return got
 	}
 	all := []string{"__name__", "bk_salt", "namespace"}
-	later := []metadata.SaltSwitchover{{Kind: "enable", From: 600 + 2*3600}}
+	later := []metadata.SaltSwitchover{{Kind: "enable", From: 86400 + 2*3600}}
 	assert.Equal(t, all, names(nil, time.Unix(0, 0), time.Unix(600, 0)))
 	assert.Equal(t, all, names(later, time.Unix(0, 0), time.Unix(600, 0)))
 	assert.Equal(t, []string{"__name__", "namespace"}, names(later, time.Time{}, time.Time{}), "no range: all time")
+	// Disabled at 00:10 on day two (applied); a listing of 02:00-02:10 that day still reads the label from VM's index of
+	// the whole day, so it stays hidden; the next day it is listed again.
+	day2 := int64(86400)
+	disabledAt := day2 + 600
+	disabled := []metadata.SaltSwitchover{
+		{Kind: "enable", From: -86400, Applied: true},
+		{Kind: "disable", From: day2, To: &disabledAt, Applied: true},
+	}
+	assert.Equal(t, []string{"__name__", "namespace"}, names(disabled, time.Unix(day2+7200, 0), time.Unix(day2+7800, 0)), "same day")
+	assert.Equal(t, all, names(disabled, time.Unix(2*day2+7200, 0), time.Unix(2*day2+7800, 0)), "the next day")
 	switchSystemLabel(t, false)
 	assert.Equal(t, all, names(saltedFromStart, time.Unix(0, 0), time.Unix(600, 0)), "the switch is the emergency stop")
 }

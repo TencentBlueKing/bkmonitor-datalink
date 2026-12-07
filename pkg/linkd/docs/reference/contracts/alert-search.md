@@ -5,7 +5,6 @@
 `bk_tenant_id` 强制限定本次检索范围。
 
 接口直接查询 Linkd 原生 Alert，覆盖当前部署的 Active 与 History 查询目标，不依赖 KAC 投影。
-当前仅 Elasticsearch Repository 支持该接口；MySQL 模式返回 `501`。
 按来源轮询继续使用原有 `GET /api/v1/alerts`。
 
 ## 请求

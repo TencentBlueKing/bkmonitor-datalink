@@ -7,25 +7,21 @@
 // an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 // specific language governing permissions and limitations under the License.
 
-// Package storage 将来源的两个文档集合映射到 ES/MySQL 单对象存储。
+// Package storage 将来源的两个文档集合映射到 Elasticsearch 单对象存储。
 package storage
 
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/config"
 	"linkd/internal/eventsource"
 	es "linkd/internal/store/elasticsearch"
@@ -33,7 +29,6 @@ import (
 
 // Store 持有来源管理专用的有界连接资源。
 type Store struct {
-	db        *sql.DB
 	transport *es.HTTPTransport
 	namespace string
 }
@@ -51,82 +46,54 @@ func Open(ctx context.Context, c config.StorageConfig, deployment string) (*Stor
 	return s, nil
 }
 
-// OpenExisting 构造已有配置存储的连接，不执行建表或建索引；控制面在后台准备集合。
+// OpenExisting 构造已有配置存储的连接，不执行建索引；控制面在后台准备集合。
 func OpenExisting(ctx context.Context, c config.StorageConfig, deployment string) (*Store, error) {
 	hash := sha256.Sum256([]byte(deployment))
 	s := &Store{namespace: hex.EncodeToString(hash[:])}
 	c = c.WithDefaults()
-	if c.Repository == config.RepositoryTypeMySQL && c.MySQL != nil {
-		x := driver.NewConfig()
-		x.User = c.MySQL.Username
-		x.Passwd = c.MySQL.Password
-		x.Net = "tcp"
-		x.Addr = c.MySQL.Address
-		x.DBName = c.MySQL.Database
-		db, e := sql.Open("mysql", x.FormatDSN())
-		if e != nil {
-			return nil, e
-		}
-		s.db = db
-		db.SetMaxOpenConns(8)
-		db.SetMaxIdleConns(8)
-		db.SetConnMaxLifetime(30 * time.Minute)
-	} else if c.Repository == config.RepositoryTypeElasticsearch && c.Elasticsearch != nil {
-		x := c.Elasticsearch
-		tc := es.HTTPTransportConfig{Addresses: x.Addresses, APIKey: x.APIKey, MaxConnectionsPerHost: 8}
-		if x.BasicAuth != nil {
-			tc.BasicUsername = x.BasicAuth.Username
-			tc.BasicPassword = x.BasicAuth.Password
-		}
-		t, e := es.NewHTTPTransport(tc)
-		if e != nil {
-			return nil, e
-		}
-		s.transport = t
-	} else {
-		return nil, fmt.Errorf("source store requires configured ES/MySQL")
+	if c.Repository != config.RepositoryTypeElasticsearch || c.Elasticsearch == nil {
+		return nil, fmt.Errorf("source store requires configured elasticsearch")
 	}
+	x := c.Elasticsearch
+	tc := es.HTTPTransportConfig{Addresses: x.Addresses, APIKey: x.APIKey, MaxConnectionsPerHost: 8}
+	if x.BasicAuth != nil {
+		tc.BasicUsername = x.BasicAuth.Username
+		tc.BasicPassword = x.BasicAuth.Password
+	}
+	t, e := es.NewHTTPTransport(tc)
+	if e != nil {
+		return nil, e
+	}
+	s.transport = t
 	return s, nil
 }
 
 // EnsureSchema 幂等准备配置集合；失败保留连接，调用方可在后台重试。
 func (s *Store) EnsureSchema(ctx context.Context) error {
-	if s.db != nil {
-		for _, name := range []string{"records", "releases"} {
-			_, e := s.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+s.table(name)+" (namespace VARBINARY(256) NOT NULL, id VARBINARY(256) NOT NULL, version BIGINT NOT NULL, payload LONGBLOB NOT NULL, PRIMARY KEY(namespace,id))")
-			if e != nil {
-				return e
+	for _, name := range []string{"records", "releases"} {
+		code, response, e := s.request(ctx, http.MethodPut, "/"+s.table(name), json.RawMessage(`{"mappings":{"dynamic":"strict","properties":{"id":{"type":"keyword"},"payload":{"type":"object","enabled":false}}}}`))
+		if e != nil {
+			return e
+		}
+		exists := false
+		if code == 400 {
+			var detail struct {
+				Error struct {
+					Type string `json:"type"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(response, &detail) == nil {
+				exists = detail.Error.Type == "resource_already_exists_exception"
 			}
 		}
-	} else {
-		for _, name := range []string{"records", "releases"} {
-			code, response, e := s.request(ctx, http.MethodPut, "/"+s.table(name), json.RawMessage(`{"mappings":{"dynamic":"strict","properties":{"id":{"type":"keyword"},"payload":{"type":"object","enabled":false}}}}`))
-			if e != nil {
-				return e
-			}
-			exists := false
-			if code == 400 {
-				var detail struct {
-					Error struct {
-						Type string `json:"type"`
-					} `json:"error"`
-				}
-				if json.Unmarshal(response, &detail) == nil {
-					exists = detail.Error.Type == "resource_already_exists_exception"
-				}
-			}
-			if code != 200 && !exists {
-				return fmt.Errorf("initialize source index: HTTP %d", code)
-			}
+		if code != 200 && !exists {
+			return fmt.Errorf("initialize source index: HTTP %d", code)
 		}
 	}
 	return nil
 }
 
 func (s *Store) table(kind string) string {
-	if s.db != nil {
-		return "linkd_event_source_" + kind
-	}
 	return "linkd_event_source_" + s.namespace + "_" + kind
 }
 
@@ -142,9 +109,6 @@ func valid(kind, id string) error {
 
 // Close 释放连接。
 func (s *Store) Close() error {
-	if s.db != nil {
-		return s.db.Close()
-	}
 	if s.transport != nil {
 		s.transport.Close()
 	}
@@ -155,15 +119,6 @@ func (s *Store) Close() error {
 func (s *Store) Get(ctx context.Context, kind, id string) (json.RawMessage, string, error) {
 	if e := valid(kind, id); e != nil {
 		return nil, "", e
-	}
-	if s.db != nil {
-		var b []byte
-		var v int64
-		e := s.db.QueryRowContext(ctx, "SELECT payload,version FROM "+s.table(kind)+" WHERE namespace=? AND id=?", s.namespace, id).Scan(&b, &v)
-		if errors.Is(e, sql.ErrNoRows) {
-			e = eventsource.ErrNotFound
-		}
-		return b, strconv.FormatInt(v, 10), e
 	}
 	code, b, e := s.request(ctx, http.MethodGet, "/"+s.table(kind)+"/_doc/"+url.PathEscape(id), nil)
 	if e != nil {
@@ -193,29 +148,6 @@ func (s *Store) Put(ctx context.Context, kind, id, expected string, b json.RawMe
 	}
 	if len(b) > 1<<20 {
 		return fmt.Errorf("source document exceeds 1 MiB")
-	}
-	if s.db != nil {
-		var res sql.Result
-		var e error
-		if expected == "" {
-			//nolint:gosec // G202: kind 已限制为两个固定表名，所有业务值使用参数绑定。
-			res, e = s.db.ExecContext(ctx, "INSERT INTO "+s.table(kind)+" (namespace,id,version,payload) VALUES(?,?,1,?)", s.namespace, id, []byte(b))
-		} else {
-			//nolint:gosec // G202: kind 已限制为两个固定表名，所有业务值使用参数绑定。
-			res, e = s.db.ExecContext(ctx, "UPDATE "+s.table(kind)+" SET version=version+1,payload=? WHERE namespace=? AND id=? AND version=?", []byte(b), s.namespace, id, expected)
-		}
-		if e != nil {
-			var de *driver.MySQLError
-			if errors.As(e, &de) && de.Number == 1062 {
-				return eventsource.ErrConflict
-			}
-			return e
-		}
-		n, e := res.RowsAffected()
-		if e == nil && n != 1 {
-			return eventsource.ErrConflict
-		}
-		return e
 	}
 	path := "/" + s.table(kind) + "/_doc/" + url.PathEscape(id)
 	q := url.Values{"refresh": {"wait_for"}}
@@ -253,23 +185,6 @@ func (s *Store) List(ctx context.Context, kind, after string, limit int) ([]json
 	}
 	if limit < 1 || limit > 1000 {
 		return nil, fmt.Errorf("source page size must be 1..1000")
-	}
-	if s.db != nil {
-		//nolint:gosec // G202: kind 已限制为两个固定表名，游标和 namespace 均绑定参数。
-		rows, e := s.db.QueryContext(ctx, "SELECT payload FROM "+s.table(kind)+" WHERE namespace=? AND id>? ORDER BY id LIMIT ?", s.namespace, after, limit)
-		if e != nil {
-			return nil, e
-		}
-		defer func() { _ = rows.Close() }()
-		var result []json.RawMessage
-		for rows.Next() {
-			var b []byte
-			if e = rows.Scan(&b); e != nil {
-				return nil, e
-			}
-			result = append(result, b)
-		}
-		return result, rows.Err()
 	}
 	req := map[string]any{"size": limit, "sort": []string{"id"}, "query": map[string]any{"range": map[string]any{"id": map[string]any{"gt": after}}}}
 	b, e := json.Marshal(req)

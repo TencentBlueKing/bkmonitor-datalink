@@ -84,29 +84,6 @@ func (h *policyHarness) scaleMetrics(label string, evidenceDir ...string) map[st
 	if err != nil || len(body) > 32<<20 {
 		h.t.Fatalf("merge metrics response: bytes=%d err=%v", len(body), err)
 	}
-	if h.db != nil {
-		body = append(body, []byte("\n# TYPE linkd_test_mysql_statements_total counter\n")...)
-		// 只读本用例数据库的 SQL digest。采用参数插值的版本可观测物理语句数；
-		// 老版本预编译执行未进入该表时不将缺失计数解释为零次写入。
-		rows, err := h.db.QueryContext(ctx, `SELECT SUBSTRING_INDEX(DIGEST_TEXT,' ',1),SUM(COUNT_STAR) FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME=? GROUP BY SUBSTRING_INDEX(DIGEST_TEXT,' ',1)`, h.names.MySQLDatabase)
-		if err != nil {
-			h.t.Fatal(err)
-		}
-		for rows.Next() {
-			var kind string
-			var count int64
-			if err := rows.Scan(&kind, &count); err != nil {
-				_ = rows.Close()
-				h.t.Fatal(err)
-			}
-			body = append(body, []byte(fmt.Sprintf("\nlinkd_test_mysql_statements_total{statement=%q} %d\n", kind, count))...)
-		}
-		readErr := rows.Err()
-		_ = rows.Close()
-		if readErr != nil {
-			h.t.Fatal(readErr)
-		}
-	}
 	snapshot, err := parseScaleMetrics(string(body))
 	if err != nil {
 		h.t.Fatal(err)
@@ -204,7 +181,7 @@ func parseScaleMetrics(body string) (map[string]float64, error) {
 	}
 	result := map[string]float64{}
 	for name, family := range families {
-		if !strings.HasPrefix(name, "linkd_merge_") && !strings.HasPrefix(name, "linkd_store_") && !strings.HasPrefix(name, "linkd_final_hook_") && !strings.HasPrefix(name, "linkd_elasticsearch_write_batch_") && !strings.HasPrefix(name, "linkd_lifecycle_lease_") && !strings.HasPrefix(name, "linkd_control_plane_task_") && !strings.HasPrefix(name, "linkd_lifecycle_event_phase_") && !strings.HasPrefix(name, "linkd_test_mysql_") {
+		if !strings.HasPrefix(name, "linkd_merge_") && !strings.HasPrefix(name, "linkd_store_") && !strings.HasPrefix(name, "linkd_final_hook_") && !strings.HasPrefix(name, "linkd_elasticsearch_write_batch_") && !strings.HasPrefix(name, "linkd_lifecycle_lease_") && !strings.HasPrefix(name, "linkd_control_plane_task_") && !strings.HasPrefix(name, "linkd_lifecycle_event_phase_") {
 			continue
 		}
 		for _, sample := range family.Metric {
@@ -238,7 +215,7 @@ linkd_lifecycle_lease_operations_total{linkd_outcome="succeeded",linkd_operation
 # TYPE go_goroutines gauge
 go_goroutines 8
 # TYPE linkd_merge_pool_wait_duration_seconds gauge
-linkd_merge_pool_wait_duration_seconds{linkd_pool="mysql"} 0.75
+linkd_merge_pool_wait_duration_seconds{linkd_pool="redis"} 0.75
 # TYPE linkd_control_plane_task_active_ratio gauge
 linkd_control_plane_task_active_ratio{linkd_task="merge"} 1
 `
@@ -247,7 +224,7 @@ linkd_control_plane_task_active_ratio{linkd_task="merge"} 1
 		t.Fatal(err)
 	}
 	want := map[string]float64{
-		`linkd_merge_pool_wait_duration_seconds{linkd_pool="mysql"}`:                                            0.75,
+		`linkd_merge_pool_wait_duration_seconds{linkd_pool="redis"}`:                                            0.75,
 		`linkd_store_operation_duration_seconds_sum{linkd_object_type="alert",linkd_operation="get_current"}`:   0.25,
 		`linkd_store_operation_duration_seconds_count{linkd_object_type="alert",linkd_operation="get_current"}`: 2,
 		`linkd_lifecycle_lease_operations_total{linkd_operation="acquire",linkd_outcome="succeeded"}`:           3,

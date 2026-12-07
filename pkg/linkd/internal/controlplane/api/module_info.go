@@ -15,7 +15,6 @@ import (
 	"linkd/internal/config"
 	storeassembly "linkd/internal/store/assembly"
 	elasticsearchstore "linkd/internal/store/elasticsearch"
-	mysqlstore "linkd/internal/store/mysql"
 )
 
 type moduleAvailability struct {
@@ -40,15 +39,6 @@ type moduleElasticsearch struct {
 	ActiveAlertRefreshIntervalSeconds int         `json:"active_alert_refresh_interval_seconds,omitempty"` // ActiveAlertRefreshIntervalSeconds 对应活动索引。
 }
 
-type moduleMySQL struct {
-	moduleAvailability
-	*mysqlstore.QueryLayout
-	Address  string `json:"address,omitempty"`  // Address 是 host:port，不是 DSN。
-	Database string `json:"database,omitempty"` // Database 是实体数据所在库。
-	Username string `json:"username,omitempty"` // Username 只出现在显式敏感响应中。
-	Password string `json:"password,omitempty"` // Password 只出现在显式敏感响应中。
-}
-
 type moduleRedis struct {
 	moduleAvailability
 	Connection *config.RedisConfig `json:"connection,omitempty"` // Connection 使用深拷贝，默认省略两级认证。
@@ -59,7 +49,6 @@ type moduleStorage struct {
 	Repository    string              `json:"repository,omitempty"` // Repository 选择实体查询后端，不根据连接存在性推断。
 	TenantField   string              `json:"tenant_field"`         // TenantField 必须参与业务查询范围。
 	Elasticsearch moduleElasticsearch `json:"elasticsearch"`        // Elasticsearch 不冒充未选择的实体后端。
-	MySQL         moduleMySQL         `json:"mysql"`                // MySQL 不暴露辅助资源连接。
 	Redis         moduleRedis         `json:"redis"`                // Redis 独立于实体 Repository 选择。
 }
 
@@ -154,7 +143,6 @@ func buildModuleInfo(cfg config.Config, version, listen string, secrets bool) (m
 		Version: version, SecretsIncluded: secrets,
 		Storage: moduleStorage{moduleAvailability: unavailable("not_configured"), TenantField: "bk_tenant_id",
 			Elasticsearch: moduleElasticsearch{moduleAvailability: unavailable("repository_not_elasticsearch")},
-			MySQL:         moduleMySQL{moduleAvailability: unavailable("repository_not_mysql")},
 			Redis:         moduleRedis{moduleAvailability: unavailable("not_configured")}},
 		Metrics:         moduleMetrics{moduleAvailability: unavailable("not_enabled")},
 		Kafka:           moduleKafka{moduleAvailability: unavailable("not_configured")},
@@ -167,8 +155,7 @@ func buildModuleInfo(cfg config.Config, version, listen string, secrets bool) (m
 		storage := cfg.Storage.WithDefaults()
 		info.Storage.moduleAvailability = moduleAvailability{Status: "configured"}
 		info.Storage.Repository = storage.Repository
-		switch storage.Repository {
-		case config.RepositoryTypeElasticsearch:
+		if storage.Repository == config.RepositoryTypeElasticsearch {
 			es := storage.Elasticsearch
 			layout, err := storeassembly.ElasticsearchQueryLayout(*es)
 			if err != nil {
@@ -182,14 +169,6 @@ func buildModuleInfo(cfg config.Config, version, listen string, secrets bool) (m
 				QueryLayout: &layout, Addresses: append([]string(nil), es.Addresses...), IndexPrefix: es.IndexPrefix,
 				Auth: connectionAuth(es.APIKey, username, password, secrets), RefreshIntervalSeconds: es.RefreshIntervalSeconds,
 				ActiveAlertRefreshIntervalSeconds: es.ActiveAlertRefreshIntervalSeconds}
-		case config.RepositoryTypeMySQL:
-			mysql := storage.MySQL
-			layout := mysqlstore.EntityQueryLayout()
-			info.Storage.MySQL = moduleMySQL{moduleAvailability: moduleAvailability{Status: "configured"},
-				QueryLayout: &layout, Address: mysql.Address, Database: mysql.Database}
-			if secrets {
-				info.Storage.MySQL.Username, info.Storage.MySQL.Password = mysql.Username, mysql.Password
-			}
 		}
 		if storage.Redis != nil {
 			r := storage.Redis.WithDefaults()

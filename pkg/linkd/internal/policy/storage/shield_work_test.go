@@ -76,10 +76,6 @@ func TestElasticsearchShieldControlContract(t *testing.T) {
 	storage.WithElasticsearchTestStore(t, runShieldCheckContract)
 }
 
-func TestMySQLShieldControlContract(t *testing.T) {
-	storage.WithMySQLTestStore(t, runShieldCheckContract)
-}
-
 func refreshShieldFixture(t *testing.T, s *Store) { storage.RefreshShieldTestStore(t, s) }
 
 func runShieldCheckContract(t *testing.T, s *Store, reopen func() *Store) {

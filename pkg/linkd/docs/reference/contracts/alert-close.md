@@ -68,7 +68,7 @@ KAC 收到 close 动作后只执行后续处置，不再次据此生成关闭命
 `POST /api/v1/alerts/close` 使用相同管理 JWT。`filter` 使用
 [通用检索的 Elasticsearch JSON Query DSL](alert-search.md)，必填且必须为对象。
 服务端额外限制 `bk_tenant_id` 和 `status=active`；不能通过 DSL 扩大租户范围或关闭其他终态。
-当前仅支持 Elasticsearch Repository，MySQL 返回 `501`。
+Linkd 统一使用 Elasticsearch Repository。
 
 ```json
 {

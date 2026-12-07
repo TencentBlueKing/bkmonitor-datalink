@@ -25,11 +25,6 @@ cleaner:
 
 storage:
   repository: elasticsearch
-  mysql:
-    address: 127.0.0.1:13306
-    database: test
-    username: test
-    password: ""
   elasticsearch:
     addresses:
       - http://127.0.0.1:9200

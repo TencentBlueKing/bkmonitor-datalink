@@ -58,7 +58,7 @@ flowchart TB
     subgraph Infra["消息与持久化基础设施"]
         Kafka[("Kafka<br/>来源事件通道")]
         Redis[("Redis<br/>Mailbox / alertqueue Stream<br/>告警分布式租约 / 滑窗")]
-        LinkdStore[("Linkd Store<br/>ES / MySQL<br/>Event / Alert / Policy Release")]
+        LinkdStore[("Linkd Store<br/>Elasticsearch<br/>Event / Alert / Policy Release")]
         ExecDB[("Linkd 执行记录 & 共享运行库 MySQL<br/>execute_owners / execute_decisions<br/>步骤执行记录 / 升级 / 提醒 / 工单 / 自愈")]
         KACES[("KAC Elasticsearch<br/>alarm_event 投影<br/>AlertLog / NotifyDetails")]
     end

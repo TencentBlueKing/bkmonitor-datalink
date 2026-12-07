@@ -57,23 +57,21 @@ func TestAllInOneMergeScaleE2E(t *testing.T) {
 	if os.Getenv("LINKD_E2E_MERGE_COMPARE") == "1" {
 		budgets = append(budgets, config.MergeControlConfig{MemberBatchSize: 64, Concurrency: 8}, config.MergeControlConfig{MemberBatchSize: 128, Concurrency: 16})
 	}
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		for _, size := range []int{5000, 10000} {
-			for _, budget := range budgets {
-				if size == 10000 && budget != budgets[0] {
-					continue
-				}
-				t.Run(fmt.Sprintf("%s/%d/b%d_c%d", backend, size, budget.MemberBatchSize, budget.Concurrency), func(t *testing.T) {
-					h := startPolicyHarnessWithTimeout(t, root, binary, backend, 30*time.Minute, func(path string) { configureMergeScale(t, path, budget.MemberBatchSize, budget.Concurrency) })
-					h.client.MaxResponseBytes = 32 << 20
-					h.checkMergeScale(size)
-					if err := h.process.stop(); err != nil {
-						t.Fatal(err)
-					}
-					h.checkActionMessages()
-					h.saveScaleBatchSpans()
-				})
+	for _, size := range []int{5000, 10000} {
+		for _, budget := range budgets {
+			if size == 10000 && budget != budgets[0] {
+				continue
 			}
+			t.Run(fmt.Sprintf("elasticsearch/%d/b%d_c%d", size, budget.MemberBatchSize, budget.Concurrency), func(t *testing.T) {
+				h := startPolicyHarnessWithTimeout(t, root, binary, 30*time.Minute, func(path string) { configureMergeScale(t, path, budget.MemberBatchSize, budget.Concurrency) })
+				h.client.MaxResponseBytes = 32 << 20
+				h.checkMergeScale(size)
+				if err := h.process.stop(); err != nil {
+					t.Fatal(err)
+				}
+				h.checkActionMessages()
+				h.saveScaleBatchSpans()
+			})
 		}
 	}
 }
@@ -401,57 +399,53 @@ func (h *policyHarness) checkScaleEvents(size int) {
 	h.t.Helper()
 	// 测试只在全流程完成后分页扫描；每页1000避免16MiB HTTP预算和ES结果窗口上限。
 	var events []storedEventView
-	if h.db != nil {
-		events = loadMySQLEvents(h.ctx, h.t, h.db)
-	} else {
-		after := []any(nil)
-		for {
-			query := map[string]any{"size": 1000, "query": map[string]any{"match_all": map[string]any{}}, "sort": []any{map[string]any{"_id": "asc"}}}
-			if after != nil {
-				query["search_after"] = after
-			}
-			raw, err := json.Marshal(query)
-			if err != nil {
-				h.t.Fatal(err)
-			}
-			var page struct {
-				TimedOut bool `json:"timed_out"`
-				Shards   struct {
-					Failed int `json:"failed"`
-				} `json:"_shards"`
-				Hits struct {
-					Hits []struct {
-						Source json.RawMessage `json:"_source"`
-						Sort   []any           `json:"sort"`
-					} `json:"hits"`
-				} `json:"hits"`
-			}
-			if _, err := h.es.do(h.ctx, http.MethodPost, "/"+h.names.EventIndex+"/_search", raw, &page); err != nil {
-				h.t.Fatal(err)
-			}
-			if page.TimedOut || page.Shards.Failed != 0 {
-				h.t.Fatal("incomplete Event page")
-			}
-			for _, hit := range page.Hits.Hits {
-				var saved struct {
-					domain.Event
-					Processing json.RawMessage `json:"processing"`
-				}
-				if err := json.Unmarshal(hit.Source, &saved); err != nil {
-					h.t.Fatal(err)
-				}
-				var e storedEventView
-				e.Event = saved.Event
-				if err := json.Unmarshal(saved.Processing, &e.Processing); err != nil {
-					h.t.Fatal(err)
-				}
-				events = append(events, e)
-			}
-			if len(page.Hits.Hits) < 1000 {
-				break
-			}
-			after = page.Hits.Hits[len(page.Hits.Hits)-1].Sort
+	after := []any(nil)
+	for {
+		query := map[string]any{"size": 1000, "query": map[string]any{"match_all": map[string]any{}}, "sort": []any{map[string]any{"_id": "asc"}}}
+		if after != nil {
+			query["search_after"] = after
 		}
+		raw, err := json.Marshal(query)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		var page struct {
+			TimedOut bool `json:"timed_out"`
+			Shards   struct {
+				Failed int `json:"failed"`
+			} `json:"_shards"`
+			Hits struct {
+				Hits []struct {
+					Source json.RawMessage `json:"_source"`
+					Sort   []any           `json:"sort"`
+				} `json:"hits"`
+			} `json:"hits"`
+		}
+		if _, err := h.es.do(h.ctx, http.MethodPost, "/"+h.names.EventIndex+"/_search", raw, &page); err != nil {
+			h.t.Fatal(err)
+		}
+		if page.TimedOut || page.Shards.Failed != 0 {
+			h.t.Fatal("incomplete Event page")
+		}
+		for _, hit := range page.Hits.Hits {
+			var saved struct {
+				domain.Event
+				Processing json.RawMessage `json:"processing"`
+			}
+			if err := json.Unmarshal(hit.Source, &saved); err != nil {
+				h.t.Fatal(err)
+			}
+			var e storedEventView
+			e.Event = saved.Event
+			if err := json.Unmarshal(saved.Processing, &e.Processing); err != nil {
+				h.t.Fatal(err)
+			}
+			events = append(events, e)
+		}
+		if len(page.Hits.Hits) < 1000 {
+			break
+		}
+		after = page.Hits.Hits[len(page.Hits.Hits)-1].Sort
 	}
 	triggered, resolved := 0, 0
 	for _, e := range events {

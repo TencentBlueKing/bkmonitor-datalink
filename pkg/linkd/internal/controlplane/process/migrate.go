@@ -64,8 +64,8 @@ func runMigration(ctx context.Context, cfg config.Config, steps migrationSteps) 
 	if err := validateDispatchConfig(cfg); err != nil {
 		return fmt.Errorf("migrate control plane: %w", err)
 	}
-	if cfg.Storage.Repository != config.RepositoryTypeMySQL && cfg.Storage.Repository != config.RepositoryTypeElasticsearch {
-		return fmt.Errorf("migrate: storage.repository must select mysql or elasticsearch")
+	if cfg.Storage.Repository != config.RepositoryTypeElasticsearch {
+		return fmt.Errorf("migrate: storage.repository must select elasticsearch")
 	}
 	// Redis 连通性先检查；失败时不开始持久存储初始化。各阶段共享同一个总 deadline。
 	for _, step := range []struct {
@@ -108,20 +108,12 @@ func checkMigrationRedis(ctx context.Context, cfg config.Config) (runErr error) 
 }
 
 func prepareMigrationRepository(ctx context.Context, cfg config.Config) error {
-	if hasElasticsearchTask(cfg) {
-		runtime, err := repositoryassembly.OpenElasticsearchManager(ctx, *cfg.Storage.Elasticsearch, elasticsearchPrepareConnections)
-		if err != nil {
-			return err
-		}
-		defer runtime.Close()
-		return prepareElasticsearchDataPlane(ctx, runtime.Manager)
-	}
-	// MySQL 使用与正式 Repository 启动相同的 EnsureSchema，不另建迁移表或 DDL 副本。
-	runtime, err := repositoryassembly.Open(ctx, *cfg.Storage, elasticsearchPrepareConnections)
+	runtime, err := repositoryassembly.OpenElasticsearchManager(ctx, *cfg.Storage.Elasticsearch, elasticsearchPrepareConnections)
 	if err != nil {
 		return err
 	}
-	return runtime.Close()
+	defer runtime.Close()
+	return prepareElasticsearchDataPlane(ctx, runtime.Manager)
 }
 
 func prepareMigrationSources(ctx context.Context, cfg config.Config) error {

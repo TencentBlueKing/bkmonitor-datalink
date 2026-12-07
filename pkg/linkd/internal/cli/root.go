@@ -40,6 +40,7 @@ type commandOptions struct {
 	lifecycleValidate    ProcessValidator
 	controlPlaneRunner   ControlPlaneRunner
 	controlPlaneValidate ProcessValidator
+	prepareDataPlane     func(context.Context, config.Config) error
 	migrationRunner      MigrationRunner
 }
 
@@ -105,11 +106,13 @@ func NewRootCommand(version, gitCommit string, dependencies Dependencies) *cobra
 	}
 	controlPlaneRunner := dependencies.ControlPlaneRunner
 	controlPlaneValidate := ProcessValidator(nil)
+	prepareDataPlane := (func(context.Context, config.Config) error)(nil)
 	if controlPlaneRunner == nil {
 		controlPlaneRunner = func(ctx context.Context, cfg config.Config, logger *slog.Logger, rt *telemetry.Runtime) error {
 			return controlplaneprocess.RunWithProviders(ctx, cfg, logger, rt, dependencies.SourceProviders...)
 		}
 		controlPlaneValidate = controlplaneprocess.ValidateConfig
+		prepareDataPlane = controlplaneprocess.PrepareDataPlane
 	}
 	if gitCommit == "" {
 		gitCommit = "unknown"
@@ -124,6 +127,7 @@ func NewRootCommand(version, gitCommit string, dependencies Dependencies) *cobra
 		lifecycleValidate:    lifecycleValidate,
 		controlPlaneRunner:   controlPlaneRunner,
 		controlPlaneValidate: controlPlaneValidate,
+		prepareDataPlane:     prepareDataPlane,
 		migrationRunner:      dependencies.MigrationRunner,
 	}
 	if options.migrationRunner == nil {

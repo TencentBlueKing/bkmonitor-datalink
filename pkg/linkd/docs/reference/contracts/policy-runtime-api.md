@@ -97,7 +97,7 @@ Redis 和记录库没有跨系统事务。清理后结果保存失败、进程�
 Redis 数据丢失仍按已确认规则重新累计。读取 pending 不能推断清理未发生。
 
 正式 Lifecycle Worker、人工关闭和合并终态路径已装配；每条最多 2 MiB，记录独立保存在部署隔离的
-ES/MySQL `suppression_cleanups` 集合。精确 GET/CAS 为权威，ES 历史列表允许刷新延迟。
+Elasticsearch `suppression_cleanups` 集合。精确 GET/CAS 为权威，ES 历史列表允许刷新延迟。
 Kingeye Admin `/suppression-cleanups` 提供只读筛选、详情、原 Event/Alert 跳转、刷新回首页及不确定性提示。
 详情按两类分别展示窗口/代次，前端每次展开最多 16 项；完整 JSON 按需展开。
 
@@ -161,7 +161,7 @@ failed 且 changed=false 不能证明没有未确认副作用。已删除但后�
 普通锁忙/名额满延后；错误链同时含释放等异常时不能按普通忙吞掉。依赖失败保存 failed，需新操作意图才能再次检查。
 没有 Redis 强一致重建或通用强制重置入口。
 
-`suppression_requests` 使用部署和租户隔离的 ES/MySQL 集合，单条最多 64 KiB；pending 标记与 payload 同次 CAS。
+`suppression_requests` 使用部署和租户隔离的 Elasticsearch 集合，单条最多 64 KiB；pending 标记与 payload 同次 CAS。
 每租户最多 1024 pending，准入锁内有界计数。ES pending 写等待搜索可见，最终结果不等待刷新；容量在正常租约和
 可见性条件下执行，不宣称故障下跨 Redis/数据库的强事务配额。历史和待办扫描分开，已完成项不反复占用执行预算。
 独立 suppression-requests 每秒扫描，16 项/页、四路执行、单项 20 秒、单页 90 秒；取消保留原页游标，重读已完成项不重做删除。

@@ -14,7 +14,7 @@ import (
 	"linkd/internal/policy"
 )
 
-// batchDocuments 由生产 ES/MySQL 存储提供；单文档测试替身仍可独立运行领域契约。
+// batchDocuments 由生产 ES 存储提供；单文档测试替身仍可独立运行领域契约。
 type batchDocuments interface {
 	GetMany(context.Context, string, []string) (map[string]json.RawMessage, error)
 	CreateMany(context.Context, string, map[string]json.RawMessage) error

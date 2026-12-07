@@ -1,6 +1,6 @@
-# all-in-one 双 Repository E2E
+# all-in-one Elasticsearch Repository E2E
 
-测试分别启动 `storage.repository: elasticsearch` 和 `storage.repository: mysql` 的
+测试启动 `storage.repository: elasticsearch` 的
 `linkd run all-in-one`，验证同一条链路：
 
 ```text
@@ -19,29 +19,26 @@ RawEventMessage(standard)
 [Lifecycle 回归测试](../../../internal/lifecycle/multilevel_test.go)覆盖，不把该单元测试结果描述为真实中间件 E2E。
 下述启用策略 E2E 另覆盖 `update_current` 的真实进程链路，rawgen 基础用例仍保持原有范围。
 
-每次运行使用唯一的 MySQL database 或 Elasticsearch index prefix，以及独立 Kafka topic/group 和
+每次运行使用唯一的 Elasticsearch index prefix，以及独立 Kafka topic/group 和
 Redis stream/group/mailbox/lock 前缀；结束时只清理本次资源。Raw topic 固定创建 3 个 partition，并
 验证最终 Event、Alert、AlertLog 及遗留输出为空，并验证每条 Event 在完成处理前保存完整 Enrich 结果。
 固定 fixture 使用历史时间；测试在控制面创建模板后调用 storage prepare 显式准备对应时间桶，不随系统日期修改输入。Mailbox Signal 按空到非空产生并允许冗余，因此只断言
 consumer group 无 pending/lag，并完整扫描确认不存在非空 Mailbox List，不断言 Signal 与 Event 一一对应。普通 `go test ./...` 不访问
 外部服务，未设置 `LINKD_E2E=1` 时跳过。
 
-运行两套后端：
+运行基础用例：
 
 ```bash
 ./tests/e2e/allinone/run.sh
 ```
 
-只运行单一后端：
+直接执行：
 
 ```bash
 LINKD_E2E=1 go test -count=1 -run '^TestAllInOneElasticsearchE2E$' -v ./tests/e2e/allinone
-LINKD_E2E=1 go test -count=1 -run '^TestAllInOneMySQLE2E$' -v ./tests/e2e/allinone
 ```
 
-默认 MySQL 版本断言为 8.4.10；验证其他明确版本时用 `LINKD_E2E_MYSQL_VERSION` 设置期望版本，不能省略版本核对。
-
-连接可由 `LINKD_E2E_ELASTICSEARCH_URL`、`LINKD_E2E_REDIS_ADDRESS`、`LINKD_E2E_REDIS_PASSWORD`、`LINKD_E2E_REDIS_DATABASE`、`LINKD_E2E_KAFKA_BROKER`、`LINKD_E2E_MYSQL_ADDRESS`、`LINKD_E2E_MYSQL_USERNAME` 和 `LINKD_E2E_MYSQL_PASSWORD` 覆盖。
+连接可由 `LINKD_E2E_ELASTICSEARCH_URL`、`LINKD_E2E_REDIS_ADDRESS`、`LINKD_E2E_REDIS_PASSWORD`、`LINKD_E2E_REDIS_DATABASE`、`LINKD_E2E_KAFKA_BROKER` 覆盖；涉及外部元数据 MySQL（`resources.mysql`）的策略用例还可使用 `LINKD_E2E_MYSQL_ADDRESS`、`LINKD_E2E_MYSQL_USERNAME` 和 `LINKD_E2E_MYSQL_PASSWORD`。
 
 ## 可靠 KAC 后台投递
 

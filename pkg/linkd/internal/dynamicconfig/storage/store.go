@@ -13,27 +13,20 @@ package storage
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/config"
 	"linkd/internal/dynamicconfig"
 	es "linkd/internal/store/elasticsearch"
 )
 
-const table = "linkd_dynamic_config_snapshots"
-
 // Store 只保存每个作用域的最后有效快照，初始化失败可由下一次同步重试。
 type Store struct {
-	db          *sql.DB
 	transport   *es.HTTPTransport
 	index       string
 	initialized bool
@@ -43,45 +36,24 @@ type Store struct {
 func New(c config.StorageConfig) (*Store, error) {
 	s := &Store{}
 	c = c.WithDefaults()
-	switch c.Repository {
-	case config.RepositoryTypeMySQL:
-		if c.MySQL == nil {
-			return nil, fmt.Errorf("snapshot mysql config required")
-		}
-		x := driver.NewConfig()
-		x.Net = "tcp"
-		x.Addr = c.MySQL.Address
-		x.DBName = c.MySQL.Database
-		x.User = c.MySQL.Username
-		x.Passwd = c.MySQL.Password
-		x.Timeout = 3 * time.Second
-		db, err := sql.Open("mysql", x.FormatDSN())
-		if err != nil {
-			return nil, err
-		}
-		s.db = db
-		db.SetMaxOpenConns(2)
-		db.SetMaxIdleConns(2)
-		db.SetConnMaxLifetime(30 * time.Minute)
-	case config.RepositoryTypeElasticsearch:
-		if c.Elasticsearch == nil {
-			return nil, fmt.Errorf("snapshot elasticsearch config required")
-		}
-		x := c.Elasticsearch
-		tc := es.HTTPTransportConfig{Addresses: x.Addresses, APIKey: x.APIKey, MaxConnectionsPerHost: 2}
-		if x.BasicAuth != nil {
-			tc.BasicUsername = x.BasicAuth.Username
-			tc.BasicPassword = x.BasicAuth.Password
-		}
-		t, err := es.NewHTTPTransport(tc)
-		if err != nil {
-			return nil, err
-		}
-		s.transport = t
-		s.index = x.IndexPrefix + "_dynamic_config_snapshots"
-	default:
-		return nil, fmt.Errorf("snapshot store requires mysql or elasticsearch")
+	if c.Repository != config.RepositoryTypeElasticsearch {
+		return nil, fmt.Errorf("snapshot store requires elasticsearch")
 	}
+	if c.Elasticsearch == nil {
+		return nil, fmt.Errorf("snapshot elasticsearch config required")
+	}
+	x := c.Elasticsearch
+	tc := es.HTTPTransportConfig{Addresses: x.Addresses, APIKey: x.APIKey, MaxConnectionsPerHost: 2}
+	if x.BasicAuth != nil {
+		tc.BasicUsername = x.BasicAuth.Username
+		tc.BasicPassword = x.BasicAuth.Password
+	}
+	t, err := es.NewHTTPTransport(tc)
+	if err != nil {
+		return nil, err
+	}
+	s.transport = t
+	s.index = x.IndexPrefix + "_dynamic_config_snapshots"
 	return s, nil
 }
 
@@ -90,25 +62,18 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 	if s.initialized {
 		return nil
 	}
-	if s.db != nil {
-		_, err := s.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+table+" (id VARBINARY(64) PRIMARY KEY, version BIGINT NOT NULL, payload LONGBLOB NOT NULL)")
-		if err != nil {
-			return err
-		}
-	} else {
-		code, b, err := s.request(ctx, http.MethodPut, "/"+s.index, []byte(`{"mappings":{"dynamic":"strict","properties":{"payload":{"type":"object","enabled":false}}}}`))
-		if err != nil {
-			return err
-		}
-		var result struct {
-			Error struct {
-				Type string `json:"type"`
-			} `json:"error"`
-		}
-		exists := code == 400 && json.Unmarshal(b, &result) == nil && result.Error.Type == "resource_already_exists_exception"
-		if code != http.StatusOK && !exists {
-			return fmt.Errorf("initialize snapshot index: HTTP %d", code)
-		}
+	code, b, err := s.request(ctx, http.MethodPut, "/"+s.index, []byte(`{"mappings":{"dynamic":"strict","properties":{"payload":{"type":"object","enabled":false}}}}`))
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	exists := code == 400 && json.Unmarshal(b, &result) == nil && result.Error.Type == "resource_already_exists_exception"
+	if code != http.StatusOK && !exists {
+		return fmt.Errorf("initialize snapshot index: HTTP %d", code)
 	}
 	s.initialized = true
 	return nil
@@ -120,42 +85,28 @@ func (s *Store) Load(ctx context.Context, key string) (dynamicconfig.Record, str
 	if err := s.EnsureSchema(ctx); err != nil {
 		return record, "", err
 	}
-	var b []byte
-	var token string
-	if s.db != nil {
-		var version int64
-		err := s.db.QueryRowContext(ctx, "SELECT payload,version FROM "+table+" WHERE id=?", key).Scan(&b, &version)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = dynamicconfig.ErrNotFound
-		}
-		if err != nil {
-			return record, "", err
-		}
-		token = strconv.FormatInt(version, 10)
-	} else {
-		code, body, err := s.request(ctx, http.MethodGet, "/"+s.index+"/_doc/"+url.PathEscape(key), nil)
-		if err != nil {
-			return record, "", err
-		}
-		if code == 404 {
-			return record, "", dynamicconfig.ErrNotFound
-		}
-		if code != 200 {
-			return record, "", fmt.Errorf("read snapshot: HTTP %d", code)
-		}
-		var result struct {
-			Seq    int64 `json:"_seq_no"`
-			Term   int64 `json:"_primary_term"`
-			Source struct {
-				Payload json.RawMessage `json:"payload"`
-			} `json:"_source"`
-		}
-		if err = json.Unmarshal(body, &result); err != nil {
-			return record, "", err
-		}
-		b = result.Source.Payload
-		token = fmt.Sprintf("%d:%d", result.Seq, result.Term)
+	code, body, err := s.request(ctx, http.MethodGet, "/"+s.index+"/_doc/"+url.PathEscape(key), nil)
+	if err != nil {
+		return record, "", err
 	}
+	if code == 404 {
+		return record, "", dynamicconfig.ErrNotFound
+	}
+	if code != 200 {
+		return record, "", fmt.Errorf("read snapshot: HTTP %d", code)
+	}
+	var result struct {
+		Seq    int64 `json:"_seq_no"`
+		Term   int64 `json:"_primary_term"`
+		Source struct {
+			Payload json.RawMessage `json:"payload"`
+		} `json:"_source"`
+	}
+	if err = json.Unmarshal(body, &result); err != nil {
+		return record, "", err
+	}
+	b := result.Source.Payload
+	token := fmt.Sprintf("%d:%d", result.Seq, result.Term)
 	if len(b) > 1<<20 {
 		return record, token, fmt.Errorf("snapshot exceeds size limit")
 	}
@@ -176,29 +127,6 @@ func (s *Store) Save(ctx context.Context, key, expected string, r dynamicconfig.
 	}
 	if len(b) > 1<<20 {
 		return fmt.Errorf("snapshot exceeds size limit")
-	}
-	if s.db != nil {
-		var result sql.Result
-		if expected == "" {
-			result, err = s.db.ExecContext(ctx, "INSERT INTO "+table+"(id,version,payload) VALUES(?,1,?)", key, b)
-		} else {
-			result, err = s.db.ExecContext(ctx, "UPDATE "+table+" SET version=version+1,payload=? WHERE id=? AND version=?", b, key, expected)
-		}
-		if err != nil {
-			var conflict *driver.MySQLError
-			if errors.As(err, &conflict) && conflict.Number == 1062 {
-				return dynamicconfig.ErrConflict
-			}
-			return err
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return dynamicconfig.ErrConflict
-		}
-		return nil
 	}
 	query := url.Values{}
 	if expected == "" {
@@ -230,9 +158,6 @@ func (s *Store) Save(ctx context.Context, key, expected string, r dynamicconfig.
 
 // Close 释放仓储拥有的连接。
 func (s *Store) Close() error {
-	if s.db != nil {
-		return s.db.Close()
-	}
 	if s.transport != nil {
 		s.transport.Close()
 	}

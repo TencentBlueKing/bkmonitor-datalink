@@ -1040,6 +1040,11 @@ control_plane:
 GOWORK=/path/to/dameng.work go build -tags dameng ./cmd/linkd
 ```
 
+达梦大小写与标识填写说明：
+
+- **Schema 名（`database`）**：在达梦默认 `CASE_SENSITIVE=1`（大小写敏感）模式下，`database`（对应达梦 DSN 的 `schema`）必须与数据库实际目录中的大小写一致；未加引号 DDL 或 `dmDjango` 建出的 schema 通常为大写（如 `KINGEYE`）。
+- **表名（`control_plane.dynamic_config.sources.<name>.table`）**：普通未加引号的表名（如 `alarm_alarmlevel`）在达梦方言下自动按大写双引号（`"ALARM_ALARMLEVEL"`）查询，同时兼容未加引号 DDL / `dmDjango` 及 `CASE_SENSITIVE=0`；若在 `CASE_SENSITIVE=1` 下显式创建了混合大小写表，可在配置中使用一对双引号包住单段表名（如 `table: '"AlarmLevels"'`）以原样保留大小写。
+
 真库端到端集成测试见 `tests/dameng/dameng_live_test.go`，通过环境变量 `LINKD_TEST_DM_ADDRESS` 启用。
 
 ```yaml

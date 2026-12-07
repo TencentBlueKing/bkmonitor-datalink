@@ -96,3 +96,27 @@ func TestSpaceDirectoryResolvesNonBKCCPrimaryKey(t *testing.T) {
 		})
 	}
 }
+
+func TestCMDBModelsUsesLengthPredicate(t *testing.T) {
+	t.Parallel()
+	var gotSQL string
+	db := sql.OpenDB(spaceConnector{query: func(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+		gotSQL = q
+		if len(args) != 1 || args[0].Value != "tenant-a" {
+			t.Fatalf("unexpected args: %#v", args)
+		}
+		return &spaceRows{values: []driver.Value{"tenant-a", "cw-Host", "cmdb", "host"}}, nil
+	}})
+	defer func() { _ = db.Close() }()
+	directory, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := directory.CMDBModels(t.Context(), "tenant-a")
+	if err != nil || len(models) != 1 || models[0].ModelID != "cw-Host" || models[0].CMDBObjectID != "host" {
+		t.Fatalf("CMDBModels = (%+v, err=%v)", models, err)
+	}
+	if !strings.Contains(gotSQL, "LENGTH(bk_cmdb_obj_id) > 0") || strings.Contains(gotSQL, "<>''") {
+		t.Fatalf("CMDBModels SQL not Oracle-mode safe: %s", gotSQL)
+	}
+}

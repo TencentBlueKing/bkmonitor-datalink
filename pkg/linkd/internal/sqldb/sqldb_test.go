@@ -52,6 +52,12 @@ func TestQuoteIdentifier(t *testing.T) {
 	if got := QuoteIdentifier(DriverDM, "alarm_alarmlevel"); got != `"ALARM_ALARMLEVEL"` {
 		t.Fatalf("dm quote = %q", got)
 	}
+	if got := QuoteIdentifier(DriverDM, `"AlarmLevels"`); got != `"AlarmLevels"` {
+		t.Fatalf("dm explicit quoted = %q", got)
+	}
+	if got := QuoteIdentifier(DriverMySQL, `"AlarmLevels"`); got != "`AlarmLevels`" {
+		t.Fatalf("mysql explicit quoted = %q", got)
+	}
 	if got := QuoteIdentifier(DriverDM, `a"b`); got != `"A""B"` {
 		t.Fatalf("dm escaped quote = %q", got)
 	}
@@ -180,15 +186,23 @@ func TestDMDialectorQuotingAndDryRunSQL(t *testing.T) {
 		t.Fatalf("dm dialector emitted MySQL backticks: %s", gotSQL)
 	}
 
-	var buf strings.Builder
-	dialector.QuoteTo(&buf, "kingeye.metric")
-	if buf.String() != `"KINGEYE"."METRIC"` {
-		t.Fatalf("QuoteTo(kingeye.metric) = %q", buf.String())
+	quoteCases := []struct {
+		in   string
+		want string
+	}{
+		{in: "kingeye.metric", want: `"KINGEYE"."METRIC"`},
+		{in: `"mixedCase".metric`, want: `"mixedCase"."METRIC"`},
+		{in: `".part"`, want: `".part"`},
+		{in: `"a.b"`, want: `"a.b"`},
+		{in: `"a""b".col`, want: `"a""b"."COL"`},
+		{in: `a"b`, want: `"A""B"`},
 	}
-	buf.Reset()
-	dialector.QuoteTo(&buf, `"mixedCase".metric`)
-	if buf.String() != `"mixedCase"."METRIC"` {
-		t.Fatalf("QuoteTo(self-quoted) = %q", buf.String())
+	for _, tc := range quoteCases {
+		var buf strings.Builder
+		dialector.QuoteTo(&buf, tc.in)
+		if buf.String() != tc.want {
+			t.Fatalf("QuoteTo(%q) = %q, want %q", tc.in, buf.String(), tc.want)
+		}
 	}
 }
 

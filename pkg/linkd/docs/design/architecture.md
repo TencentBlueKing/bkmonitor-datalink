@@ -222,7 +222,7 @@ Mailbox 数据安全依赖 Redis 自身持久化和复制。并发、批次、�
 
 ## 当前实现边界
 
-当前已实现领域对象、配置、`standard` Cleaner、内存/MySQL/Elasticsearch Repository、Redis
+当前已实现领域对象、配置、`standard` Cleaner、内存/Elasticsearch Repository、Redis
 Mailbox、Event Enrich、三类策略、生命周期、管理 API 人工关闭、普通 Hooks、可靠动作意图、控制面
 补扫及重试、rawgen 和 Kingeye Admin。蓝鲸调用已有全局配置和 APIGW 客户端；KAC 插件已有直接写兼容
 Elasticsearch 及 HTTP 处置通知的装配，具体范围见[全局兼容插件](kac-compatibility-plugin.md)。

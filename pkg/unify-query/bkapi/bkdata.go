@@ -39,12 +39,11 @@ var (
 )
 
 type BkDataAPI struct {
-	bkAPI             *BkAPI
-	queryUserVerifier queryUserVerifier
-	adminLogin        string
-	userAPIURL        string
-	adminUsers        sync.Map // successful lookups by tenant for this configured login
-	adminLookups      singleflight.Group
+	bkAPI        *BkAPI
+	adminLogin   string
+	userAPIURL   string
+	adminUsers   sync.Map // successful lookups by tenant for this configured login
+	adminLookups singleflight.Group
 
 	baseAddress string // 如果配置了 bk_data.address，则直接使用此地址，不再通过 bk_api.address 组装
 	uriPath     string
@@ -59,10 +58,9 @@ func GetBkDataAPI() *BkDataAPI {
 		settings := currentSettings.Load()
 		bkAPI := getBkAPI(settings)
 		defaultBkDataAPI = &BkDataAPI{
-			bkAPI:             bkAPI,
-			queryUserVerifier: newQueryUserVerifier(bkAPI.GetCode(), bkAPI.authConfig[BkSecretKey], os.Getenv("BK_QUERY_USER_VERIFY_KEY")),
-			baseAddress:       settings.dataAddress,
-			uriPath:           settings.dataURI,
+			bkAPI:       bkAPI,
+			baseAddress: settings.dataAddress,
+			uriPath:     settings.dataURI,
 			authConfig: map[string]string{
 				BkDataDataTokenKey:            settings.token,
 				BkDataAuthenticationMethodKey: settings.authMethod,
@@ -125,7 +123,7 @@ func QueryAuth(ctx context.Context, api *BkDataAPI, tenantID string, headers map
 }
 
 // QueryAuthForUser checks the effective storage scope, including scrolls or
-// subqueries that restore a different space after the HTTP request was verified.
+// subqueries that restore a different space after the HTTP request was received.
 func QueryAuthForUser(ctx context.Context, api *BkDataAPI, user metadata.User, headers map[string]string) (map[string]string, map[string]string, error) {
 	headers = maps.Clone(headers)
 	if api == nil {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
@@ -41,6 +42,9 @@ func MetaData(p *Params) gin.HandlerFunc {
 		)
 
 		ctx = metadata.InitHashID(ctx)
+		// Older callers may still send a signature. Discard it before tracing headers.
+		c.Request.Header.Del("X-Bk-Query-Signature")
+		ctx = bkapi.WithQueryUser(ctx, tenantID, spaceUID, skipSpace, c.Request.Header.Get(metadata.QueryUsernameHeader))
 		c.Request = c.Request.WithContext(ctx)
 
 		ctx, span := trace.NewSpan(ctx, "http-api-metadata")

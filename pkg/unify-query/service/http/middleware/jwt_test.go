@@ -195,7 +195,7 @@ func TestJwtAuthMiddleware(t *testing.T) {
 	}
 }
 
-func TestGatewayQueryUser(t *testing.T) {
+func TestQueryExecutionUsername(t *testing.T) {
 	metadata.InitMetadata()
 	influxdb.MockSpaceRouter(metadata.InitHashID(context.Background()))
 	originalMethod := viper.Get(bkapi.BkDataAuthenticationMethodConfigPath)
@@ -208,83 +208,54 @@ func TestGatewayQueryUser(t *testing.T) {
 	t.Setenv("BK_ADMIN_USERNAME", "")
 	public, private, err := mockRSAKey()
 	require.NoError(t, err)
-	r := gin.New()
-	group := r.Group("/")
-	group.Use(MetaData(nil), DirectQueryIdentity(group.Group("proxy").BasePath()), JwtAuthMiddleware(false, public, map[string][]string{"app": {"space"}, "global": {AuthAll}}))
-	query := func(c *gin.Context) {
-		ctx := c.Request.Context()
-		output, _, err := bkapi.QueryAuthForUser(ctx, bkapi.GetBkDataAPI(), *metadata.GetUser(ctx), nil)
-		if err != nil {
-			c.String(metadata.FailureStatus(err), err.Error())
-			return
-		}
-		c.String(http.StatusOK, output[bkapi.BkUserNameKey])
-	}
-	group.GET("/query", query)
-	group.POST("proxy", query)
-	t.Run("direct proof on configured proxy", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/proxy", nil)
-		req.Header.Set(bkapi.QuerySignatureHeader, "unknown:bad")
-		req.Header.Set(metadata.QueryUsernameHeader, "resolved")
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-		require.Empty(t, req.Header.Values(bkapi.QuerySignatureHeader))
-	})
+	claims := map[string]any{"app": map[string]any{"verified": true, "app_code": "app"}}
+	token, err := generateToken(claims, []byte(private))
+	require.NoError(t, err)
 	for _, tc := range []struct {
-		name, account, userTenant, app, token string
-		verified                              bool
-		duplicate, skip                       string
-		want                                  string
+		name, source, username, signature, token, want string
+		requireJWT                                     bool
 	}{
-		{name: "legacy caller", token: "signed", app: "app", want: bkapi.AdminUserName},
-		{name: "unsigned direct strategy", account: "resolved", want: bkapi.AdminUserName},
-		{name: "signed user", account: "resolved", userTenant: "target", app: "app", token: "signed", verified: true, want: "resolved"},
-		{name: "older claims", account: "resolved", app: "app", token: "signed", verified: true, want: bkapi.AdminUserName},
-		{name: "app only", account: "resolved", app: "app", token: "signed", want: bkapi.AdminUserName},
-		{name: "app only outside scope", account: "resolved", app: "app", token: "signed", skip: "true"},
-		{name: "empty JWT", account: "resolved", token: "empty"},
-		{name: "different signed tenant", account: "resolved", userTenant: "other", app: "app", token: "signed", verified: true},
-		{name: "different signed username", account: "other", userTenant: "target", app: "app", token: "signed", verified: true},
-		{name: "space denied with permissive JWT", account: "resolved", userTenant: "target", app: "other", token: "signed", verified: true},
-		{name: "invalid JWT with permissive JWT", account: "resolved", token: "invalid"},
-		{name: "ambiguous account", account: "resolved", userTenant: "target", app: "app", token: "signed", verified: true, duplicate: metadata.QueryUsernameHeader},
-		{name: "ambiguous JWT", account: "resolved", userTenant: "target", app: "app", token: "signed", verified: true, duplicate: JwtHeaderKey},
-		{name: "ambiguous space", account: "resolved", userTenant: "target", app: "app", token: "signed", verified: true, duplicate: metadata.SpaceUIDHeader},
-		{name: "global query with only one space", account: "resolved", userTenant: "target", app: "app", token: "signed", verified: true, skip: "true"},
-		{name: "global query with wildcard", account: "resolved", userTenant: "target", app: "global", token: "signed", verified: true, skip: "true", want: "resolved"},
+		{name: "legacy caller", source: "strategy:1", want: bkapi.AdminUserName},
+		{name: "blank account", username: "   ", want: bkapi.AdminUserName},
+		{name: "single strategy", source: "strategy:1", username: "resolved", want: "resolved"},
+		{name: "grouped strategies", source: "strategy:1,2", username: "resolved", want: "resolved"},
+		{name: "previous sender", username: "resolved", signature: "unused", want: "resolved"},
+		{name: "backend", source: "backend", username: "worker", want: "worker"},
+		{name: "source alone", source: "username:viewer", want: bkapi.AdminUserName},
+		{name: "authorized app", requireJWT: true, token: token, username: "resolved", want: "resolved"},
+		{name: "gateway without account", requireJWT: true, token: token, want: bkapi.AdminUserName},
+		{name: "JWT required", requireJWT: true, username: "resolved"},
+		{name: "invalid JWT", requireJWT: true, token: "invalid", username: "resolved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/query", nil)
-			req.Header.Set(metadata.BkQuerySourceHeader, "strategy:1,2")
+			r := gin.New()
+			r.Use(MetaData(nil), JwtAuthMiddleware(tc.requireJWT, public, map[string][]string{"app": {"space"}}))
+			r.POST("/query/ts", func(c *gin.Context) {
+				ctx := c.Request.Context()
+				user := metadata.GetUser(ctx)
+				require.Equal(t, tc.source, user.Key)
+				require.Empty(t, c.Request.Header.Get("X-Bk-Query-Signature"))
+				auth, _, err := bkapi.QueryAuthForUser(ctx, bkapi.GetBkDataAPI(), *user, nil)
+				require.NoError(t, err)
+				c.String(http.StatusOK, auth[bkapi.BkUserNameKey])
+			})
+			req := httptest.NewRequest(http.MethodPost, "/query/ts", nil)
 			req.Header.Set(metadata.SpaceUIDHeader, "space")
 			req.Header.Set(metadata.TenantIDHeader, "target")
-			if tc.account != "" {
-				req.Header.Set(metadata.QueryUsernameHeader, tc.account)
+			req.Header.Set(metadata.BkQuerySourceHeader, tc.source)
+			if tc.username != "" {
+				req.Header.Set(metadata.QueryUsernameHeader, tc.username)
 			}
-			if tc.skip != "" {
-				req.Header.Set(metadata.SkipSpaceHeader, tc.skip)
+			if tc.signature != "" {
+				req.Header.Set("X-Bk-Query-Signature", tc.signature)
 			}
-			token := tc.token
-			if token == "signed" {
-				token, err = generateToken(map[string]any{
-					"app":  map[string]any{"verified": true, "app_code": tc.app},
-					"user": map[string]any{"verified": tc.verified, "username": "resolved", "tenant_id": tc.userTenant},
-				}, []byte(private))
-				require.NoError(t, err)
-			}
-			if token == "empty" {
-				req.Header.Set(JwtHeaderKey, "")
-			} else if token != "" {
-				req.Header.Set(JwtHeaderKey, token)
-			}
-			if tc.duplicate != "" {
-				req.Header.Add(tc.duplicate, req.Header.Get(tc.duplicate))
+			if tc.token != "" {
+				req.Header.Set(JwtHeaderKey, tc.token)
 			}
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)
 			if tc.want == "" {
-				require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+				require.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
 				return
 			}
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())

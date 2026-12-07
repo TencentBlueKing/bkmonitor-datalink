@@ -18,7 +18,25 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
+
+var bkbaseQueryUserAuth = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: "unify_query",
+	Name:      "bkbase_query_user_auth_total",
+	Help:      "Successful BKBase user authentication constructions by account source.",
+}, []string{"source"})
+
+// BKBaseQueryUserSelected records a successful account selection once per user
+// authentication construction. Its label never receives a username or tenant.
+func BKBaseQueryUserSelected(ctx context.Context, caller bool) {
+	source := "legacy"
+	if caller {
+		source = "caller"
+	}
+	counterAdd(ctx, bkbaseQueryUserAuth.WithLabelValues(source), 1)
+	trace.SpanFromContext(ctx).Set("bkbase-query-user-source", source)
+}
 
 // 存储请求的结果，封闭集合，分法与 request_outcomes_total 对齐。
 const (

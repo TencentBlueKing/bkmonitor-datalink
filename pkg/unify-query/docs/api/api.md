@@ -34,30 +34,12 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `X-Bk-Scope-Space-Uid`  | string | 是   | 空间 UID，用于多租户隔离（大部分接口必填） |
 | `X-Bk-Scope-Skip-Space` | string | 否   | 是否跳过空间验证                           |
 | `X-Bk-Query-Username` | string | 否 | 资源租户内已解析的 BKBase 查询执行账号 |
-| `X-Bk-Query-Signature` | string | 否 | 直连调用方签发的短时账号凭据 |
 
-对 BKBase 用户鉴权查询，调用方可同时传资源租户、来源和执行账号。例如 `Bk-Query-Source: strategy:1,2` 可对应同一租户中的一个后台账号。UQ 验证后使用该账号构造网关头和 BKBase 请求，不再查询 BKUser。缺少执行账号或直连凭据的旧请求沿用原有身份。Token 和独立存储客户端沿用原鉴权方式。
+BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提供的资源租户执行账号。UQ 用同一账号构造两个鉴权头和请求体，跳过 BKUser 查询。省略该字段或值为空时，UQ 沿用原有账号选择逻辑。Token 鉴权和独立存储沿用各自的鉴权方式。
 
-网关请求采用通过应用、空间授权和用户核验的 JWT，只能使用其中已验证的用户名及其租户。仅应用认证或旧网关缺少已认证用户租户时按原逻辑查询。直连凭据不能代替入口要求的网关 JWT。
+`Bk-Query-Source` 记录查询来源，例如 `strategy:1,2`。调用方负责为该组策略选择执行账号。入口仍按现有 JWT 配置校验应用和空间权限，执行账号只适用于原请求的租户及空间范围。
 
-直连凭据的格式为 `app_code:时间戳:签名`。以后台应用密钥为 HMAC-SHA256 的 key，对 UTF-8 字符串 `bk-monitor/uq-query-user/v1:<app_code>` 求 MAC，得到专用的 32 字节 key。用该 key 对以下 UTF-8 字段求 HMAC-SHA256，字段之间用一个换行符连接，末尾无换行，签名使用十六进制编码。
-
-```text
-bk-monitor/uq-query-user/v1
-app_code
-Unix 时间戳（秒）
-HTTP 方法（大写）
-实际 HTTP 请求的转义路径（不含查询串）
-X-Bk-Tenant-Id
-X-Bk-Query-Username
-Bk-Query-Source
-X-Bk-Scope-Space-Uid
-X-Bk-Scope-Skip-Space
-```
-
-缺省字段使用空字符串。凭据授权的是指定来源、租户和空间下的执行账号，有效期 60 秒，允许发送端时钟超前 5 秒。使用配置的直连接口路径；代理分发端点使用网关认证。请在受保护的服务网络中传送凭据，并避免记录或转发给其他主机。
-
-同一应用可用 UQ 实际调用 BKBase 的应用身份完成验证。不同应用若需要采用发送端账号，可通过 UQ 的 Secret 环境变量 `BK_QUERY_USER_VERIFY_KEY` 提供 `<app_code>:<专用 key 的 64 位十六进制>`，显式配置优先。不同应用间未配置绑定时沿用旧查询。已识别的应用签名无效或作用域冲突时，BKBase 用户鉴权查询失败。轮换凭据时同时核对签发与验证材料，并重启读取环境配置的实例。
+成功为 BKBase 网关选定一次 user 鉴权账号时，计数器 `unify_query_bkbase_query_user_auth_total` 对应来源的值增加一次，同一查询 trace 的 `bkbase-query-user-source` 记录该来源。`source="caller"` 表示采用调用方账号，`source="legacy"` 表示采用既有账号选择逻辑。一次上层查询可能产生多次下游鉴权。Token 鉴权、独立存储及账号选择失败均不计数。
 
 ### 1.3 通用响应格式
 

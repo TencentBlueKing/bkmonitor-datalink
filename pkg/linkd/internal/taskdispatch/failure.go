@@ -17,12 +17,12 @@ import (
 	"strings"
 	"syscall"
 
-	mysql "github.com/go-sql-driver/mysql"
 	redis "github.com/redis/go-redis/v9"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"linkd/internal/config"
 	"linkd/internal/consume"
 	"linkd/internal/processingerror"
+	"linkd/internal/sqldb"
 	"linkd/internal/store"
 )
 
@@ -133,10 +133,15 @@ func (a *Agent) logTaskFailure(ctx context.Context, task Task, err error) {
 	case errors.Is(err, consume.ErrInvalidDelivery):
 		reason = "invalid_delivery"
 	}
-	var sqlErr *mysql.MySQLError
-	if errors.As(err, &sqlErr) {
-		reason = "mysql_error"
-		attrs = append(attrs, "mysql_error_code", sqlErr.Number)
+	if driver, code, ok := sqldb.DriverErrorCode(err); ok {
+		switch driver {
+		case sqldb.DriverMySQL:
+			reason = "mysql_error"
+			attrs = append(attrs, "mysql_error_code", code)
+		case sqldb.DriverDM:
+			reason = "dm_error"
+			attrs = append(attrs, "dm_error_code", code)
+		}
 	}
 	var kafkaErr *kerr.Error
 	if errors.As(err, &kafkaErr) {

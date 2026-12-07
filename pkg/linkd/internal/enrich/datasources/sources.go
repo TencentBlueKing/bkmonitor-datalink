@@ -17,16 +17,23 @@ import (
 	"sync"
 	"time"
 
-	driver "github.com/go-sql-driver/mysql"
-	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 	"linkd/internal/enrich"
+	"linkd/internal/sqldb"
 )
 
 const databaseMaxLifetime = 30 * time.Minute
 
-// MySQLConfig 定义单个策略数据源的 MySQL 连接参数。
+// DatabaseConfig 定义单个策略数据源的外部只读关系型数据库连接参数（支持 mysql / dm）。
+type DatabaseConfig struct {
+	Driver   string
+	Address  string
+	Database string
+	Username string
+	Password string
+}
+
+// MySQLConfig 定义单个策略数据源的 MySQL 连接参数（向后兼容）。
 type MySQLConfig struct {
 	Address  string
 	Database string
@@ -36,7 +43,29 @@ type MySQLConfig struct {
 
 // Config 定义 Enrich 范围内可复用的物理数据源连接。
 type Config struct {
-	MySQL *MySQLConfig
+	Database *DatabaseConfig
+	MySQL    *MySQLConfig
+}
+
+func (c Config) effectiveDatabase() (*DatabaseConfig, error) {
+	if c.Database != nil && c.MySQL != nil {
+		return nil, fmt.Errorf("open enrich datasources: database and mysql cannot both be configured")
+	}
+	if c.Database != nil {
+		value := *c.Database
+		value.Driver = sqldb.NormalizeDriver(value.Driver)
+		return &value, nil
+	}
+	if c.MySQL != nil {
+		return &DatabaseConfig{
+			Driver:   sqldb.DriverMySQL,
+			Address:  c.MySQL.Address,
+			Database: c.MySQL.Database,
+			Username: c.MySQL.Username,
+			Password: c.MySQL.Password,
+		}, nil
+	}
+	return nil, fmt.Errorf("open enrich datasources: database datasource is required")
 }
 
 // Runtime 持有已完成连接检查的策略数据源及其连接池。
@@ -47,21 +76,29 @@ type Runtime struct {
 	closeErr  error
 }
 
-// Open 创建一个 MySQL 连接池，并让各逻辑 Reader 共享该连接。
+// Open 创建一个外部只读数据库连接池，并让各逻辑 Reader 共享该连接。
 // Runtime 不迁移 schema，只检查连接并组装只读 Client。
 func Open(ctx context.Context, config Config, maxConnections int) (_ *Runtime, err error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("open enrich datasources: context must not be nil")
 	}
-	if config.MySQL == nil {
-		return nil, fmt.Errorf("open enrich datasources: mysql datasource is required")
+	dbCfg, err := config.effectiveDatabase()
+	if err != nil {
+		return nil, err
 	}
 	if maxConnections < 1 {
 		return nil, fmt.Errorf("open enrich datasources: max connections must be positive")
 	}
-	database, sqlDatabase, err := openMySQL(ctx, *config.MySQL, maxConnections)
+	database, sqlDatabase, err := sqldb.OpenGORM(ctx, sqldb.Config{
+		Driver:    dbCfg.Driver,
+		Address:   dbCfg.Address,
+		Database:  dbCfg.Database,
+		Username:  dbCfg.Username,
+		Password:  dbCfg.Password,
+		ParseTime: true,
+	}, max(maxConnections, 8), max(maxConnections/2, 2), databaseMaxLifetime)
 	if err != nil {
-		return nil, fmt.Errorf("open enrich mysql datasource: %w", err)
+		return nil, fmt.Errorf("open enrich database datasource: %w", err)
 	}
 	runtime := &Runtime{database: sqlDatabase}
 	defer func() {
@@ -69,14 +106,14 @@ func Open(ctx context.Context, config Config, maxConnections int) (_ *Runtime, e
 			err = errors.Join(err, runtime.Close())
 		}
 	}()
-	runtime.sources, err = newMySQLSources(database)
+	runtime.sources, err = newDatabaseSources(database)
 	if err != nil {
 		return nil, err
 	}
 	return runtime, nil
 }
 
-func newMySQLSources(database *gorm.DB) (enrich.Sources, error) {
+func newDatabaseSources(database *gorm.DB) (enrich.Sources, error) {
 	var sources enrich.Sources
 	var err error
 	if sources.CWStrategy, err = NewCWStrategyClient(CWStrategyClientConfig{DB: database}); err != nil {
@@ -131,45 +168,9 @@ func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		if r.database != nil {
 			if err := r.database.Close(); err != nil {
-				r.closeErr = fmt.Errorf("close enrich mysql: %w", err)
+				r.closeErr = fmt.Errorf("close enrich database: %w", err)
 			}
 		}
 	})
 	return r.closeErr
-}
-
-func openMySQL(ctx context.Context, config MySQLConfig, maxConnections int) (*gorm.DB, *sql.DB, error) {
-	if config.Address == "" || config.Database == "" || config.Username == "" {
-		return nil, nil, fmt.Errorf("mysql address, database, and username are required")
-	}
-	dsn := driver.NewConfig()
-	dsn.User = config.Username
-	dsn.Passwd = config.Password
-	dsn.Net = "tcp"
-	dsn.Addr = config.Address
-	dsn.DBName = config.Database
-	dsn.ParseTime = true
-	dsn.Loc = time.UTC
-
-	sqlDatabase, err := sql.Open("mysql", dsn.FormatDSN())
-	if err != nil {
-		return nil, nil, fmt.Errorf("open mysql: %w", err)
-	}
-	sqlDatabase.SetMaxOpenConns(max(maxConnections, 8))
-	sqlDatabase.SetMaxIdleConns(max(maxConnections/2, 2))
-	sqlDatabase.SetConnMaxLifetime(databaseMaxLifetime)
-	if err := sqlDatabase.PingContext(ctx); err != nil {
-		_ = sqlDatabase.Close()
-		return nil, nil, fmt.Errorf("connect mysql: %w", err)
-	}
-
-	database, err := gorm.Open(
-		mysql.New(mysql.Config{Conn: sqlDatabase}),
-		&gorm.Config{DisableAutomaticPing: true, Logger: logger.Default.LogMode(logger.Silent)},
-	)
-	if err != nil {
-		_ = sqlDatabase.Close()
-		return nil, nil, fmt.Errorf("initialize gorm: %w", err)
-	}
-	return database, sqlDatabase, nil
 }

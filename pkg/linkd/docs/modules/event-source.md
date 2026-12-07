@@ -47,7 +47,7 @@ KAC 新建告警源时只生成 `linkd_source_id` 和 `linkd_channel.config.topi
 当前文件配置要求每条 EventSource 都提供 storage，包括 disabled 来源；只有 kafka 类型要求 storage.kafka。相同标准化 brokers、topic 和
 consumer_group 的 subscription 不允许在两个 EventSource 中重复，避免同一消费责任被重复装配。
 
-来源的 enrich 只保存处理链和规则。外部连接使用进程顶层 `resources.mysql`、`resources.onemodel`、
+来源的 enrich 只保存处理链和规则。外部连接使用进程顶层 `resources.database`（向后兼容 `resources.mysql`）、`resources.onemodel`、
 `resources.kingeye_display`，不进入新发布的 Record/Release。发布时按处理规则校验公共资源是否完整，
 Lifecycle 为当前 Chain 按需建立连接，任务退出时关闭。处理规则变化继续触发来源任务换代；
 公共资源变化需要重启控制面和 Lifecycle。旧 `enrich.datasources` 配置入口已移除。

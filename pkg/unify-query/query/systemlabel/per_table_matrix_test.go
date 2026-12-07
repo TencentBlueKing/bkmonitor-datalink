@@ -34,16 +34,19 @@ const (
 
 const day = int64(86400)
 
-func switchoversIn(state string) []Switchover {
+// switchoversIn gives a table the switchovers of a state, relative to t0, where the data starts; the read windows are
+// 10-25 minutes after it.
+func switchoversIn(state string, t0 time.Time) []Switchover {
+	at := func(offset int64) int64 { return t0.Unix() + offset }
 	switch state {
 	case stateSalted:
-		return []Switchover{{Kind: "enable", From: -10 * day, To: ptr(-10*day + 300), Applied: true}}
+		return []Switchover{{Kind: "enable", From: at(-10 * day), To: ptr(at(-10*day + 300)), Applied: true}}
 	case stateSwitching:
-		return []Switchover{{Kind: "enable", From: 900}}
+		return []Switchover{{Kind: "enable", From: at(900)}}
 	case stateDisabled:
 		return []Switchover{
-			{Kind: "enable", From: -10 * day, To: ptr(-10*day + 300), Applied: true},
-			{Kind: KindDisable, From: -5 * day, To: ptr(-5*day + 300), Applied: true},
+			{Kind: "enable", From: at(-10 * day), To: ptr(at(-10*day + 300)), Applied: true},
+			{Kind: KindDisable, From: at(-5 * day), To: ptr(at(-5*day + 300)), Applied: true},
 		}
 	}
 	return nil
@@ -80,28 +83,23 @@ func mixedData(metric string) []oracleSeries {
 	return out
 }
 
-// The construct matrix with a dimension for the state of the tables (016 §11.6), on the embedded engine, instant and
-// range. Unsalted and disabled: the request does not decide on the label, so the expression goes out as written, as
-// before the system label existed - except for an expression with @ or a negative offset, which can read any time and
-// so decides on it once a table has any switchover. Salted and switching: the request decides on it, and the #1637
-// criterion holds (classifyCell). Mixed: the request decides for the whole expression though only one table is salted,
-// and the rewritten statement on that data equals the statement as written on an unsalted copy.
-func TestPerTableMatrixEmbeddedEngine(t *testing.T) {
-	plain := newOracleTest(t, oracleLoad(false, matrixData))
-	salted := newOracleTest(t, oracleLoad(true, matrixData))
-	mixed := map[string]*promql.Test{}
-	for _, metric := range matrixNames {
-		mixed[metric] = newOracleTest(t, oracleLoad(true, mixedData(metric)))
-	}
-	for _, iface := range []struct {
-		name       string
-		run        engineRun
-		start, end time.Time
-		step       time.Duration
-	}{
-		{"query", engineInstant, time.Unix(1200, 0), time.Unix(1200, 0), 0},
-		{"query_range", engineRange, time.Unix(600, 0), time.Unix(1500, 0), time.Minute},
-	} {
+// matrixInterface is one way a construct is evaluated: run evaluates qs on one copy of the data ("plain", "salted", or
+// "mixed:<metric>", only that metric salted), over [start, end] with step (0 for an instant query).
+type matrixInterface struct {
+	name       string
+	run        func(t *testing.T, data, qs string) (promql.Matrix, string)
+	start, end time.Time
+	step       time.Duration
+}
+
+// The construct matrix with a dimension for the state of the tables (016 §11.6). Unsalted and disabled: the request does
+// not decide on the label, so the expression goes out as written, as before the system label existed - except for an
+// expression with @ or a negative offset, which can read any time and so decides on it once a table has any switchover.
+// Salted and switching: the request decides on it, and the #1637 criterion holds (classifyCell). Mixed: the request
+// decides for the whole expression though only one table is salted, and the rewritten statement on that data equals
+// the statement as written on an unsalted copy.
+func perTableMatrix(t *testing.T, t0 time.Time, ifaces []matrixInterface) {
+	for _, iface := range ifaces {
 		for _, c := range systemlabeltest.Constructs() {
 			qs, err := c.Expand(matrixNames)
 			require.NoError(t, err)
@@ -116,9 +114,9 @@ func TestPerTableMatrixEmbeddedEngine(t *testing.T) {
 					for i, metric := range metrics {
 						switch {
 						case state == stateMixed && i == 0:
-							tables[metric] = switchoversIn(stateSalted)
+							tables[metric] = switchoversIn(stateSalted, t0)
 						case state != stateMixed:
-							tables[metric] = switchoversIn(state)
+							tables[metric] = switchoversIn(state, t0)
 						}
 					}
 					expr, err := parser.ParseExpr(qs)
@@ -129,14 +127,14 @@ func TestPerTableMatrixEmbeddedEngine(t *testing.T) {
 					wantActive := len(metrics) > 0 && (state == stateSalted || state == stateSwitching || state == stateMixed ||
 						(state == stateDisabled && readsAnyTime))
 					require.Equal(t, wantActive, active)
-					runOn := func(test *promql.Test) func(string) (promql.Matrix, string) {
-						return func(q string) (promql.Matrix, string) { return iface.run(t, test, q) }
+					on := func(data string) func(string) (promql.Matrix, string) {
+						return func(q string) (promql.Matrix, string) { return iface.run(t, data, q) }
 					}
 					switch {
 					case !active:
-						// Sent as written: nothing to compare beyond the decision, the statement is the one base sent.
+						// Sent as written: the statement is the one sent before the system label existed.
 					case state == stateMixed:
-						want, wantErr := iface.run(t, plain, qs)
+						want, wantErr := iface.run(t, "plain", qs)
 						if wantErr != "" {
 							return
 						}
@@ -144,15 +142,33 @@ func TestPerTableMatrixEmbeddedEngine(t *testing.T) {
 						if res.Explicit {
 							return
 						}
-						got, gotErr := iface.run(t, mixed[metrics[0]], rewritten.String())
+						got, gotErr := iface.run(t, "mixed:"+metrics[0], rewritten.String())
 						require.Empty(t, gotErr, "rewritten %s", rewritten)
 						require.Equal(t, canonical(want), canonical(asQueryPathFor(got, res)),
 							"%s salted only: rewritten %s must equal %s on the unsalted copy", metrics[0], rewritten, qs)
 					default:
-						classifyCell(t, c, runOn(plain), runOn(salted))
+						classifyCell(t, c, on("plain"), on("salted"))
 					}
 				})
 			}
 		}
 	}
+}
+
+// The per table matrix on the embedded engine, in every gate; vm_per_table_test.go runs it on VictoriaMetrics.
+func TestPerTableMatrixEmbeddedEngine(t *testing.T) {
+	engines := map[string]*promql.Test{
+		"plain":  newOracleTest(t, oracleLoad(false, matrixData)),
+		"salted": newOracleTest(t, oracleLoad(true, matrixData)),
+	}
+	for _, metric := range matrixNames {
+		engines["mixed:"+metric] = newOracleTest(t, oracleLoad(true, mixedData(metric)))
+	}
+	on := func(run engineRun) func(t *testing.T, data, qs string) (promql.Matrix, string) {
+		return func(t *testing.T, data, qs string) (promql.Matrix, string) { return run(t, engines[data], qs) }
+	}
+	perTableMatrix(t, time.Unix(0, 0), []matrixInterface{
+		{"query", on(engineInstant), time.Unix(1200, 0), time.Unix(1200, 0), 0},
+		{"query_range", on(engineRange), time.Unix(600, 0), time.Unix(1500, 0), time.Minute},
+	})
 }

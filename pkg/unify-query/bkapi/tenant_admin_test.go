@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 )
 
 func TestLookupDoesNotHoldCanceledQuery(t *testing.T) {
@@ -148,14 +150,14 @@ func TestLegacyBKUserGateway(t *testing.T) {
 	require.ErrorContains(t, err, "BKAPP_USER_API_BASE_URL or BK_COMPONENT_API_URL")
 }
 
-func TestVerifiedQueryUser(t *testing.T) {
+func TestQueryUser(t *testing.T) {
 	api := &BkDataAPI{
 		bkAPI:      &BkAPI{authConfig: map[string]string{BkUserNameKey: AdminUserName}},
 		authConfig: map[string]string{BkDataAuthenticationMethodKey: "user"},
 		// The original lookup would return an error without a BKUser route.
 		adminLogin: "service-login",
 	}
-	ctx := WithVerifiedQueryUser(context.Background(), "resource", "", "", "resolved-user")
+	ctx := WithQueryUser(context.Background(), "resource", "", "", "resolved-user")
 	auth, headers, err := QueryAuth(ctx, api, "resource", nil)
 	require.NoError(t, err)
 	require.Equal(t, "resolved-user", auth[BkUserNameKey])
@@ -165,7 +167,11 @@ func TestVerifiedQueryUser(t *testing.T) {
 		require.Equal(t, auth[BkUserNameKey], decoded[BkUserNameKey])
 	}
 	_, _, err = QueryAuth(ctx, api, "another-resource", nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, errQueryUser)
+	for _, key := range []string{metadata.SpaceUIDHeader, metadata.SkipSpaceHeader} {
+		_, _, err = QueryAuth(ctx, api, "resource", map[string]string{key: "different"})
+		require.ErrorIs(t, err, errQueryUser)
+	}
 	_, _, err = QueryAuth(context.Background(), api, "resource", nil)
 	require.ErrorContains(t, err, "BKUser admin lookup")
 
@@ -208,7 +214,7 @@ func TestQueryUserSourceObservations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, span := provider.Tracer("test").Start(context.Background(), "query")
 			if tc.withUser {
-				ctx = WithVerifiedQueryUser(ctx, "tenant", "", "", "example-user")
+				ctx = WithQueryUser(ctx, "tenant", "", "", "example-user")
 			}
 			api := &BkDataAPI{
 				bkAPI:      &BkAPI{authConfig: map[string]string{BkUserNameKey: AdminUserName}},

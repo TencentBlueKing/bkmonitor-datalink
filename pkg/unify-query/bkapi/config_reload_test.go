@@ -32,7 +32,6 @@ func TestQueryAuthDuringConfigReload(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("BK_ADMIN_USERNAME", "service-login")
-	t.Setenv("BK_QUERY_USER_VERIFY_KEY", "")
 	t.Setenv("BKAPP_USER_API_BASE_URL", server.URL)
 	config.CustomConfigFilePath = filepath.Join(t.TempDir(), "uq.yaml")
 	write := func(multi bool, token string) {
@@ -42,17 +41,13 @@ func TestQueryAuthDuringConfigReload(t *testing.T) {
 	}
 	write(true, "before-first-bkbase-query")
 	require.NoError(t, config.InitConfigWithWriter(io.Discard))
-	// A signed HTTP request may only query an independent storage backend.
-	req := httptest.NewRequest(http.MethodPost, "/query/ts", nil)
-	req.Header.Set(QuerySignatureHeader, "another-app:assertion")
-	DirectQueryUser(req)
-	require.Empty(t, req.Header.Values(QuerySignatureHeader))
+	// Receiving a query account must not initialize the BKBase client.
+	WithQueryUser(context.Background(), "resource", "", "", "caller")
 	require.Nil(t, defaultBkDataAPI)
 	write(false, "")
 	require.NoError(t, config.ReloadConfigWithWriter(io.Discard))
 	client := GetBkDataAPI()
-	initialVerifier := newQueryUserVerifier("app-false", "secret-false", "")
-	require.Equal(t, initialVerifier, client.queryUserVerifier)
+	require.Equal(t, "app-false", client.bkAPI.GetCode())
 	query := func() (string, error) {
 		auth, headers, err := QueryAuth(context.Background(), GetBkDataAPI(), "resource", nil)
 		if err != nil {
@@ -100,8 +95,7 @@ func TestQueryAuthDuringConfigReload(t *testing.T) {
 		}
 		write(multi, token)
 		require.NoError(t, config.ReloadConfigWithWriter(io.Discard))
-		require.Equal(t, initialVerifier, GetBkDataAPI().queryUserVerifier)
-		require.Equal(t, client.bkAPI.GetCode(), initialVerifier.appCode)
+		require.Equal(t, "app-false", GetBkDataAPI().bkAPI.GetCode())
 		value, err := query()
 		require.NoError(t, err)
 		require.Equal(t, want, value)

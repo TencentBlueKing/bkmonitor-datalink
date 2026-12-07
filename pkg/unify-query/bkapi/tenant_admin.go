@@ -34,21 +34,23 @@ type queryUserKey struct{}
 
 type queryUser struct {
 	tenantID, space, skipSpace, username string
-	signature                            *directQuerySignature
 }
 
-// WithVerifiedQueryUser carries the authenticated account to BKBase. An empty
-// username records a rejected assertion without affecting other storage backends.
-func WithVerifiedQueryUser(ctx context.Context, tenantID, space, skipSpace, username string) context.Context {
+// WithQueryUser binds the caller's execution account to the original query scope.
+func WithQueryUser(ctx context.Context, tenantID, space, skipSpace, username string) context.Context {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return ctx
+	}
 	return context.WithValue(ctx, queryUserKey{}, queryUser{tenantID: tenantID, space: space, skipSpace: skipSpace, username: username})
 }
 
-var errQueryUser = errors.New("query execution account is not verified for the target tenant")
+var errQueryUser = errors.New("query execution account belongs to a different query scope")
 
 func (i *BkDataAPI) executionUsername(ctx context.Context, scope metadata.User, legacy string, multiTenant bool) (string, error) {
 	tenantID := scope.TenantID
-	if user, ok := i.queryUserVerifier.verifiedUser(ctx); ok {
-		if tenantID == "" || user.tenantID != tenantID || user.space != scope.SpaceUID || user.skipSpace != scope.SkipSpace || user.username == "" {
+	if user, ok := ctx.Value(queryUserKey{}).(queryUser); ok {
+		if user.tenantID != tenantID || user.space != scope.SpaceUID || user.skipSpace != scope.SkipSpace {
 			return "", errQueryUser
 		}
 		metric.BKBaseQueryUserSelected(ctx, true)

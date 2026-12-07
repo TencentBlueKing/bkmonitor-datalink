@@ -29,9 +29,10 @@ type VmExpand struct {
 	// explanatory field.
 	RtDetailList map[string]RtDetail
 
-	// SaltSwitchovers maps vm_rt → the table's salt switchover intervals, for the tables that have any.
+	// SaltSwitchovers maps table_id → the table's salt switchover intervals, for the tables that have any. The route,
+	// and so the switchovers, belong to the table in the request's tenant.
 	SaltSwitchovers map[string][]SaltSwitchover
-	// SaltTables lists the vm_rts that may hold the system label in the request's read window (query/systemlabel
+	// SaltTables lists the table_ids that may hold the system label in the request's read window (query/systemlabel
 	// MaySalt), sorted; the request hides the system label when it is not empty and the switch is on.
 	SaltTables []string
 }

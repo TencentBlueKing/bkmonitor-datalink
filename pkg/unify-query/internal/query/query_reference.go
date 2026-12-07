@@ -158,7 +158,8 @@ func ToVmExpand(ctx context.Context, qr metadata.QueryReference) *metadata.VmExp
 					StorageName: query.StorageName,
 				}
 				if len(query.SaltSwitchovers) > 0 {
-					saltSwitchovers[query.VmRt] = query.SaltSwitchovers
+					// By table, not vm_rt: the route is per table (and tenant), and tables can share a vm_rt.
+					saltSwitchovers[query.TableID] = query.SaltSwitchovers
 				}
 			}
 

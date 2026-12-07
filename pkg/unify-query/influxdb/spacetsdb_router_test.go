@@ -383,3 +383,39 @@ func matchMetricLabels(item *dto.Metric, routeKey, result string) bool {
 	}
 	return hasRouteKey && hasResult
 }
+
+// A route update arriving on the channel replaces the table's cached detail at once: a query reads the salt switchovers
+// just published, not the ones the memory cache would keep until its TTL. The switchover handshake (query/systemlabel)
+// relies on it: metadata lets the ingestion write Salt only once every query instance reads the new switchover.
+func (s *TestSuite) TestRouteUpdateOnTheChannelReachesCachedReads() {
+	// A second router over the same Redis, this one with the memory cache; stopping the first would close the shared
+	// Redis client, and the next SetupTest stops this one.
+	globalSpaceTsDbRouter = nil
+	router, err := SetSpaceTsDbRouter(s.ctx, filepath.Join(s.T().TempDir(), "cached.db"), "cached_test", "bkmonitorv3:spaces", 100, true)
+	s.Require().NoError(err)
+
+	const table = "script_hhb_test.group3"
+	publish := func(detail string) {
+		s.client.HSet(s.ctx, "bkmonitorv3:spaces:result_table_detail", table, detail)
+		s.Require().NoError(router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelKey, table))
+	}
+	read := func() []routerInfluxdb.SaltSwitchover {
+		detail := router.GetResultTable(s.ctx, table, false)
+		s.Require().NotNil(detail)
+		return detail.SaltSwitchovers
+	}
+
+	publish(`{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm"}`)
+	cacheKey := routerInfluxdb.ResultTableDetailKey + ":" + table
+	s.Require().Eventually(func() bool {
+		s.Empty(read())
+		_, cached := router.cache.Get(cacheKey)
+		return cached
+	}, 5*time.Second, 10*time.Millisecond, "the detail is cached")
+
+	publish(`{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm","salt_switchovers":[{"kind":"enable","from":1765000000,"to":null,"applied":false}]}`)
+	got := read()
+	s.Require().Len(got, 1, "read right after the update")
+	s.Equal(int64(1765000000), got[0].From)
+	s.Nil(got[0].To)
+}

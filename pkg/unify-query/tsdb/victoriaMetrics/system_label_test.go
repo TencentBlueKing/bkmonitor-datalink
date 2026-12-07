@@ -155,9 +155,34 @@ func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
 		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
 	}})
 	ctx := metadata.InitHashID(context.Background())
-	names, err := instance.QueryLabelNames(ctx, &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`}, time.Unix(0, 0), time.Unix(600, 0))
+	names, err := instance.QueryLabelNames(ctx, &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`, SaltSwitchovers: saltedFromStart}, time.Unix(0, 0), time.Unix(600, 0))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"__name__", "namespace"}, names)
+}
+
+// saltedFromStart is a table that has had Salt since before the tests' time ranges (Unix 0 on).
+var saltedFromStart = []metadata.SaltSwitchover{{Kind: "enable", From: -86400, Applied: true}}
+
+// A listing decides by its own table and range: a table without a switchover lists bk_salt as an ordinary label, with
+// the switch on; one with a switchover after the range does too; with no range the table's whole time counts.
+func TestQueryLabelNamesDecidePerTable(t *testing.T) {
+	switchSystemLabel(t, true)
+	instance, _ := serveVM(t, "names-per-table", map[string]any{"result": true, "code": OK, "data": map[string]any{
+		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
+	}})
+	names := func(switchovers []metadata.SaltSwitchover, start, end time.Time) []string {
+		got, err := instance.QueryLabelNames(metadata.InitHashID(context.Background()),
+			&metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`, SaltSwitchovers: switchovers}, start, end)
+		require.NoError(t, err)
+		return got
+	}
+	all := []string{"__name__", "bk_salt", "namespace"}
+	later := []metadata.SaltSwitchover{{Kind: "enable", From: 600 + 2*3600}}
+	assert.Equal(t, all, names(nil, time.Unix(0, 0), time.Unix(600, 0)))
+	assert.Equal(t, all, names(later, time.Unix(0, 0), time.Unix(600, 0)))
+	assert.Equal(t, []string{"__name__", "namespace"}, names(later, time.Time{}, time.Time{}), "no range: all time")
+	switchSystemLabel(t, false)
+	assert.Equal(t, all, names(saltedFromStart, time.Unix(0, 0), time.Unix(600, 0)), "the switch is the emergency stop")
 }
 
 func TestQueryLabelValuesOfTheSystemLabel(t *testing.T) {
@@ -265,16 +290,21 @@ func allSystemLabelCounts(t *testing.T) map[string]float64 {
 	return out
 }
 
-// Off, a bk_salt label is an ordinary label (a customer's own report may carry one): every series comes back as VM
-// returned it, nothing is merged and nothing is counted, on both result paths and the label-name path.
-func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
-	switchSystemLabel(t, false)
-	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-off")
+// A request that did not decide on the label (no table it reads may hold it, or the switch is off) keeps a bk_salt label
+// as an ordinary label - a customer's own report may carry one - even with the switch on: every series comes back as
+// VM returned it, nothing is merged and nothing is counted, on both result paths and the label-name path.
+func TestUndecidedRequestLeavesVMResultsAsBefore(t *testing.T) {
+	switchSystemLabel(t, true)
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-undecided")
 	var spanErr error
 	defer span.End(&spanErr)
 	counts := allSystemLabelCounts(t)
+	require.True(t, keepSystemLabels(ctx), "undecided")
+	metadata.GetQueryParams(ctx).SetSystemLabelActive(true)
+	require.False(t, keepSystemLabels(ctx), "decided on the label")
+	metadata.GetQueryParams(ctx).SetSystemLabelActive(false)
 
-	for _, keep := range []bool{false, true} {
+	for _, keep := range []bool{keepSystemLabels(ctx)} {
 		got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, keep, false)
 		require.NoError(t, err)
 		require.Len(t, got, 3, "keep=%v", keep)
@@ -287,18 +317,18 @@ func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
 		{Metric: Metric{"pod": "p1"}, Value: Value{180, "20"}},
 		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{180, "3"}},
 	}
-	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, false, false)
+	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, keepSystemLabels(ctx), false)
 	require.NoError(t, err)
 	require.Len(t, vec, 2)
 	assert.Equal(t, "7", labels.New(vec[1].Metric...).Get("bk_salt"))
 
-	// Two salted series with the same labels apart from bk_salt: not a collision while off.
+	// Two salted series with the same labels apart from bk_salt: not a collision for such a request.
 	_, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, []Series{
 		{Metric: Metric{"pod": "w", "bk_salt": "3"}, Values: []Value{{60, "1"}}},
 		{Metric: Metric{"pod": "w", "bk_salt": "4"}, Values: []Value{{60, "2"}}},
-	}), span, false, true)
+	}), span, keepSystemLabels(ctx), true)
 	require.NoError(t, err)
-	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted while off")
+	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted")
 
 	instance, _ := serveVM(t, "names-off", map[string]any{"result": true, "code": OK, "data": map[string]any{
 		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},

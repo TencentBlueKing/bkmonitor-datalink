@@ -1027,7 +1027,7 @@ func keepSystemLabels(ctx context.Context) bool {
 // label in [start, end]. A listing without a time range reads all of the table's time.
 func listingMaySalt(query *metadata.Query, start, end time.Time) bool {
 	window := systemlabel.Window{Start: start, End: end, Unbounded: start.IsZero() || end.IsZero()}
-	return systemlabel.Active(map[string][]systemlabel.Switchover{query.VmRt: query.SaltSwitchovers}, window)
+	return systemlabel.Active(map[string][]systemlabel.Switchover{query.TableID: query.SaltSwitchovers}, window)
 }
 
 func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, name string, start, end time.Time) (res []string, err error) {

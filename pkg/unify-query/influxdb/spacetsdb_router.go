@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	goRedis "github.com/go-redis/redis/v8"
@@ -55,6 +56,13 @@ func getRedisRouterKey(ctx context.Context, key string) (newKey string) {
 	return newKey
 }
 
+// Test seams for the cache fill race. afterStoreRead runs, when set, between a cache miss's read of the local store and
+// its cache fill; betweenCountAndDelete between a write's count going up and its cache delete (invalidate).
+var (
+	afterStoreRead        func()
+	betweenCountAndDelete func()
+)
+
 type SpaceTsDbRouter struct {
 	ctx          context.Context
 	cancelFunc   context.CancelFunc
@@ -69,6 +77,11 @@ type SpaceTsDbRouter struct {
 	cache     memcache.Cache
 	hasInit   bool
 	batchSize int
+
+	// writes 在每次写本地存储之后、删缓存之前递增（invalidate）。未命中的读在读存储前记下它，回填缓存后再比对：
+	// 读到的若是写入前的旧值，要么写方的删缓存发生在回填之后、把旧值删掉，要么读方看到计数已变、自己撤掉回填。
+	// 不用锁：全量重载（loadRouter）整个过程持写锁，未命中的查询不该等它。
+	writes atomic.Uint64
 }
 
 // SetSpaceTsDbRouter 设置全局可用的 Router 单例，用于管理空间数据
@@ -110,6 +123,22 @@ type BatchItemMeta struct {
 
 func (m *BatchItemMeta) Print() string {
 	return fmt.Sprintf("Meta{key=%s, update=%s}", m.key, m.val.Print())
+}
+
+// invalidate drops keys from the cache after their store write. The write count goes up first: a cache miss that read
+// the store before the write and fills the cache after the count went up sees it changed and undoes its fill, one that
+// fills before is deleted here (see writes).
+func (r *SpaceTsDbRouter) invalidate(keys ...string) {
+	r.writes.Add(1)
+	if betweenCountAndDelete != nil {
+		betweenCountAndDelete()
+	}
+	if !r.isCache {
+		return
+	}
+	for _, k := range keys {
+		r.cache.Del(k)
+	}
 }
 
 func (r *SpaceTsDbRouter) BatchAdd(ctx context.Context, stoPrefix string, entities []influxdb.GenericKV, once bool, printBytes bool) error {
@@ -163,15 +192,18 @@ func (r *SpaceTsDbRouter) BatchAdd(ctx context.Context, stoPrefix string, entiti
 	if err != nil {
 		return err
 	}
+	written := make([]string, 0, len(batchItems))
+	for _, item := range batchItems {
+		written = append(written, item.key)
+	}
+	r.invalidate(written...)
 	// 记录更新日志
 	log.Debugf(ctx, "[SpaceTSDB] Write count in kvStorage, once=%v, key=%s, %d created, %d updated", once, stoPrefix, createdCount, updatedCount)
 
-	// 更新成功的对象，需要进行额外操作
-	// 1. 清理对应的缓存
-	// 2. 针对 ResultTableDetail 记录元数据情况
-	// 3. 打印更新的对象内容
+	// 更新成功的对象（缓存已在上面清理），需要进行额外操作
+	// 1. 针对 ResultTableDetail 记录元数据情况
+	// 2. 打印更新的对象内容
 	for _, item := range batchItems {
-		r.cache.Del(item.key)
 		if rt, ok := item.val.(*influxdb.ResultTableDetail); ok {
 			metric.ResultTableInfoSet(
 				ctx, float64(len(rt.Fields)), rt.TableId, strconv.FormatInt(rt.DataId, 10), rt.MeasurementType,
@@ -204,9 +236,7 @@ func (r *SpaceTsDbRouter) Delete(ctx context.Context, stoPrefix string, stoKey s
 		).Error(ctx, err)
 	}
 
-	if r.isCache {
-		r.cache.Del(fullKey)
-	}
+	r.invalidate(fullKey)
 
 	metadata.NewMessage(
 		metadata.MsgQueryRouter,
@@ -246,7 +276,12 @@ func (r *SpaceTsDbRouter) Get(ctx context.Context, stoPrefix string, stoKey stri
 			).Warn(ctx)
 		}
 	}
+	// 读存储前记下写入计数，回填后若计数变了就撤掉回填，见 writes。
+	writesSeen := r.writes.Load()
 	v, err := r.kvClient.Get(kvstore.String2byte(stoKey))
+	if afterStoreRead != nil {
+		afterStoreRead()
+	}
 	if err != nil {
 		if err.Error() == "keyNotFound" {
 			if !ignoreKeyNotFound {
@@ -275,6 +310,9 @@ func (r *SpaceTsDbRouter) Get(ctx context.Context, stoPrefix string, stoKey stri
 		// NOTE: 暂时使用 20 作为随机
 		expiredTime := viper.GetInt64(memcache.RistrettoExpiredTimePath) + rand.Int63n(viper.GetInt64(memcache.RistrettoExpiredTimeFluxValuePath))
 		r.cache.SetWithTTL(stoKey, stoVal, 0, time.Duration(expiredTime)*time.Minute)
+		if r.writes.Load() != writesSeen {
+			r.cache.Del(stoKey)
+		}
 	}
 	return stoVal
 }

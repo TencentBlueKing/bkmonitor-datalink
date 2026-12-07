@@ -419,3 +419,128 @@ func (s *TestSuite) TestRouteUpdateOnTheChannelReachesCachedReads() {
 	s.Equal(int64(1765000000), got[0].From)
 	s.Nil(got[0].To)
 }
+
+// A cache miss reads the local store and then fills the cache. A route update landing in between (it writes the store
+// and drops the cached entry) must not leave the value it replaced in the cache: the fill would otherwise keep the old
+// switchovers for the cache's TTL, past the switchover handshake. The update runs to its end right after the store read,
+// before the fill, and the next read gets the new value. The update is not held back by the read.
+func (s *TestSuite) TestCacheFillDoesNotOverwriteAConcurrentUpdate() {
+	globalSpaceTsDbRouter = nil
+	router, err := SetSpaceTsDbRouter(s.ctx, filepath.Join(s.T().TempDir(), "race.db"), "race_test", "bkmonitorv3:spaces", 100, true)
+	s.Require().NoError(err)
+
+	const table = "script_hhb_test.group3"
+	publish := func(detail string) {
+		s.client.HSet(s.ctx, "bkmonitorv3:spaces:result_table_detail", table, detail)
+		s.Require().NoError(router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelKey, table))
+	}
+	read := func() []routerInfluxdb.SaltSwitchover {
+		detail := router.GetResultTable(s.ctx, table, false)
+		s.Require().NotNil(detail)
+		return detail.SaltSwitchovers
+	}
+	publish(`{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm"}`)
+
+	updated := make(chan struct{})
+	afterStoreRead = func() {
+		afterStoreRead = nil
+		go func() {
+			publish(`{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm","salt_switchovers":[{"kind":"enable","from":1765000000,"to":null,"applied":false}]}`)
+			close(updated)
+		}()
+		select {
+		case <-updated:
+		case <-time.After(5 * time.Second):
+			s.Fail("the update waited for the read")
+		}
+	}
+	s.T().Cleanup(func() { afterStoreRead = nil })
+
+	s.Empty(read(), "this read saw the store before the update")
+	<-updated
+	time.Sleep(100 * time.Millisecond) // let the cache apply its buffered writes
+	got := read()
+	s.Require().Len(got, 1, "the update, not the old value filled back")
+	s.Equal(int64(1765000000), got[0].From)
+}
+
+// The same race with a route deleted (result_table_detail:channel:delete) between the store read and the cache fill:
+// the next read finds no route, not the deleted one filled back.
+func (s *TestSuite) TestCacheFillDoesNotOutliveAConcurrentDelete() {
+	globalSpaceTsDbRouter = nil
+	router, err := SetSpaceTsDbRouter(s.ctx, filepath.Join(s.T().TempDir(), "race_delete.db"), "race_delete_test", "bkmonitorv3:spaces", 100, true)
+	s.Require().NoError(err)
+
+	const table = "script_hhb_test.group4"
+	s.client.HSet(s.ctx, "bkmonitorv3:spaces:result_table_detail", table, `{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm"}`)
+	s.Require().NoError(router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelKey, table))
+
+	deleted := make(chan struct{})
+	afterStoreRead = func() {
+		afterStoreRead = nil
+		go func() {
+			s.NoError(router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelDeleteKey, table))
+			close(deleted)
+		}()
+		select {
+		case <-deleted:
+		case <-time.After(5 * time.Second):
+			s.Fail("the delete waited for the read")
+		}
+	}
+	s.T().Cleanup(func() { afterStoreRead = nil })
+
+	s.NotNil(router.GetResultTable(s.ctx, table, true), "this read saw the store before the delete")
+	<-deleted
+	time.Sleep(100 * time.Millisecond) // let the cache apply its buffered writes
+	s.Nil(router.GetResultTable(s.ctx, table, true), "the delete, not the old route filled back")
+}
+
+// The write count goes up before the cache entry is dropped. A miss that read the store before an update and fills the
+// cache while the update is held right between the two sees the count changed and undoes its fill; the next read gets
+// the update.
+func (s *TestSuite) TestCacheFillBetweenCountAndDelete() {
+	globalSpaceTsDbRouter = nil
+	router, err := SetSpaceTsDbRouter(s.ctx, filepath.Join(s.T().TempDir(), "race_order.db"), "race_order_test", "bkmonitorv3:spaces", 100, true)
+	s.Require().NoError(err)
+
+	const table = "script_hhb_test.fill_order"
+	publish := func(detail string) {
+		s.client.HSet(s.ctx, "bkmonitorv3:spaces:result_table_detail", table, detail)
+		s.Require().NoError(router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelKey, table))
+	}
+	read := func() []routerInfluxdb.SaltSwitchover {
+		detail := router.GetResultTable(s.ctx, table, false)
+		s.Require().NotNil(detail)
+		return detail.SaltSwitchovers
+	}
+	publish(`{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm"}`)
+
+	held, release, updated := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	afterStoreRead = func() {
+		afterStoreRead = nil
+		betweenCountAndDelete = func() {
+			betweenCountAndDelete = nil
+			close(held)
+			<-release
+		}
+		go func() {
+			publish(`{"storage_type":"victoria_metrics","vm_rt":"2_graph_metric_vm","salt_switchovers":[{"kind":"enable","from":1765000000,"to":null,"applied":false}]}`)
+			close(updated)
+		}()
+		select {
+		case <-held:
+		case <-time.After(5 * time.Second):
+			s.Fail("the update did not reach its cache delete")
+		}
+	}
+	s.T().Cleanup(func() { afterStoreRead, betweenCountAndDelete = nil, nil })
+
+	s.Empty(read(), "this read saw the store before the update and filled the cache while the update was held")
+	close(release)
+	<-updated
+	time.Sleep(100 * time.Millisecond) // let the cache apply its buffered writes
+	got := read()
+	s.Require().Len(got, 1, "the update, not the old value filled back")
+	s.Equal(int64(1765000000), got[0].From)
+}

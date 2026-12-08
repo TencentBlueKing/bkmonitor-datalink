@@ -11,7 +11,9 @@ package window
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -88,6 +90,65 @@ type IndexResponse struct {
 	Index string `json:"index"`
 }
 
+var (
+	historySpanStringFields = []string{"trace_id", "span_id", "span_name", "parent_span_id"}
+	historySpanNumberFields = []string{"start_time", "end_time", "elapsed_time", "kind"}
+	// Elasticsearch matches these paths against the original source, including
+	// literal dotted keys such as resource["service.name"].
+	historySpanSourceFields = func() []string {
+		fields := []string{"status", "bk_biz_id", "app_name"}
+		fields = append(fields, historySpanStringFields...)
+		fields = append(fields, historySpanNumberFields...)
+		for _, field := range core.StandardFields {
+			if field.Source == core.SourceAttributes || field.Source == core.SourceResource {
+				fields = append(fields, field.FullKey)
+			}
+		}
+		return fields
+	}()
+)
+
+type invalidHistorySpanField string
+
+func (field invalidHistorySpanField) Error() string {
+	return "invalid type or missing field in ES span source: " + string(field)
+}
+
+func convertHistorySpans(body io.ReadCloser) (any, error) {
+	var spans []*StandardSpan
+	err := storage.VisitESSearchHits(body, func(source map[string]any) error {
+		for _, key := range historySpanStringFields {
+			if _, ok := source[key].(string); !ok {
+				return invalidHistorySpanField(key)
+			}
+		}
+		for _, key := range historySpanNumberFields {
+			if _, ok := source[key].(float64); !ok {
+				return invalidHistorySpanField(key)
+			}
+		}
+		for _, key := range [...]string{"attributes", "resource"} {
+			// Projection removes an object when none of its fields match.
+			if _, exists := source[key]; !exists {
+				source[key] = map[string]any(nil)
+			}
+			if _, ok := source[key].(map[string]any); !ok {
+				return invalidHistorySpanField(key)
+			}
+		}
+		status, _ := source["status"].(map[string]any)
+		if _, ok := status["code"].(float64); !ok {
+			return invalidHistorySpanField("status.code")
+		}
+		spans = append(spans, ToStandardSpanFromMapping(source))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return spans, nil
+}
+
 func (p *Processor) PreProcess(receiver chan<- storage.SaveRequest, event Event) {
 	graph := event.Graph
 	if p.config.infoReportEnabled {
@@ -128,7 +189,8 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 		infoKey := storage.CacheTraceInfoKey.Format(p.baseInfo.BkBizId, p.baseInfo.AppName, event.TraceId)
 		data, err := p.proxy.Query(storage.QueryRequest{Target: storage.Cache, Data: infoKey})
 		if err == nil && data != nil {
-			parseErr := jsonx.Unmarshal(data.([]byte), &spans)
+			var parseErr error
+			spans, parseErr = unmarshalSpanCache(data.([]byte))
 			if parseErr != nil {
 				p.logger.Infof(
 					"Cache spans whose traceId is %s was found in traceInfo(key: %s), "+
@@ -152,7 +214,7 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 		return spans
 	}
 
-	spanBytes, err := p.proxy.Query(storage.QueryRequest{
+	historySpans, err := p.proxy.Query(storage.QueryRequest{
 		Target: storage.TraceEs,
 		Data: storage.EsQueryData{
 			IndexName: p.getQueryIndexName(),
@@ -168,12 +230,19 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 						},
 					},
 				},
-				"size": core.SpanMaxSize,
+				"size":    core.SpanMaxSize,
+				"_source": historySpanSourceFields,
 			},
-			Converter: storage.BytesConverter,
+			Converter: convertHistorySpans,
 		},
 	})
 	if err != nil {
+		var field invalidHistorySpanField
+		if errors.As(err, &field) {
+			p.logger.Errorf("The data structure in ES is inconsistent, this data will be ignored. traceId: %s. error: %s ", event.TraceId, err)
+			metrics.RecordApmPreCalcOperateStorageFailedTotal(p.dataId, metrics.QueryESResponseInvalid)
+			return spans
+		}
 		p.logger.Errorf(
 			"Data whose traceId: %s fails to be obtained from ES. "+
 				"That data will be ignored, and result may be distorted. error: %s",
@@ -183,24 +252,13 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 		return spans
 	}
 
-	if spanBytes == nil {
+	if historySpans == nil {
 		// The trace does not exist in es. if it occurs frequently, the Bloom-Filter parameter may be set improperly.
 		p.logger.Infof("The data with traceId: %s is empty from ES.", event.TraceId)
 		metrics.RecordApmPreCalcOperateStorageFailedTotal(p.dataId, metrics.QueryEsReturnEmpty)
 		return spans
 	}
-	originSpans, err := p.recoverSpans(spanBytes.([]map[string]any))
-	if err != nil {
-		p.logger.Errorf(
-			"The data structure in ES is inconsistent, this data will be ignored. traceId: %s. error: %s ",
-			event.TraceId, err,
-		)
-		metrics.RecordApmPreCalcOperateStorageFailedTotal(p.dataId, metrics.QueryESResponseInvalid)
-		return spans
-	}
-
-	spans = append(spans, originSpans...)
-	return spans
+	return historySpans.([]*StandardSpan)
 }
 
 func (p *Processor) getQueryIndexName() string {
@@ -278,16 +336,6 @@ func (p *Processor) filterAndSortValidIndexNames(indices []IndexResponse) []stri
 	}
 
 	return validIndexNames
-}
-
-func (p *Processor) recoverSpans(originSpans []map[string]any) ([]*StandardSpan, error) {
-	var res []*StandardSpan
-
-	for _, s := range originSpans {
-		res = append(res, ToStandardSpanFromMapping(s))
-	}
-
-	return res, nil
 }
 
 func (p *Processor) ToTraceInfo(receiver chan<- storage.SaveRequest, event Event) {
@@ -404,7 +452,7 @@ func (p *Processor) ToTraceInfo(receiver chan<- storage.SaveRequest, event Event
 
 func (p *Processor) sendStorageRequests(receiver chan<- storage.SaveRequest, result ProcessResult, event Event) {
 	if p.config.enabledInfoCache {
-		spanBytes, _ := jsonx.Marshal(event.Graph.StandardSpans())
+		spanBytes, _ := marshalSpanCache(event.Graph.Nodes)
 		receiver <- storage.SaveRequest{
 			Target: storage.Cache,
 			Data: storage.CacheStorageData{
@@ -458,40 +506,28 @@ func initCategoryStatistics() map[core.SpanCategory]int {
 	}
 }
 
-func inferCategory(collections map[string]string) (core.SpanCategory, bool) {
-	var matchCategory core.SpanCategory
-	var isMatch bool
+func inferCategory(collections spanCollections) (core.SpanCategory, bool) {
 	for _, predicate := range core.CategoryPredicateFields {
-		match := true
-
-		if len(predicate.OptionFields) != 0 {
-			match = linq.From(predicate.OptionFields).Where(func(i any) bool {
-				v := i.(core.CommonField)
-				_, exist := collections[v.DisplayKey()]
-				return exist
-			}).Any()
-			if !match {
-				continue
-			}
+		if len(predicate.OptionFields) != 0 && !hasAnySpanField(collections, predicate.OptionFields) {
+			continue
 		}
-
-		match = linq.From(predicate.AnyFields).Where(func(i any) bool {
-			v := i.(core.CommonField)
-			_, exist := collections[v.DisplayKey()]
-			return exist
-		}).Any()
-		if match {
-			matchCategory = predicate.Category
-			isMatch = true
-			// if span contains multiple category fields, the count is not repeated
-			break
+		if hasAnySpanField(collections, predicate.AnyFields) {
+			return predicate.Category, true
 		}
 	}
-
-	return matchCategory, isMatch
+	return "", false
 }
 
-func processCategoryStatistics(collections map[string]string, s map[core.SpanCategory]int) {
+func hasAnySpanField(collections spanCollections, fields []core.CommonField) bool {
+	for _, field := range fields {
+		if _, exists := collections.fieldValue(field); exists {
+			return true
+		}
+	}
+	return false
+}
+
+func processCategoryStatistics(collections spanCollections, s map[core.SpanCategory]int) {
 	category, match := inferCategory(collections)
 	if match {
 		s[category]++
@@ -514,8 +550,8 @@ func processKindCategoryStatistics(kind int, s map[core.SpanKindCategory]int) {
 	}
 }
 
-func collectCollections(collections map[string][]string, spanCollections map[string]string) {
-	for k, v := range spanCollections {
+func collectCollections(collections map[string][]string, spanFields spanCollections) {
+	for k, v := range spanFields.entries {
 		items, exist := collections[k]
 		if exist {
 			if !slices.Contains(items, v) {

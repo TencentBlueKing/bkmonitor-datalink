@@ -33,7 +33,10 @@
 
 `cmdb_relation_quality_total` 的 `reason` 固定为 `backend_partial/vm_storage_coverage_mismatch/`
 `relation_no_physical_route/source_info_no_route/target_info_failed/max_response_bytes/`
-`max_shared_topology_points/other`。
+`max_shared_topology_points/node_info_no_route/node_info_error/node_info_truncated/other`。
+`quality=node_info` 记录 `node_info_types` 读取未完成的类型（每个查询每个原因一次），与 `partial` 分开：
+节点属性读不到不改变拓扑和 partial。看关联查询质量（partial、截断、拒绝）要按 `quality` 过滤，例如
+`quality="partial"`；不分 `quality` 直接求和会把 `node_info` 一并算进去。
 
 快照和 compact 输出都按展开后的节点/边出现次数记录，便于比较相同请求；
 数量不是跨时间去重值。compact 的字节收益查看 `response-item`。
@@ -54,14 +57,14 @@
 | `cmdb_timegraph_build_phase_seconds` | `storage`、`phase=matrix/local`、`result`；顺序 Matrix 调用的累计耗时与其余本地构图墙钟 |
 | `cmdb_timegraph_matrix_queries_per_build` | `storage`、`kind=logical/physical/reused`、`result`；每次构图的逻辑查询、物理取数和请求内复用次数 |
 
-输入计数仅按 `source-info/relation-edge/target-info` 阶段聚合。指标不携带资源名、
+输入计数仅按 `source-info/relation-edge/target-info/node-info` 阶段聚合。指标不携带资源名、
 关系指标名、租户、请求 ID、matcher 或错误原文；具体请求和指标名通过 trace 定位。
 复用的 Matrix 仍计入逻辑阶段与校验，物理输入计数不会重复累计。
 `label_bytes` 为每条序列的标签名和值字符串长度之和，不包含容器或对象开销。
 后端失败且未形成可信 Matrix 时只记录次数和耗时。
 
-阶段覆盖 `build`、三类取数、`matrix-validation`、`apply-relation/`
-`apply-source-info/apply-target-info`、`topology-state/topology-propagation/`
+阶段覆盖 `build`、四类取数（含 `node-info`）、`matrix-validation`、`apply-relation/`
+`apply-source-info/apply-target-info/apply-node-info`、`topology-state/topology-propagation/`
 `topology-materialize/topology-convert/topology-encode/topology-traversal`、
 `admission/admission-release/cleanup`。遍历总阶段包含 state 和物化等子阶段，
 嵌套阶段不相加。`phase=local` 为构图墙钟减 Matrix 累计耗时后的非负余量，
@@ -106,7 +109,9 @@
   以及本请求学到的最大分批 `frontier-batch-max-identities`。
 - `timegraph-hop-fetch`：逐层前沿、读取次数，以及不在后端查询里的耗时 `hop-local-duration-seconds`（写图、推进前沿与求诱导边）。
 - `timegraph-query-matrix`：`query-stage`、`metric-name`、`matrix-returned`、返回序列/点/标签字节、复用、partial 和错误。
-- `timegraph-validate-matrix` 与三类 `timegraph-apply-*-matrix`：网格校验、分批边界拒收和写图成本。
+- `timegraph-validate-matrix` 与四类 `timegraph-apply-*-matrix`：网格校验、分批边界拒收和写图成本。
+- `timegraph-attach-node-info`：`node_info_types` 各类型的状态 `node-info-statuses`、到达节点数和读取次数；
+  模型根 span 另记 `node-info-types`、`node-info-reads`（成功和失败的 info 查询都计）与非 ok 原因 `node-info-reasons`。
 - `timegraph-build-shared-topology-state`、`timegraph-propagate-topology`：种子、已完成层和可达节点。
 - `timegraph-materialize-topology` / `timegraph-compact-topology`、`timegraph-convert-topology`、`timegraph-encode-topology-item`：快照或 compact 物化、转换和单项编码字节。
 - `timegraph-admission`、`timegraph-release-admission`、`timegraph-clean`：等待执行槽、释放及清理。

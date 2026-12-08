@@ -88,6 +88,16 @@ type ListBizHostsTopoDataInfoHost struct {
 	DockerClientVersion string  `json:"docker_client_version" mapstructure:"docker_client_version"`
 	DockerServerVersion string  `json:"docker_server_version" mapstructure:"docker_server_version"`
 	VersionMeta         string  `json:"version_meta"  mapstructure:"version_meta"`
+
+	// 物理位置与负载均衡，CMDB 自定义属性，各环境的属性类型不一（字符串或数字），用 any 接收，避免整页解码失败
+	Rack        any `json:"rack" mapstructure:"rack"`
+	IdcUnitId   any `json:"idc_unit_id" mapstructure:"idc_unit_id"`
+	IdcId       any `json:"idc_id" mapstructure:"idc_id"`
+	SubZoneId   any `json:"sub_zone_id" mapstructure:"sub_zone_id"`
+	SubZone     any `json:"sub_zone" mapstructure:"sub_zone"`
+	IdcCityId   any `json:"idc_city_id" mapstructure:"idc_city_id"`
+	IdcCityName any `json:"idc_city_name" mapstructure:"idc_city_name"`
+	ClbVip      any `json:"clb_vip" mapstructure:"clb_vip"`
 }
 
 type ListBizHostsTopoDataInfoTopo struct {

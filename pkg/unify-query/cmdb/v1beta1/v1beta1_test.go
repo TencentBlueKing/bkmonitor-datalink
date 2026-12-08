@@ -685,7 +685,7 @@ func TestModel_GetResourceMatcherRange(t *testing.T) {
 
 	mock.Vm.Set(map[string]any{
 		// host info
-		"query_range:1693973987169397440760count by (bk_host_id, version, env_name, env_type, service_version, service_type) (count_over_time(a[1m]))": victoriaMetrics.Data{
+		"query_range:1693973987169397440760count by (bk_host_id, version, env_name, env_type, service_version, service_type, bk_host_name, rack_id, rack_name, idc_unit_id, idc_unit_name, idc_id, sub_zone_id, sub_zone_name, idc_city_id, idc_city_name, clb_vip) (count_over_time(a[1m]))": victoriaMetrics.Data{
 			ResultType: victoriaMetrics.MatrixType,
 			Result: []victoriaMetrics.Series{
 				{

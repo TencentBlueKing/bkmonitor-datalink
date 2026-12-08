@@ -133,6 +133,10 @@ func (m *Model) prepareTimeGraphVMQuery(ctx context.Context, queryTs *structured
 	if timeGraphQueryStage(ctx) == "source-info" && queryRef.Count() == 0 {
 		metadata.SetStatus(ctx, metadata.QueryTsPartial, "source_info_no_route")
 	}
+	// 节点属性缺路由不进入 partial，也不访问后端；由 node_info_status 报 no_route。
+	if timeGraphQueryStage(ctx) == timeGraphNodeInfoStage && queryRef.Count() == 0 {
+		return "", nil, &nodeInfoNoRouteError{metric: timeGraphLoadMetricName(queryTs)}
+	}
 	expr, err := queryTs.ToPromExpr(ctx, nil)
 	if err != nil {
 		return "", nil, errors.WithMessage(err, "to prom expr")

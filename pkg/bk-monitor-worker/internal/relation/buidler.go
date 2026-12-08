@@ -355,8 +355,9 @@ func (b *MetricsBuilder) getCMDBMetrics(bizID int) []Metric {
 				// 这里的 info.Resource 指该实体的真实归属资源，上面的 resource 表示的是数据维护的资源
 				// 例如：host 数据，会同时维护 host 和 system 的资源，所以相关资源实体需要使用 info.Resource
 				if expandResource == info.Resource {
-					// 构建维度，注入主键和扩展维度
-					node := b.makeNode(expandResource, info.Label, bizLabel, expand)
+					// 构建维度，注入实体自身的属性标签、主键和扩展维度。属性放最前：makeNode 后面的覆盖前面的，
+					// 属性里误带的主键、业务、扩展字段不会改掉序列身份
+					node := b.makeNode(expandResource, info.Attributes, info.Label, bizLabel, expand)
 					metric := node.ExpandInfoMetric()
 
 					addMetrics(metric)
@@ -390,13 +391,19 @@ func (b *MetricsBuilder) getCMDBMetrics(bizID int) []Metric {
 
 					// 查找上游资源是否配置了扩展信息
 					if expand, ok := parentExpands.Get(info.Resource, item.Resource, item.ID); ok {
-						// 构建维度，注入主键和扩展维度
-						node := b.makeNode(info.Resource, info.Label, bizLabel, expand)
+						// 构建维度，注入实体自身的属性标签、主键和继承的扩展维度（属性放最前，见上）
+						node := b.makeNode(info.Resource, info.Attributes, info.Label, bizLabel, expand)
 						expandMetric := node.ExpandInfoMetric()
 						addMetrics(expandMetric)
 						expandInfoStatus = true
 					}
 				}
+			}
+
+			// 没有自有扩展、也没继承到扩展，但有属性标签时，单独写一条 info 指标
+			if !expandInfoStatus && len(info.Attributes) > 0 && info.Resource != "" {
+				node := b.makeNode(info.Resource, info.Attributes, info.Label, bizLabel)
+				addMetrics(node.ExpandInfoMetric())
 			}
 
 			// 通过 relationConfig 构建指标

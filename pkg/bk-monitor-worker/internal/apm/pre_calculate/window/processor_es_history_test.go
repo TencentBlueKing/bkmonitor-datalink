@@ -29,7 +29,7 @@ const historicalSpanHit = `{
 	"_id":"history-1",
 	"_source":{
 		"trace_id":"example-trace", "span_id":"history-1", "span_name":"example-service", "parent_span_id":"",
-		"start_time":1000000, "end_time":2000000, "elapsed_time":1000000, "kind":2, "status":{"code":1},
+		"start_time":1000000, "end_time":2000000, "elapsed_time":1000000, "kind":2, "status":{"code":1,"message":"unused error detail"},
 		"resource":{"service.name":"example-service"}, "attributes":{"http.status_code":200, "db.statement":null},
 		"bk_biz_id":"example-business", "app_name":"example-app",
 		"events":[{"message":"synthetic event not used by APM metrics"}]
@@ -144,6 +144,9 @@ func TestListSpanFromStorageProjectsESSources(t *testing.T) {
 			}
 			fields[field] = value
 		}
+		if !reflect.DeepEqual(projected["status"], map[string]any{"code": float64(1)}) {
+			t.Fatalf("expected only status.code, got %v", projected["status"])
+		}
 		if _, found := projected["events"]; found {
 			t.Fatal("ES request still projects unused events")
 		}
@@ -162,7 +165,7 @@ func TestListSpanFromStorageProjectsESSources(t *testing.T) {
 		indexNameLastUpdate: time.Now(),
 	}
 	got := processor.listSpanFromStorage(Event{CollectTrace: CollectTrace{TraceId: "example-trace"}})
-	if len(got) != 1 || got[0].SpanId != "history-1" ||
+	if len(got) != 1 || got[0].SpanId != "history-1" || got[0].StatusCode != 1 ||
 		got[0].GetFieldValue(core.ServiceNameField) != "example-service" ||
 		got[0].GetFieldValue(core.HttpStatusCodeField) != "200" {
 		t.Fatalf("unexpected historical spans: %v", got)

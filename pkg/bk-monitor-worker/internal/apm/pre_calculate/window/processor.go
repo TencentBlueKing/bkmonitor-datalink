@@ -96,7 +96,7 @@ var (
 	// Elasticsearch matches these paths against the original source, including
 	// literal dotted keys such as resource["service.name"].
 	historySpanSourceFields = func() []string {
-		fields := []string{"status", "bk_biz_id", "app_name"}
+		fields := []string{"status.code", "bk_biz_id", "app_name"}
 		fields = append(fields, historySpanStringFields...)
 		fields = append(fields, historySpanNumberFields...)
 		for _, field := range core.StandardFields {

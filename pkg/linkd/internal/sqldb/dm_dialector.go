@@ -11,6 +11,7 @@ package sqldb
 
 import (
 	"fmt"
+	"strings"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/callbacks"
@@ -90,50 +91,53 @@ func (d *DMDialector) BindVarTo(writer clause.Writer, _ *gorm.Statement, _ any) 
 }
 
 // QuoteTo 使用 ANSI 双引号转义标识符（支持 schema.table 形式），适配达梦原生模式。
+// 仅在双引号外按 '.' 切分限定名；未显式带双引号的分段按达梦默认 CASE_SENSITIVE=1 与 dmDjango 约定
+// 转为大写并加双引号（兼容 CASE_SENSITIVE=0），显式带双引号的分段保留原大小写与内部 '.'。
 func (d *DMDialector) QuoteTo(writer clause.Writer, str string) {
-	var (
-		underQuoted, selfQuoted bool
-		continuousQuote         int8
-		shiftDelimiter          int8
-	)
-
-	for _, ch := range []byte(str) {
-		switch ch {
-		case '"':
-			continuousQuote++
-			if continuousQuote == 2 {
+	inQuotes := false
+	segStart := 0
+	writeSegment := func(seg string) {
+		if len(seg) >= 2 && seg[0] == '"' && seg[len(seg)-1] == '"' {
+			inner := strings.ReplaceAll(seg[1:len(seg)-1], `""`, `"`)
+			_, _ = writer.WriteString(`"` + strings.ReplaceAll(inner, `"`, `""`) + `"`)
+			return
+		}
+		_ = writer.WriteByte('"')
+		for i := 0; i < len(seg); i++ {
+			ch := seg[i]
+			if ch == '"' {
 				_, _ = writer.WriteString(`""`)
-				continuousQuote = 0
+				continue
 			}
-		case '.':
-			if continuousQuote > 0 || !selfQuoted {
-				shiftDelimiter = 0
-				underQuoted = false
-				continuousQuote = 0
-				_ = writer.WriteByte('"')
-			}
-			_ = writer.WriteByte(ch)
-			continue
-		default:
-			if shiftDelimiter-continuousQuote <= 0 && !underQuoted {
-				_ = writer.WriteByte('"')
-				underQuoted = true
-				if selfQuoted = continuousQuote > 0; selfQuoted {
-					continuousQuote--
-				}
-			}
-			for ; continuousQuote > 0; continuousQuote-- {
-				_, _ = writer.WriteString(`""`)
+			if ch >= 'a' && ch <= 'z' {
+				ch -= 'a' - 'A'
 			}
 			_ = writer.WriteByte(ch)
 		}
-		shiftDelimiter++
+		_ = writer.WriteByte('"')
 	}
 
-	if continuousQuote > 0 && !selfQuoted {
-		_, _ = writer.WriteString(`""`)
+	for i := 0; i < len(str); i++ {
+		switch str[i] {
+		case '"':
+			if inQuotes {
+				if i+1 < len(str) && str[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuotes = false
+			} else if i == segStart {
+				inQuotes = true
+			}
+		case '.':
+			if !inQuotes {
+				writeSegment(str[segStart:i])
+				_ = writer.WriteByte('.')
+				segStart = i + 1
+			}
+		}
 	}
-	_ = writer.WriteByte('"')
+	writeSegment(str[segStart:])
 }
 
 // Explain 生成单引号字面量的调试 SQL 文本。

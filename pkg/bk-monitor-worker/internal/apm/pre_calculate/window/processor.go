@@ -258,7 +258,11 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 		metrics.RecordApmPreCalcOperateStorageFailedTotal(p.dataId, metrics.QueryEsReturnEmpty)
 		return spans
 	}
-	return historySpans.([]*StandardSpan)
+	esSpans := historySpans.([]*StandardSpan)
+	if len(spans) == 0 {
+		return esSpans
+	}
+	return append(spans, esSpans...)
 }
 
 func (p *Processor) getQueryIndexName() string {

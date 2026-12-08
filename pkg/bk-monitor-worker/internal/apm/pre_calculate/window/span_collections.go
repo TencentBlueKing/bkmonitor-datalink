@@ -172,15 +172,15 @@ func unmarshalSpanCache(data []byte) ([]*StandardSpan, error) {
 	if cached == nil {
 		return nil, err
 	}
-	spans := make([]*StandardSpan, len(cached))
-	for i, cachedSpan := range cached {
+	spans := make([]*StandardSpan, 0, len(cached))
+	for _, cachedSpan := range cached {
 		if cachedSpan == nil {
 			continue
 		}
 		span := (*StandardSpan)(&cachedSpan.cachedSpanFields)
 		span.Collections = packSpanCollections(cachedSpan.Collections)
 		cachedSpan.Collections = nil
-		spans[i] = span
+		spans = append(spans, span)
 	}
 	return spans, err
 }

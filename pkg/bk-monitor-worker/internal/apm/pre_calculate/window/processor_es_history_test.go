@@ -168,3 +168,62 @@ func TestListSpanFromStorageProjectsESSources(t *testing.T) {
 		t.Fatalf("unexpected historical spans: %v", got)
 	}
 }
+
+func TestListSpanFromStorageKeepsPartialCacheOnESFallback(t *testing.T) {
+	cache := []byte(`[{"SpanId":"cache-only"},null,{"SpanId":"cache-damaged","Kind":"invalid"}]`)
+	cached, err := unmarshalSpanCache(cache)
+	if err == nil || len(cached) == 0 || cached[0] == nil || cached[0].SpanId != "cache-only" {
+		t.Fatalf("fixture must produce an error and recover its first Span, got %v, %v", cached, err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		history  []*StandardSpan
+		queryErr error
+		limited  bool
+	}{
+		{name: "ES hit", history: []*StandardSpan{{SpanId: "history-only"}}},
+		{name: "empty ES response"},
+		{name: "ES failure", queryErr: errors.New("ES unavailable")},
+		{name: "ES rate limited", limited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := storage.NewMockBackend(gomock.NewController(t))
+			cacheCall := backend.EXPECT().Query(gomock.Any()).DoAndReturn(func(req storage.QueryRequest) (any, error) {
+				if req.Target != storage.Cache {
+					t.Fatalf("first query target = %v, want cache", req.Target)
+				}
+				return cache, nil
+			})
+			limiter := rate.NewLimiter(rate.Inf, 1)
+			if tc.limited {
+				limiter = rate.NewLimiter(0, 0)
+			} else {
+				backend.EXPECT().Query(gomock.Any()).After(cacheCall).DoAndReturn(func(req storage.QueryRequest) (any, error) {
+					if req.Target != storage.TraceEs {
+						t.Fatalf("fallback query target = %v, want Trace ES", req.Target)
+					}
+					return tc.history, tc.queryErr
+				})
+			}
+			processor := Processor{
+				config:              ProcessorOptions{enabledInfoCache: true},
+				proxy:               backend,
+				logger:              logger,
+				traceEsQueryLimiter: limiter,
+				traceEsIndexName:    "example-index",
+				indexNameLastUpdate: time.Now(),
+			}
+			event := Event{CollectTrace: CollectTrace{TraceId: "example-trace"}}
+			got := processor.listSpanFromStorage(event)
+			want := append(cached[:len(cached):len(cached)], tc.history...)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("want %d Spans in cache then ES order, got %d: %v", len(want), len(got), got)
+			}
+			processor.revertToCollect(&event, got)
+			if len(event.Graph.Nodes) != len(want) || event.Graph.Nodes[0].SpanId != "cache-only" {
+				t.Fatalf("unexpected recovered Trace graph: %+v", event.Graph.Nodes)
+			}
+		})
+	}
+}

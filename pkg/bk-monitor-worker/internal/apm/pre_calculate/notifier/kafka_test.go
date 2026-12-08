@@ -21,10 +21,12 @@ import (
 
 type testClaim struct {
 	sarama.ConsumerGroupClaim
-	messages <-chan *sarama.ConsumerMessage
+	messages      <-chan *sarama.ConsumerMessage
+	initialOffset int64
 }
 
 func (c testClaim) Messages() <-chan *sarama.ConsumerMessage { return c.messages }
+func (c testClaim) InitialOffset() int64                     { return c.initialOffset }
 
 type markedOffset struct {
 	topic     string
@@ -48,13 +50,13 @@ func (s testSession) MarkOffset(topic string, partition int32, offset int64, _ s
 // when it reaches the blocked send. Signal the latter to the test.
 type observeSendContext struct {
 	context.Context
-	sending chan struct{}
-	calls   int
+	sending     chan struct{}
+	callsToSend int
 }
 
 func (c *observeSendContext) Done() <-chan struct{} {
-	c.calls++
-	if c.calls == 2 {
+	c.callsToSend--
+	if c.callsToSend == 0 {
 		close(c.sending)
 	}
 	return c.Context.Done()
@@ -83,24 +85,42 @@ func TestKafkaConsumerPrefetch(t *testing.T) {
 }
 
 func TestConsumeClaimCancelsWhileSpanQueueIsFull(t *testing.T) {
-	for _, cancelFrom := range []string{"session", "task"} {
-		t.Run(cancelFrom, func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		initialOffset int64
+		cancelTask    bool
+		wantResume    bool
+		alreadyMarked bool
+	}{
+		{name: "new partition session canceled", initialOffset: sarama.OffsetNewest, wantResume: true},
+		{name: "new partition task canceled", initialOffset: sarama.OffsetNewest, cancelTask: true, wantResume: true},
+		{name: "committed partition session canceled", initialOffset: 5},
+		{name: "first record already queued", initialOffset: sarama.OffsetNewest, alreadyMarked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			taskCtx, cancelTask := context.WithCancel(context.Background())
 			defer cancelTask()
 			sessionCtx, cancelSession := context.WithCancel(context.Background())
 			defer cancelSession()
 
-			observed := &observeSendContext{Context: sessionCtx, sending: make(chan struct{})}
-			claimMessages := make(chan *sarama.ConsumerMessage, 1)
+			observed := &observeSendContext{Context: sessionCtx, sending: make(chan struct{}), callsToSend: 2}
+			claimMessages := make(chan *sarama.ConsumerMessage, 2)
+			handler := consumeHandler{ctx: taskCtx, limiter: &tokenBucketRateLimiter{unlimited: true}, spans: make(chan []window.StandardSpan, 1)}
+			if tc.alreadyMarked {
+				claimMessages <- &sarama.ConsumerMessage{Topic: "test", Partition: 2, Offset: 8, Value: []byte(`{"items":[{"span_id":"already-queued"}]}`)}
+				observed.callsToSend = 4
+			} else {
+				handler.spans <- []window.StandardSpan{{SpanId: "already-queued"}}
+			}
 			claimMessages <- &sarama.ConsumerMessage{Topic: "test", Partition: 2, Offset: 10, Value: []byte(`{"items":[{"span_id":"test-span"}]}`)}
 			close(claimMessages)
 
-			handler := consumeHandler{ctx: taskCtx, limiter: &tokenBucketRateLimiter{unlimited: true}, spans: make(chan []window.StandardSpan, 1)}
-			handler.spans <- []window.StandardSpan{{SpanId: "already-queued"}}
-			session := testSession{ctx: observed, marked: make(chan markedOffset, 1)}
+			session := testSession{ctx: observed, marked: make(chan markedOffset, 2)}
 			finished := make(chan error, 1)
 			go func() {
-				finished <- handler.ConsumeClaim(session, testClaim{messages: claimMessages})
+				finished <- handler.ConsumeClaim(session, testClaim{
+					messages: claimMessages, initialOffset: tc.initialOffset,
+				})
 			}()
 
 			select {
@@ -108,10 +128,10 @@ func TestConsumeClaimCancelsWhileSpanQueueIsFull(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("claim did not reach the blocked send")
 			}
-			if cancelFrom == "session" {
-				cancelSession()
-			} else {
+			if tc.cancelTask {
 				cancelTask()
+			} else {
+				cancelSession()
 			}
 			select {
 			case err := <-finished:
@@ -121,10 +141,28 @@ func TestConsumeClaimCancelsWhileSpanQueueIsFull(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("claim did not exit after cancellation")
 			}
+			if tc.alreadyMarked {
+				select {
+				case marked := <-session.marked:
+					if want := (markedOffset{topic: "test", partition: 2, offset: 9}); marked != want {
+						t.Fatalf("marked %+v, want %+v after the first enqueue", marked, want)
+					}
+				default:
+					t.Fatal("first record was not marked")
+				}
+			}
 			select {
 			case marked := <-session.marked:
-				t.Fatalf("unaccepted batch marked the offset: %+v", marked)
+				if !tc.wantResume {
+					t.Fatalf("overwrote existing resume offset: %+v", marked)
+				}
+				if want := (markedOffset{topic: "test", partition: 2, offset: 10}); marked != want {
+					t.Fatalf("marked %+v, want the pending record's offset %+v", marked, want)
+				}
 			default:
+				if tc.wantResume {
+					t.Fatal("no concrete offset to resume the pending record after reassignment")
+				}
 			}
 			if queued := <-handler.spans; len(queued) != 1 || queued[0].SpanId != "already-queued" {
 				t.Fatalf("unexpected queue contents: %+v", queued)
@@ -159,7 +197,7 @@ func TestConsumeClaimMarkRules(t *testing.T) {
 			messages <- &sarama.ConsumerMessage{Topic: "test", Partition: 2, Offset: 10, Value: []byte(tc.payload)}
 			close(messages)
 
-			if err := handler.ConsumeClaim(session, testClaim{messages: messages}); err != nil {
+			if err := handler.ConsumeClaim(session, testClaim{messages: messages, initialOffset: sarama.OffsetNewest}); err != nil {
 				t.Fatal(err)
 			}
 			if queued := len(handler.spans) == 1; queued != tc.wantQueued {

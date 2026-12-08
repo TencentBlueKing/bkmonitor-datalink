@@ -136,6 +136,7 @@ func (c consumeHandler) Cleanup(_ sarama.ConsumerGroupSession) error {
 // loop and exit.
 func (c consumeHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	sessionCtx := session.Context()
+	needsResumeOffset := claim.InitialOffset() == sarama.OffsetNewest
 	for {
 		select {
 		case msg, ok := <-claim.Messages():
@@ -153,21 +154,18 @@ func (c consumeHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim 
 			metrics.AddApmNotifierReceiveMessageCount(c.dataId, c.topic)
 
 			// Keep only the offset metadata while waiting for downstream capacity.
-			topic, partition, nextOffset := msg.Topic, msg.Partition, msg.Offset+1
-			if spans, valid := c.decodeSpans(msg.Value); valid {
-				if sessionCtx.Err() != nil || c.ctx.Err() != nil {
-					return nil
+			topic, partition, offset := msg.Topic, msg.Partition, msg.Offset
+			if spans, valid := c.decodeSpans(msg.Value); valid && !c.enqueueSpans(sessionCtx, spans) {
+				if needsResumeOffset {
+					// Resume at this record. Without a concrete offset, a new
+					// session starts at the then-current end of the partition.
+					session.MarkOffset(topic, partition, offset, "")
 				}
-				select {
-				case <-sessionCtx.Done():
-					return nil
-				case <-c.ctx.Done():
-					return nil
-				case c.spans <- spans:
-				}
+				return nil
 			}
 			// Malformed messages are skipped and marked, as before.
-			session.MarkOffset(topic, partition, nextOffset, "")
+			session.MarkOffset(topic, partition, offset+1, "")
+			needsResumeOffset = false
 		case <-sessionCtx.Done():
 			logger.Infof("kafka consume handler session done. topic: %s groupId: %s", c.topic, c.groupId)
 			return nil
@@ -175,6 +173,20 @@ func (c consumeHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim 
 			logger.Infof("kafka consume handler context done. topic: %s groupId: %s", c.topic, c.groupId)
 			return nil
 		}
+	}
+}
+
+func (c consumeHandler) enqueueSpans(sessionCtx context.Context, spans []window.StandardSpan) bool {
+	if sessionCtx.Err() != nil || c.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-sessionCtx.Done():
+		return false
+	case <-c.ctx.Done():
+		return false
+	case c.spans <- spans:
+		return true
 	}
 }
 

@@ -1,0 +1,18 @@
+# Java build artifacts
+*.class
+*.jar
+*.war
+*.ear
+/target/
+/build/
+/out/
+
+# Java IDE files
+.idea/
+*.iml
+.project
+.classpath
+.settings/
+
+# JVM crash logs
+hs_err_pid*

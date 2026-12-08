@@ -1,6 +1,6 @@
 # 作业参数说明
 
-本文对应当前 `rum-compute` 的应用启动参数，默认值以源码为准。Session 和 View 均在空闲 15 分钟后关闭；没有最大生命周期或关窗后修正期。
+本文对应当前 `rum-compute` 的应用启动参数，默认值以源码为准。Session 和 View 按事件时间空闲 15 分钟关闭，默认最长 4 小时，关闭后默认保留 24 小时迟到归入。
 
 参数读取入口：[RumPrecomputeJob](../../src/main/java/com/tencent/bk/bkmonitor/rum/RumPrecomputeJob.java)、[RumJobConfig](../../src/main/java/com/tencent/bk/bkmonitor/rum/RumJobConfig.java) 和 [PrecalculateElasticsearchSink](../../src/main/java/com/tencent/bk/bkmonitor/rum/sink/PrecalculateElasticsearchSink.java)。本文不列举 Flink 集群自身的所有配置；状态后端、存储、内存、slot 和部署参数见 [部署](operation.md)。
 
@@ -58,13 +58,20 @@
 | 参数 | 默认值 | 单位 / 约束 | 说明 |
 | --- | --- | --- | --- |
 | `watermark.out-of-orderness.seconds` | `120`（2 分钟） | 秒，非负整数 | 有界乱序 Watermark 的滞后时长；不是事件接收时长的硬上限 |
-| `watermark.idle.minutes` | `1` | 分钟，正整数 | 空闲分区检测时长，避免没有数据的分区一直阻碍 Watermark 推进 |
+| `watermark.idle.minutes` | `1` | 分钟，正整数 | 分区没有新记录后的等待时长。从未读到数据的分区标记为 idle；已经读到过数据的分区改为按处理时间推进 Watermark |
 
-Session/View 使用处理时间；watermark 不决定窗口关闭。
+Watermark 决定 Session/View 窗口何时关闭。有数据时 Watermark 停在最大事件时间减去乱序滞后。分区安静超过 `watermark.idle.minutes` 后，已有数据的分区继续按处理时间推进，因此没有后续数据时窗口也会关闭。反压期间不计入空闲。窗口关闭后是否还接收迟到事件，由下面的宽限期决定。
 
 ## 4. Session 与 View 窗口
 
-两个分支使用处理时间 Session Window，每分钟检查是否有变化，有变化才输出累计值；连续 15 分钟无新事件时输出关闭快照并清理窗口。不再提供窗口时长、最大生命周期和关闭后保留期参数。
+两个分支都按实体 ID 做事件时间会话窗口。空闲 15 分钟按事件时间计算，不可配置。处理时间每分钟检查一次，有变化才输出累计值。
+
+| 参数 | 默认值 | 单位 / 约束 | 说明 |
+| --- | --- | --- | --- |
+| `session.max-duration.hours` | `4` | 小时，正整数 | 从窗口内最早事件起算的最长时长。到达后同一 ID 另开一个窗口 |
+| `session.allowed-lateness.hours` | `24` | 小时，非负整数 | 窗口关闭后仍接受原窗口内迟到事件的时长。`0` 表示关闭后立即丢弃 |
+
+Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更新同一份结果；宽限结束后丢弃。没有后续数据时，水位按处理时间推进，窗口仍会关闭。
 
 `session.max.string.chars`（默认 512）限制部分 Session 展示字段长度。作业不按事件身份去重。详见 [窗口与状态](architecture.md)。
 
@@ -180,6 +187,8 @@ flink run \
   "kafka.startup.mode": "latest",
   "watermark.out-of-orderness.seconds": "120",
   "watermark.idle.minutes": "1",
+  "session.max-duration.hours": "4",
+  "session.allowed-lateness.hours": "24",
   "checkpoint.interval.ms": "60000",
   "checkpoint.timeout.ms": "600000",
   "checkpoint.tolerable-failures": "3",

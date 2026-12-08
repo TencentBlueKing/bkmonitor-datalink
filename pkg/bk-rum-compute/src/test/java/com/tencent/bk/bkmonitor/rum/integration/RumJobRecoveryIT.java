@@ -315,7 +315,7 @@ class RumJobRecoveryIT {
         Map<String, JsonNode> result = new HashMap<>();
         for (Map.Entry<String, JsonNode> entry : documents.entrySet()) {
             ObjectNode source = entry.getValue().path("_source").deepCopy();
-            // Independent runs allocate different window IDs and processing timestamps.
+            // Independent runs allocate different window IDs and document timestamps.
             source.remove(List.of("window_id", "time", "updated_at_ts", "close_time"));
             result.put(entry.getKey(), source);
         }

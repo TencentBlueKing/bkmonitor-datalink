@@ -43,7 +43,7 @@ import org.slf4j.LoggerFactory;
  * <pre>
  *   Kafka(rum-events) -> watermark -> 过滤非法事件 / 缺身份事件
  *      -> keyBy(会话 / 视图 ID)
- *      -> ProcessingTimeSessionWindows + ContinuousProcessingTimeTrigger
+ *      -> BoundedEventTimeSessionWindows + SessionSnapshotTrigger
  *      -> RumWindowProcessFunction（Session / View 聚合快照）
  *      -> 主输出:SessionSummary / ViewEventDocument -> ES / stdout
  *      -> side output:缺身份事件 -> Kafka / stdout / 丢弃
@@ -88,7 +88,8 @@ public final class RumPrecomputeJob {
     LOG.info(
         "starting rum precompute job: jobName={}, parallelism={}, checkpointIntervalMs={},"
             + " checkpointTimeoutMs={}, checkpointTolerableFailures={}, checkpointMinPauseMs={},"
-            + " windowEmitSeconds=60, windowIdleMinutes=15, kafkaBootstrapServers={},"
+            + " windowEmitSeconds=60, windowIdleMinutes=15, sessionMaxDurationHours={},"
+            + " sessionAllowedLatenessHours={}, kafkaBootstrapServers={},"
             + " kafkaTopic={}, kafkaGroupId={}, kafkaStartupMode={},"
             + " watermarkOutOfOrdernessSeconds={}, watermarkIdleMinutes={},"
             + " sinkType={}, lateSinkType={},"
@@ -99,6 +100,8 @@ public final class RumPrecomputeJob {
         config.checkpoint().timeoutMs(),
         config.checkpoint().tolerableFailures(),
         config.checkpoint().minPauseMs(),
+        config.window().maxDurationHours(),
+        config.window().allowedLatenessHours(),
         config.kafka().bootstrapServers(),
         config.kafka().topic(),
         config.kafka().groupId(),

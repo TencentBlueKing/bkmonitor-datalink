@@ -86,13 +86,13 @@ flink run \
 | `kafka.group.id` | `rum-session-precompute` | 提交或读取 Kafka 位点的消费组 |
 | `kafka.startup.mode` | `latest` | `latest`、`earliest` 或 `committed` |
 | `watermark.out-of-orderness.seconds` | `120` | Watermark 乱序时长 |
-| `watermark.idle.minutes` | `1` | 空闲分区检测时长 |
+| `watermark.idle.minutes` | `1` | 安静后按处理时间推进水位；空分区标记 idle |
 
 `committed` 没有已提交位点时从最早可用位点读取。从 Checkpoint/Savepoint 恢复时使用状态中的位点。`job.name` 和 `kafka.group.id` 的默认值分别读取，设置前者不会修改后者。
 
 ### 窗口
 
-Session 和 View 使用处理时间 Session Window，每分钟在有变化时输出累计值，连续 15 分钟无新事件后输出关闭快照。不再提供窗口时长和状态保留参数。`session.max.string.chars` 默认 `512`。作业不按事件身份去重。详见 [窗口与状态](architecture.md)。
+Session 和 View 按实体 ID 做事件时间会话窗口。处理时间每分钟在有变化时输出累计值。事件时间空闲 15 分钟后关闭，默认最长 4 小时（`session.max-duration.hours`）。关闭后默认再保留 24 小时（`session.allowed-lateness.hours`），这段时间内落在原窗口里的迟到事件仍写入同一份结果。`session.max.string.chars` 默认 `512`。作业不按事件身份去重。详见 [窗口与状态](architecture.md)。
 
 ### 输出
 

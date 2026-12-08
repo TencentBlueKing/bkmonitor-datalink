@@ -8,10 +8,13 @@
 // specific language governing permissions and limitations under the License.
 package com.tencent.bk.bkmonitor.rum;
 
+import com.tencent.bk.bkmonitor.rum.eventtime.IdleProgressWatermarks;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.SessionEvent;
 import com.tencent.bk.bkmonitor.rum.model.ViewEventDocument;
+import com.tencent.bk.bkmonitor.rum.process.window.BoundedEventTimeSessionWindows;
 import com.tencent.bk.bkmonitor.rum.process.window.RumWindowProcessFunction;
+import com.tencent.bk.bkmonitor.rum.process.window.SessionSnapshotTrigger;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.apache.flink.util.Collector;
@@ -35,8 +38,6 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.windowing.assigners.ProcessingTimeSessionWindows;
-import org.apache.flink.streaming.api.windowing.triggers.ContinuousProcessingTimeTrigger;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.clients.producer.ProducerConfig;
 
@@ -48,7 +49,7 @@ import org.apache.kafka.clients.producer.ProducerConfig;
  * <pre>
  *   Kafka -> watermark -> Session 过滤非法和缺身份事件，View 过滤缺 view.id
  *          -> keyBy(会话 / 视图 ID)
- *          -> processing-time Session Window（15 分钟空闲关闭，每分钟快照）
+ *          -> event-time Session Window（15 分钟空闲，4 小时最长时长，关闭后可迟到归入）
  * </pre>
  */
 public final class RumJobTopology {
@@ -110,20 +111,22 @@ public final class RumJobTopology {
 
   private static WatermarkStrategy<RumEvent> createWatermarkStrategy(
       RumJobConfig.WatermarkConfig config) {
-    // idleness 防止无数据的 Kafka partition 长期卡住全局 watermark。
-    return WatermarkStrategy.<RumEvent>forBoundedOutOfOrderness(
-            Duration.ofSeconds(config.outOfOrdernessSeconds()))
+    // 有数据时按事件时间减乱序滞后。分区安静后，空分区标记 idle；已有数据的分区改按处理时间推进，
+    // 否则没有后续记录时水位停住，事件时间窗口无法关闭。
+    return IdleProgressWatermarks.<RumEvent>strategy(
+            Duration.ofSeconds(config.outOfOrdernessSeconds()),
+            Duration.ofMinutes(config.idleMinutes()))
         // 事件时间在链路内为微秒；Flink watermark 域固定为毫秒，此处降精度对齐。
-        .withTimestampAssigner((event, recordTimestamp) -> event.getEventTime() / TimeUtils.US_TO_MS)
-        .withIdleness(Duration.ofMinutes(config.idleMinutes()));
+        .withTimestampAssigner((event, recordTimestamp) -> event.getEventTime() / TimeUtils.US_TO_MS);
   }
 
   private static SingleOutputStreamOperator<SessionEvent> buildSessionStream(
       DataStream<RumEvent> events, RumJobConfig config) {
     return events
         .keyBy(event -> RumEntityKey.of(event.getSpan(), sessionIdOf(event)))
-        .window(ProcessingTimeSessionWindows.withGap(SESSION_GAP))
-        .trigger(ContinuousProcessingTimeTrigger.of(SNAPSHOT_INTERVAL))
+        .window(sessionWindows(config))
+        .allowedLateness(config.window().allowedLateness())
+        .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
         .aggregate(
             new RumWindowProcessFunction.SessionAggregateFunction(config.maxStringChars()),
             new RumWindowProcessFunction.SessionWindowFunction())
@@ -138,13 +141,18 @@ public final class RumJobTopology {
         .name("filter-view-events")
         .uid("filter-view-events")
         .keyBy(event -> RumEntityKey.of(event.getSpan(), viewIdOf(event)))
-        .window(ProcessingTimeSessionWindows.withGap(SESSION_GAP))
-        .trigger(ContinuousProcessingTimeTrigger.of(SNAPSHOT_INTERVAL))
+        .window(sessionWindows(config))
+        .allowedLateness(config.window().allowedLateness())
+        .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
         .aggregate(
             new RumWindowProcessFunction.ViewAggregateFunction(config.maxStringChars()),
             new RumWindowProcessFunction.ViewWindowFunction())
         .name("view-precompute")
         .uid("view-session-window");
+  }
+
+  private static BoundedEventTimeSessionWindows sessionWindows(RumJobConfig config) {
+    return BoundedEventTimeSessionWindows.of(SESSION_GAP, config.window().maxDuration());
   }
 
   /** 提取归一化后的 sessionId；调用前须通过 {@link RumEvent#hasSessionAndTime} 过滤。 */

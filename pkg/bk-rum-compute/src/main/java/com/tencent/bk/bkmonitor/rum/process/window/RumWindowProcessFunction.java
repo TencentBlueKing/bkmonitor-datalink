@@ -43,7 +43,7 @@ public final class RumWindowProcessFunction {
     MapStateDescriptor<Long, Long> descriptor =
         new MapStateDescriptor<>(name, Long.class, Long.class);
     descriptor.enableTimeToLive(
-        StateTtlConfig.newBuilder(Duration.ofHours(24))
+        StateTtlConfig.newBuilder(Duration.ofHours(6))
             .cleanupFullSnapshot()
             .cleanupInRocksdbCompactFilter(1000L)
             .build());
@@ -187,8 +187,8 @@ public final class RumWindowProcessFunction {
       if (accumulator == null || accumulator.getDocument() == null) {
         return;
       }
-      long now = context.currentProcessingTime();
-      boolean closed = now >= context.window().maxTimestamp();
+      long updatedAt = context.currentProcessingTime();
+      boolean closed = windowClosed(context);
       long windowStart = context.window().getStart();
       MapState<Long, Long> emittedCounts =
           context.globalState().getMapState(SESSION_EMITTED_COUNTS);
@@ -198,8 +198,8 @@ public final class RumWindowProcessFunction {
       SessionEventDocument summary = accumulator.getDocument();
       summary.setWindowId(Long.toString(windowStart));
       summary.setViewCount(accumulator.viewCardinality());
-      out.collect(summary.toSummary(now, closed, closed ? "idle_timeout" : null));
-      emittedCounts.put(windowStart, accumulator.getEventCount());
+      out.collect(summary.toSummary(updatedAt, closed, closed ? "idle_timeout" : null));
+      emittedCounts.put(windowStart, EmitCursor.encode(accumulator.getEventCount(), closed));
     }
 
     @Override
@@ -279,8 +279,8 @@ public final class RumWindowProcessFunction {
       if (accumulator == null || accumulator.getDocument() == null) {
         return;
       }
-      long now = context.currentProcessingTime();
-      boolean closed = now >= context.window().maxTimestamp();
+      long updatedAt = context.currentProcessingTime();
+      boolean closed = windowClosed(context);
       long windowStart = context.window().getStart();
       MapState<Long, Long> emittedCounts = context.globalState().getMapState(VIEW_EMITTED_COUNTS);
       if (!shouldEmit(emittedCounts, windowStart, accumulator.getEventCount(), closed)) {
@@ -291,8 +291,8 @@ public final class RumWindowProcessFunction {
       if (closed) {
         summary.setCloseReason("idle_timeout");
       }
-      out.collect(summary.toSummary(now, closed));
-      emittedCounts.put(windowStart, accumulator.getEventCount());
+      out.collect(summary.toSummary(updatedAt, closed));
+      emittedCounts.put(windowStart, EmitCursor.encode(accumulator.getEventCount(), closed));
     }
 
     @Override
@@ -332,15 +332,15 @@ public final class RumWindowProcessFunction {
         }
       }
       summary.setViewCount(views.cardinality());
-      long now = context.currentProcessingTime();
-      boolean closed = now >= context.window().maxTimestamp();
+      long updatedAt = context.currentProcessingTime();
+      boolean closed = windowClosed(context);
       MapState<Long, Long> emittedCounts =
           context.globalState().getMapState(SESSION_EMITTED_COUNTS);
       if (!shouldEmit(emittedCounts, windowStart, eventCount, closed)) {
         return;
       }
-      out.collect(summary.toSummary(now, closed, closed ? "idle_timeout" : null));
-      emittedCounts.put(windowStart, eventCount);
+      out.collect(summary.toSummary(updatedAt, closed, closed ? "idle_timeout" : null));
+      emittedCounts.put(windowStart, EmitCursor.encode(eventCount, closed));
     }
 
     @Override
@@ -369,8 +369,8 @@ public final class RumWindowProcessFunction {
         }
         ViewAggregator.add(summary, event);
       }
-      long now = context.currentProcessingTime();
-      boolean closed = now >= context.window().maxTimestamp();
+      long updatedAt = context.currentProcessingTime();
+      boolean closed = windowClosed(context);
       if (closed) {
         summary.setCloseReason("idle_timeout");
       }
@@ -378,8 +378,8 @@ public final class RumWindowProcessFunction {
       if (!shouldEmit(emittedCounts, windowStart, eventCount, closed)) {
         return;
       }
-      out.collect(summary.toSummary(now, closed));
-      emittedCounts.put(windowStart, eventCount);
+      out.collect(summary.toSummary(updatedAt, closed));
+      emittedCounts.put(windowStart, EmitCursor.encode(eventCount, closed));
     }
 
     @Override
@@ -391,7 +391,36 @@ public final class RumWindowProcessFunction {
   private static boolean shouldEmit(
       MapState<Long, Long> emittedCounts, long windowStart, long eventCount, boolean closed)
       throws Exception {
-    Long previousCount = emittedCounts.get(windowStart);
-    return closed || previousCount == null || previousCount != eventCount;
+    Long encoded = emittedCounts.get(windowStart);
+    if (encoded == null) {
+      return true;
+    }
+    if (EmitCursor.count(encoded) != eventCount) {
+      return true;
+    }
+    // 关闭后只在首次关闭或迟到事件改变计数时再输出，避免宽限期内每分钟重复写同一份结果。
+    return closed && !EmitCursor.closed(encoded);
+  }
+
+  /** 把已输出的计数和是否已按关闭状态输出过编进一个 long。计数本身不会为负。 */
+  private static final class EmitCursor {
+    private EmitCursor() {}
+
+    private static long encode(long count, boolean closed) {
+      return closed ? -count - 1L : count;
+    }
+
+    private static boolean closed(long encoded) {
+      return encoded < 0L;
+    }
+
+    private static long count(long encoded) {
+      return encoded < 0L ? -encoded - 1L : encoded;
+    }
+  }
+
+  /** 窗口末端是事件时间。Watermark 越过末端后视为关闭；文档更新时间仍用处理时间。 */
+  private static boolean windowClosed(ProcessWindowFunction<?, ?, ?, TimeWindow>.Context context) {
+    return context.currentWatermark() >= context.window().maxTimestamp();
   }
 }

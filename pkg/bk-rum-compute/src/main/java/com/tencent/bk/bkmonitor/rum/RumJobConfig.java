@@ -9,6 +9,7 @@
 package com.tencent.bk.bkmonitor.rum;
 
 import com.tencent.bk.bkmonitor.rum.utils.TimeUtils;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -57,6 +58,7 @@ public final class RumJobConfig {
   private final CheckpointConfig checkpoint;
   private final KafkaConfig kafka;
   private final WatermarkConfig watermark;
+  private final WindowConfig window;
   private final int maxStringChars;
   private final SinkMode sinkMode;
   private final LateSinkMode lateSinkMode;
@@ -72,6 +74,7 @@ public final class RumJobConfig {
       CheckpointConfig checkpoint,
       KafkaConfig kafka,
       WatermarkConfig watermark,
+      WindowConfig window,
       int maxStringChars,
       SinkMode sinkMode,
       LateSinkMode lateSinkMode,
@@ -85,6 +88,7 @@ public final class RumJobConfig {
     this.checkpoint = checkpoint;
     this.kafka = kafka;
     this.watermark = watermark;
+    this.window = window;
     this.maxStringChars = maxStringChars;
     this.sinkMode = sinkMode;
     this.lateSinkMode = lateSinkMode;
@@ -173,6 +177,9 @@ public final class RumJobConfig {
         new WatermarkConfig(
             nonNegativeLong(parameters, "watermark.out-of-orderness.seconds", 120L),
             positiveLong(parameters, "watermark.idle.minutes", 1L)),
+        new WindowConfig(
+            positiveLong(parameters, "session.max-duration.hours", 4L),
+            nonNegativeLong(parameters, "session.allowed-lateness.hours", 24L)),
         maxStringChars,
         sinkMode(parameters.get("sink.type", "es")),
         lateSinkMode,
@@ -448,6 +455,10 @@ public final class RumJobConfig {
     return watermark;
   }
 
+  public WindowConfig window() {
+    return window;
+  }
+
   public int maxStringChars() {
     return maxStringChars;
   }
@@ -664,6 +675,47 @@ public final class RumJobConfig {
         props.put("sasl.jaas.config", saslJaasConfig);
       }
       return Collections.unmodifiableMap(props);
+    }
+  }
+
+  /**
+   * 同一会话 ID 上的事件时间切分。最长时长到达后另开窗口；关闭后的宽限期内，事件时间仍落在原窗口里的迟到事件继续累加到同一份结果。
+   */
+  public static final class WindowConfig {
+    private final long maxDurationHours;
+    private final long allowedLatenessHours;
+    private final long maxDurationMs;
+    private final long allowedLatenessMs;
+
+    private WindowConfig(long maxDurationHours, long allowedLatenessHours) {
+      this.maxDurationHours = maxDurationHours;
+      this.allowedLatenessHours = allowedLatenessHours;
+      this.maxDurationMs = hoursToMillis(maxDurationHours);
+      this.allowedLatenessMs = hoursToMillis(allowedLatenessHours);
+    }
+
+    public long maxDurationHours() {
+      return maxDurationHours;
+    }
+
+    public long allowedLatenessHours() {
+      return allowedLatenessHours;
+    }
+
+    public Duration maxDuration() {
+      return Duration.ofMillis(maxDurationMs);
+    }
+
+    public Duration allowedLateness() {
+      return Duration.ofMillis(allowedLatenessMs);
+    }
+
+    private static long hoursToMillis(long hours) {
+      try {
+        return Math.multiplyExact(hours, TimeUtils.HOUR_TO_MS);
+      } catch (ArithmeticException e) {
+        throw new IllegalArgumentException("duration in hours is too large: " + hours, e);
+      }
     }
   }
 

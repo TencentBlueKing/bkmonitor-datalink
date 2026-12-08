@@ -8,8 +8,10 @@ Linkd 项目仍处于早期开发阶段。文档中心区分当前代码、测�
 
 ## 开发实施方案
 
-- [KAC 5.4 告警字段管理设计](design/kingeye_5.4/alert_fields/alert_field_design.md)：Kingeye 5.4 开发设计副本，涵盖字段目录、分阶段映射与控制面发布。
-- [5.4 告警 ES 索引设计](design/kingeye_5.4/alert_fields/es-index-design.md) 涵盖四类索引、原始告警投影与关联归档（未实施）。
+- [Linkd 2.0 全量配置格式规范](design/kingeye_5.4/linkd-2.0-config-specification.md)：2.0 定稿基线，涵盖 `linkd.yaml`（含独立 `handle` 与 `action_executor` 抽象）、`EventSource`、单表字段与 `field_bindings`、五类 As-Code 策略 Schema 及控制面 v2 协议（未实施）。
+- [Linkd 2.0 Event 与 Alert ES 索引及丰富留存设计](design/kingeye_5.4/linkd-2.0-event-es-index-design.md)：2.0 定稿基线，去 KAC `alarm_event` 中转，统一面向检索的 Schema v4、丰富覆盖本体与 `raw_overrides` / `enrich_trace` 留存模型（取代旧版 `es-index-design.md`，未实施）。
+- [KAC 5.4 告警字段管理设计](design/kingeye_5.4/alert_fields/alert_field_design.md)：Kingeye 5.4 早期三表字段设计副本（已由上方单表规范替代，留作参考）。
+- [5.4 告警 ES 索引设计](design/kingeye_5.4/alert_fields/es-index-design.md)：早期四类索引方案（已由上方 Linkd 2.0 索引设计替代，未实施）。
 - [三类策略的内存匹配与增量运行](design/policy-runtime-scaling.md)：候选索引、共享依赖的 60 秒时效、依赖主索引、合并批量推进及验证记录；OneModel 通知暂缓。
 - [KAC 告警源插件调试接入 Linkd 方案](design/kac-alarm-source-debug-preview.md)：首版代码已实现；保留原 KAC 字段与调试步骤，
   复用 verification 索引、不执行丰富并同步 HTTP 返回；本地 HTTP/索引及原调试组件已联调，全主站验收待验证。

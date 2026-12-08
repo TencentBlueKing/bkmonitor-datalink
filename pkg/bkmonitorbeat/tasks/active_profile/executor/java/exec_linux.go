@@ -517,6 +517,12 @@ func (s *javaSession) convert(outcomes []javaTargetOutcome, windowStart time.Tim
 		}
 	}
 	if summary.Samples > 0 {
+		// 最终产物同样计入本次采集的磁盘配额：子进程边转换边删 JFR，pprof 写出只要一瞬间，资源
+		// 保护每秒一次的巡检可能错过。超额时资源保护取消整次执行，以 disk_limit 收敛、不上报产物。
+		if err := executor.DefaultResourceGuard.CheckDiskQuota(s.req.RunDir, 0); err != nil {
+			_ = os.Remove(profilePath)
+			return err
+		}
 		result.ProfilePath = profilePath
 		result.ProfileBytes = summary.ProfileBytes
 		result.SampleCount = summary.Samples

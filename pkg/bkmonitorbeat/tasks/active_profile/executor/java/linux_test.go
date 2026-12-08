@@ -541,6 +541,42 @@ func TestRunJavaCollectsWithAsprofLoad(t *testing.T) {
 	assertNoTargetLeftovers(t)
 }
 
+// profileAppearsProbe 只在运行目录里出现 profile.pprof 之后才报磁盘用量达到配额，内存始终充足。
+type profileAppearsProbe struct{ quota uint64 }
+
+func (profileAppearsProbe) MemoryAvailableBytes() (uint64, error) { return 64 << 30, nil }
+
+func (profileAppearsProbe) MemoryLimitBytes() uint64 { return 0 }
+
+func (p profileAppearsProbe) DirectoryUsageBytes(path string) (uint64, error) {
+	if _, err := os.Stat(filepath.Join(path, "profile.pprof")); err == nil {
+		return p.quota, nil
+	}
+	return 0, nil
+}
+
+// 转换出的 pprof 超出磁盘配额：写出之后同步复查，以 disk_limit 收敛、不留产物。巡检间隔设成 1 小时，
+// 只有同步复查能发现。
+func TestRunJavaChecksDiskQuotaAfterProfileIsWritten(t *testing.T) {
+	f := newJavaRunFixture(t, loadJFRFixture(t), 1)
+	original := executor.DefaultResourceGuard
+	executor.DefaultResourceGuard = executor.NewResourceGuardWithProbe(profileAppearsProbe{quota: 1 << 20}, time.Hour)
+	t.Cleanup(func() {
+		executor.DefaultResourceGuard.Close()
+		executor.DefaultResourceGuard = original
+	})
+	f.conf.ResourceGuardConfig = configs.ActiveProfileResourceGuardConfig{AutoStopOnResourcePressure: true, MaxDiskUsage: 1}
+
+	result, err := RunJava(context.Background(), f.conf, f.req)
+	if !errors.Is(err, executor.ErrDiskLimit) || result.Success || result.ProfilePath != "" {
+		t.Fatalf("RunJava() = %+v, %v; want disk_limit without a profile", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.req.RunDir, "profile.pprof")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the oversized profile must be removed: %v", err)
+	}
+	assertNoTargetLeftovers(t)
+}
+
 // JVM 里已经有别的 async-profiler 时把命令交给它：不投放内嵌库，start 与 stop 都用它的路径。
 func TestRunJavaReusesTheLoadedAsyncProfiler(t *testing.T) {
 	f := newJavaRunFixture(t, loadJFRFixture(t), 1)

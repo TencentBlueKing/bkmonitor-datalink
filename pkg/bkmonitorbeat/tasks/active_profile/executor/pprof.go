@@ -22,6 +22,10 @@ const PeriodTypeCPU = "cpu"
 // PeriodTypeSpace 是 java_allocation 产物的 PeriodType.Type，与 go_heap 相同。
 const PeriodTypeSpace = "space"
 
+// PeriodTypeWall 是 python_wall 产物的 PeriodType.Type：每个线程每个采样周期计一次，不论是否
+// 在运行。
+const PeriodTypeWall = "wall"
+
 // NewBaseSampleLabels 生成 pprof 的执行定位标签。ip 取主机执行时地址，解析不到时
 // 保持标签不存在。
 func NewBaseSampleLabels(labels SampleLabels) map[string][]string {

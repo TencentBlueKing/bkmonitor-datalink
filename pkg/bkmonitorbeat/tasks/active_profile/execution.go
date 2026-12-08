@@ -113,7 +113,11 @@ func collect(
 	sink reportSink,
 ) ExecutionOutcome {
 	method := collectors[conf.CollectionMethod]
-	processes, err := method.targets(ctx, conf)
+	// 执行预算从目标解析开始算：Python 的目标解析会拉起 py-spy 探测，不能游离在预算之外。
+	deadline := time.Now().Add(conf.ExecutionTimeout())
+	targetCtx, cancelTargets := context.WithDeadline(ctx, deadline)
+	processes, err := method.targets(targetCtx, conf)
+	cancelTargets()
 	if err != nil {
 		return failedOutcome(ctx, err, nil)
 	}
@@ -122,6 +126,7 @@ func collect(
 		ScheduledAt: scheduledAt,
 		PIDs:        processPIDs(processes),
 		RunDir:      run.Dir,
+		Deadline:    deadline,
 		IP:          ip,
 	}
 	result, err := method.run(ctx, conf, req, processes, run.Key)
@@ -231,6 +236,8 @@ func errorTypeFor(err error) string {
 		return ErrorTypeGoEndpointFailed
 	case errors.Is(err, executor.ErrJavaAttach):
 		return ErrorTypeJavaAttachFailed
+	case errors.Is(err, executor.ErrPythonAttach):
+		return ErrorTypePythonAttachFailed
 	case errors.Is(err, executor.ErrMemoryLimit):
 		return ErrorTypeMemoryLimit
 	case errors.Is(err, executor.ErrDiskLimit):
@@ -275,6 +282,29 @@ func javaPartialOutcome(collected []ProcessResult, result *executor.Result) Exec
 		ErrorType:    errorType,
 		ErrorMessage: result.Message,
 	}
+}
+
+// pythonPartialOutcome 收敛部分 Python 进程没有采集到的执行，规则与 Java 相同。Message 里还带着
+// py-spy 落后等提醒。
+func pythonPartialOutcome(collected []ProcessResult, result *executor.Result) ExecutionOutcome {
+	errorType := ErrorTypeProcessesExited
+	if result.PythonAttachFailed {
+		errorType = ErrorTypePythonAttachFailed
+	}
+	return ExecutionOutcome{
+		Status:       StatusPartialSucceed,
+		Processes:    collected,
+		ErrorType:    errorType,
+		ErrorMessage: result.Message,
+	}
+}
+
+func pythonProcesses(processes []ProcessResult) []executor.PythonProcess {
+	targets := make([]executor.PythonProcess, 0, len(processes))
+	for _, process := range processes {
+		targets = append(targets, executor.PythonProcess{PID: process.PID, Comm: process.ProcessName, Starttime: process.starttime})
+	}
+	return targets
 }
 
 func javaProcesses(processes []ProcessResult) []executor.JavaProcess {
@@ -341,6 +371,16 @@ func logJavaExecutorResult(runKey string, result *executor.Result) {
 	logger.Infof(
 		"[active_profile] run=%s java_targets=%d collected=%d samples=%d profile_bytes=%d message=%s",
 		runKey, result.JavaTargets, len(result.CollectedPIDs), result.SampleCount, result.ProfileBytes, result.Message,
+	)
+}
+
+func logPythonExecutorResult(runKey string, result *executor.Result) {
+	if result == nil {
+		return
+	}
+	logger.Infof(
+		"[active_profile] run=%s python_targets=%d collected=%d samples=%d profile_bytes=%d message=%s",
+		runKey, result.PythonTargets, len(result.CollectedPIDs), result.SampleCount, result.ProfileBytes, result.Message,
 	)
 }
 

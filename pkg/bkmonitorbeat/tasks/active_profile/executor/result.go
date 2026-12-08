@@ -113,6 +113,11 @@ type Result struct {
 	JavaAttachFailed bool
 	// JavaTargets 是本次 Java 采集的目标数，只用于本机日志。
 	JavaTargets int
+
+	// PythonAttachFailed 只用于 Python 采集，含义与 JavaAttachFailed 相同。
+	PythonAttachFailed bool
+	// PythonTargets 是本次 Python 采集的目标数，只用于本机日志。
+	PythonTargets int
 }
 
 // ProfileReader 打开待发送的产物，屏蔽两种采集方式载体不同这件事：perf 的产物在运行

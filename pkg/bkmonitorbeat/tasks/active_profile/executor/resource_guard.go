@@ -47,6 +47,11 @@ const (
 	perfStartHeadroomBytes = 128 * BytesPerMB
 	goStartHeadroomBytes   = 32 * BytesPerMB
 	javaStartHeadroomBytes = 128 * BytesPerMB
+	// Python 的转换在 Beat 进程内，py-spy 的 raw 输出已经按调用栈聚合，转换开销远小于 perf；
+	// 每个目标另起一个约 10 MB 的 py-spy，按 PythonTargetHeadroomBytes 逐个累加。
+	pythonStartHeadroomBytes = 32 * BytesPerMB
+	// PythonTargetHeadroomBytes 是每个 Python 目标额外要求的启动余量。
+	PythonTargetHeadroomBytes = 16 * BytesPerMB
 )
 
 // ResourceGuardPolicy 是平台下发的资源保护策略。两项保护相互独立：内存是宿主
@@ -223,6 +228,8 @@ func ResourceGuardPolicyFromConfig(conf *configs.ActiveProfileTaskConfig, runDir
 		startHeadroom = goStartHeadroomBytes
 	case configs.ActiveProfileMethodJava:
 		startHeadroom = javaStartHeadroomBytes
+	case configs.ActiveProfileMethodPython:
+		startHeadroom = pythonStartHeadroomBytes
 	}
 	return ResourceGuardPolicy{
 		RunDir:             runDir,

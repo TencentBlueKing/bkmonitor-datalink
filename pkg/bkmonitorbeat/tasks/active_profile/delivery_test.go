@@ -442,6 +442,38 @@ func TestJavaPartialOutcomeErrorType(t *testing.T) {
 	}
 }
 
+// Python 的部分成功与 Java 同规则，Message 里带着执行器写的逐 PID 原因与 py-spy 落后等提醒。
+func TestPythonPartialOutcomeErrorType(t *testing.T) {
+	collected := []ProcessResult{{PID: 2341, ProcessName: "python3"}}
+	for _, test := range []struct {
+		attachFailed bool
+		want         string
+	}{
+		{attachFailed: true, want: ErrorTypePythonAttachFailed},
+		{attachFailed: false, want: ErrorTypeProcessesExited},
+	} {
+		result := &executor.Result{PythonAttachFailed: test.attachFailed, Message: "pid 2342 (python3): reason"}
+		outcome := pythonPartialOutcome(collected, result)
+		if outcome.Status != StatusPartialSucceed || outcome.ErrorType != test.want ||
+			outcome.ErrorMessage != result.Message || len(outcome.Processes) != 1 {
+			t.Errorf("attach failed=%t: outcome = %+v, want error_type %s", test.attachFailed, outcome, test.want)
+		}
+	}
+}
+
+// Python 的 Event 配置快照与 Java 一样只有 duration_sec。
+func TestPythonCollectorContentHasOnlyDuration(t *testing.T) {
+	conf := newTestTaskConfig(t)
+	conf.CollectionMethod = configs.ActiveProfileMethodPython
+	conf.CollectionType = configs.ActiveProfileTypePythonWall
+	if err := conf.Clean(); err != nil {
+		t.Fatal(err)
+	}
+	if got := newCollectorContent(conf); got != (collectorContent{DurationSec: conf.CollectorConfig.DurationSec}) {
+		t.Fatalf("collector content = %+v, want duration_sec only", got)
+	}
+}
+
 // TestProcessDimensionsAlignNamesWithPIDs 覆盖进程维度的两个约束：进程名与 PID 按位置
 // 一一对应；进程名里的分隔符必须归一化，否则 split 后两边的位置会错开。
 func TestProcessDimensionsAlignNamesWithPIDs(t *testing.T) {
@@ -766,7 +798,7 @@ func TestRejectedTaskReportsFailedEveryOccurrence(t *testing.T) {
 		{
 			name: "collection method from a newer protocol",
 			mutate: func(c *configs.ActiveProfileTaskConfig) {
-				c.CollectionMethod, c.CollectionType = "python", "python_cpu"
+				c.CollectionMethod, c.CollectionType = "ruby", "ruby_cpu"
 			},
 			errorType:      ErrorTypeVersionUnsupported,
 			message:        "current bkmonitorbeat version is 3.9.0-test",
@@ -1025,6 +1057,10 @@ func TestFailedOutcomeClassifiesErrorType(t *testing.T) {
 		"java attach": {
 			executor.MarkError(executor.ErrJavaAttach, errors.New("the target /tmp is read-only")),
 			ErrorTypeJavaAttachFailed,
+		},
+		"python attach": {
+			executor.MarkError(executor.ErrPythonAttach, errors.New("Permission denied (os error 13)")),
+			ErrorTypePythonAttachFailed,
 		},
 		"memory limit": {executor.MarkError(executor.ErrMemoryLimit, errors.New("memory")), ErrorTypeMemoryLimit},
 		"disk limit":   {executor.MarkError(executor.ErrDiskLimit, errors.New("disk")), ErrorTypeDiskLimit},
@@ -1399,7 +1435,7 @@ func TestExecuteReturnsFinishedDeliveryError(t *testing.T) {
 	}
 
 	rejected := newTestTaskConfig(t)
-	rejected.CollectionMethod, rejected.CollectionType = "python", "python_cpu"
+	rejected.CollectionMethod, rejected.CollectionType = "ruby", "ruby_cpu"
 	if err := rejected.Clean(); err == nil || rejected.Rejection() == nil {
 		t.Fatal("expected reportable rejection")
 	}

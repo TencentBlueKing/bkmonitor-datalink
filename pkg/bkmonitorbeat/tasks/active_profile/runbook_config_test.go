@@ -351,16 +351,16 @@ const newerProtocolTask = `  - task_id: 1207
     bk_tenant_id: system
     bk_biz_id: 11
     bk_host_id: 456
-    name: python-from-a-newer-saas
-    collection_method: python
-    collection_type: python_cpu
+    name: ruby-from-a-newer-saas
+    collection_method: ruby
+    collection_type: ruby_cpu
     schedule:
       type: cron
       cron_expression: "*/5 * * * *"
       timezone: UTC
     process_selector:
       type: command
-      match_pattern: python
+      match_pattern: ruby
       enable_dynamic_collection: true
     collector_config:
       duration_sec: 30

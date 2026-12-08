@@ -13,6 +13,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/gopprof"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/java"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/perf"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/python"
 )
 
 // collector 是一种采集方式在编排层的入口：先解析目标进程，再执行采集。新增采集方式时
@@ -37,6 +38,7 @@ var collectors = map[string]collector{
 	configs.ActiveProfileMethodPerf:   perfCollector{},
 	configs.ActiveProfileMethodGolang: goCollector{},
 	configs.ActiveProfileMethodJava:   javaCollector{},
+	configs.ActiveProfileMethodPython: pythonCollector{},
 }
 
 type perfCollector struct{}
@@ -114,4 +116,29 @@ func (javaCollector) run(
 
 func (javaCollector) partial(collected, _ []ProcessResult, result *executor.Result) ExecutionOutcome {
 	return javaPartialOutcome(collected, result)
+}
+
+// pythonCollector 对每个目标进程起一个 py-spy。目标解析先确认 Beat 以 root 运行，再剔除确定
+// 不是 Python 的进程；部分进程没有采集到时，按其中是否有 attach 失败选择原因。
+type pythonCollector struct{}
+
+func (pythonCollector) targets(ctx context.Context, conf *configs.ActiveProfileTaskConfig) ([]ProcessResult, error) {
+	return resolvePythonProcesses(ctx, conf)
+}
+
+func (pythonCollector) run(
+	ctx context.Context,
+	conf *configs.ActiveProfileTaskConfig,
+	req executor.Request,
+	processes []ProcessResult,
+	runKey string,
+) (*executor.Result, error) {
+	req.PythonProcesses = pythonProcesses(processes)
+	result, err := python.RunPython(ctx, conf, req)
+	logPythonExecutorResult(runKey, result)
+	return result, err
+}
+
+func (pythonCollector) partial(collected, _ []ProcessResult, result *executor.Result) ExecutionOutcome {
+	return pythonPartialOutcome(collected, result)
 }

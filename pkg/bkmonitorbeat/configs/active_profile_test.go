@@ -64,7 +64,9 @@ func TestActiveProfileTaskConfigRejectsUnsupportedCollection(t *testing.T) {
 		method         string
 		collectionType string
 	}{
-		{name: "python is out of scope", method: "python", collectionType: "python_cpu"},
+		{name: "python memory is out of scope", method: ActiveProfileMethodPython, collectionType: "python_memory"},
+		{name: "python does not collect native cpu", method: ActiveProfileMethodPython, collectionType: ActiveProfileTypeNativeCPU},
+		{name: "ruby is out of scope", method: "ruby", collectionType: "ruby_cpu"},
 		{name: "java does not collect native cpu", method: ActiveProfileMethodJava, collectionType: ActiveProfileTypeNativeCPU},
 		{name: "java heap dump is out of scope", method: ActiveProfileMethodJava, collectionType: "java_heap"},
 		{name: "mismatched pair", method: ActiveProfileMethodPerf, collectionType: "go_heap"},
@@ -129,20 +131,29 @@ func TestActiveProfileGoHeapHasNoSamplingWindow(t *testing.T) {
 	}
 }
 
-// Java 和 perf 一样按进程选择器定位目标，collector_config 只有 duration_sec；构造函数按
-// perf 预置的参数必须清零，不进入 Event 配置快照。
-func TestActiveProfileJavaCollectorConfig(t *testing.T) {
-	for _, collectionType := range []string{ActiveProfileTypeJavaCPU, ActiveProfileTypeJavaAllocation} {
-		t.Run(collectionType, func(t *testing.T) {
+// Java、Python 和 perf 一样按进程选择器定位目标，collector_config 只有 duration_sec，采样
+// 频率由采集端固定；构造函数按 perf 预置的参数必须清零，不进入 Event 配置快照。
+func TestActiveProfileDurationOnlyCollectorConfig(t *testing.T) {
+	for _, test := range []struct {
+		method         string
+		collectionType string
+	}{
+		{ActiveProfileMethodJava, ActiveProfileTypeJavaCPU},
+		{ActiveProfileMethodJava, ActiveProfileTypeJavaAllocation},
+		{ActiveProfileMethodPython, ActiveProfileTypePythonCPU},
+		{ActiveProfileMethodPython, ActiveProfileTypePythonWall},
+	} {
+		t.Run(test.collectionType, func(t *testing.T) {
 			conf := newTestActiveProfileConfig(t)
-			conf.CollectionMethod = ActiveProfileMethodJava
-			conf.CollectionType = collectionType
+			conf.CollectionMethod = test.method
+			conf.CollectionType = test.collectionType
 			conf.CollectorConfig.DurationSec = 0
 			if err := conf.Clean(); err != nil {
 				t.Fatalf("Clean() error = %v", err)
 			}
-			if !conf.IsJava() || conf.IsGolang() {
-				t.Fatalf("IsJava()=%t IsGolang()=%t", conf.IsJava(), conf.IsGolang())
+			if conf.IsJava() != (test.method == ActiveProfileMethodJava) ||
+				conf.IsPython() != (test.method == ActiveProfileMethodPython) || conf.IsGolang() {
+				t.Fatalf("IsJava()=%t IsPython()=%t IsGolang()=%t", conf.IsJava(), conf.IsPython(), conf.IsGolang())
 			}
 			if conf.CollectorConfig.FrequencyHz != 0 || conf.CollectorConfig.StackUnwind != "" {
 				t.Errorf("perf-only params survived: %+v", conf.CollectorConfig)
@@ -158,7 +169,19 @@ func TestActiveProfileJavaCollectorConfig(t *testing.T) {
 	}
 }
 
-func TestActiveProfileJavaRejectsInvalidConfig(t *testing.T) {
+func TestActiveProfileDurationOnlyRejectsInvalidConfig(t *testing.T) {
+	for _, method := range []string{ActiveProfileMethodJava, ActiveProfileMethodPython} {
+		t.Run(method, func(t *testing.T) {
+			testDurationOnlyRejectsInvalidConfig(t, method)
+		})
+	}
+}
+
+func testDurationOnlyRejectsInvalidConfig(t *testing.T, method string) {
+	collectionType := ActiveProfileTypeJavaCPU
+	if method == ActiveProfileMethodPython {
+		collectionType = ActiveProfileTypePythonCPU
+	}
 	for _, test := range []struct {
 		name    string
 		mutate  func(*ActiveProfileTaskConfig)
@@ -175,17 +198,17 @@ func TestActiveProfileJavaRejectsInvalidConfig(t *testing.T) {
 			wantErr: "process_selector.type",
 		},
 		{
-			name: "the local debug selector has no meaning for java",
+			name: "the local debug selector is perf only",
 			mutate: func(c *ActiveProfileTaskConfig) {
 				c.ProcessSelector = ActiveProfileProcessSelector{Type: ActiveProfileSelectorSystem}
 			},
-			wantErr: "not supported when collection_method=java",
+			wantErr: "not supported when collection_method=" + method,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			conf := newTestActiveProfileConfig(t)
-			conf.CollectionMethod = ActiveProfileMethodJava
-			conf.CollectionType = ActiveProfileTypeJavaCPU
+			conf.CollectionMethod = method
+			conf.CollectionType = collectionType
 			test.mutate(conf)
 			err := conf.Clean()
 			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
@@ -724,8 +747,8 @@ func TestActiveProfileMetaConfigIsolatesInvalidTasks(t *testing.T) {
 
 	newer := newTestActiveProfileConfig(t)
 	newer.TaskID = 2002
-	newer.CollectionMethod = "python"
-	newer.CollectionType = "python_cpu"
+	newer.CollectionMethod = "ruby"
+	newer.CollectionType = "ruby_cpu"
 
 	badRegexp := newTestActiveProfileConfig(t)
 	badRegexp.TaskID = 2003
@@ -781,7 +804,7 @@ func TestActiveProfileRejectionClassification(t *testing.T) {
 		unsupported bool
 	}{
 		{name: "unknown collection method", reportable: true, unsupported: true, mutate: func(c *ActiveProfileTaskConfig) {
-			c.CollectionMethod, c.CollectionType = "python", "python_cpu"
+			c.CollectionMethod, c.CollectionType = "ruby", "ruby_cpu"
 		}},
 		{name: "unknown process selector type", reportable: true, unsupported: true, mutate: func(c *ActiveProfileTaskConfig) {
 			c.ProcessSelector = ActiveProfileProcessSelector{Type: "container"}

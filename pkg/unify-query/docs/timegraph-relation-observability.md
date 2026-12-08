@@ -35,7 +35,8 @@
 `relation_no_physical_route/source_info_no_route/target_info_failed/max_response_bytes/`
 `max_shared_topology_points/node_info_no_route/node_info_error/node_info_truncated/other`。
 `quality=node_info` 记录 `node_info_types` 读取未完成的类型（每个查询每个原因一次），与 `partial` 分开：
-节点属性读不到不改变拓扑和 partial。
+节点属性读不到不改变拓扑和 partial。看关联查询质量（partial、截断、拒绝）要按 `quality` 过滤，例如
+`quality="partial"`；不分 `quality` 直接求和会把 `node_info` 一并算进去。
 
 快照和 compact 输出都按展开后的节点/边出现次数记录，便于比较相同请求；
 数量不是跨时间去重值。compact 的字节收益查看 `response-item`。

@@ -76,6 +76,7 @@ func setDefaultConfig() {
 
 	viper.SetDefault(PrintHandlePathConfigPath, "/print")
 	viper.SetDefault(FeatureFlagHandlePathConfigPath, "/ff")
+	viper.SetDefault(CapabilitiesHandlePathConfigPath, "/capabilities")
 	viper.SetDefault(SpacePrintHandlePathConfigPath, "/space_print")
 	viper.SetDefault(SpaceKeyPrintHandlePathConfigPath, "/space_key_print")
 	viper.SetDefault(TsDBPrintHandlePathConfigPath, "/tsdb_print")

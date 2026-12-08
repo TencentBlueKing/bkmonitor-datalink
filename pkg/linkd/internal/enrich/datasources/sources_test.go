@@ -63,7 +63,7 @@ func TestBuildSQLConfigSetsDamengTimeouts(t *testing.T) {
 	dmSQL := buildSQLConfig(DatabaseConfig{
 		Driver:   sqldb.DriverDM,
 		Address:  "127.0.0.1:5236",
-		Database: "KINGEYE",
+		Database: "APP_SCHEMA",
 		Username: "SYSDBA",
 	})
 	if dmSQL.Timeout != dmConnectTimeout || dmSQL.ReadTimeout != dmSocketTimeout || dmSQL.WriteTimeout != dmSocketTimeout {
@@ -81,7 +81,7 @@ func TestBuildSQLConfigSetsDamengTimeouts(t *testing.T) {
 	mysqlSQL := buildSQLConfig(DatabaseConfig{
 		Driver:   sqldb.DriverMySQL,
 		Address:  "127.0.0.1:3306",
-		Database: "kingeye",
+		Database: "app_schema",
 		Username: "reader",
 	})
 	if mysqlSQL.Timeout != 0 || mysqlSQL.ReadTimeout != 0 || mysqlSQL.WriteTimeout != 0 {

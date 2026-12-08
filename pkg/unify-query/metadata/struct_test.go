@@ -11,9 +11,37 @@ package metadata
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
+
+func TestMaxWindowAndTimezoneUsesStorageTimeBuckets(t *testing.T) {
+	for _, tc := range []struct {
+		name, storage, method string
+		without               bool
+		wantWindow            time.Duration
+		wantTimezone          string
+	}{
+		{"ES value without", ElasticsearchStorageType, "count", true, time.Minute, "UTC"},
+		{"ES value with window", ElasticsearchStorageType, "count", false, time.Hour, "Asia/Shanghai"},
+		{"ES explicit histogram", ElasticsearchStorageType, "date_histogram", true, time.Hour, "Asia/Shanghai"},
+		{"InfluxDB without", InfluxDBStorageType, "count", true, time.Minute, "UTC"},
+		{"InfluxDB with window", InfluxDBStorageType, "count", false, time.Hour, "Asia/Shanghai"},
+		{"BKSQL without", BkSqlStorageType, "count", true, time.Hour, "Asia/Shanghai"},
+		{"Doris without", DorisStorageType, "count", true, time.Hour, "Asia/Shanghai"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := QueryReference{"a": {{QueryList: []*Query{
+				{StorageType: ElasticsearchStorageType, Aggregates: Aggregates{{Name: "date_histogram", Window: time.Minute, TimeZone: "UTC"}}},
+				{StorageType: tc.storage, Aggregates: Aggregates{{Name: tc.method, Without: tc.without, Window: time.Hour, TimeZone: "Asia/Shanghai"}}},
+			}}}}
+			window, timezone := ref.GetMaxWindowAndTimezone()
+			assert.Equal(t, tc.wantWindow, window)
+			assert.Equal(t, tc.wantTimezone, timezone)
+		})
+	}
+}
 
 func TestFieldAlias_AddAliasKeysWhenOriginalFieldPresent(t *testing.T) {
 	t.Parallel()

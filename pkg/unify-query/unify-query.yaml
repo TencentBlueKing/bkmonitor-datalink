@@ -66,6 +66,17 @@ http:
         max_body_bytes: 1048576
         max_concurrent_searches: 4
 query:
+  # bk_salt 系统标签。每个请求开始时按它读到的表判一次：只有某张表在读窗口内可能有盐（路由里有这张表的盐值切换区间），
+  # 整条请求才改写、去盐、合并；其余请求原样执行，没有切换区间的环境与不处理系统标签时完全相同。
+  # enabled 是紧急关断：关掉后任何请求都不改写，已开盐表上的 bk_salt 变回普通标签（without 按盐值拆开、两表二元运算可能匹配不上），
+  # 只在 UQ 自身出缺陷时使用。late_margin：迟到余量，切换前这么久的点也按可能有盐处理。表一旦有过切换区间（关盐也算），
+  # 之后的请求都按可能有盐处理：在无盐数据上改写不改变结果。
+  # 开盐（或改盐值键）时新旧序列在时间上重叠的那段，二元运算和 group_left 一侧会被 VM 报重复序列，跨过重叠段的区间查询整段失败、
+  # 过后恢复；旧序列仍在回看窗口内时 sum、count 等聚合偏大。这些是已接受的已知问题，详见 query/systemlabel/switch.go。
+  system_label:
+    bk_salt:
+      enabled: true
+      late_margin: 1h
   down_sampled:
     enable: true
     bucket:
@@ -95,9 +106,10 @@ bk_api:
 bk_data:
   address: "" # 可选 如果配置了 address，则直接使用此地址，不再通过 bk_api.address + uri_path 组装
   uri_path: bk_data
-  # user 模式可用 BK_ADMIN_USERNAME 指定后台登录名。BKUser 在单租户查询 default，
-  # 多租户查询请求租户，未配置登录名时使用 bk_admin。可设置 BKAPP_USER_API_BASE_URL
-  # 或 BK_COMPONENT_API_URL；旧版路径式网关可复用 bk_api.address 的 /api/bk-base/ 路由。
+  # user 模式下，多租户部署有 BKUser 网关时按请求租户解析登录名，默认 bk_admin。
+  # 旧部署既无网关也未指定 BK_ADMIN_USERNAME 时沿用原 BKBase 身份和请求租户。
+  # 显式指定登录名必须能访问 BKUser（单租户查 default）。网关可通过 BKAPP_USER_API_BASE_URL、
+  # BK_COMPONENT_API_URL 或 bk_api.address 与 uri_path 组成的 /api/bk-base/ 公共路由取得。
   authentication_method: token
   token: 123456
   cluster_space_uid:

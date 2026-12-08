@@ -59,6 +59,22 @@ const (
 
 type FieldsMap map[string]FieldOption
 
+// WildcardCase 指定词条的大小写处理方式，也可以是 ES 内置分析器名称。
+type WildcardCase string
+
+const (
+	WildcardCaseFromField        WildcardCase = "" // 兼容只提供字段类型及大小写标记的调用方
+	WildcardOriginal             WildcardCase = "original"
+	WildcardLowercase            WildcardCase = "lowercase"
+	WildcardUppercase            WildcardCase = "uppercase"
+	WildcardOriginalAndLowercase WildcardCase = "original_and_lowercase"
+	WildcardFieldNormalization   WildcardCase = "field_normalization"
+	WildcardSearchNormalization  WildcardCase = "search_normalization"
+	WildcardTurkish              WildcardCase = "turkish"
+	WildcardGreek                WildcardCase = "greek"
+	WildcardIrish                WildcardCase = "irish"
+)
+
 func (f FieldsMap) Field(k string) FieldOption {
 	// 获取字段时，忽略字段大小写
 	for fk, fv := range f {
@@ -78,14 +94,22 @@ type FieldOption struct {
 	IsAgg           bool   `json:"is_agg"`
 	IsAnalyzed      bool   `json:"is_analyzed"`
 	IsCaseSensitive bool   `json:"is_case_sensitive"`
+	// ES 别名、多字段和 runtime 字段可以用于查询，返回源字段列表时跳过。
+	SearchOnly bool `json:"-"`
 	// HasMixedTypes 表示跨索引同名字段的类型不一致，不能按单一类型优化查询。
 	HasMixedTypes bool `json:"has_mixed_types,omitempty"`
 	// IsCaseInsensitive 只在 mapping 明确证明 keyword/text 会 lowercase 时置 true。
 	// 不能只用 IsCaseSensitive 的 false 值，因为历史/手写 FieldsMap 里的 keyword 零值仍应按大小写敏感处理。
 	IsCaseInsensitive bool `json:"is_case_insensitive,omitempty"`
 	// IsMixedCaseSensitivity 表示跨索引同名字段同时存在大小写敏感和不敏感的索引语义。
-	// 旧 ES 无 wildcard.case_insensitive 时需要同时保留原 pattern 和 lower pattern，避免只 lower 后漏掉保留大小写的索引。
 	IsMixedCaseSensitivity bool `json:"is_mixed_case_sensitivity,omitempty"`
+	// WildcardCase 来自首个映射，只为规则不同的物理索引记录分组。
+	WildcardCase        WildcardCase              `json:"-"`
+	WildcardIndexGroups map[WildcardCase][]string `json:"-"`
+	// 相同的索引分析器可在所有目标分片解析时，直接按名称查询。
+	WildcardAnalyzer string `json:"-"`
+	// 各索引使用不同分析器时，将显式名称限定在对应的物理索引。
+	WildcardAnalyzerGroups map[string][]string `json:"-"`
 	// WildcardCaseInsensitive 表示目标 ES 版本是否支持 wildcard.case_insensitive 参数。
 	WildcardCaseInsensitive bool     `json:"wildcard_case_insensitive,omitempty"`
 	TokenizeOnChars         []string `json:"tokenize_on_chars"`
@@ -93,6 +117,11 @@ type FieldOption struct {
 
 func (f FieldOption) Existed() bool {
 	return f.FieldType != ""
+}
+
+// ShouldLowercaseTermPattern 判断通配符或正则模式是否需要匹配小写词条。
+func (f FieldOption) ShouldLowercaseTermPattern() bool {
+	return f.Existed() && !f.IsCaseSensitive && (f.IsAnalyzed || f.IsCaseInsensitive)
 }
 
 type VmCondition string
@@ -113,6 +142,9 @@ type TimeField struct {
 
 // Aggregate 聚合方法
 type Aggregate struct {
+	// MergeByTarget 标记日志和 APM reference 按物理存储合并的值聚合。
+	MergeByTarget bool `json:"-"`
+
 	Name  string `json:"name,omitempty"`
 	Field string `json:"field,omitempty"`
 
@@ -126,10 +158,12 @@ type Aggregate struct {
 	Args []any `json:"args,omitempty"`
 }
 
-// HasTimeBucket 与各存储实际生成的时间分桶保持一致，不能通过 instant 或 step 判断。
+// HasTimeBucket 识别显式直方图和存储值聚合生成的时间桶。
 func (a Aggregate) HasTimeBucket(storageType string) bool {
-	return a.Name == "date_histogram" ||
-		(a.Window > 0 && (storageType != ElasticsearchStorageType || !a.Without))
+	if a.Name == "date_histogram" {
+		return true
+	}
+	return a.Window > 0 && (!a.Without || (storageType != ElasticsearchStorageType && storageType != InfluxDBStorageType))
 }
 
 // OffSetInfo Offset的信息存储，供promql查询转换为influxdb查询语句时使用
@@ -156,8 +190,11 @@ type QueryCostProfile struct {
 
 // Query 查询扩展信息，为后面查询提供定位
 type Query struct {
-	SourceType string `json:"source_type,omitempty"`
-	Password   string `json:"password,omitempty"` // 查询鉴权
+	PhysicalTables map[string]PhysicalTable `json:"physical_tables,omitempty"`
+	DirectTables   []PhysicalTable          `json:"direct_tables,omitempty"`
+	QueryBackend   string                   `json:"query_backend,omitempty"`
+	SourceType     string                   `json:"source_type,omitempty"`
+	Password       string                   `json:"password,omitempty"` // 查询鉴权
 
 	ClusterID string `json:"cluster_id,omitempty"` // 存储 ID
 
@@ -176,6 +213,8 @@ type Query struct {
 	// vm 的 rt
 	VmRt          string `json:"vm_rt,omitempty"`
 	CmdbLevelVmRt string `json:"cmdb_level_vm_rt,omitempty"`
+	// SaltSwitchovers 是这张 VM 表的盐值切换区间（随路由下发），query/systemlabel 据此判断读窗口里可能有没有盐。
+	SaltSwitchovers []SaltSwitchover `json:"salt_switchovers,omitempty"`
 
 	// 兼容 InfluxDB 结构体
 	RetentionPolicy string     `json:"retention_policy,omitempty"` // 存储 RP
@@ -252,7 +291,12 @@ type Query struct {
 
 // ToRouteInfo 生成单条子查询路由摘要，不调用实际 TSDB 查询。
 func (q *Query) ToRouteInfo(referenceName, metricName string) RouteInfo {
+	var physical map[string]PhysicalTable
+	if q.QueryBackend == DorisStorageType {
+		physical = q.PhysicalTables
+	}
 	return RouteInfo{
+		QueryBackend: q.QueryBackend, PhysicalTables: physical,
 		ReferenceName: referenceName,
 		MetricName:    metricName,
 		TableID:       q.TableID,
@@ -267,6 +311,9 @@ func (q *Query) ToRouteInfo(referenceName, metricName string) RouteInfo {
 
 // GetMergeDBStatus 判断是否进行 db 合并处理
 func (q *Query) GetMergeDBStatus() bool {
+	if q.QueryBackend == DorisStorageType {
+		return q.IsMergeDB && len(q.DorisTables()) > 0
+	}
 	// 如果 db 为空，则不需要合并
 	if q.DB == "" {
 		return false
@@ -422,15 +469,17 @@ type QueryReference map[string][]*QueryMetric
 
 // RouteInfo 单条子查询路由摘要（与 Query 同源；不含敏感字段；不调真实 TSDB）。
 type RouteInfo struct {
-	ReferenceName string `json:"reference_name"`
-	MetricName    string `json:"metric_name,omitempty"`
-	TableID       string `json:"table_id"`
-	DB            string `json:"db,omitempty"`
-	DataLabel     string `json:"data_label,omitempty"`
-	DataSource    string `json:"data_source,omitempty"`
-	StorageType   string `json:"storage_type,omitempty"`
-	StorageID     string `json:"storage_id,omitempty"`
-	Measurement   string `json:"measurement,omitempty"`
+	QueryBackend   string                   `json:"query_backend,omitempty"`
+	PhysicalTables map[string]PhysicalTable `json:"physical_tables,omitempty"`
+	ReferenceName  string                   `json:"reference_name"`
+	MetricName     string                   `json:"metric_name,omitempty"`
+	TableID        string                   `json:"table_id"`
+	DB             string                   `json:"db,omitempty"`
+	DataLabel      string                   `json:"data_label,omitempty"`
+	DataSource     string                   `json:"data_source,omitempty"`
+	StorageType    string                   `json:"storage_type,omitempty"`
+	StorageID      string                   `json:"storage_id,omitempty"`
+	Measurement    string                   `json:"measurement,omitempty"`
 }
 
 // CollectRouteInfo 汇总子查询路由字段；无路由时返回空切片，最终按路由摘要排序以保证输出稳定。
@@ -622,7 +671,7 @@ func (qRef QueryReference) GetMaxWindowAndTimezone() (time.Duration, string) {
 	)
 	qRef.Range("", func(q *Query) {
 		for _, a := range q.Aggregates {
-			if a.HasTimeBucket(q.StorageType) && a.Window > window {
+			if a.Window > window && a.HasTimeBucket(q.StorageType) {
 				window = a.Window
 				timezone = a.TimeZone
 			}
@@ -638,6 +687,14 @@ func (vs VmCondition) String() string {
 
 func (vs VmCondition) ToMatch() string {
 	return fmt.Sprintf("{%s}", vs)
+}
+
+// TargetMethod 是各物理存储之间使用的值聚合，外层可以还有时间桶。
+func (a Aggregates) TargetMethod() string {
+	if len(a) > 0 && a[0].MergeByTarget {
+		return a[0].Name
+	}
+	return ""
 }
 
 // InnerAggName 获取最内层聚合函数；Aggregates 按内到外排序。
@@ -662,6 +719,7 @@ func (a Aggregates) Copy() Aggregates {
 	aggs := make(Aggregates, len(a))
 	for i, agg := range a {
 		aggs[i] = Aggregate{
+			MergeByTarget:  agg.MergeByTarget,
 			Name:           agg.Name,
 			Field:          agg.Field,
 			Dimensions:     append([]string{}, agg.Dimensions...),

@@ -39,8 +39,13 @@ func (ql QueryList) hasRoutedRangeAggregate() bool {
 			return false
 		}
 		for _, agg := range q.qry.Aggregates {
-			if agg.HasTimeBucket(q.qry.StorageType) {
+			// 带窗口的 InfluxQL 查询继续交给 InfluxDB 执行；它没有 ES/Doris 的分段边界协议。
+			if agg.HasTimeBucket(q.qry.StorageType) || (q.qry.StorageType == metadata.InfluxDBStorageType && agg.Window > 0) {
 				return false
+			}
+			// 同一 reference 展开成多个独立查询时也没有跨目标去重所需的中间态。
+			if len(ql) > 1 && agg.Name == "cardinality" {
+				routed = true
 			}
 		}
 		routed = routed || validTimeRange(q.queryStart, q.queryEnd)
@@ -197,6 +202,9 @@ func (q *Querier) selectRangeAggregate(ctx context.Context, queries QueryList) s
 
 func (p rangeAggregateQuery) execute(ctx context.Context, average bool) (map[string]rangeAggregateValue, error) {
 	query := *p.query.qry
+	if p.query.instance == nil {
+		return nil, fmt.Errorf("query instance unavailable for storage type %q, storage ID %q", query.StorageType, query.StorageID)
+	}
 	query.Aggregates = query.Aggregates.Copy()
 	query.IsRangeAggregation = true
 	query.RangeEndExclusive = p.endExclusive

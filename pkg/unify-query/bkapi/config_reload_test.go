@@ -36,11 +36,18 @@ func TestQueryAuthDuringConfigReload(t *testing.T) {
 	config.CustomConfigFilePath = filepath.Join(t.TempDir(), "uq.yaml")
 	write := func(multi bool, token string) {
 		t.Helper()
-		data := fmt.Sprintf("http:\n  multi_tenant_mode: %t\nbk_api:\n  code: app\nbk_data:\n  authentication_method: user\n  token: %q\n", multi, token)
+		data := fmt.Sprintf("http:\n  multi_tenant_mode: %t\nbk_api:\n  code: app-%t\n  secret: secret-%t\nbk_data:\n  authentication_method: user\n  token: %q\n", multi, multi, multi, token)
 		require.NoError(t, os.WriteFile(config.CustomConfigFilePath, []byte(data), 0600))
 	}
-	write(false, "")
+	write(true, "before-first-bkbase-query")
 	require.NoError(t, config.InitConfigWithWriter(io.Discard))
+	// Receiving a query account must not initialize the BKBase client.
+	WithQueryUser(context.Background(), "resource", "", "", "caller")
+	require.Nil(t, defaultBkDataAPI)
+	write(false, "")
+	require.NoError(t, config.ReloadConfigWithWriter(io.Discard))
+	client := GetBkDataAPI()
+	require.Equal(t, "app-false", client.bkAPI.GetCode())
 	query := func() (string, error) {
 		auth, headers, err := QueryAuth(context.Background(), GetBkDataAPI(), "resource", nil)
 		if err != nil {
@@ -88,6 +95,7 @@ func TestQueryAuthDuringConfigReload(t *testing.T) {
 		}
 		write(multi, token)
 		require.NoError(t, config.ReloadConfigWithWriter(io.Discard))
+		require.Equal(t, "app-false", GetBkDataAPI().bkAPI.GetCode())
 		value, err := query()
 		require.NoError(t, err)
 		require.Equal(t, want, value)

@@ -2456,7 +2456,7 @@ const docTemplate = `{
                     "example": "Asia/Shanghai"
                 },
                 "tsdb_map": {
-                    "description": "TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name",
+                    "description": "TsDBMap 仅供内部调用指定存储。cluster_metrics 和 struct_to_promql 忽略此字段，其他结构体查询接口收到此字段时返回 400。",
                     "type": "object",
                     "additionalProperties": {
                         "type": "array",
@@ -2935,6 +2935,7 @@ const docTemplate = `{
                     "example": "Asia/Shanghai"
                 },
                 "tsdb_map": {
+                    "description": "TsDBMap 仅供 field_map 在迁移期指定存储，当前及历史路由均禁止提供 physical_tables。time_series 忽略此字段，其他元数据查询接口收到此字段时返回 400。",
                     "type": "object",
                     "additionalProperties": {
                         "type": "array",

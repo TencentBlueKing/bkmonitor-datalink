@@ -31,6 +31,7 @@ type item struct {
 	labels    map[string]string
 	timestamp int64
 	value     float64
+	count     int64
 }
 
 type items []item
@@ -38,7 +39,8 @@ type items []item
 type aggFormat struct {
 	ctx context.Context
 
-	aggInfoList aggInfoList
+	averageParts bool
+	aggInfoList  aggInfoList
 
 	promDataFormat func(k string) string
 
@@ -199,6 +201,17 @@ func (a *aggFormat) ts(idx int, data elastic.Aggregations) error {
 					return fmt.Errorf("%s is empty", info.Name)
 				}
 			case Avg:
+				if a.averageParts {
+					stats, ok := data.Stats(info.Name)
+					if !ok || stats == nil || (stats.Count > 0 && stats.Sum == nil) {
+						return fmt.Errorf("invalid stats aggregation %s", info.Name)
+					}
+					if stats.Count > 0 {
+						a.item.count = stats.Count
+						a.setMetricValue(stats.Sum)
+					}
+					break
+				}
 				if valueMetric, ok := data.Avg(info.Name); ok && valueMetric != nil {
 					a.setMetricValue(valueMetric.Value)
 				} else {

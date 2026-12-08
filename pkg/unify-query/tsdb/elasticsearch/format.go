@@ -182,6 +182,7 @@ type FormatFactory struct {
 	end        time.Time
 	timeFormat string
 
+	averageParts                  function.AverageParts
 	isReference                   bool
 	explicitDateHistogramInterval bool
 
@@ -427,10 +428,9 @@ func (f *FormatFactory) ParserQueryString(ctx context.Context, q string, isPrefi
 
 func (f *FormatFactory) FieldType() map[string]string {
 	ft := make(map[string]string)
-	for k := range f.fieldsMap {
-		nv := f.GetFieldType(k)
-		if nv != "" {
-			ft[k] = nv
+	for k, field := range f.fieldsMap {
+		if !field.SearchOnly && field.Existed() {
+			ft[k] = field.FieldType
 		}
 	}
 	return ft
@@ -559,6 +559,7 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 	// 这份双键与 metadata.FieldAlias.AddAliasKeysWhenOriginalFieldPresent 是同一套过渡方案，将来一起清理。
 	// reference 查询直出聚合结果、下游按结果列取值，补键会凭空多出一列导致错位，
 	// 所以改成把别名键重命名为请求名：列数不变，且与 /query/ts、bksql 的返回口径一致。
+	af.averageParts = f.averageParts != nil
 	af.extraLabelKeys = f.extraLabelKeys
 	af.renameLabel = f.isReference
 
@@ -606,6 +607,10 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 		}
 
 		timeSeriesMap[seriesKey].Labels = tsLabels
+		if f.averageParts != nil {
+			f.averageParts.Append(timeSeriesMap[seriesKey], im.timestamp, im.value, float64(im.count))
+			continue
+		}
 		timeSeriesMap[seriesKey].Samples = append(timeSeriesMap[seriesKey].Samples, prompb.Sample{
 			Value:     im.value,
 			Timestamp: im.timestamp,
@@ -713,6 +718,10 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 				agg = curAgg
 				name = curName
 			case Avg:
+				if f.averageParts != nil {
+					name, agg = FieldValue, elastic.NewStatsAggregation().Field(info.FieldName)
+					continue
+				}
 				curName := FieldValue
 				curAgg := elastic.NewAvgAggregation().Field(info.FieldName)
 				if agg != nil {
@@ -886,6 +895,9 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 			}
 
 			for _, order := range info.Orders {
+				if f.averageParts != nil && order.Name == FieldValue {
+					order.Name += ".avg"
+				}
 				curAgg = curAgg.Order(order.Name, order.Ast)
 			}
 			if agg != nil {
@@ -1111,7 +1123,8 @@ func (f *FormatFactory) Query(allConditions metadata.AllConditions) (elastic.Que
 						return nil
 					}
 					// 根据字段类型，判断是否使用 isExistsQuery 方法判断非空
-					fieldType := f.GetFieldType(key)
+					fieldOption := f.fieldsMap[key]
+					fieldType := fieldOption.FieldType
 					isExistsQuery := true
 					if fieldType == Text || fieldType == KeyWord {
 						isExistsQuery = false
@@ -1163,7 +1176,8 @@ func (f *FormatFactory) Query(allConditions metadata.AllConditions) (elastic.Que
 										query = elastic.NewMatchPhraseQuery(key, value)
 									}
 								case structured.ConditionContains, structured.ConditionNotContains:
-									if fieldType == KeyWord {
+									// 混合 text 映射及仅用于查询的字段，沿用调用方传入的显式通配符。
+									if fieldType == KeyWord && !(con.IsWildcard && (fieldOption.IsAnalyzed || fieldOption.SearchOnly)) {
 										// 针对 value 里的 * 进行转义
 										var (
 											nv    []rune
@@ -1188,7 +1202,7 @@ func (f *FormatFactory) Query(allConditions metadata.AllConditions) (elastic.Que
 											query = elastic.NewMatchPhraseQuery(key, value)
 										}
 									} else {
-										query = elastic.NewWildcardQuery(key, value)
+										query = esquery.Wildcard(key, value, fieldOption, "")
 									}
 								case structured.ConditionRegEqual, structured.ConditionNotRegEqual:
 									rewrite := esregexpcompat.Rewrite(value)

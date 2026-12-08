@@ -72,6 +72,7 @@ const (
 )
 
 type DorisSQLExpr struct {
+	nativeDoris bool
 	DefaultSQLExpr
 
 	encodeFunc func(string) string
@@ -161,10 +162,13 @@ func (d *DorisSQLExpr) ParserQueryString(ctx context.Context, qs string) (string
 			s, _ = d.dimTransform(s)
 			return s
 		},
+		NativeSQL: d.nativeDoris,
 	}
 
 	node := lucene_parser.ParseLuceneWithVisitor(ctx, qs, opt)
-	return node.String(), node.Error()
+	// 先渲染再取错误：渲染时写进字面量的值不合规会记在根节点的 Error() 里
+	sql := node.String()
+	return sql, node.Error()
 }
 
 func (d *DorisSQLExpr) DescribeTableSQL(table string) string {
@@ -189,6 +193,7 @@ func (d *DorisSQLExpr) parserSQL(ctx context.Context, q string, tables []string,
 		Where:                where,
 		TableFieldsMap:       tableFieldsMap,
 		RejectSelectAllUnion: rejectSelectAllUnion,
+		RejectSubquery:       d.nativeDoris,
 		Offset:               offset,
 		Limit:                limit,
 	}
@@ -220,6 +225,7 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 	)
 
 	dimensionSet = set.New[string]([]string{FieldValue}...)
+	stringGroupExprs := make(map[string]string)
 
 	for _, agg := range aggregates {
 		for _, dim := range agg.Dimensions {
@@ -232,7 +238,16 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 			dimensionSet.Add(dim)
 
 			newDim, as = d.dimTransform(dim)
-			if as != "" {
+			if agg.MergeByTarget && d.isStringGroup(dim) {
+				// ES terms 将缺失字符串放进单空格桶。必须在 GROUP BY 和 LIMIT 前合并两种值。
+				alias := newDim
+				if as != "" {
+					alias = fmt.Sprintf("`%s`", as)
+				}
+				newDim = fmt.Sprintf("COALESCE(%s, ' ')", newDim)
+				selectAlias = newDim + " AS " + alias
+				stringGroupExprs[dim] = newDim
+			} else if as != "" {
 				selectAlias = fmt.Sprintf("%s AS `%s`", newDim, as)
 				newDim = d.encodeFunc(dim)
 			} else {
@@ -254,7 +269,7 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 		// date_histogram 不支持无需进行函数聚合
 		case "date_histogram":
 		default:
-			selectFields = append(selectFields, fmt.Sprintf("%s(%s) AS `%s`", strings.ToUpper(agg.Name), valueField, Value))
+			selectFields = append(selectFields, metricValueFields(agg, valueField)...)
 			valueProjected = true
 		}
 
@@ -358,9 +373,15 @@ func (d *DorisSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggreg
 			orderField = order.Name
 		}
 
-		orderField = d.orderFieldTransform(orderField)
-		if orderField == "" {
-			continue
+		if order.Name == FieldValue && aggregates.TargetMethod() == "avg" {
+			orderField = fmt.Sprintf("AVG(%s)", valueField)
+		} else if group, ok := stringGroupExprs[order.Name]; ok {
+			orderField = group
+		} else {
+			orderField = d.orderFieldTransform(orderField)
+			if orderField == "" {
+				continue
+			}
 		}
 
 		// 移除重复的排序字段
@@ -519,7 +540,7 @@ func (d *DorisSQLExpr) parseSearchAfterFields(orders metadata.Orders, values []a
 			if values[idx] == nil {
 				field.isNull = true
 			} else {
-				literal, err := d.searchAfterLiteral(values[idx], fieldOption.FieldType)
+				literal, err := d.searchAfterLiteral(order.Name, values[idx], fieldOption.FieldType)
 				if err != nil {
 					return nil, fmt.Errorf("invalid search_after value for field %s: %w", order.Name, err)
 				}
@@ -532,7 +553,7 @@ func (d *DorisSQLExpr) parseSearchAfterFields(orders metadata.Orders, values []a
 	return fields, nil
 }
 
-func (d *DorisSQLExpr) searchAfterLiteral(value any, fieldType string) (string, error) {
+func (d *DorisSQLExpr) searchAfterLiteral(field string, value any, fieldType string) (string, error) {
 	if value == nil {
 		return "", fmt.Errorf("null value is unsupported")
 	}
@@ -608,7 +629,11 @@ func (d *DorisSQLExpr) searchAfterLiteral(value any, fieldType string) (string, 
 		if !ok {
 			return "", fmt.Errorf("value type %T is incompatible with field type %s", value, fieldType)
 		}
-		return fmt.Sprintf("'%s'", d.valueTransform(valueString)), nil
+		content, err := d.valueTransform(field, valueString)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("'%s'", content), nil
 	}
 
 	return "", fmt.Errorf("field type %s is unsupported", fieldType)
@@ -629,6 +654,11 @@ func isDorisNumericType(fieldType string) bool {
 func isDorisStringType(fieldType string) bool {
 	return fieldType == DorisTypeString || fieldType == DorisTypeText ||
 		strings.HasPrefix(fieldType, "VARCHAR(") || strings.HasPrefix(fieldType, "CHAR(")
+}
+
+func (d *DorisSQLExpr) isStringGroup(dim string) bool {
+	t := strings.ToUpper(d.getFieldType(d.physicalFieldName(dim)).FieldType)
+	return t == "VARCHAR" || t == "CHAR" || isDorisStringType(t)
 }
 
 func isDorisDateType(fieldType string) bool {
@@ -669,7 +699,9 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 	// 对值进行转义处理。不要改写 c.Value，它可能与上游 Query 被多个并发路由共享。
 	values := make([]string, len(c.Value))
 	for i, v := range c.Value {
-		values[i] = d.valueTransform(v)
+		if values[i], err = d.valueTransform(oldKey, v); err != nil {
+			return "", err
+		}
 	}
 
 	// doris 里面 array<int> 类型需要特殊处理
@@ -677,11 +709,15 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 		if len(values) != 1 {
 			return "", "", fmt.Errorf("operator %s only support 1 value", o)
 		}
+		literal, err := comparisonLiteral(oldKey, c.Value[0], d.valueTransform)
+		if err != nil {
+			return "", "", err
+		}
 		if d.isArray(c.DimensionName) {
-			val = fmt.Sprintf("ARRAY_MATCH_ANY(x -> x %s %s, %s)", o, values[0], key)
+			val = fmt.Sprintf("ARRAY_MATCH_ANY(x -> x %s %s, %s)", o, literal, key)
 			key = ""
 		} else {
-			val = values[0]
+			val = literal
 		}
 		return key, val, nil
 	}
@@ -744,11 +780,14 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 				op = "="
 			}
 
-			for _, v := range values {
+			for i, v := range values {
 				if c.IsWildcard {
 					v = d.likeValue(v)
 				} else if op == "LIKE" {
-					v = substringLikeValue(v)
+					// LIKE 的转义作用在原值上，再按字面量规则转义一次
+					if v, err = d.valueTransform(oldKey, substringLikeValue(c.Value[i])); err != nil {
+						return "", err
+					}
 				} else if key == metadata.Null {
 					// key 为 null 时，根据 IsPrefix/IsSuffix 转换值
 					if c.IsPrefix {
@@ -809,11 +848,14 @@ func (d *DorisSQLExpr) buildCondition(c metadata.ConditionField) (string, error)
 				op = "!="
 			}
 
-			for _, v := range values {
+			for i, v := range values {
 				if c.IsWildcard {
 					v = d.likeValue(v)
 				} else if op == "NOT LIKE" {
-					v = substringLikeValue(v)
+					// LIKE 的转义作用在原值上，再按字面量规则转义一次
+					if v, err = d.valueTransform(oldKey, substringLikeValue(c.Value[i])); err != nil {
+						return "", err
+					}
 				}
 				filter = append(filter, fmt.Sprintf("%s %s '%s'", key, op, v))
 			}
@@ -886,7 +928,8 @@ func (d *DorisSQLExpr) isAnalyzed(k string) bool {
 }
 
 // 反斜杠先被 Doris 字符串字面量消费一次，再作为 LIKE 转义符，所以字面反斜杠要写 4 个
-var likeMetaEscaper = strings.NewReplacer(`\`, `\\\\`, "%", `\%`, "_", `\_`)
+// likeMetaEscaper 是 LIKE 模式这一层的转义，字面量那一层由 valueTransform 另做
+var likeMetaEscaper = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
 
 var (
 	numberLiteralPattern = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$`)
@@ -894,7 +937,8 @@ var (
 	minuteFieldPattern   = regexp.MustCompile(`MINUTE\d+`)
 )
 
-// substringLikeValue 把字面值包成 LIKE 子串模式，值里的 \、% 和 _ 按字面匹配
+// substringLikeValue 把原值包成 LIKE 子串模式，值里的 \、% 和 _ 按字面匹配；返回的是模式本身，
+// 写进 SQL 前还要经 valueTransform 转成字面量
 func substringLikeValue(s string) string {
 	return "%" + likeMetaEscaper.Replace(s) + "%"
 }
@@ -986,12 +1030,24 @@ func (d *DorisSQLExpr) physicalFieldName(s string) string {
 	return s
 }
 
+// WithNativeDoris 标记 UQ 直连 Doris：SQL 不经计算平台的查询引擎，承接 BKBase 执行前对平台虚拟时间字段的转换，
+// 字符串字面量只转义、不做 CheckSQLStringValue 检查。
+func (d *DorisSQLExpr) WithNativeDoris() { d.nativeDoris = true }
+
 func (d *DorisSQLExpr) dimTransform(s string) (ns string, as string) {
 	if isIgnoreValueField(s) {
 		return ns, as
 	}
 
 	ns = normalizeDorisFieldName(s)
+	if d.nativeDoris && !d.fieldsMap.Field(ns).Existed() {
+		lower := strings.ToLower(ns)
+		if strings.HasPrefix(lower, "minute") {
+			if n, err := strconv.ParseInt(strings.TrimPrefix(lower, "minute"), 10, 32); err == nil && n > 0 {
+				return fmt.Sprintf("FROM_UNIXTIME((`dtEventTimeStamp` - (`dtEventTimeStamp` %% %d)) / 1000, '%%Y%%m%%d%%H%%i')", n*60000), ns
+			}
+		}
+	}
 	if alias, ok := d.fieldAlias[ns]; ok {
 		as = ns
 		ns = alias
@@ -1063,9 +1119,7 @@ func normalizeDorisFieldName(s string) string {
 	return name
 }
 
-func (d *DorisSQLExpr) valueTransform(s string) string {
-	if strings.Contains(s, "'") {
-		s = strings.ReplaceAll(s, "'", "''")
-	}
-	return s
+// valueTransform 是值在单引号字面量里的写法：Doris、TSpider 转义反斜杠（mysqlLiteralContent）。
+func (d *DorisSQLExpr) valueTransform(field, s string) (string, error) {
+	return mysqlLiteralContent(field, s, d.nativeDoris)
 }

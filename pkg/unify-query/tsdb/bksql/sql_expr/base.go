@@ -12,6 +12,7 @@ package sql_expr
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -193,6 +194,25 @@ func (d *DefaultSQLExpr) ParserSearchAfterFields(orders metadata.Orders) ([]stri
 	return nil, fmt.Errorf("search_after is unsupported for %s", d.Type())
 }
 
+// AverageCountColumn 避免内部计数列覆盖用户请求的同名分组字段。
+func AverageCountColumn(agg metadata.Aggregate) string {
+	name := "__bk_avg_count__"
+	for slices.ContainsFunc(agg.Dimensions, func(dim string) bool { return strings.EqualFold(dim, name) }) {
+		name += "_"
+	}
+	return name
+}
+
+func metricValueFields(agg metadata.Aggregate, field string) []string {
+	if agg.MergeByTarget && agg.Name == "avg" {
+		return []string{
+			fmt.Sprintf("SUM(%s) AS `%s`", field, Value),
+			fmt.Sprintf("COUNT(%s) AS `%s`", field, AverageCountColumn(agg)),
+		}
+	}
+	return []string{fmt.Sprintf("%s(%s) AS `%s`", strings.ToUpper(agg.Name), field, Value)}
+}
+
 // ParserAggregatesAndOrders 解析聚合函数，生成 select 和 group by 字段
 func (d *DefaultSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggregates metadata.Aggregates, orders metadata.Orders) (selectFields []string, groupByFields []string, orderByFields []string, dimensionSet *set.Set[string], timeAggregate TimeAggregate, err error) {
 	valueField, err := d.dimTransform(d.valueField)
@@ -231,7 +251,7 @@ func (d *DefaultSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggr
 		// date_histogram 不支持无需进行函数聚合
 		case "date_histogram":
 		default:
-			selectFields = append(selectFields, fmt.Sprintf("%s(%s) AS `%s`", strings.ToUpper(agg.Name), valueField, Value))
+			selectFields = append(selectFields, metricValueFields(agg, valueField)...)
 		}
 
 		if agg.Window > 0 {
@@ -294,9 +314,13 @@ func (d *DefaultSQLExpr) ParserAggregatesAndOrders(selectDistinct []string, aggr
 			orderField = order.Name
 		}
 
-		orderField, err = d.dimTransform(orderField)
-		if err != nil {
-			return selectFields, groupByFields, orderByFields, dimensionSet, timeAggregate, err
+		if order.Name == FieldValue && aggregates.TargetMethod() == "avg" {
+			orderField = fmt.Sprintf("AVG(%s)", valueField)
+		} else {
+			orderField, err = d.dimTransform(orderField)
+			if err != nil {
+				return selectFields, groupByFields, orderByFields, dimensionSet, timeAggregate, err
+			}
 		}
 
 		// 移除重复的排序字段
@@ -352,7 +376,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	// 对值进行转义处理。不要改写 c.Value，它可能与上游 Query 被多个并发路由共享。
 	values := make([]string, len(c.Value))
 	for i, v := range c.Value {
-		values[i] = d.valueTransform(v)
+		if values[i], err = d.valueTransform(c.DimensionName, v); err != nil {
+			return "", err
+		}
 	}
 
 	// 根据操作符类型生成不同的SQL表达式
@@ -438,25 +464,33 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	case metadata.ConditionGte:
 		op = ">="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	case metadata.ConditionLt:
 		op = "<"
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	case metadata.ConditionLte:
 		op = "<="
 		if len(values) != 1 {
 			return "", fmt.Errorf("operator %s only support 1 value", op)
 		}
-		val = values[0]
+		if val, err = comparisonLiteral(c.DimensionName, c.Value[0], d.valueTransform); err != nil {
+			return "", err
+		}
 	default:
 		return "", fmt.Errorf("unknown operator %s", c.Operator)
 	}
@@ -467,11 +501,9 @@ func (d *DefaultSQLExpr) buildCondition(c metadata.ConditionField) (string, erro
 	return val, nil
 }
 
-func (d *DefaultSQLExpr) valueTransform(s string) string {
-	if strings.Contains(s, "'") {
-		s = strings.ReplaceAll(s, "'", "''")
-	}
-	return s
+// valueTransform 是值在单引号字面量里的写法：HDFS 和默认方言只翻倍单引号（ansiLiteralContent）。
+func (d *DefaultSQLExpr) valueTransform(field, s string) (string, error) {
+	return ansiLiteralContent(field, s)
 }
 
 func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {
@@ -481,6 +513,10 @@ func (d *DefaultSQLExpr) dimTransform(s string) (string, error) {
 	fs := strings.Split(s, ".")
 	if len(fs) > 1 {
 		return "", fmt.Errorf("query is not support object with %s", s)
+	}
+	// 字段名写在反引号里，名字自己带反引号时写不成一个完整的标识符
+	if strings.Contains(s, "`") {
+		return "", fmt.Errorf("field name %q contains a backtick", s)
 	}
 
 	return fmt.Sprintf("`%s`", s), nil

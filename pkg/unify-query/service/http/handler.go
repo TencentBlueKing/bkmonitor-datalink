@@ -105,8 +105,7 @@ func HandlerStructToPromQL(c *gin.Context) {
 	defer span.End(&err)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, ignoreTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgTransformTs,
@@ -167,12 +166,11 @@ func HandlerQueryExemplar(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryExemplar,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -246,10 +244,9 @@ func HandlerQueryRaw(c *gin.Context) {
 	span.Set("query-space-uid", user.SpaceUID)
 
 	// 解析请求 body
-	queryTs := &structured.QueryTs{}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.UseNumber()
-	err = decoder.Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -390,10 +387,9 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
-	queryTs := &structured.QueryTs{}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.UseNumber()
-	err = decoder.Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
 	if err != nil {
 		return
 	}
@@ -403,6 +399,10 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	}
 
 	if err = validateQueryTsDataSource(queryTs); err != nil {
+		return
+	}
+	// 选表在滚动会话建好之后才发生（queryRawWithScroll），畸形的表标签条件要在碰 Redis 会话之前报错。
+	if err = queryTs.ValidateTableIDConditions(ctx); err != nil {
 		return
 	}
 	if queryTs.IsSearchAfter {
@@ -432,6 +432,10 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	queryByte, _ := json.Marshal(queryTs)
 	queryStr := string(queryByte)
 	queryStrWithUserName := scrollSessionKey(user, queryStr)
+	// 新后端与原会话隔离，默认 false 保持已有会话标识。
+	if metadata.GetQueryFlags(ctx).DorisDirectQuery {
+		queryStrWithUserName += ":doris_direct_query=true"
+	}
 	session, err = redis.GetOrCreateScrollSession(ctx, queryStrWithUserName, ScrollWindowTimeout, ScrollSessionLockTimeout, queryTs.SliceMax, queryTs.Limit)
 	if err != nil {
 		return
@@ -505,12 +509,11 @@ func HandlerQueryTs(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -713,12 +716,11 @@ func HandlerQueryReference(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryReference,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -784,8 +786,7 @@ func HandlerQueryTsClusterMetrics(c *gin.Context) {
 
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, ignoreTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryClusterMetrics,

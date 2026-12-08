@@ -23,6 +23,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/spf13/cast"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api/cmdb"
@@ -115,7 +116,7 @@ func getModuleListByBizID(ctx context.Context, bkTenantId string, bizID int) ([]
 		func(page int) define.Operation {
 			return cmdbApi.SearchModule().SetContext(ctx).SetPathParams(map[string]string{"bk_biz_id": strconv.Itoa(bizID), "bk_set_id": "0"}).SetBody(map[string]any{"bk_biz_id": bizID, "page": map[string]any{"start": page * cmdbApiPageSize, "limit": cmdbApiPageSize, "sort": "bk_module_id"}})
 		},
-		10,
+		cfg.CmdbPageConcurrent,
 	)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to request cmdb api")

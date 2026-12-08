@@ -51,6 +51,13 @@ func (n *BaseNode) Error() error {
 	return nil
 }
 
+// recordSQLError 记下渲染 SQL 时遇到的第一个错误。
+func (n *BaseNode) recordSQLError(err error) {
+	if err != nil && n.Option.sqlErr != nil && *n.Option.sqlErr == nil {
+		*n.Option.sqlErr = err
+	}
+}
+
 func (n *BaseNode) Next(next Node, ctx antlr.RuleNode) {
 	next.WithOption(n.Option)
 	for _, child := range ctx.GetChildren() {

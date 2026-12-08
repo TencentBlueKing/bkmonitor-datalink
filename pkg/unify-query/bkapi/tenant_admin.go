@@ -19,12 +19,56 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 )
 
 var userAPIClient = &http.Client{
 	Timeout: 5 * time.Second,
 	// A redirect must not forward application credentials to another endpoint.
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type queryUserKey struct{}
+
+type queryUser struct {
+	tenantID, space, skipSpace, username string
+}
+
+// WithQueryUser binds the caller's execution account to the original query scope.
+func WithQueryUser(ctx context.Context, tenantID, space, skipSpace, username string) context.Context {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, queryUserKey{}, queryUser{tenantID: tenantID, space: space, skipSpace: skipSpace, username: username})
+}
+
+var errQueryUser = errors.New("query execution account belongs to a different query scope")
+
+func (i *BkDataAPI) executionUsername(ctx context.Context, scope metadata.User, legacy string, multiTenant bool) (string, error) {
+	tenantID := scope.TenantID
+	if user, ok := ctx.Value(queryUserKey{}).(queryUser); ok {
+		if user.tenantID != tenantID || user.space != scope.SpaceUID || user.skipSpace != scope.SkipSpace {
+			return "", errQueryUser
+		}
+		metric.BKBaseQueryUserSelected(ctx, true)
+		return user.username, nil
+	}
+	username := legacy
+	if multiTenant || i.adminLogin != "" {
+		if !multiTenant {
+			tenantID = "default"
+		}
+		var err error
+		username, err = i.queryUsername(ctx, tenantID, legacy)
+		if err != nil {
+			return "", err
+		}
+	}
+	metric.BKBaseQueryUserSelected(ctx, false)
+	return username, nil
 }
 
 func userAPIBaseURL(apiAddress, dataURI string) string {
@@ -48,12 +92,17 @@ func userAPIBaseURL(apiAddress, dataURI string) string {
 	return (&url.URL{Scheme: gateway.Scheme, Host: gateway.Host, Path: root + "/api/bk-user/prod/"}).String()
 }
 
-func (i *BkDataAPI) tenantAdmin(ctx context.Context, tenantID string) (string, error) {
+func (i *BkDataAPI) queryUsername(ctx context.Context, tenantID, legacyUsername string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if tenantID == "" {
-		return "", errors.New("BKUser admin lookup requires a tenant ID")
+		return "", errors.New("BKBase user authentication requires a tenant ID")
+	}
+	// Older deployments without a BKUser route keep their existing BKBase identity.
+	// An explicitly requested login must still be resolved through BKUser.
+	if i.userAPIURL == "" && i.adminLogin == "" {
+		return legacyUsername, nil
 	}
 	if username, ok := i.adminUsers.Load(tenantID); ok {
 		return username.(string), nil

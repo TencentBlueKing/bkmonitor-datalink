@@ -150,9 +150,12 @@ taskConfig:
       bcsCcApiUrl: ""
   # alarm: 告警任务配置
   alarm:
+    # 每次 CMDB 缓存查询的后续分页最大并发数
+    cmdb_page_concurrent: 10
+    # 同一个 Worker 进程内所有租户和 CMDB 接口共享的发送额度
     cmdb_api_rate_limit:
       qps: 100
-      burst: 100
+      burst: 1
       timeout: 10
   # metadata: metadata任务配置
   metadata:
@@ -245,3 +248,16 @@ scheduler:
     watcher:
       workerWatchInterval: 1s
       taskWatchInterval: 1s
+
+fta_clean:
+  enabled: false
+  all: false
+  data_ids: []
+  shards: 4
+  max_concurrency: 8
+  refresh_interval: 60s
+  batch_messages: 128
+  batch_bytes: 1048576
+  batch_wait: 50ms
+  # Override only if Transfer uses a custom kafka.consumer_group_prefix.
+  # consumer_group_prefix: "bkmonitorv3_transfer"

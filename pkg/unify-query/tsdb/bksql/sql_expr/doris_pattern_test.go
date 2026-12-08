@@ -19,12 +19,12 @@ import (
 func TestDorisSearchAfterNumberLiteral(t *testing.T) {
 	d := NewSQLExpr(Doris).(*DorisSQLExpr)
 	for _, number := range []string{"1", "-1", "+1.5", "1.", ".5", "1e10", "-2.5E-3"} {
-		got, err := d.searchAfterLiteral(number, DorisTypeBigInt)
+		got, err := d.searchAfterLiteral("f", number, DorisTypeBigInt)
 		require.NoError(t, err, number)
 		assert.Equal(t, number, got)
 	}
 	for _, number := range []string{"", "abc", "1.2.3", "1e", "e5", "0x10", " 1", "1 ", "."} {
-		_, err := d.searchAfterLiteral(number, DorisTypeBigInt)
+		_, err := d.searchAfterLiteral("f", number, DorisTypeBigInt)
 		assert.ErrorContains(t, err, "is not a valid number", number)
 	}
 }

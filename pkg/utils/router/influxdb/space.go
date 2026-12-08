@@ -10,6 +10,7 @@
 package influxdb
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -67,9 +68,35 @@ type TimeField struct {
 	Unit string `json:"unit"`
 }
 
+// PhysicalTable 是历史时点的 Doris 真实库表，不能从当前 Binding 推导历史值。
+type PhysicalTable struct {
+	Database       string   `json:"database"`
+	Table          string   `json:"table"`
+	AnalyzedFields []string `json:"analyzed_fields,omitempty"`
+}
+
+// UnmarshalJSON 同时接受路由下发的 "database.table" 和包含字段信息的对象。
+func (t *PhysicalTable) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var name string
+		if err := json.Unmarshal(data, &name); err != nil {
+			return err
+		}
+		database, table, ok := strings.Cut(name, ".")
+		if !ok || database == "" || table == "" {
+			return fmt.Errorf("expected physical table in database.table format, got %q", name)
+		}
+		*t = PhysicalTable{Database: database, Table: table}
+		return nil
+	}
+	type tableObject PhysicalTable
+	return json.Unmarshal(data, (*tableObject)(t))
+}
+
 // Record 是 Redis 中 result_table_detail.storage_cluster_records 的单条时间分段路由。
 // 字段需要和 UQ query.Record 保持一致，供 msgp 缓存和路由反序列化使用。
 type Record struct {
+	PhysicalTables map[string]PhysicalTable `json:"physical_tables,omitempty"`
 	// StorageID 是该时间段命中的存储集群 ID。
 	StorageID int64 `json:"storage_id,omitempty"`
 	// StorageType 是该时间段应查询的存储类型；Doris 在查询侧统一表达为 bk_sql。
@@ -86,28 +113,41 @@ type Record struct {
 	EnableTime int64 `json:"enable_time,omitempty"`
 }
 
+// SaltSwitchover 是 result_table_detail.salt_switchovers 的一条：一次开盐（enable）、关盐（disable）或换盐值键（rekey）
+// 的切换区间，由 metadata 按表记录并随路由下发。From、To 是 Unix 秒；To 在这次切换收尾前为 nil。Applied 表示这次切换
+// 是否已生效；没生效的尝试也可能已经写了一部分带盐的数据，查询侧照样算。
+type SaltSwitchover struct {
+	Kind    string `json:"kind"`
+	From    int64  `json:"from"`
+	To      *int64 `json:"to"`
+	Applied bool   `json:"applied"`
+}
+
 //go:generate msgp -tests=false
 type ResultTableDetail struct {
-	StorageId             int64             `json:"storage_id"`
-	StorageName           string            `json:"storage_name"`
-	StorageType           string            `json:"storage_type"`
-	StorageClusterRecords []Record          `json:"storage_cluster_records"`
-	ClusterName           string            `json:"cluster_name"`
-	DB                    string            `json:"db"`
-	TableId               string            `json:"table_id"`
-	Measurement           string            `json:"measurement"`
-	VmRt                  string            `json:"vm_rt"`
-	CmdbLevelVmRt         string            `json:"cmdb_level_vm_rt"`
-	Fields                []string          `json:"fields"`
-	FieldAlias            map[string]string `json:"field_alias"` // 字段别名，key 为新字段，value 为老字段
-	MeasurementType       string            `json:"measurement_type"`
-	BcsClusterID          string            `json:"bcs_cluster_id"`
-	DataLabel             string            `json:"data_label"`
-	TagsKey               []string          `json:"tags_key"`
-	DataId                int64             `json:"bk_data_id"`
-	SourceType            string            `json:"source_type"`
-	Labels                map[string]string `json:"labels"` // 表标签，用于 __bk_query_label_selector_* / table_id_conditions 路由过滤
-	Options               struct {
+	PhysicalTables        map[string]PhysicalTable `json:"physical_tables,omitempty"`
+	StorageId             int64                    `json:"storage_id"`
+	StorageName           string                   `json:"storage_name"`
+	StorageType           string                   `json:"storage_type"`
+	StorageClusterRecords []Record                 `json:"storage_cluster_records"`
+	ClusterName           string                   `json:"cluster_name"`
+	DB                    string                   `json:"db"`
+	TableId               string                   `json:"table_id"`
+	Measurement           string                   `json:"measurement"`
+	VmRt                  string                   `json:"vm_rt"`
+	CmdbLevelVmRt         string                   `json:"cmdb_level_vm_rt"`
+	Fields                []string                 `json:"fields"`
+	FieldAlias            map[string]string        `json:"field_alias"` // 字段别名，key 为新字段，value 为老字段
+	MeasurementType       string                   `json:"measurement_type"`
+	BcsClusterID          string                   `json:"bcs_cluster_id"`
+	DataLabel             string                   `json:"data_label"`
+	TagsKey               []string                 `json:"tags_key"`
+	DataId                int64                    `json:"bk_data_id"`
+	SourceType            string                   `json:"source_type"`
+	Labels                map[string]string        `json:"labels"` // 表标签，用于 __bk_query_label_selector_* / table_id_conditions 路由过滤
+	// SaltSwitchovers 是这张表的全部盐值切换区间，按 From 升序；只有开过盐的 VM 指标表才带，其余表没有这个字段。
+	SaltSwitchovers []SaltSwitchover `json:"salt_switchovers,omitempty"`
+	Options         struct {
 		// 自定义时间聚合字段
 		TimeField TimeField `json:"time_field"`
 		// db 是否拼接时间格式

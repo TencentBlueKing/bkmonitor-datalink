@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/prometheus"
@@ -63,12 +64,11 @@ func HandlerCheckQueryTs(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "check-query-ts")
 	defer span.End(&err)
 
-	queryTs := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -261,6 +261,14 @@ func vmCheckMetricql(ctx context.Context, q *structured.QueryTs, qr metadata.Que
 	expr, err := q.ToPromExpr(ctx, promExprOpt)
 	if err != nil {
 		return "", err
+	}
+	// The preview shows what the query path sends, the system-label rewrite included when the request decides on it: the
+	// same decision the query path makes (queryTsToInstanceAndStmt), from this expression and the tables it reads.
+	if _, err = query.ToVmExpandForExpression(ctx, qr, expr); err != nil {
+		return "", err
+	}
+	if metadata.GetQueryParams(ctx).SystemLabelActive {
+		expr, _ = systemlabel.Rewrite(expr, vmExpand.MetricFilterCondition)
 	}
 	out := expr.String()
 

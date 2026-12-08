@@ -111,7 +111,7 @@ func TestCMDBModelsUsesLengthPredicate(t *testing.T) {
 		if len(args) != 1 || args[0].Value != "tenant-a" {
 			t.Fatalf("unexpected args: %#v", args)
 		}
-		return &spaceRows{values: []driver.Value{"tenant-a", "cw-Host", "cmdb", "host"}}, nil
+		return &spaceRows{values: []driver.Value{"tenant-a", "host-model", "cmdb", "host"}}, nil
 	}})
 	defer func() { _ = db.Close() }()
 	directory, err := New(db)
@@ -119,7 +119,7 @@ func TestCMDBModelsUsesLengthPredicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	models, err := directory.CMDBModels(t.Context(), "tenant-a")
-	if err != nil || len(models) != 1 || models[0].ModelID != "cw-Host" || models[0].CMDBObjectID != "host" {
+	if err != nil || len(models) != 1 || models[0].ModelID != "host-model" || models[0].CMDBObjectID != "host" {
 		t.Fatalf("CMDBModels = (%+v, err=%v)", models, err)
 	}
 	if !strings.Contains(gotSQL, "LENGTH(bk_cmdb_obj_id) > 0") || strings.Contains(gotSQL, "<>''") {

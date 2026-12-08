@@ -40,13 +40,13 @@ LINKD_E2E=1 go test -count=1 -run '^TestAllInOneElasticsearchE2E$' -v ./tests/e2
 
 连接可由 `LINKD_E2E_ELASTICSEARCH_URL`、`LINKD_E2E_REDIS_ADDRESS`、`LINKD_E2E_REDIS_PASSWORD`、`LINKD_E2E_REDIS_DATABASE`、`LINKD_E2E_KAFKA_BROKER` 覆盖；涉及外部元数据 MySQL（`resources.mysql`）的策略用例还可使用 `LINKD_E2E_MYSQL_ADDRESS`、`LINKD_E2E_MYSQL_USERNAME` 和 `LINKD_E2E_MYSQL_PASSWORD`。
 
-## 可靠 KAC 后台投递（历史记录，用例已移除）
+## 可靠 KAC 后台投递（历史验收记录）
 
-> 历史记录：原 `TestAllInOneKACDeliveryE2E`、`TestAllInOneKACWorkerRecorderE2E`、`TestAllInOneKACPolicyDeliveryE2E`、`TestAllInOneKACDependencyDeliveryE2E`、`TestAllInOneKACMergeParentDeliveryE2E` 及 `TestAllInOneKACTargetBindingE2E` 已从当前 `tests/e2e/allinone` 测试包移除，以下段落仅保留历史验证结论，不再作为当前可执行验收入口。
+> 注：本节至“合并父告警的可靠投递”所记载的 5 个 `TestAllInOneKAC*` 用例及对应 `kac_*_test.go` 文件已随架构演进移除，以下保留原始验收范围与带日期的历史实测记录供追溯，不再提供对应现行测试入口。
 
-历史上的 `TestAllInOneKACDeliveryE2E` 曾启动 all-in-one 进程，以显式投递凭据启用
+`TestAllInOneKACDeliveryE2E`（历史用例）启动真实 all-in-one 进程，以显式投递凭据启用
 projection-producer/projection-delivery/action-enqueue/action-delivery，使用真实 ES/MySQL、Redis、
-来源发布 API 和实际 HTTP 发送器。接收端是测试的协议模拟，不是 KAC。
+来源发布 API 和实际 HTTP 发送器。接收端是该测试的协议模拟，不是 KAC。
 
 连接环境变量同上。初始 Event/Alert 由显式测试 Processor 创建并注入目标绑定，故意在即时动作入队前
 中断；后台仅凭持久意图完成入队。测试验证投影 503 时无动作发送、来源改地址/移除目标后原任务仍走
@@ -59,7 +59,7 @@ projection-producer/projection-delivery/action-enqueue/action-delivery，使用�
 初始绑定为明确夹具，因此本用例不证明 Worker 自动目标绑定、所有策略组合的动作入队、
 实际 KAC 接入或 Console 生产时序图已完成验收。
 
-历史上的 `TestAllInOneKACWorkerRecorderE2E` 则不配置投递凭据，并核对四个后台循环均停用。初始 fixture
+`TestAllInOneKACWorkerRecorderE2E`（历史用例）则不配置投递凭据，并核对四个后台循环均停用。初始 fixture
 保存已绑定 Alert 和未完成动作意图；后续升级来自真实 Kafka/Cleaner/Worker，必须补齐原动作并创建
 升级动作；人工关闭返回时第三条动作已可排序读取。所有任务保持 pending/attempts=0，证明即时
 入队不依赖后台补扫或接收端凭据。fixture 没有共享近期缓存，发送下一 Event 前先等待 ES 活动查询
@@ -68,9 +68,9 @@ projection-producer/projection-delivery/action-enqueue/action-delivery，使用�
 旧 KAC action topic 必须没有消息，普通 Kafka V1 状态 topic 在 2026-10-29 移除该 Hook 后也不再产生消息；此前快照数量仅为历史验证结果。
 这同时验证后续来源配置不能绕过已有 Alert 的动作归属，未选择目标迁移规则。
 
-## 策略控制与可靠投递组合（历史记录，用例已移除）
+## 策略控制与可靠投递组合（历史验收记录）
 
-历史上的 `TestAllInOneKACPolicyDeliveryE2E` 使用真实 ES/MySQL、Redis、来源与
+`TestAllInOneKACPolicyDeliveryE2E`（历史用例）使用真实 ES/MySQL、Redis、来源与
 策略发布、Enrich/策略引擎及正式 all-in-one 控制任务。全部触发、恢复 Event 走 Kafka/Cleaner/Worker，
 Worker 按 opening Release 自动绑定目标，关闭走管理 API；HTTP 接收端只模拟协议受理。
 
@@ -83,11 +83,11 @@ Worker 按 opening Release 自动绑定目标，关闭走管理 API；HTTP 接�
 - 人工关闭父告警后，活动子告警仅解除关系；下一条 Event 才放行，后续真实恢复正常投递。
 
 最终五条已绑定 Alert 对应五条终态投影和六条可靠动作；合并父暂用普通 KAC Hook，单独检查其
-firing/close 两条消息。合并父可靠目标和依赖屏蔽由以下历史独立用例验证；HTTP 接收端为协议模拟。
+firing/close 两条消息。合并父可靠目标和依赖屏蔽由以下独立用例验证；HTTP 接收端为协议模拟。
 
-## 依赖屏蔽与可靠投递组合（历史记录，用例已移除）
+## 依赖屏蔽与可靠投递组合（历史验收记录）
 
-历史上的 `TestAllInOneKACDependencyDeliveryE2E` 分别验证自定义依赖与 CMDB
+`TestAllInOneKACDependencyDeliveryE2E`（历史用例）分别验证自定义依赖与 CMDB
 依赖。每类使用自己的租户、两个跨来源主告警和两个由 Worker 自动绑定可靠目标的子告警。子实例均不属于主
 目标集合；CMDB 场景使用反向存储的真实 OneModel 关系边。所有初始 Event 经实际 Kafka/Cleaner/Worker。
 
@@ -100,9 +100,9 @@ firing/close 两条消息。合并父可靠目标和依赖屏蔽由以下历史�
 触发与终结的八条消息。该用例的主来源保留旧 Hook，HTTP 接收端仍为协议模拟。
 共享的凭据/子告警测试装配显式传入租户，前述时间屏蔽与合并组合仍独立验证。
 
-## 合并父告警的可靠投递（历史记录，用例已移除）
+## 合并父告警的可靠投递（历史验收记录）
 
-历史上的 `TestAllInOneKACMergeParentDeliveryE2E` 让真实跨来源子 Event 进入
+`TestAllInOneKACMergeParentDeliveryE2E`（历史用例）让真实跨来源子 Event 进入
 周期窗口，由正式控制任务裁决、渲染并发布内部父 Event。正式 Worker 按内置来源的 opening Release
 自动绑定目标；合并任务补齐父子关系并放行父告警，可靠动作通过
 正式投影门槛后受理。用例分别核对一名成员恢复时父仍活动、全部成员恢复后父产生一次系统恢复动作，
@@ -280,7 +280,7 @@ LINKD_E2E=1 LINKD_E2E_MERGE_PROFILE=1 LINKD_E2E_MERGE_RESTART=1 \
 ## 依赖屏蔽自动流程
 
 [`TestAllInOneDependencyShieldE2E`](dependency_test.go) 复用启用策略的隔离环境，分别验证自定义依赖和
-CMDB 依赖；业务空间、模型映射、静态目标、主机/交换机实例及双向关系使用本轮独立 MySQL/ES 数据。
+CMDB 依赖；业务空间、模型映射、静态目标、主机/交换机实例及双向关系使用本轮独立外部只读 MySQL 元数据与 ES 数据。
 两个来源经真实 Kafka、Cleaner、Lifecycle 和控制面定时任务处理，运行 Elasticsearch Repository。
 
 - 首次子 Alert 固定绑定已放行主 A；主 B 出现后，新子选择较新的 B，已有绑定经过真实定时复查仍保持 A。
@@ -409,9 +409,12 @@ go run ./tests/tools/rawgen \
 [核心任务调度验证流程](../../../docs/guides/task-scheduling-validation.md)。该演练保留本轮外部资源与证据，
 只停止本轮子进程，不使用上述业务 E2E 的资源自动清理逻辑。
 
-## 实时 CMDB 目标
+## 自动出口绑定与实时 CMDB 目标
 
-[`TestAllInOneCMDBTargetsE2E`](cmdb_targets_test.go) 的 APIGW/用户管理接收端为协议模拟，外部只读元数据 MySQL、业务 Elasticsearch、Redis、Kafka
+`TestAllInOneKACTargetBindingE2E`（历史用例，已随架构演进移除）曾通过实际 Kafka/Cleaner/Worker 验证 opening Release 绑定，包含
+空绑定不补绑、每租户相同 target ID 隔离、纯状态目标、来源移除后的原发布重试和新生命周期重新选择。
+
+`TestAllInOneCMDBTargetsE2E` 的 APIGW/用户管理接收端为协议模拟，外部只读元数据 MySQL、业务 Elasticsearch、Redis、Kafka
 及 Linkd 进程为真实本地服务。配置全局 `blueking` 与 `resources.cmdb: {}`，不向 OneModel 写入服务或主机成员，
 验证显式服务、服务拓扑、主机回源、故障保留、完整零成员定时解除和下一 Event 再准入。
 
@@ -424,9 +427,9 @@ CMDB 用例分别覆盖单租户和多租户，在 Elasticsearch Repository 上�
 bk_admin 空结果验证策略跳过，再恢复查询验证失败不缓存与两个运行时的成功缓存复用。所有调用核对
 同一应用凭据、原租户头和正确用户名，CMDB 仅接受 APIGW 路径。这不是实际蓝鲸部署权限联调。
 
-### 全局 KAC 兼容插件验证（2026-10-08 历史记录，KAC E2E 用例已移除）
+### 全局 KAC 兼容插件验证（2026-10-08 历史记录）
 
-历史上的 `TestAllInOneKACTargetBindingE2E` 曾通过实际 Kafka/Cleaner/Worker 验证 opening Release 绑定（包含空绑定不补绑、每租户相同 target ID 隔离、纯状态目标、来源移除后的原发布重试和新生命周期重新选择）；2026-10-08 KAC 可靠投递相关用例改为全局 `plugins.kac`，不再发布 kac_targets 或按租户配置凭据。
+KAC 可靠投递相关用例（历史验收入口，现已移除）当时已改为全局 `plugins.kac`，不再发布 kac_targets 或按租户配置凭据。
 `TestAllInOneKACTargetBindingE2E` 验证两个来源、三个租户无需出口声明即自动生效；
 `TestAllInOneKACDeliveryE2E` 验证直接写入故障阻挡处置、恢复重试和终态；策略、依赖屏蔽及合并父用例
 继续验证处置资格与状态同步。每项覆盖 ES/MySQL 两种 Linkd Repository。

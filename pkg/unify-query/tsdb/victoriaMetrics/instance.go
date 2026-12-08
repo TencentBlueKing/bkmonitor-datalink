@@ -12,6 +12,8 @@ package victoriaMetrics
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 )
@@ -263,7 +266,7 @@ const storageCoverageReasonNames = 3
 // storageCoverageReason 把缺失的存储写进覆盖原因：成功的读取只有它能指出是哪个存储没有出现在
 // 响应里。原因前缀不变，按前缀分类的指标标签仍然有界。
 //
-// 覆盖原因只单独记录，不改变 partial 与 Status：partial 以 VM 后端的 isPartial 为准。缺失依据的是
+// 覆盖原因只单独记录，不改变 partial 与 Status：partial 以 VM 后端明确返回的部分成功信号为准。缺失依据的是
 // 元数据里的存储归属，归属可能滞后于实际放置；下游（如告警二次确认）会把 partial 当作整轮数据不可用。
 func storageCoverageReason(missing []string) string {
 	const reason = "vm_storage_coverage_mismatch"
@@ -290,7 +293,11 @@ func spanSetVmQueryClusterIfPresent(span *trace.Span, prefix string, v *metadata
 	span.Set(key, string(b))
 }
 
-func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span) (result promql.Vector, err error) {
+// vectorFormat converts an instant result. Unless keep is set, the system label is stripped from the series and
+// samples left with the same labels are merged (see systemlabel.MergeVector). relabeled (Result.Relabels) means equal
+// labels may belong to different entities: nothing is merged then, and a collision of two salted samples is reported
+// as the expression's.
+func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Vector, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-vectorFormat")
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
@@ -318,16 +325,10 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 		seriesNum := 0
 
 		vector := make(promql.Vector, 0, len(data.Result))
+		salted := make([]bool, 0, len(data.Result))
+		strippedAny := false
 		for _, series := range data.Result {
-			metricIndex := 0
-			metric := make(labels.Labels, len(series.Metric))
-			for name, value := range series.Metric {
-				metric[metricIndex] = labels.Label{
-					Name:  name,
-					Value: value,
-				}
-				metricIndex++
-			}
+			seriesLabels, stripped := systemlabel.Labels(series.Metric, keep)
 
 			var point promql.Point
 			if data.ResultType != VectorType {
@@ -345,21 +346,38 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 			point.T = nt
 			point.V = nv
 			vector = append(vector, promql.Sample{
-				Metric: metric,
+				Metric: seriesLabels,
 				Point:  point,
 			})
+			salted = append(salted, stripped)
+			strippedAny = strippedAny || stripped
 
 			seriesNum++
 		}
 
 		span.Set("resp-series-num", seriesNum)
+		if strippedAny {
+			metric.SystemLabelAdd(ctx, metric.SystemLabelStripped)
+			var (
+				merged     bool
+				collisions int
+			)
+			if vector, merged, collisions = systemlabel.MergeVector(vector, salted, !relabeled); merged {
+				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
+			}
+			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
+		}
 		return vector, nil
 	}
 
 	return nil, nil
 }
 
-func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span) (result promql.Matrix, partial bool, err error) {
+// matrixFormat converts a range (or instant) result. Unless keep is set, the system label is stripped from the series
+// and series left with the same labels are merged (see systemlabel.MergeMatrix). relabeled (Result.Relabels) means
+// equal labels may belong to different entities: only a lone unsalted and salted pair that do not overlap in time is
+// merged then, and a collision of two salted series is reported as the expression's.
+func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *trace.Span, keep, relabeled bool) (result promql.Matrix, partial bool, err error) {
 	_, formatSpan := trace.NewSpan(ctx, "victoria-metrics-matrixFormat")
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
@@ -390,16 +408,10 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 		isPartial := resp.Data.List[0].IsPartial
 
 		matrix := make(promql.Matrix, 0, len(data.Result))
+		salted := make([]bool, 0, len(data.Result))
+		strippedAny := false
 		for _, series := range data.Result {
-			metricIndex := 0
-			metric := make(labels.Labels, len(series.Metric))
-			for name, value := range series.Metric {
-				metric[metricIndex] = labels.Label{
-					Name:  name,
-					Value: value,
-				}
-				metricIndex++
-			}
+			seriesLabels, stripped := systemlabel.Labels(series.Metric, keep)
 
 			points := make([]promql.Point, 0)
 			if data.ResultType == VectorType {
@@ -432,9 +444,11 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 				}
 			}
 			matrix = append(matrix, promql.Series{
-				Metric: metric,
+				Metric: seriesLabels,
 				Points: points,
 			})
+			salted = append(salted, stripped)
+			strippedAny = strippedAny || stripped
 
 			seriesNum++
 			pointNum += len(points)
@@ -442,10 +456,29 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 
 		span.Set("resp-series-num", seriesNum)
 		span.Set("resp-point-num", pointNum)
+		if strippedAny {
+			metric.SystemLabelAdd(ctx, metric.SystemLabelStripped)
+			var (
+				merged     bool
+				collisions int
+			)
+			if matrix, merged, collisions = systemlabel.MergeMatrix(matrix, salted, !relabeled); merged {
+				metric.SystemLabelAdd(ctx, metric.SystemLabelMerged)
+			}
+			metric.SystemLabelAddN(ctx, collisionAction(relabeled), collisions)
+		}
 		return matrix, isPartial, nil
 	}
 
 	return nil, false, nil
+}
+
+// collisionAction names a salted-series collision by whether the expression rewrote labels itself.
+func collisionAction(relabeled bool) string {
+	if relabeled {
+		return metric.SystemLabelSaltedCollisionRelabel
+	}
+	return metric.SystemLabelSaltedCollision
 }
 
 // responseError 让即时查询和区间查询把同一种后端拒收归为同一类错误。
@@ -569,7 +602,7 @@ func (i *Instance) vmQuery(
 	params["prefer_storage"] = PreferStorage
 
 	// body 增加 bkdata auth 信息
-	auth, headers, err := bkapi.QueryAuth(ctx, i.bkData, user.TenantID, i.headers)
+	auth, headers, err := bkapi.QueryAuthForUser(ctx, i.bkData, user, i.headers)
 	if err != nil {
 		return err
 	}
@@ -731,23 +764,51 @@ func (i *Instance) DirectQueryRange(
 		return nil, false, err
 	}
 
+	// Taken before the storage call: the query params live in a cache whose entries expire (a minute by default), and a
+	// query running longer would read fresh, empty params afterwards.
+	keepLabels, relabels := keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels
 	err = i.vmQuery(ctx, string(sql), vmResp, span)
 	if err != nil {
 		return nil, false, err
 	}
 
-	result, isPartial, err := i.matrixFormat(ctx, vmResp, span)
+	result, isPartial, err := i.matrixFormat(ctx, vmResp, span, keepLabels, relabels)
 
 	var responseVMClusterList []string
-	if vmResp != nil && vmResp.Data.VmQueryCluster != nil {
+	if vmResp.Data.VmQueryCluster != nil {
 		responseVMClusterList = vmResp.Data.VmQueryCluster.StorageClusterList
 	}
 	missing := spanSetStorageListDiff(span, vmExpand.RtDetailList, responseVMClusterList)
-	if err == nil && len(missing) > 0 {
-		metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+	if err == nil {
+		isPartial = vmResp.queryPartial(ctx, isPartial)
+		if len(missing) > 0 {
+			metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+		}
 	}
 
 	return result, isPartial, err
+}
+
+// queryPartial combines the VM partial flag with BKBase's per-RT errors.
+func (resp *VmResponse) queryPartial(ctx context.Context, partial bool) bool {
+	rtErrors := resp.Data.ResultTableErrorMap
+	if len(rtErrors) == 0 {
+		return partial
+	}
+	const maxRTDetails = 3
+	tables := slices.Sorted(maps.Keys(rtErrors))
+	var reasons []string
+	if existing := metadata.GetStatus(ctx); existing != nil && existing.Message != "" {
+		reasons = append(reasons, existing.Message)
+	}
+	for _, rt := range tables[:min(len(tables), maxRTDetails)] {
+		reasons = append(reasons, rt+": "+rtErrors[rt])
+	}
+	if omitted := len(tables) - maxRTDetails; omitted > 0 {
+		reasons = append(reasons, fmt.Sprintf("+%d RT", omitted))
+	}
+	metadata.SetStatus(ctx, metadata.QueryTsPartial, strings.Join(reasons, "; "))
+	return true
 }
 
 // DirectQuery keeps the legacy instant-query interface and intentionally drops
@@ -812,21 +873,26 @@ func (i *Instance) DirectQueryWithPartial(
 		return nil, false, err
 	}
 
+	// Taken before the storage call, as in DirectQueryRange.
+	keepLabels, relabels := keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels
 	err = i.vmQuery(ctx, string(sql), vmResp, span)
 	if err != nil {
 		return nil, false, err
 	}
 
-	result, err := i.vectorFormat(ctx, vmResp, span)
+	result, err := i.vectorFormat(ctx, vmResp, span, keepLabels, relabels)
 	isPartial := len(vmResp.Data.List) > 0 && vmResp.Data.List[0].IsPartial
 
 	var responseVMClusterList []string
-	if vmResp != nil && vmResp.Data.VmQueryCluster != nil {
+	if vmResp.Data.VmQueryCluster != nil {
 		responseVMClusterList = vmResp.Data.VmQueryCluster.StorageClusterList
 	}
 	missing := spanSetStorageListDiff(span, vmExpand.RtDetailList, responseVMClusterList)
-	if err == nil && len(missing) > 0 {
-		metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+	if err == nil {
+		isPartial = vmResp.queryPartial(ctx, isPartial)
+		if len(missing) > 0 {
+			metadata.AddStorageCoverageReason(ctx, storageCoverageReason(missing))
+		}
 	}
 
 	return result, isPartial, err
@@ -882,6 +948,13 @@ func (i *Instance) QuerySeries(ctx context.Context, query *metadata.Query, start
 	}
 
 	series, err = i.seriesFormat(ctx, resp, span)
+	// The system label is listed only when the request names it (query.Source carries the requested keys), and hidden
+	// only for a table that has had a switchover.
+	if listingMaySalt(query) && systemlabel.Hidden(systemlabel.Salt, slices.Contains(query.Source, systemlabel.Salt)) {
+		for _, s := range series {
+			delete(s, systemlabel.Salt)
+		}
+	}
 	return series, err
 }
 
@@ -936,7 +1009,30 @@ func (i *Instance) QueryLabelNames(ctx context.Context, query *metadata.Query, s
 		return nil, err
 	}
 
-	return i.labelFormat(ctx, resp, span)
+	names, err := i.labelFormat(ctx, resp, span)
+	if err != nil {
+		return nil, err
+	}
+	// The system label is not a dimension users pick; it is listed only by asking for its values explicitly. A table
+	// that never had a switchover lists its labels as they are.
+	if !listingMaySalt(query) {
+		return names, nil
+	}
+	return systemlabel.WithoutSalt(names), nil
+}
+
+// keepSystemLabels tells the result paths to leave the system label in: the request decided it away
+// (QueryParams.SystemLabelActive unset) or its expression uses the label itself.
+func keepSystemLabels(ctx context.Context) bool {
+	params := metadata.GetQueryParams(ctx)
+	return !params.SystemLabelActive || params.KeepSystemLabels
+}
+
+// listingMaySalt decides for a series or label listing of one table: the switch is on and the table has a salt
+// switchover. The time range is not looked at: VictoriaMetrics answers these listings from per-day or, over more than
+// 40 days, global indexes, which reach outside the range asked for.
+func listingMaySalt(query *metadata.Query) bool {
+	return systemlabel.Enabled() && len(query.SaltSwitchovers) > 0
 }
 
 func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, name string, start, end time.Time) (res []string, err error) {
@@ -1004,7 +1100,8 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 
 		err = i.vmQuery(ctx, string(sql), resp, span)
 		if err == nil {
-			series, _, err := i.matrixFormat(ctx, resp, span)
+			// count(...) by (name): the only label is the requested one, the system label included when asked for.
+			series, _, err := i.matrixFormat(ctx, resp, span, true, false)
 			if err == nil {
 				lbsMap := set.New[string]()
 				for _, s := range series {

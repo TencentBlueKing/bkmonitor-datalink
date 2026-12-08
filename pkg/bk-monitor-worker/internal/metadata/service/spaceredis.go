@@ -204,6 +204,11 @@ type SpacePusher struct {
 	// Populated before a periodic task shares this pusher across spaces. Read-only during refresh.
 	clusterDataIDs  map[uint]struct{}
 	bkciBizTableIDs []string
+	spacesByUID     map[string]*space.Space
+	logTables       map[int]map[string][]string
+	bkciLevelTables map[string][]string
+	bkciAliases     map[string]map[string]string
+	bkciCrossTables map[string]map[string][]string
 }
 
 // SpaceTableIdValues stores redis values keyed by result table ID.
@@ -357,7 +362,7 @@ func (s *SpacePusher) PushDataLabelTableIds(bkTenantId string, tableIdList []str
 
 	}
 
-	return s.pushDataLabelMappings(dlRtsMap)
+	return s.pushDataLabelMappings(dlRtsMap, len(tableIdList) == 0)
 }
 
 // PushNamedDataLabels rebuilds the complete RT mapping for each requested label.
@@ -366,10 +371,10 @@ func (s *SpacePusher) PushNamedDataLabels(tenantID string, labels []string) erro
 	if err != nil {
 		return err
 	}
-	return s.pushDataLabelMappings(mappings)
+	return s.pushDataLabelMappings(mappings, false)
 }
 
-func (s *SpacePusher) pushDataLabelMappings(dlRtsMap map[string][]string) error {
+func (s *SpacePusher) pushDataLabelMappings(dlRtsMap map[string][]string, fullRefresh bool) error {
 	// 如果数据标签和结果表的映射关系为空，则直接返回
 	if len(dlRtsMap) == 0 {
 		logger.Infof("pushDataLabelMappings: data label and table id map is empty, skip push redis data_label_to_result_table,")
@@ -379,25 +384,33 @@ func (s *SpacePusher) pushDataLabelMappings(dlRtsMap map[string][]string) error 
 	client := redis.GetStorageRedisInstance()
 	// TODO: 待旁路没有问题，可以移除的逻辑
 	key := cfg.DataLabelToResultTableKey
-	for dl, rts := range dlRtsMap {
-		// 二段式补充
-		for idx, value := range rts {
-			rts[idx] = reformatTableId(value)
+	const labelBatchSize = 500
+	for _, labels := range slicex.ChunkSlice(mapx.GetMapKeys(dlRtsMap), labelBatchSize) {
+		var cached []any
+		if fullRefresh {
+			var err error
+			cached, err = client.HMGet(key, labels...)
+			if err != nil {
+				return errors.Wrap(err, "read cached data label mappings")
+			}
 		}
-
-		rtsStr, err := jsonx.MarshalString(rts)
-		if err != nil {
-			logger.Errorf("pushDataLabelMappings: marshal data_label_to_result_table dl->[%s], rts->[%s], error->[%s]", dl, rts, err)
-			return err
+		for i, label := range labels {
+			rts := dlRtsMap[label]
+			for idx, value := range rts {
+				rts[idx] = reformatTableId(value)
+			}
+			payload, err := jsonx.MarshalString(rts)
+			if err != nil {
+				return errors.Wrapf(err, "marshal data label %q", label)
+			}
+			if fullRefresh && cached[i] == payload {
+				continue
+			}
+			// 变化候选沿用单字段的最新值比较、JSON 等价判断和发布语义。
+			if _, err := client.HSetWithCompareAndPublish(key, label, payload, cfg.DataLabelToResultTableChannel, label); err != nil {
+				return errors.Wrapf(err, "push data label %q", label)
+			}
 		}
-		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Publish操作
-		logger.Infof("pushDataLabelMappings: start push redis data_label_to_result_table, key->[%s], data_label->[%s], result_table->[%s], channel_name->[%s],channel_key->[%s]", key, dl, rtsStr, cfg.DataLabelToResultTableChannel, dl)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, dl, rtsStr, cfg.DataLabelToResultTableChannel, dl)
-		if err != nil {
-			logger.Errorf("pushDataLabelMappings: push redis data_label_to_result_table error, dl->[%s], rts->[%s], error->[%s]", dl, rts, err)
-			return err
-		}
-		logger.Infof("pushDataLabelMappings: push redis data_label_to_result_table and publish, data_label->[%s], result_table->[%s], isSuccess->[%v]", dl, rtsStr, isSuccess)
 	}
 
 	logger.Infof("pushDataLabelMappings: push data_label table_id data successfully")
@@ -1199,25 +1212,26 @@ func (s *SpacePusher) composeTableIdFields(bkTenantId string, tableIds []string)
 
 	// 记录查询开始时间
 	startTime := time.Now()
-	offset := 0
+	var lastID uint
 	batchNum := 1
 	totalRecords := 0
 
 	for {
-		logger.Infof("composeTableIdFields: Querying ResultTableField batch %d, offset: %d, limit: %d", batchNum, offset, queryConfig.BatchSize)
+		logger.Infof("composeTableIdFields: Querying ResultTableField batch %d, after id: %d, limit: %d", batchNum, lastID, queryConfig.BatchSize)
 
-		// 执行当前批次的查询，使用 Limit 和 Offset 进行分页
+		// 执行当前批次的查询，按主键继续读取下一批
 		var batchRtfList []resulttable.ResultTableField
 		query := resulttable.NewResultTableFieldQuerySet(db).
-			Select(resulttable.ResultTableFieldDBSchema.TableID, resulttable.ResultTableFieldDBSchema.FieldName).
+			Select(resulttable.ResultTableFieldDBSchema.Id, resulttable.ResultTableFieldDBSchema.TableID, resulttable.ResultTableFieldDBSchema.FieldName).
 			TagEq(models.ResultTableFieldTagMetric).
 			TableIDIn(tableIds...).
 			BkTenantIdEq(bkTenantId).
-			Limit(queryConfig.BatchSize).
-			Offset(offset)
+			IdGt(lastID).
+			OrderAscById().
+			Limit(queryConfig.BatchSize)
 
 		if err := query.All(&batchRtfList); err != nil {
-			logger.Errorf("composeTableIdFields: Failed to query ResultTableField batch %d (offset: %d): %v", batchNum, offset, err)
+			logger.Errorf("composeTableIdFields: Failed to query ResultTableField batch %d (after id: %d): %v", batchNum, lastID, err)
 			return nil, err
 		}
 
@@ -1241,7 +1255,7 @@ func (s *SpacePusher) composeTableIdFields(bkTenantId string, tableIds []string)
 		}
 
 		// 准备下一批次
-		offset += queryConfig.BatchSize
+		lastID = batchRtfList[len(batchRtfList)-1].Id
 		batchNum++
 
 		// 批次间延迟
@@ -1733,10 +1747,9 @@ func (s *SpacePusher) pushBkccSpaceTableIds(bkTenantId, spaceType, spaceId strin
 		key := cfg.SpaceToResultTableKey
 		logger.Infof("pushBkccSpaceTableIds:push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v]", key, redisKey, valuesStr)
 
-		channelName := fmt.Sprintf("%s__%s", spaceType, spaceId)
 		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Set & Publish
-		logger.Infof("pushBkccSpaceTableIds:start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, channelName)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, channelName)
+		logger.Infof("pushBkccSpaceTableIds:start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
+		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
 		if err != nil {
 			return false, errors.Wrapf(err, "pushBkccSpaceTableIds:push bkcc space [%s] value [%v] failed", redisKey, valuesStr)
 		}
@@ -1827,10 +1840,9 @@ func (s *SpacePusher) pushBkciSpaceTableIds(bkTenantId, spaceType, spaceId strin
 		}
 		// TODO: 待旁路没有问题，可以移除的逻辑
 		key := cfg.SpaceToResultTableKey
-		channelName := fmt.Sprintf("%s__%s", spaceType, spaceId)
 		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Set & Publish
-		logger.Infof("pushBkciSpaceTableIds:start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, channelName)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, channelName)
+		logger.Infof("pushBkciSpaceTableIds:start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
+		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
 		if err != nil {
 			return false, errors.Wrapf(err, "push bkci space [%s] value [%v] failed", redisKey, valuesStr)
 		}
@@ -1899,10 +1911,9 @@ func (s *SpacePusher) pushBksaasSpaceTableIds(bkTenantId, spaceType, spaceId str
 		}
 		// TODO: 待旁路没有问题，可以移除的逻辑
 		key := cfg.SpaceToResultTableKey
-		channelName := fmt.Sprintf("%s__%s", spaceType, spaceId)
 		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Set & Publish
-		logger.Infof("pushBksaasSpaceTableIds: start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, channelName)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, channelName)
+		logger.Infof("pushBksaasSpaceTableIds: start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
+		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
 		if err != nil {
 			return false, errors.Wrapf(err, "push bksaas space [%s] value [%v] failed", redisKey, valuesStr)
 		}
@@ -1959,9 +1970,11 @@ func (s *SpacePusher) composeRecordRuleTableIdValue(spaceType, spaceId, tableId 
 func (s *SpacePusher) ComposeVMShortLinkTableIdValuesBySpace(shortLinkRecords []space.VMShortLinkRecord, spaceList []space.Space) SpaceTableIdValuesBySpace {
 	valuesBySpace := make(SpaceTableIdValuesBySpace)
 	spacesByTypeAndTenant := make(map[string][]space.Space)
+	spaceIndex := make(map[string]int, len(spaceList))
 	spacesByTenant := make(map[string][]space.Space)
 	// 提前构建不同维度的空间索引，后续根据 query_router_config 快速确定全局短链路覆盖范围。
-	for _, sp := range spaceList {
+	for i, sp := range spaceList {
+		spaceIndex[SpaceRouteKeyWithTenant(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)] = i
 		key := vmShortLinkGlobalSpaceKey(sp.SpaceTypeId, sp.BkTenantId)
 		spacesByTypeAndTenant[key] = append(spacesByTypeAndTenant[key], sp)
 		spacesByTenant[sp.BkTenantId] = append(spacesByTenant[sp.BkTenantId], sp)
@@ -1969,19 +1982,27 @@ func (s *SpacePusher) ComposeVMShortLinkTableIdValuesBySpace(shortLinkRecords []
 
 	for _, record := range shortLinkRecords {
 		if record.IsGlobal {
-			routerConfig := s.parseVMShortLinkQueryRouterConfig(record)
+			routerConfig, err := parseQueryRouterConfig(record.QueryRouterConfig, record.SpaceType)
+			if err != nil {
+				logger.Warnf("skip invalid short link query_router_config, tenant [%s], table [%s]: %v", record.BkTenantId, record.TableId, err)
+				continue
+			}
 			targetSpaces := s.getVMShortLinkTargetSpaces(routerConfig, record.BkTenantId, spacesByTypeAndTenant, spacesByTenant)
-			for _, sp := range targetSpaces {
-				filters := []map[string]any{}
-				// 全局短链路的所属空间可直接访问；扩展到其他空间时必须带 filter，避免查询范围放大。
-				if sp.SpaceTypeId != record.SpaceType || sp.SpaceId != record.SpaceId {
-					filters = s.buildVMShortLinkGlobalFilters(sp, routerConfig)
+			// 共享范围可以与归属空间类型不同，归属空间始终参与短链路路由。
+			if routerConfig.SpaceType != models.SpaceTypeAll && routerConfig.SpaceType != record.SpaceType {
+				if i, ok := spaceIndex[SpaceRouteKeyWithTenant(record.BkTenantId, record.SpaceType, record.SpaceId)]; ok {
+					filters := routerConfig.filters(spaceList[i], true, true)
+					s.addTableRoute(valuesBySpace, record.BkTenantId, record.SpaceType, record.SpaceId, record.TableId, filters)
 				}
-				s.addVMShortLinkTableIdValue(valuesBySpace, sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, record.TableId, filters)
+			}
+			for _, sp := range targetSpaces {
+				isOwner := sp.SpaceTypeId == record.SpaceType && sp.SpaceId == record.SpaceId
+				filters := routerConfig.filters(sp, isOwner, true)
+				s.addTableRoute(valuesBySpace, sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, record.TableId, filters)
 			}
 			continue
 		}
-		s.addVMShortLinkTableIdValue(valuesBySpace, record.BkTenantId, record.SpaceType, record.SpaceId, record.TableId, nil)
+		s.addTableRoute(valuesBySpace, record.BkTenantId, record.SpaceType, record.SpaceId, record.TableId, nil)
 	}
 	return valuesBySpace
 }
@@ -1996,21 +2017,7 @@ type queryRouterConfig struct {
 	SpaceType   string `json:"space_type"`
 	FilterKey   string `json:"filter_key"`
 	FilterValue string `json:"filter_value"`
-}
-
-func (s *SpacePusher) parseVMShortLinkQueryRouterConfig(record space.VMShortLinkRecord) queryRouterConfig {
-	config, err := parseQueryRouterConfig(record.QueryRouterConfig, record.SpaceType)
-	if err == nil {
-		return config
-	}
-
-	// VM 短链路历史上对异常存量配置采用默认路由，保持该容错行为；
-	// 日志全局表则由调用方跳过异常 option，避免错误配置扩大查询范围。
-	logger.Errorf(
-		"parse vm short link query_router_config failed, table_id [%s], config [%s], err: %s, use default value",
-		record.TableId, record.QueryRouterConfig, err,
-	)
-	return config
+	ExemptOwner *bool  `json:"exempt_owner,omitempty"`
 }
 
 func (s *SpacePusher) getVMShortLinkTargetSpaces(
@@ -2030,25 +2037,24 @@ func vmShortLinkGlobalSpaceKey(spaceType, bkTenantId string) string {
 	return fmt.Sprintf("%s|%s", spaceType, bkTenantId)
 }
 
-func (s *SpacePusher) buildVMShortLinkGlobalFilters(sp space.Space, config queryRouterConfig) []map[string]any {
-	switch config.FilterValue {
-	case vmShortLinkFilterValueSpaceID:
-		return []map[string]any{{config.FilterKey: sp.SpaceId}}
-	case vmShortLinkFilterValueBkBizID:
-		return []map[string]any{{config.FilterKey: s.getVMShortLinkBkBizIDFilterValue(sp)}}
-	default:
-		return []map[string]any{}
+// filters 返回 nil 时保留已有归属路由；空切片表示显式豁免。
+func (config queryRouterConfig) filters(sp space.Space, isOwner, shortLink bool) []map[string]any {
+	if isOwner {
+		if config.ExemptOwner == nil && !shortLink {
+			return nil
+		}
+		if config.ExemptOwner == nil || *config.ExemptOwner {
+			return []map[string]any{}
+		}
 	}
+	value := sp.SpaceId
+	if config.FilterValue == vmShortLinkFilterValueBkBizID && sp.SpaceTypeId != models.SpaceTypeBKCC {
+		value = strconv.Itoa(-sp.Id)
+	}
+	return []map[string]any{{config.FilterKey: value}}
 }
 
-func (s *SpacePusher) getVMShortLinkBkBizIDFilterValue(sp space.Space) string {
-	if sp.SpaceTypeId == models.SpaceTypeBKCC {
-		return sp.SpaceId
-	}
-	return strconv.Itoa(-sp.Id)
-}
-
-func (s *SpacePusher) addVMShortLinkTableIdValue(valuesBySpace SpaceTableIdValuesBySpace, bkTenantId, spaceType, spaceId, tableId string, filters []map[string]any) {
+func (s *SpacePusher) addTableRoute(valuesBySpace SpaceTableIdValuesBySpace, bkTenantId, spaceType, spaceId, tableId string, filters []map[string]any) {
 	key := SpaceRouteKeyWithTenant(bkTenantId, spaceType, spaceId)
 	if _, ok := valuesBySpace[key]; !ok {
 		valuesBySpace[key] = make(SpaceTableIdValues)
@@ -2060,9 +2066,8 @@ func (s *SpacePusher) addVMShortLinkTableIdValue(valuesBySpace SpaceTableIdValue
 	valuesBySpace[key][reformattedTableId] = map[string]any{"filters": filters}
 }
 
-// ComposeLogGlobalTableIdValuesBySpace 按 query_router_config 组装 ES/Doris 日志全局表路由。
-// 归属业务继续使用普通 ES/Doris 路由的空 filters；这里只补充其他目标空间的过滤路由。
-func (s *SpacePusher) ComposeLogGlobalTableIdValuesBySpace(
+// ComposeGlobalTableIdValuesBySpace 按结果表的 query_router_config 组装全局路由。
+func (s *SpacePusher) ComposeGlobalTableIdValuesBySpace(
 	options []resulttable.ResultTableOption,
 	resultTables []resulttable.ResultTable,
 	spaceList []space.Space,
@@ -2070,7 +2075,7 @@ func (s *SpacePusher) ComposeLogGlobalTableIdValuesBySpace(
 	valuesBySpace := make(SpaceTableIdValuesBySpace)
 	resultTablesByTenant := make(map[string]map[string]resulttable.ResultTable)
 	for _, rt := range resultTables {
-		if !isEligibleLogGlobalResultTable(rt) {
+		if !rt.IsEnable || rt.IsDeleted {
 			continue
 		}
 		if _, ok := resultTablesByTenant[rt.BkTenantId]; !ok {
@@ -2082,7 +2087,7 @@ func (s *SpacePusher) ComposeLogGlobalTableIdValuesBySpace(
 	spacesByTypeAndTenant := make(map[string][]space.Space)
 	spacesByTenant := make(map[string][]space.Space)
 	for _, sp := range spaceList {
-		if !isSupportedLogGlobalSpaceType(sp.SpaceTypeId) {
+		if !isSupportedGlobalSpaceType(sp.SpaceTypeId) {
 			continue
 		}
 		key := vmShortLinkGlobalSpaceKey(sp.SpaceTypeId, sp.BkTenantId)
@@ -2096,10 +2101,10 @@ func (s *SpacePusher) ComposeLogGlobalTableIdValuesBySpace(
 			continue
 		}
 
-		config, err := parseLogGlobalQueryRouterConfig(option)
+		config, err := parseGlobalQueryRouterConfig(option)
 		if err != nil {
 			logger.Warnf(
-				"compose log global table ids: invalid query_router_config skipped, tenant [%s], table_id [%s], error [%s]",
+				"compose global table ids: invalid query_router_config skipped, tenant [%s], table_id [%s], error [%s]",
 				option.BkTenantId, option.TableID, err,
 			)
 			continue
@@ -2110,43 +2115,24 @@ func (s *SpacePusher) ComposeLogGlobalTableIdValuesBySpace(
 			targetSpaces = spacesByTenant[option.BkTenantId]
 		}
 		for _, sp := range targetSpaces {
-			bkBizID, err := getLogGlobalSpaceBkBizID(sp)
+			bkBizID, err := getSpaceRouteBizID(sp)
 			if err != nil {
 				logger.Warnf(
-					"compose log global table ids: get space bk_biz_id failed, tenant [%s], space_type [%s], space_id [%s], error [%s]",
+					"compose global table ids: get space bk_biz_id failed, tenant [%s], space_type [%s], space_id [%s], error [%s]",
 					sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, err,
 				)
 				continue
 			}
-			// 预取路由最后合并。归属业务不能在这里写入，否则会覆盖普通 ES/Doris 的无过滤路由。
-			if rt.BkBizId == bkBizID {
-				continue
-			}
-
-			// space_to_result_table 的查询端按 []map[string]string 反序列化 filters，
-			// bk_biz_id 必须保持字符串，不能照搬 Python 侧的 JSON number。
-			var filterValue any = strconv.Itoa(bkBizID)
-			if config.FilterValue == vmShortLinkFilterValueSpaceID {
-				filterValue = sp.SpaceId
-			}
-			key := SpaceRouteKeyWithTenant(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
-			if _, ok := valuesBySpace[key]; !ok {
-				valuesBySpace[key] = make(SpaceTableIdValues)
-			}
-			valuesBySpace[key][reformatTableId(option.TableID)] = map[string]any{
-				"filters": []map[string]any{{config.FilterKey: filterValue}},
+			filters := config.filters(sp, rt.BkBizId == bkBizID, false)
+			if filters != nil {
+				s.addTableRoute(valuesBySpace, sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, option.TableID, filters)
 			}
 		}
 	}
 	return valuesBySpace
 }
 
-func isEligibleLogGlobalResultTable(rt resulttable.ResultTable) bool {
-	return rt.IsEnable && !rt.IsDeleted &&
-		(rt.DefaultStorage == models.StorageTypeES || rt.DefaultStorage == models.StorageTypeDoris)
-}
-
-func isSupportedLogGlobalSpaceType(spaceType string) bool {
+func isSupportedGlobalSpaceType(spaceType string) bool {
 	return spaceType == models.SpaceTypeBKCC || spaceType == models.SpaceTypeBKCI || spaceType == models.SpaceTypeBKSAAS
 }
 
@@ -2158,7 +2144,7 @@ func defaultQueryRouterConfig(defaultSpaceType string) queryRouterConfig {
 	}
 }
 
-// parseQueryRouterConfig 对齐 VMShortLinkRecord.normalize_query_router_config：
+// parseQueryRouterConfig 与 metadata 的通用 query_router_config 解析保持一致：
 // 缺失或空值使用调用方默认值，space_type/filter_value 仅接受当前协议支持的取值。
 func parseQueryRouterConfig(rawConfigJSON, defaultSpaceType string) (queryRouterConfig, error) {
 	config := defaultQueryRouterConfig(defaultSpaceType)
@@ -2187,9 +2173,7 @@ func parseQueryRouterConfig(rawConfigJSON, defaultSpaceType string) (queryRouter
 		}
 	}
 	if !isValidQueryRouterSpaceType(config.SpaceType) {
-		invalidSpaceType := config.SpaceType
-		config.SpaceType = defaultSpaceType
-		return config, errors.Errorf("space_type [%s] is invalid", invalidSpaceType)
+		return config, errors.Errorf("space_type [%s] is invalid", config.SpaceType)
 	}
 
 	if value, ok := rawConfig["filter_key"]; ok && value != nil {
@@ -2212,9 +2196,14 @@ func parseQueryRouterConfig(rawConfigJSON, defaultSpaceType string) (queryRouter
 		}
 	}
 	if config.FilterValue != vmShortLinkFilterValueSpaceID && config.FilterValue != vmShortLinkFilterValueBkBizID {
-		invalidFilterValue := config.FilterValue
-		config.FilterValue = vmShortLinkFilterValueBkBizID
-		return config, errors.Errorf("filter_value [%s] is invalid", invalidFilterValue)
+		return config, errors.Errorf("filter_value [%s] is invalid", config.FilterValue)
+	}
+	if raw, exists := rawConfig["exempt_owner"]; exists {
+		exempt, ok := raw.(bool)
+		if !ok {
+			return config, errors.New("exempt_owner must be a boolean")
+		}
+		config.ExemptOwner = &exempt
 	}
 	return config, nil
 }
@@ -2225,8 +2214,11 @@ func isValidQueryRouterSpaceType(spaceType string) bool {
 		spaceType == models.SpaceTypeDefault || spaceType == models.SpaceTypeAll
 }
 
-func parseLogGlobalQueryRouterConfig(option resulttable.ResultTableOption) (queryRouterConfig, error) {
+func parseGlobalQueryRouterConfig(option resulttable.ResultTableOption) (queryRouterConfig, error) {
 	config := defaultQueryRouterConfig(models.SpaceTypeAll)
+	if option.Value == "" {
+		return config, errors.New("query_router_config is empty")
+	}
 	if option.ValueType != "dict" {
 		return config, errors.Errorf("value_type [%s] is not dict", option.ValueType)
 	}
@@ -2235,13 +2227,13 @@ func parseLogGlobalQueryRouterConfig(option resulttable.ResultTableOption) (quer
 	if err != nil {
 		return config, err
 	}
-	if !isSupportedLogGlobalSpaceType(config.SpaceType) && config.SpaceType != models.SpaceTypeAll {
+	if !isSupportedGlobalSpaceType(config.SpaceType) && config.SpaceType != models.SpaceTypeAll {
 		return config, errors.Errorf("space_type [%s] is not supported", config.SpaceType)
 	}
 	return config, nil
 }
 
-func getLogGlobalSpaceBkBizID(sp space.Space) (int, error) {
+func getSpaceRouteBizID(sp space.Space) (int, error) {
 	if sp.SpaceTypeId == models.SpaceTypeBKCC {
 		bkBizID, err := strconv.Atoi(sp.SpaceId)
 		if err != nil {
@@ -2252,76 +2244,44 @@ func getLogGlobalSpaceBkBizID(sp space.Space) (int, error) {
 	return -sp.Id, nil
 }
 
-// ComposeEsTableIds 组装关联的ES结果表
+// ComposeEsTableIds 组装关联的 ES 结果表。保留方法调用，供错误路径测试替换。
+//
+//go:noinline
 func (s *SpacePusher) ComposeEsTableIds(spaceType, spaceId string) (map[string]map[string]any, error) {
-	logger.Infof("start to push es table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
-	bizId, err := s.getBizIdBySpace(spaceType, spaceId)
-	if err != nil {
-		return nil, errors.Wrapf(err, "compose es table_id, get biz_id by space failed, space_type [%s], space_id [%s]", spaceType, spaceId)
-	}
-	db := mysql.GetDBSession().DB
-	var rtList []resulttable.ResultTable
-	if err := resulttable.NewResultTableQuerySet(db).Select(resulttable.ResultTableDBSchema.TableId).BkBizIdEq(bizId).DefaultStorageEq(models.StorageTypeES).IsDeletedEq(false).IsEnableEq(true).All(&rtList); err != nil {
-		return nil, err
-	}
-	dataValues := make(map[string]map[string]any)
-	for _, rt := range rtList {
-		// dataValues[rt.TableId] = map[string]interface{}{"filters": []interface{}{}}
-		options := FilterBuildContext{
-			SpaceType: spaceType,
-			SpaceId:   spaceId,
-			TableId:   rt.TableId,
-		}
-		// 使用统一抽象方法生成filters
-		filters := s.buildFiltersByUsage(options, UsageComposeEsTableIds)
-		dataValues[rt.TableId] = map[string]any{"filters": filters}
-	}
-
-	// 二段式校验&补充
-	dataValuesToRedis := make(map[string]map[string]any)
-	for tid, values := range dataValues {
-		reformattedTid := reformatTableId(tid)
-		dataValuesToRedis[reformattedTid] = values
-	}
-
-	return dataValuesToRedis, nil
+	return s.composeLogTableIDs(spaceType, spaceId, models.StorageTypeES, UsageComposeEsTableIds)
 }
 
-// ComposeDorisTableIds 组装关联的Doris结果表
+// ComposeDorisTableIds 组装关联的 Doris 结果表。保留方法调用，供错误路径测试替换。
+//
+//go:noinline
 func (s *SpacePusher) ComposeDorisTableIds(spaceType, spaceId string) (map[string]map[string]any, error) {
-	logger.Infof("ComposeDorisTableIds: start to push doris table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
-	bizId, err := s.getBizIdBySpace(spaceType, spaceId)
-	if err != nil {
-		return nil, errors.Wrapf(err, "ComposeDorisTableIds: compose doris table_id, get biz_id by space failed, space_type [%s], space_id [%s]", spaceType, spaceId)
-	}
+	return s.composeLogTableIDs(spaceType, spaceId, models.StorageTypeDoris, UsageComposeDorisTableIds)
+}
 
-	db := mysql.GetDBSession().DB
-	var rtList []resulttable.ResultTable
-	if err := resulttable.NewResultTableQuerySet(db).Select(resulttable.ResultTableDBSchema.TableId).BkBizIdEq(bizId).DefaultStorageEq(models.StorageTypeDoris).IsDeletedEq(false).IsEnableEq(true).All(&rtList); err != nil {
+func (s *SpacePusher) composeLogTableIDs(spaceType, spaceID, storageType string, usage FilterUsage) (SpaceTableIdValues, error) {
+	bizID, err := s.getBizIdBySpace(spaceType, spaceID)
+	if err != nil {
 		return nil, err
 	}
-	dataValues := make(map[string]map[string]any)
-	for _, rt := range rtList {
-		// dataValues[rt.TableId] = map[string]interface{}{"filters": []interface{}{}}
-		options := FilterBuildContext{
-			SpaceType: spaceType,
-			SpaceId:   spaceId,
-			TableId:   rt.TableId,
-		}
-		// 使用统一抽象方法生成filters
-		filters := s.buildFiltersByUsage(options, UsageComposeDorisTableIds)
-		dataValues[rt.TableId] = map[string]any{"filters": filters}
+	if tables, ok := s.logTables[bizID]; ok {
+		return s.logTableValues(spaceType, spaceID, tables[storageType], usage), nil
 	}
-
-	// 二段式校验&补充
-	dataValuesToRedis := make(map[string]map[string]any)
-	for tid, values := range dataValues {
-		reformattedTid := reformatTableId(tid)
-		dataValuesToRedis[reformattedTid] = values
+	var ids []string
+	err = mysql.GetDBSession().DB.Model(&resulttable.ResultTable{}).
+		Where("bk_biz_id = ? AND default_storage = ? AND is_deleted = ? AND is_enable = ?", bizID, storageType, false, true).
+		Pluck("table_id", &ids).Error
+	if err != nil {
+		return nil, err
 	}
-	logger.Infof("ComposeDorisTableIds: compose doris table_id successfully, data_values->[%v]", dataValues)
+	return s.logTableValues(spaceType, spaceID, ids, usage), nil
+}
 
-	return dataValuesToRedis, nil
+func (s *SpacePusher) logTableValues(spaceType, spaceID string, ids []string, usage FilterUsage) SpaceTableIdValues {
+	values := make(SpaceTableIdValues, len(ids))
+	for _, id := range ids {
+		values[reformatTableId(id)] = map[string]any{"filters": s.buildFiltersByUsage(FilterBuildContext{SpaceType: spaceType, SpaceId: spaceID, TableId: id}, usage)}
+	}
+	return values
 }
 
 // ComposeRelatedBkciTableIds 组装关联的BKCI类型的es/doris结果表
@@ -2350,40 +2310,31 @@ func (s *SpacePusher) ComposeRelatedBkciTableIds(spaceType, spaceId string) (map
 		return nil, nil
 	}
 
-	db := mysql.GetDBSession().DB
-	var rtList []resulttable.ResultTable
-	// 查询DB中符合条件的结果表
-	if err := resulttable.NewResultTableQuerySet(db).
-		Select(resulttable.ResultTableDBSchema.TableId).
-		BkBizIdIn(bizIdsList...).
-		DefaultStorageIn(models.StorageTypeES, models.StorageTypeDoris).
-		IsDeletedEq(false).
-		IsEnableEq(true).
-		All(&rtList); err != nil {
+	// 旧业务 ID 可能来自进程缓存；预取未覆盖时沿用关联业务的原查询。
+	if s.logTables != nil {
+		var ids []string
+		covered := true
+		for _, bizID := range bizIdsList {
+			tables, ok := s.logTables[bizID]
+			if !ok {
+				covered = false
+				break
+			}
+			ids = append(ids, tables[models.StorageTypeES]...)
+			ids = append(ids, tables[models.StorageTypeDoris]...)
+		}
+		if covered {
+			return s.logTableValues(spaceType, spaceId, ids, UsageComposeEsBkciTableIds), nil
+		}
+	}
+	var ids []string
+	err = mysql.GetDBSession().DB.Model(&resulttable.ResultTable{}).
+		Where("bk_biz_id IN (?) AND default_storage IN (?) AND is_deleted = ? AND is_enable = ?", bizIdsList, []string{models.StorageTypeES, models.StorageTypeDoris}, false, true).
+		Pluck("table_id", &ids).Error
+	if err != nil {
 		return nil, err
 	}
-
-	dataValues := make(map[string]map[string]any)
-	for _, rt := range rtList {
-		// dataValues[rt.TableId] = map[string]interface{}{"filters": []interface{}{}}
-		options := FilterBuildContext{
-			SpaceType: spaceType,
-			SpaceId:   spaceId,
-			TableId:   rt.TableId,
-		}
-		// 使用统一抽象方法生成filters
-		filters := s.buildFiltersByUsage(options, UsageComposeEsBkciTableIds)
-		dataValues[rt.TableId] = map[string]any{"filters": filters}
-	}
-
-	// 二段式校验&补充
-	dataValuesToRedis := make(map[string]map[string]any)
-	for tid, values := range dataValues {
-		reformattedTid := reformatTableId(tid)
-		dataValuesToRedis[reformattedTid] = values
-	}
-	logger.Infof("ComposeRelatedBkciTableIds success, space_type [%s], space_id [%s], data_values->[%v]", spaceType, spaceId, dataValuesToRedis)
-	return dataValuesToRedis, nil
+	return s.logTableValues(spaceType, spaceId, ids, UsageComposeEsBkciTableIds), nil
 }
 
 // GetRelatedSpaces 获取获取{SpaceTypeID}__{spaceID} 关联的{targetSpaceTypeId}类型的空间ID
@@ -2455,17 +2406,30 @@ func (s *SpacePusher) getBizIdBySpace(spaceType, spaceId string) (int, error) {
 
 // GetBizIdBySpace getBizIdBySpace get biz id by space
 func (s *SpacePusher) GetBizIdBySpace(spaceType, spaceId string) (int, error) {
-	db := mysql.GetDBSession().DB
-	var spaceObj space.Space
-	if err := space.NewSpaceQuerySet(db).SpaceTypeIdEq(spaceType).SpaceIdEq(spaceId).One(&spaceObj); err != nil {
+	sp, err := s.lookupSpace(spaceType, spaceId)
+	if err != nil {
 		return 0, err
 	}
+	return spaceBizID(spaceType, sp.SpaceId, sp.Id), nil
+}
+
+func spaceBizID(spaceType, spaceID string, id int) int {
 	if spaceType == models.SpaceTypeBKCC {
-		bizId, _ := strconv.ParseInt(spaceObj.SpaceId, 10, 64)
-		return int(bizId), nil
-	} else {
-		return -spaceObj.Id, nil
+		bizID, _ := strconv.ParseInt(spaceID, 10, 64)
+		return int(bizID)
 	}
+	return -id
+}
+
+func (s *SpacePusher) lookupSpace(spaceType, spaceID string) (*space.Space, error) {
+	if s.spacesByUID != nil {
+		if sp := s.spacesByUID[SpaceRouteKey(spaceType, spaceID)]; sp != nil {
+			return sp, nil
+		}
+	}
+	var sp space.Space
+	err := space.NewSpaceQuerySet(mysql.GetDBSession().DB).SpaceTypeIdEq(spaceType).SpaceIdEq(spaceID).One(&sp)
+	return &sp, err
 }
 
 // 获取平台级 data id
@@ -3058,43 +3022,30 @@ func (s *SpacePusher) getResultTablesByDataIds(dataIdList []uint) (map[string]ui
 // composeBkciLevelTableIds 组装 bkci 全局下的结果表
 func (s *SpacePusher) composeBkciLevelTableIds(bkTenantId, spaceType, spaceId string) (map[string]map[string]any, error) {
 	logger.Infof("start to push bkci level table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
-	// 过滤空间级的数据源
-	dataIds, err := s.getPlatformDataIds(bkTenantId, spaceType)
-	if err != nil {
-		return nil, err
+	tableIds, loaded := s.bkciLevelTables[bkTenantId]
+	if !loaded {
+		var err error
+		tableIds, err = s.loadBkciLevelTables(bkTenantId, spaceType)
+		if err != nil {
+			return nil, err
+		}
 	}
-	dataValues := make(map[string]map[string]any)
-	if len(dataIds) == 0 {
-		return dataValues, nil
-	}
-	db := mysql.GetDBSession().DB
-	var dsrtList []resulttable.DataSourceResultTable
-	if err := resulttable.NewDataSourceResultTableQuerySet(db).Select(resulttable.DataSourceResultTableDBSchema.TableId).BkTenantIdEq(bkTenantId).BkDataIdIn(dataIds...).All(&dsrtList); err != nil {
-		return nil, err
-	}
-	if len(dsrtList) == 0 {
-		return dataValues, nil
-	}
-	var tableIds []string
-	for _, dsrt := range dsrtList {
-		tableIds = append(tableIds, dsrt.TableId)
-	}
-	// 只保留当前租户具备查询链路的结果表。
-	tableIds, err = s.refineTableIds(bkTenantId, tableIds)
-	if err != nil {
-		return nil, err
-	}
+	dataValues := make(SpaceTableIdValues)
 	for _, tid := range tableIds {
 		// dataValues[tid] = map[string]interface{}{"filters": []map[string]interface{}{{"projectId": spaceId}}}
 		filterAlias := "projectId"
 		if slices.Contains(cfg.SpecialRtRouterAliasResultTableList, tid) {
 			logger.Infof("composeBkciLevelTableIds: table_id->[%s] in special rt router alias list, use rt bk_biz_id_alias as filter alias", tid)
-			var rt resulttable.ResultTable
-			if err := resulttable.NewResultTableQuerySet(db).Select(resulttable.ResultTableDBSchema.BkBizIdAlias).BkTenantIdEq(bkTenantId).TableIdEq(tid).One(&rt); err != nil {
-				logger.Errorf("composeBkciLevelTableIds get bk_biz_id_alias for table_id [%s] error, %s", tid, err)
-				continue
+			alias, ok := s.bkciAliases[bkTenantId][tid]
+			if !ok {
+				var rt resulttable.ResultTable
+				if err := resulttable.NewResultTableQuerySet(mysql.GetDBSession().DB).Select(resulttable.ResultTableDBSchema.BkBizIdAlias).BkTenantIdEq(bkTenantId).TableIdEq(tid).One(&rt); err != nil {
+					logger.Errorf("composeBkciLevelTableIds get bk_biz_id_alias for table_id [%s] error, %s", tid, err)
+					continue
+				}
+				alias = rt.BkBizIdAlias
 			}
-			filterAlias = rt.BkBizIdAlias
+			filterAlias = alias
 		}
 		options := FilterBuildContext{
 			SpaceType:   spaceType,
@@ -3114,6 +3065,30 @@ func (s *SpacePusher) composeBkciLevelTableIds(bkTenantId, spaceType, spaceId st
 		dataValuesToRedis[reformattedTid] = values
 	}
 	return dataValuesToRedis, nil
+}
+
+func (s *SpacePusher) loadBkciLevelTables(bkTenantId, spaceType string) ([]string, error) {
+	// 过滤空间级的数据源
+	dataIds, err := s.getPlatformDataIds(bkTenantId, spaceType)
+	if err != nil {
+		return nil, err
+	}
+	if len(dataIds) == 0 {
+		return nil, nil
+	}
+	db := mysql.GetDBSession().DB
+	var dsrtList []resulttable.DataSourceResultTable
+	if err := resulttable.NewDataSourceResultTableQuerySet(db).Select(resulttable.DataSourceResultTableDBSchema.TableId).BkTenantIdEq(bkTenantId).BkDataIdIn(dataIds...).All(&dsrtList); err != nil {
+		return nil, err
+	}
+	if len(dsrtList) == 0 {
+		return nil, nil
+	}
+	var tableIds []string
+	for _, dsrt := range dsrtList {
+		tableIds = append(tableIds, dsrt.TableId)
+	}
+	return s.refineTableIds(bkTenantId, tableIds)
 }
 
 // composeBkciOtherTableIds 组装BKCI级别结果表
@@ -3164,42 +3139,41 @@ func (s *SpacePusher) composeBkciOtherTableIds(bkTenantId, spaceType, spaceId st
 
 func (s *SpacePusher) composeBkciCrossTableIds(bkTenantId, spaceType, spaceId string) (map[string]map[string]any, error) {
 	logger.Infof("start to push bkci cross table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
-	db := mysql.GetDBSession().DB
-	var rtList []resulttable.ResultTable
-	if err := resulttable.NewResultTableQuerySet(db).Select(resulttable.ResultTableDBSchema.TableId).BkTenantIdEq(bkTenantId).TableIdLike(fmt.Sprintf("%s%%", models.Bkci1001TableIdPrefix)).All(&rtList); err != nil {
+	rtList, err := s.bkciPrefixTables(bkTenantId, models.Bkci1001TableIdPrefix)
+	if err != nil {
 		return nil, err
 	}
 	dataValues := make(map[string]map[string]any)
-	for _, rt := range rtList {
-		// dataValues[rt.TableId] = map[string]interface{}{"filters": []map[string]interface{}{{"projectId": spaceId}}}
+	for _, id := range rtList {
+		// dataValues[id] = map[string]interface{}{"filters": []map[string]interface{}{{"projectId": spaceId}}}
 		options := FilterBuildContext{
 			SpaceType:   spaceType,
 			SpaceId:     spaceId,
-			TableId:     rt.TableId,
+			TableId:     id,
 			FilterAlias: "projectId",
 		}
 		// 使用统一抽象方法生成filters
 		filters := s.buildFiltersByUsage(options, UsageComposeBkciCrossTableIds)
-		dataValues[rt.TableId] = map[string]any{"filters": filters}
+		dataValues[id] = map[string]any{"filters": filters}
 	}
 
 	// 添加P4主机数据相关
-	var rtP4List []resulttable.ResultTable
-	if err := resulttable.NewResultTableQuerySet(db).Select(resulttable.ResultTableDBSchema.TableId).BkTenantIdEq(bkTenantId).TableIdLike(fmt.Sprintf("%s%%", models.P4SystemTableIdPrefixToBkCi)).All(&rtP4List); err != nil {
+	rtP4List, err := s.bkciPrefixTables(bkTenantId, models.P4SystemTableIdPrefixToBkCi)
+	if err != nil {
 		// 当有异常时，返回已有的数据
 		return dataValues, err
 	}
-	for _, rt := range rtP4List {
-		// dataValues[rt.TableId] = map[string]interface{}{"filters": []map[string]interface{}{{"devops_id": spaceId}}}
+	for _, id := range rtP4List {
+		// dataValues[id] = map[string]interface{}{"filters": []map[string]interface{}{{"devops_id": spaceId}}}
 		options := FilterBuildContext{
 			SpaceType:   spaceType,
 			SpaceId:     spaceId,
-			TableId:     rt.TableId,
+			TableId:     id,
 			FilterAlias: "devops_id",
 		}
 		// 使用统一抽象方法生成filters
 		filters := s.buildFiltersByUsage(options, UsageComposeBkciCrossTableIds)
-		dataValues[rt.TableId] = map[string]any{"filters": filters}
+		dataValues[id] = map[string]any{"filters": filters}
 	}
 
 	// 二段式校验&补充
@@ -3212,12 +3186,25 @@ func (s *SpacePusher) composeBkciCrossTableIds(bkTenantId, spaceType, spaceId st
 	return dataValuesToRedis, nil
 }
 
+func (s *SpacePusher) bkciPrefixTables(tenant, prefix string) ([]string, error) {
+	if rows, ok := s.bkciCrossTables[tenant][prefix]; ok {
+		return rows, nil
+	}
+	var ids []string
+	err := mysql.GetDBSession().DB.Model(&resulttable.ResultTable{}).
+		Where("bk_tenant_id = ? AND table_id LIKE ?", tenant, prefix+"%").Pluck("table_id", &ids).Error
+	return ids, err
+}
+
 // PreloadSpaceDependencies loads shared candidates once before the full-refresh workers start.
 func (s *SpacePusher) PreloadSpaceDependencies(spaces []space.Space) error {
-	needClusters, needBkci := false, false
+	needClusters := false
+	tenants := make(map[string]struct{})
 	for _, sp := range spaces {
 		needClusters = needClusters || sp.SpaceTypeId == models.SpaceTypeBKCI || sp.SpaceTypeId == models.SpaceTypeBKSAAS
-		needBkci = needBkci || sp.SpaceTypeId == models.SpaceTypeBKCI
+		if sp.SpaceTypeId == models.SpaceTypeBKCI {
+			tenants[sp.BkTenantId] = struct{}{}
+		}
 	}
 	if needClusters {
 		var rows []bcs.BCSClusterInfo
@@ -3231,14 +3218,120 @@ func (s *SpacePusher) PreloadSpaceDependencies(spaces []space.Space) error {
 			s.clusterDataIDs[row.CustomMetricDataID] = struct{}{}
 		}
 	}
-	if needBkci {
+	if len(tenants) > 0 {
 		var err error
 		s.bkciBizTableIDs, err = loadBkciBizTableIDs()
 		if err != nil {
 			return err
 		}
 	}
+	s.preloadSpaceLogTables(spaces)
+	s.bkciLevelTables = make(map[string][]string)
+	s.bkciAliases = make(map[string]map[string]string)
+	s.bkciCrossTables = make(map[string]map[string][]string)
+	for tenant := range tenants {
+		s.preloadBkciTables(tenant)
+	}
 	return nil
+}
+
+// Only successful batches are installed. An uncovered business or tenant uses the targeted query.
+func (s *SpacePusher) preloadSpaceLogTables(spaces []space.Space) {
+	// Match SpaceQuerySet.One (First) using the database collation. Two tenants may
+	// have space IDs that differ only in case. Other spellings use the targeted lookup.
+	var firstIDs []int
+	err := mysql.GetDBSession().DB.Model(&space.Space{}).Group("space_type_id, space_id").Pluck("MIN(id)", &firstIDs).Error
+	if err != nil {
+		logger.Warnf("preload space IDs failed: %v", err)
+	}
+	byID := make(map[int]*space.Space, len(spaces))
+	var bizIDs []int
+	for i := range spaces {
+		sp := &spaces[i]
+		switch sp.SpaceTypeId {
+		case models.SpaceTypeBKCC, models.SpaceTypeBKCI, models.SpaceTypeBKSAAS:
+		default:
+			continue
+		}
+		byID[sp.Id] = sp
+		bizIDs = append(bizIDs, spaceBizID(sp.SpaceTypeId, sp.SpaceId, sp.Id))
+	}
+	s.spacesByUID = make(map[string]*space.Space, len(byID))
+	if err == nil {
+		for _, id := range firstIDs {
+			if sp := byID[id]; sp != nil {
+				s.spacesByUID[sp.SpaceUid()] = sp
+			}
+		}
+	}
+	s.logTables = make(map[int]map[string][]string)
+	for _, batch := range slicex.ChunkSlice(slicex.RemoveDuplicate(&bizIDs), 0) {
+		var rows []struct {
+			BkBizId int
+			TableId string
+			IsES    bool `gorm:"column:is_es"`
+		}
+		err := mysql.GetDBSession().DB.Table(resulttable.ResultTable{}.TableName()).
+			Select("bk_biz_id, table_id, default_storage = ? AS is_es", models.StorageTypeES).
+			Where("bk_biz_id IN (?) AND default_storage IN (?) AND is_deleted = ? AND is_enable = ?", batch, []string{models.StorageTypeES, models.StorageTypeDoris}, false, true).
+			Find(&rows).Error
+		if err != nil {
+			logger.Warnf("preload space ES/Doris tables failed: %v", err)
+			continue
+		}
+		for _, id := range batch {
+			s.logTables[id] = nil
+		}
+		for _, row := range rows {
+			if s.logTables[row.BkBizId] == nil {
+				s.logTables[row.BkBizId] = make(map[string][]string)
+			}
+			kind := models.StorageTypeDoris
+			if row.IsES {
+				kind = models.StorageTypeES
+			}
+			s.logTables[row.BkBizId][kind] = append(s.logTables[row.BkBizId][kind], row.TableId)
+		}
+	}
+}
+
+func (s *SpacePusher) preloadBkciTables(tenant string) {
+	s.bkciCrossTables[tenant] = make(map[string][]string)
+	for _, prefix := range []string{models.Bkci1001TableIdPrefix, models.P4SystemTableIdPrefixToBkCi} {
+		rows, err := s.bkciPrefixTables(tenant, prefix)
+		if err != nil {
+			logger.Warnf("preload BKCI prefix %s for tenant %s failed: %v", prefix, tenant, err)
+			continue
+		}
+		s.bkciCrossTables[tenant][prefix] = rows
+	}
+	ids, err := s.loadBkciLevelTables(tenant, models.SpaceTypeBKCI)
+	if err != nil {
+		logger.Warnf("preload BKCI platform tables for tenant %s failed: %v", tenant, err)
+		return
+	}
+	s.bkciLevelTables[tenant] = ids
+	var specialIDs []string
+	for _, id := range ids {
+		if slices.Contains(cfg.SpecialRtRouterAliasResultTableList, id) {
+			specialIDs = append(specialIDs, id)
+		}
+	}
+	aliases := make(map[string]string)
+	for _, batch := range slicex.ChunkSlice(specialIDs, 0) {
+		var rows []resulttable.ResultTable
+		err := resulttable.NewResultTableQuerySet(mysql.GetDBSession().DB).
+			Select(resulttable.ResultTableDBSchema.TableId, resulttable.ResultTableDBSchema.BkBizIdAlias).
+			BkTenantIdEq(tenant).TableIdIn(batch...).All(&rows)
+		if err != nil {
+			logger.Warnf("preload BKCI aliases for tenant %s failed: %v", tenant, err)
+			continue
+		}
+		for _, row := range rows {
+			aliases[row.TableId] = row.BkBizIdAlias
+		}
+	}
+	s.bkciAliases[tenant] = aliases
 }
 
 func loadBkciBizTableIDs() ([]string, error) {
@@ -3332,9 +3425,9 @@ func (s *SpacePusher) composeAllTypeTableIds(spaceType, spaceId string) (map[str
 	logger.Infof("start to push all type table_id, space_type: %s, space_id: %s", spaceType, spaceId)
 	// 获取数据空间记录的ID
 	// NOTE: ID 需要转换为负值
-	var spaceObj space.Space
 	dataValues := make(map[string]map[string]any)
-	if err := space.NewSpaceQuerySet(mysql.GetDBSession().DB).SpaceTypeIdEq(spaceType).SpaceIdEq(spaceId).One(&spaceObj); err != nil {
+	sp, err := s.lookupSpace(spaceType, spaceId)
+	if err != nil {
 		return dataValues, err
 	}
 
@@ -3346,7 +3439,7 @@ func (s *SpacePusher) composeAllTypeTableIds(spaceType, spaceId string) (map[str
 			SpaceType:      spaceType,
 			SpaceId:        spaceId,
 			TableId:        tid,
-			ExtraStringVal: strconv.Itoa(-spaceObj.Id),
+			ExtraStringVal: strconv.Itoa(-sp.Id),
 			FilterAlias:    "bk_biz_id",
 		}
 		filters := s.buildFiltersByUsage(options, UsageComposeAllTypeTableIds)

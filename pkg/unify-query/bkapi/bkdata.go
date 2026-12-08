@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 )
 
 const (
@@ -118,17 +119,20 @@ func (i *BkDataAPI) headersForAuth(headers, dataAuth map[string]string) map[stri
 // QueryAuth builds the body and gateway headers together. Standalone storage clients
 // historically send data authentication in the body and supply their own headers.
 func QueryAuth(ctx context.Context, api *BkDataAPI, tenantID string, headers map[string]string) (map[string]string, map[string]string, error) {
+	return QueryAuthForUser(ctx, api, metadata.User{TenantID: tenantID, SpaceUID: headers[metadata.SpaceUIDHeader], SkipSpace: headers[metadata.SkipSpaceHeader]}, headers)
+}
+
+// QueryAuthForUser checks the effective storage scope, including scrolls or
+// subqueries that restore a different space after the HTTP request was received.
+func QueryAuthForUser(ctx context.Context, api *BkDataAPI, user metadata.User, headers map[string]string) (map[string]string, map[string]string, error) {
 	headers = maps.Clone(headers)
 	if api == nil {
 		return GetBkDataAPI().GetDataAuth(), headers, nil
 	}
 	settings := currentSettings.Load()
 	auth := api.dataAuth(settings)
-	if auth[BkDataAuthenticationMethodKey] == "user" && (settings.multiTenant || api.adminLogin != "") {
-		if !settings.multiTenant {
-			tenantID = "default"
-		}
-		username, err := api.tenantAdmin(ctx, tenantID)
+	if auth[BkDataAuthenticationMethodKey] == "user" {
+		username, err := api.executionUsername(ctx, user, auth[BkUserNameKey], settings.multiTenant)
 		if err != nil {
 			return nil, nil, err
 		}

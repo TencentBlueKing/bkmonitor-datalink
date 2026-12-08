@@ -10,11 +10,13 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -309,7 +311,7 @@ func (r *Instance) HSetManyWithCompareAndPublish(
 }
 
 // resultTableDetailJSONEqual 延续原有 JSON 语义比较，但 storage_cluster_records
-// 必须保留数组顺序；分段顺序决定 UQ 推导的时间区间，不能按集合视为相等。
+// 必须保留数组顺序；trace_sources 外层按应用键无序匹配、内层 history_link_info 保序比较。
 func resultTableDetailJSONEqual(oldValue, newValue string) (bool, error) {
 	var oldObject, newObject map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(oldValue), &oldObject); err != nil {
@@ -317,6 +319,18 @@ func resultTableDetailJSONEqual(oldValue, newValue string) (bool, error) {
 	}
 	if err := json.Unmarshal([]byte(newValue), &newObject); err != nil {
 		return false, err
+	}
+
+	oldTraceSources, oldHasTraceSources := oldObject["trace_sources"]
+	newTraceSources, newHasTraceSources := newObject["trace_sources"]
+	if oldHasTraceSources != newHasTraceSources {
+		return false, nil
+	}
+	if oldHasTraceSources {
+		equal, err := traceSourcesJSONEqual(oldTraceSources, newTraceSources)
+		if err != nil || !equal {
+			return false, err
+		}
 	}
 
 	oldRecords, oldHasRecords := oldObject["storage_cluster_records"]
@@ -338,6 +352,118 @@ func resultTableDetailJSONEqual(oldValue, newValue string) (bool, error) {
 	}
 
 	return jsonx.CompareJson(oldValue, newValue)
+}
+
+type traceSourceKey struct {
+	bkTenantID string
+	bkBizID    string
+	appName    string
+}
+
+type traceSourceEntry struct {
+	item    map[string]any
+	matched bool
+}
+
+func traceSourcesJSONEqual(oldRaw, newRaw json.RawMessage) (bool, error) {
+	oldIsNull := bytes.Equal(bytes.TrimSpace(oldRaw), []byte("null"))
+	newIsNull := bytes.Equal(bytes.TrimSpace(newRaw), []byte("null"))
+	if oldIsNull || newIsNull {
+		return oldIsNull == newIsNull, nil
+	}
+
+	var oldItems, newItems []map[string]any
+	if err := json.Unmarshal(oldRaw, &oldItems); err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal(newRaw, &newItems); err != nil {
+		return false, err
+	}
+	if len(oldItems) != len(newItems) {
+		return false, nil
+	}
+
+	oldBuckets := make(map[traceSourceKey][]*traceSourceEntry, len(oldItems))
+	for _, oldItem := range oldItems {
+		key := buildTraceSourceKey(oldItem)
+		oldBuckets[key] = append(oldBuckets[key], &traceSourceEntry{item: oldItem})
+	}
+
+	for _, newItem := range newItems {
+		key := buildTraceSourceKey(newItem)
+		candidates := oldBuckets[key]
+		found := false
+		for _, candidate := range candidates {
+			if candidate.matched {
+				continue
+			}
+			if traceSourceItemEqual(candidate.item, newItem) {
+				candidate.matched = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func buildTraceSourceKey(item map[string]any) traceSourceKey {
+	return traceSourceKey{
+		bkTenantID: traceSourceKeyPart(item, "bk_tenant_id"),
+		bkBizID:    traceSourceKeyPart(item, "bk_biz_id"),
+		appName:    traceSourceKeyPart(item, "app_name"),
+	}
+}
+
+func traceSourceKeyPart(item map[string]any, field string) string {
+	value, exists := item[field]
+	if !exists {
+		return "<missing>"
+	}
+	switch typed := value.(type) {
+	case string:
+		return "s:" + typed
+	case float64:
+		return "n:" + strconv.FormatFloat(typed, 'g', -1, 64)
+	case nil:
+		return "<null>"
+	default:
+		encoded, err := json.Marshal(typed)
+		if err != nil {
+			return fmt.Sprintf("v:%T:%v", typed, typed)
+		}
+		return "j:" + string(encoded)
+	}
+}
+
+func traceSourceItemEqual(oldItem, newItem map[string]any) bool {
+	if (oldItem == nil) != (newItem == nil) {
+		return false
+	}
+	if len(oldItem) != len(newItem) {
+		return false
+	}
+	oldHistory, oldHasHistory := oldItem["history_link_info"]
+	newHistory, newHasHistory := newItem["history_link_info"]
+	if oldHasHistory != newHasHistory {
+		return false
+	}
+	if oldHasHistory && !reflect.DeepEqual(oldHistory, newHistory) {
+		return false
+	}
+	for key, oldVal := range oldItem {
+		if key == "history_link_info" {
+			continue
+		}
+		newVal, exists := newItem[key]
+		if !exists || !reflect.DeepEqual(oldVal, newVal) {
+			return false
+		}
+	}
+	return true
 }
 
 func redisStringValue(value any) (string, bool, error) {

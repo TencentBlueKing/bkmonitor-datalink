@@ -191,7 +191,24 @@ func marshalTopologySnapshotSource(meter *topologyEncodeMeter, count int, source
 					cached = topologyCachedEdge{encoded: encoded, boundary: xxhash.Sum64(encoded)}
 					edges[edge] = cached
 				}
-				if err = b.append(cached.encoded, cached.boundary); err != nil {
+				if dyn := snapshot.EdgeDynamic[index]; dyn != nil {
+					encoded, err := b.meter.marshal(dyn)
+					if err != nil {
+						return err
+					}
+					if err := b.append(cached.encoded[:len(cached.encoded)-1], 1); err != nil {
+						return err
+					}
+					if err := raw(`,"dynamic":`); err != nil {
+						return err
+					}
+					if err := b.append(encoded, 1); err != nil {
+						return err
+					}
+					if err := b.append([]byte("}"), cached.boundary); err != nil {
+						return err
+					}
+				} else if err = b.append(cached.encoded, cached.boundary); err != nil {
 					return err
 				}
 				if index+1 < len(snapshot.Edges) {

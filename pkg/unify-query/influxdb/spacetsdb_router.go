@@ -69,6 +69,10 @@ type SpaceTsDbRouter struct {
 	cache     memcache.Cache
 	hasInit   bool
 	batchSize int
+
+	traceIndexOnce      sync.Once
+	traceIndex          *traceSourceIndex
+	zeroOwnerReloadHook func(ctx context.Context, key TraceAppKey)
 }
 
 // SetSpaceTsDbRouter 设置全局可用的 Router 单例，用于管理空间数据
@@ -206,6 +210,9 @@ func (r *SpaceTsDbRouter) Delete(ctx context.Context, stoPrefix string, stoKey s
 
 	if r.isCache {
 		r.cache.Del(fullKey)
+	}
+	if stoPrefix == influxdb.ResultTableDetailKey {
+		r.ensureTraceIndex().DeleteField(stoKey)
 	}
 
 	metadata.NewMessage(
@@ -370,12 +377,19 @@ func (r *SpaceTsDbRouter) ReloadByChannel(ctx context.Context, channelKey string
 	case influxdb.ResultTableDetailChannelKey:
 		table, err := r.router.GetResultTableDetail(ctx, hashKey)
 		if err != nil {
+			if errors.Is(err, goRedis.Nil) {
+				if delErr := r.Delete(ctx, influxdb.ResultTableDetailKey, hashKey); delErr != nil {
+					return metric.ConfigSyncApplyError(delErr)
+				}
+				return nil
+			}
 			return reloadReadError(err)
 		}
 		err = r.Add(ctx, influxdb.ResultTableDetailKey, hashKey, table)
 		if err != nil {
 			return metric.ConfigSyncApplyError(err)
 		}
+		r.ensureTraceIndex().UpsertField(hashKey, table)
 	case influxdb.DataLabelToResultTableChannelKey:
 		tableIds, err := r.router.GetDataLabelToResultTableDetail(ctx, hashKey)
 		if err != nil {
@@ -429,6 +443,15 @@ func (r *SpaceTsDbRouter) loadRouter(ctx context.Context, key string, printBytes
 	batchSize := int64(r.batchSize)
 	entities := make([]influxdb.GenericKV, 0)
 
+	var (
+		traceSnapshot map[string]*influxdb.ResultTableDetail
+		activeFields  map[string]struct{}
+	)
+	if key == influxdb.ResultTableDetailKey {
+		traceSnapshot = make(map[string]*influxdb.ResultTableDetail)
+		activeFields = make(map[string]struct{})
+	}
+
 	genericCh := make(chan influxdb.GenericKV, batchSize)
 	go r.router.IterGenericKeyResult(ctx, key, batchSize, genericCh)
 
@@ -446,6 +469,12 @@ func (r *SpaceTsDbRouter) loadRouter(ctx context.Context, key string, printBytes
 						val.Err,
 					).Warn(ctx)
 					continue
+				}
+				if traceSnapshot != nil {
+					activeFields[val.Key] = struct{}{}
+					if detail, isRT := val.Val.(*influxdb.ResultTableDetail); isRT {
+						traceSnapshot[val.Key] = detail
+					}
 				}
 				entities = append(entities, val)
 				count += 1
@@ -468,6 +497,10 @@ func (r *SpaceTsDbRouter) loadRouter(ctx context.Context, key string, printBytes
 			if !ok {
 				// ctx 被取消时，HScan 可能提前结束但不会显式透传 GenericKV.Err，记为 failure
 				loaded := !recvErr && !batchErr && ctx.Err() == nil
+				if loaded && traceSnapshot != nil {
+					r.ensureTraceIndex().ReplaceAll(traceSnapshot)
+					r.pruneStaleKeysLocked(ctx, key, activeFields)
+				}
 				// 仅 SpaceAllKey 打点，避免非法 key 造成 Prometheus 高基数
 				if influxdb.IsSpaceAllRouterKey(key) {
 					if loaded {
@@ -478,6 +511,36 @@ func (r *SpaceTsDbRouter) loadRouter(ctx context.Context, key string, printBytes
 				}
 				return loaded
 			}
+		}
+	}
+}
+
+// pruneStaleKeysLocked 在全量扫描完整成功后清理本地 bbolt 与 memcache 中 Redis 已不存在的陈旧 field。
+func (r *SpaceTsDbRouter) pruneStaleKeysLocked(ctx context.Context, stoPrefix string, activeFields map[string]struct{}) {
+	boltClient, ok := r.kvClient.(*bbolt.Client)
+	if !ok || boltClient == nil || boltClient.DB == nil {
+		return
+	}
+	prefix := stoPrefix + ":"
+	var staleFields []string
+	_ = boltClient.DB.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket([]byte(r.kvBucketName))
+		if bucket == nil {
+			return nil
+		}
+		cursor := bucket.Cursor()
+		prefixBytes := []byte(prefix)
+		for k, _ := cursor.Seek(prefixBytes); k != nil && bytes.HasPrefix(k, prefixBytes); k, _ = cursor.Next() {
+			field := string(k[len(prefixBytes):])
+			if _, exists := activeFields[field]; !exists {
+				staleFields = append(staleFields, field)
+			}
+		}
+		return nil
+	})
+	for _, field := range staleFields {
+		if err := r.Delete(ctx, stoPrefix, field); err != nil {
+			log.Warnf(ctx, "[SpaceTSDB] prune stale key %s:%s failed: %v", stoPrefix, field, err)
 		}
 	}
 }

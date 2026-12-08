@@ -96,6 +96,8 @@ type SharedTopologyQuery struct {
 	RelationGroups []string `json:"relation_groups,omitempty" enums:"BELONG_TO,SERVICE_CALL"`
 	// Positive Go duration used by count_over_time observation windows, independent of step. Empty uses configured lookback (built-in 24h); observed edges do not prove exact simultaneous existence.
 	LookBackDelta string `json:"look_back_delta,omitempty" default:"24h"`
+	// Optional dynamic augmentations (e.g. ["trace"]) attached to topology edges in instant snapshots responses.
+	Dynamic []string `json:"dynamic,omitempty"`
 }
 
 // TopologySource selects roots of one resource type.
@@ -140,6 +142,48 @@ type SharedTopologyEdge struct {
 	Direction    string `json:"direction"`
 }
 
+// TraceBusinessWindow 描述业务归属时间窗（左开右闭，Unix 秒）。
+type TraceBusinessWindow struct {
+	StartExclusive int64 `json:"start_exclusive"`
+	EndInclusive   int64 `json:"end_inclusive"`
+}
+
+// TraceRawWindows 描述两轮物理读取窗口（Unix 秒闭区间）。
+type TraceRawWindows struct {
+	Client [2]int64 `json:"client"`
+	Server [2]int64 `json:"server"`
+}
+
+// TraceSpanPair 描述一对已核准的直接调用父子 Span。
+type TraceSpanPair struct {
+	CallerSpanID string `json:"caller_span_id"`
+	CalleeSpanID string `json:"callee_span_id"`
+	CallMode     string `json:"call_mode"`
+}
+
+// TraceMatch 按业务 TraceID 分组保存经过该调用边的直接调用对。
+type TraceMatch struct {
+	TraceID   string          `json:"trace_id"`
+	SpanPairs []TraceSpanPair `json:"span_pairs"`
+}
+
+// EdgeDynamicTrace 描述挂在单条服务调用边上的 Trace 关联查询结果。
+type EdgeDynamicTrace struct {
+	Status              string               `json:"status"`
+	EvidenceType        string               `json:"evidence_type"`
+	CoverageEndPaddingS int64                `json:"coverage_end_padding_s,omitempty"`
+	BusinessWindowS     *TraceBusinessWindow `json:"business_window_s,omitempty"`
+	RawWindowsS         *TraceRawWindows     `json:"raw_windows_s,omitempty"`
+	Matches             []TraceMatch         `json:"matches"`
+	PartialReasons      []string             `json:"partial_reasons,omitempty"`
+	UnavailableReason   string               `json:"unavailable_reason,omitempty"`
+}
+
+// EdgeDynamic 承载单条边在当前帧的动态关联数据；通过帧旁路挂载以保持 SharedTopologyEdge 可比较。
+type EdgeDynamic struct {
+	Trace *EdgeDynamicTrace `json:"trace,omitempty"`
+}
+
 // SharedTopologySnapshot 是一个评估时间点的诱导子图。
 type SharedTopologySnapshot struct {
 	Timestamp     int64                `json:"timestamp"`
@@ -147,6 +191,8 @@ type SharedTopologySnapshot struct {
 	Edges         []SharedTopologyEdge `json:"edges"`
 	Partial       bool                 `json:"partial"`
 	PartialReason string               `json:"partial_reason,omitempty"`
+	// EdgeDynamic 按帧内边索引挂载动态关联结果，编码器随当帧拼接输出而不破坏 SharedTopologyEdge 缓存键。
+	EdgeDynamic map[int]*EdgeDynamic `json:"-"`
 }
 
 // SharedTopologyResponseData 是一个 query_list 项的 HTTP 响应。

@@ -1153,3 +1153,62 @@ func TestBuildWhereBackslashQuoteByRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestQueryFactorySearchAfterExplicitTraceTieBreakerAndTimeUnit(t *testing.T) {
+	ctx := metadata.InitHashID(context.Background())
+	start := time.Unix(1796608790, 0).UTC()
+	end := time.Unix(1796608870, 0).UTC()
+
+	// APM Trace Doris 表不含 __unique_key__ 与日志三元组，通过显式 trace_id + span_id 尾键走 keyset 分页，
+	// 并按 microsecond 单位生成 end_time 范围谓词。
+	fieldsMap := metadata.FieldsMap{
+		"end_time": {FieldType: sql_expr.DorisTypeBigInt},
+		"trace_id": {FieldType: sql_expr.DorisTypeString},
+		"span_id":  {FieldType: sql_expr.DorisTypeString},
+	}
+	for _, tc := range []struct {
+		name           string
+		orders         metadata.Orders
+		wantUsesOffset bool
+	}{
+		{
+			name: "explicit trace_id and span_id uses keyset",
+			orders: metadata.Orders{
+				{Name: "end_time", Ast: false},
+				{Name: "trace_id", Ast: false},
+				{Name: "span_id", Ast: false},
+			},
+			wantUsesOffset: false,
+		},
+		{
+			name: "missing span_id falls back to offset",
+			orders: metadata.Orders{
+				{Name: "end_time", Ast: false},
+				{Name: "trace_id", Ast: false},
+			},
+			wantUsesOffset: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qry := &metadata.Query{
+				DB:            "100_trace_cold",
+				Measurement:   sql_expr.Doris,
+				IsSearchAfter: true,
+				Size:          50,
+				TimeField: metadata.TimeField{
+					Name: "end_time",
+					Type: "long",
+					Unit: "microsecond",
+				},
+				Orders: tc.orders,
+			}
+			factory := bksql.NewQueryFactory(ctx, qry).
+				WithRangeTime(start, end).
+				WithFieldsMap(fieldsMap)
+			sqlStr, err := factory.SQL()
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantUsesOffset, factory.SearchAfterUsesOffset())
+			assert.Contains(t, sqlStr, "`end_time` >= 1796608790000000 AND `end_time` <= 1796608870000000")
+		})
+	}
+}

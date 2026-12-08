@@ -140,8 +140,11 @@ func NewQueryFactory(ctx context.Context, query *metadata.Query) *QueryFactory {
 		WithEncode(metadata.GetFieldFormat(ctx).EncodeFunc()).
 		WithFieldAlias(query.FieldAlias)
 
-	if query.QueryBackend == metadata.DorisStorageType {
-		if expr, ok := f.expr.(*sql_expr.DorisSQLExpr); ok {
+	if expr, ok := f.expr.(*sql_expr.DorisSQLExpr); ok {
+		if query.TimeField.Unit != "" {
+			expr.WithTimeFieldUnit(query.TimeField.Unit)
+		}
+		if query.QueryBackend == metadata.DorisStorageType {
 			expr.WithNativeDoris()
 		}
 	}
@@ -735,7 +738,7 @@ func (f *QueryFactory) prepareSearchAfter() error {
 			Name: sql_expr.SearchAfterTieBreaker,
 			Ast:  f.orders[len(f.orders)-1].Ast,
 		})
-	} else if !hasTieBreaker {
+	} else if !hasTieBreaker && !f.hasExplicitTraceTieBreaker() {
 		// 兼容 __unique_key__ 缺失的存量 Doris 日志表。标准旧表通常同时
 		// 具备时间、gseIndex 和 iterationIndex，这三个字段组成的游标比
 		// 单独使用时间字段更稳定。缺少任一字段时再退到 offset 分页，
@@ -758,6 +761,24 @@ func (f *QueryFactory) prepareSearchAfter() error {
 	f.searchAfterMode = searchAfterModeKeyset
 	f.searchAfterPrepared = true
 	return nil
+}
+
+// hasExplicitTraceTieBreaker 判断排序键是否已显式包含 trace_id 与 span_id 两个唯一列，
+// 用于无 __unique_key__ 的 APM Trace Doris 表直接走 keyset 分页。
+func (f *QueryFactory) hasExplicitTraceTieBreaker() bool {
+	var hasTraceID, hasSpanID bool
+	for _, order := range f.orders {
+		switch strings.ToLower(order.Name) {
+		case "trace_id":
+			hasTraceID = true
+		case "span_id":
+			hasSpanID = true
+		}
+	}
+	if !hasTraceID || !hasSpanID {
+		return false
+	}
+	return f.FieldMap().Field("trace_id").Existed() && f.FieldMap().Field("span_id").Existed()
 }
 
 func (f *QueryFactory) appendFallbackOrders() bool {

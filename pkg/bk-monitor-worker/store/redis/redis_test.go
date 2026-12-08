@@ -275,6 +275,122 @@ func TestHSetManyWithCompareAndPublishPreservesStorageSegmentOrder(t *testing.T)
 	assert.Equal(t, newValue, server.HGet(key, field))
 }
 
+func TestResultTableDetailJSONEqualTraceSources(t *testing.T) {
+	const baseValue = `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`
+
+	tests := []struct {
+		name      string
+		oldValue  string
+		newValue  string
+		wantEqual bool
+	}{
+		{
+			name:      "outer trace_sources order swapped is equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]}]}`,
+			wantEqual: true,
+		},
+		{
+			name:      "history_link_info order changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14},{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "top-level is_shared changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":false,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "history_link_info is_shared changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":false,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "is_active changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":false,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "trace_source retention changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":15,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "history_link_info retention changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":9},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "updated_at changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000999,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "route_tenant changed is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_1","route_tenant":"tenant_x","is_shared":true,"switched_at":1700000000,"retention":3},{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14}]},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "missing trace_sources vs empty trace_sources is not equal",
+			oldValue:  `{"storage_id":1,"is_shared":true}`,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "null trace_sources vs empty trace_sources is not equal",
+			oldValue:  `{"storage_id":1,"trace_sources":null}`,
+			newValue:  `{"storage_id":1,"trace_sources":[]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "duplicate keys reordered is equal",
+			oldValue:  `{"storage_id":1,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":1},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":2}]}`,
+			newValue:  `{"storage_id":1,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":2},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":1}]}`,
+			wantEqual: true,
+		},
+		{
+			name:      "duplicate keys mismatch is not equal",
+			oldValue:  `{"storage_id":1,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":1},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":2}]}`,
+			newValue:  `{"storage_id":1,"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":2},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"dup","updated_at":2}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "outer order swapped with history_link_info swapped is not equal",
+			oldValue:  baseValue,
+			newValue:  `{"storage_id":1,"is_shared":true,"trace_sources":[{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false,"retention":30,"updated_at":1710000200,"history_link_info":[{"table_id":"3_bkapm.old_1","route_tenant":"tenant_c","is_shared":false,"switched_at":1708000000,"retention":15}]},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true,"retention":7,"updated_at":1710000100,"history_link_info":[{"table_id":"2_bkapm.old_2","route_tenant":"tenant_b","is_shared":false,"switched_at":1705000000,"retention":14},{"table_id":"2_bkapm.old_1","route_tenant":"tenant_a","is_shared":true,"switched_at":1700000000,"retention":3}]}]}`,
+			wantEqual: false,
+		},
+		{
+			name:      "trace_sources reordered with same storage_cluster_records order is equal",
+			oldValue:  `{"storage_cluster_records":[{"storage_id":1},{"storage_id":2}],"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false}]}`,
+			newValue:  `{"storage_cluster_records":[{"storage_id":1},{"storage_id":2}],"trace_sources":[{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true}]}`,
+			wantEqual: true,
+		},
+		{
+			name:      "trace_sources reordered with storage_cluster_records order changed is not equal",
+			oldValue:  `{"storage_cluster_records":[{"storage_id":1},{"storage_id":2}],"trace_sources":[{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true},{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false}]}`,
+			newValue:  `{"storage_cluster_records":[{"storage_id":2},{"storage_id":1}],"trace_sources":[{"bk_tenant_id":"tenant_c","bk_biz_id":3,"app_name":"app_b","is_active":false},{"bk_tenant_id":"system","bk_biz_id":2,"app_name":"app_a","is_active":true}]}`,
+			wantEqual: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEqual, err := resultTableDetailJSONEqual(tc.oldValue, tc.newValue)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantEqual, gotEqual)
+		})
+	}
+}
+
 func TestHScanFieldsReadsLargeHashWithoutReturningValues(t *testing.T) {
 	instance, server := newIsolatedRedis(t)
 	const key = "result_table_detail:scan"

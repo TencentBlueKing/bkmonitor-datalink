@@ -545,6 +545,23 @@ func (s *SpacePusher) composeLogTableIdDetail(
 		}
 	}
 
+	// 8. 批量组装 APM Trace 表的 is_shared 与 trace_sources；
+	// origin_table_id 关联表仅继承物理路由，严禁复制原表的 trace_sources。
+	traceCandidateTableIDs := make([]string, 0, len(result))
+	for tableID := range result {
+		if recordSourceTableID[tableID] == tableID {
+			traceCandidateTableIDs = append(traceCandidateTableIDs, tableID)
+		}
+	}
+	traceMetaByTableID, err := loadAPMTraceSources(db, bkTenantId, traceCandidateTableIDs, esMap, dorisMap)
+	if err != nil {
+		return nil, nil, err
+	}
+	for tableID, meta := range traceMetaByTableID {
+		result[tableID]["is_shared"] = meta.IsShared
+		result[tableID]["trace_sources"] = meta.TraceSources
+	}
+
 	return result, claimed, nil
 }
 
@@ -648,6 +665,7 @@ func loadESStorageMap(db *gorm.DB, bkTenantId string, tableIDs []string) (map[st
 			storage.ESStorageDBSchema.SourceType,
 			storage.ESStorageDBSchema.IndexSet,
 			storage.ESStorageDBSchema.OriginTableId,
+			storage.ESStorageDBSchema.Retention,
 		).
 		BkTenantIDEq(bkTenantId).
 		TableIDIn(tableIDs...).
@@ -672,6 +690,7 @@ func loadDorisStorageMap(db *gorm.DB, bkTenantId string, tableIDs []string) (map
 			storage.DorisStorageDBSchema.StorageClusterID,
 			storage.DorisStorageDBSchema.BkbaseTableID,
 			storage.DorisStorageDBSchema.OriginTableId,
+			storage.DorisStorageDBSchema.ExpireDays,
 			storage.DorisStorageDBSchemaField("physical_tables"),
 		).
 		BkTenantIDEq(bkTenantId).

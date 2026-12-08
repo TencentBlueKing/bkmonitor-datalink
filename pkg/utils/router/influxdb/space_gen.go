@@ -724,19 +724,17 @@ func (z *Record) DecodeMsg(dc *msgp.Reader) (err error) {
 			if z.PhysicalTables == nil {
 				z.PhysicalTables = make(map[string]PhysicalTable, zb0002)
 			} else if len(z.PhysicalTables) > 0 {
-				for key := range z.PhysicalTables {
-					delete(z.PhysicalTables, key)
-				}
+				clear(z.PhysicalTables)
 			}
 			for zb0002 > 0 {
 				zb0002--
 				var za0001 string
-				var za0002 PhysicalTable
 				za0001, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "PhysicalTables")
 					return
 				}
+				var za0002 PhysicalTable
 				err = za0002.DecodeMsg(dc)
 				if err != nil {
 					err = msgp.WrapError(err, "PhysicalTables", za0001)
@@ -981,14 +979,12 @@ func (z *Record) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			if z.PhysicalTables == nil {
 				z.PhysicalTables = make(map[string]PhysicalTable, zb0002)
 			} else if len(z.PhysicalTables) > 0 {
-				for key := range z.PhysicalTables {
-					delete(z.PhysicalTables, key)
-				}
+				clear(z.PhysicalTables)
 			}
 			for zb0002 > 0 {
-				var za0001 string
 				var za0002 PhysicalTable
 				zb0002--
+				var za0001 string
 				za0001, bts, err = msgp.ReadStringBytes(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "PhysicalTables")
@@ -1102,19 +1098,17 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 			if z.PhysicalTables == nil {
 				z.PhysicalTables = make(map[string]PhysicalTable, zb0002)
 			} else if len(z.PhysicalTables) > 0 {
-				for key := range z.PhysicalTables {
-					delete(z.PhysicalTables, key)
-				}
+				clear(z.PhysicalTables)
 			}
 			for zb0002 > 0 {
 				zb0002--
 				var za0001 string
-				var za0002 PhysicalTable
 				za0001, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "PhysicalTables")
 					return
 				}
+				var za0002 PhysicalTable
 				err = za0002.DecodeMsg(dc)
 				if err != nil {
 					err = msgp.WrapError(err, "PhysicalTables", za0001)
@@ -1224,19 +1218,17 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 			if z.FieldAlias == nil {
 				z.FieldAlias = make(map[string]string, zb0005)
 			} else if len(z.FieldAlias) > 0 {
-				for key := range z.FieldAlias {
-					delete(z.FieldAlias, key)
-				}
+				clear(z.FieldAlias)
 			}
 			for zb0005 > 0 {
 				zb0005--
 				var za0005 string
-				var za0006 string
 				za0005, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "FieldAlias")
 					return
 				}
+				var za0006 string
 				za0006, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "FieldAlias", za0005)
@@ -1303,19 +1295,17 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 			if z.Labels == nil {
 				z.Labels = make(map[string]string, zb0007)
 			} else if len(z.Labels) > 0 {
-				for key := range z.Labels {
-					delete(z.Labels, key)
-				}
+				clear(z.Labels)
 			}
 			for zb0007 > 0 {
 				zb0007--
 				var za0008 string
-				var za0009 string
 				za0008, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "Labels")
 					return
 				}
+				var za0009 string
 				za0009, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "Labels", za0008)
@@ -1393,6 +1383,37 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 					}
 				}
 			}
+		case "IsShared":
+			z.IsShared, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "IsShared")
+				return
+			}
+		case "HasTraceSources":
+			z.HasTraceSources, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "HasTraceSources")
+				return
+			}
+		case "TraceSources":
+			var zb0010 uint32
+			zb0010, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "TraceSources")
+				return
+			}
+			if cap(z.TraceSources) >= int(zb0010) {
+				z.TraceSources = (z.TraceSources)[:zb0010]
+			} else {
+				z.TraceSources = make([]TraceSource, zb0010)
+			}
+			for za0010 := range z.TraceSources {
+				err = z.TraceSources[za0010].DecodeMsg(dc)
+				if err != nil {
+					err = msgp.WrapError(err, "TraceSources", za0010)
+					return
+				}
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -1406,9 +1427,9 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 21
+	// map header, size 24
 	// write "PhysicalTables"
-	err = en.Append(0xde, 0x0, 0x15, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
+	err = en.Append(0xde, 0x0, 0x18, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
 	if err != nil {
 		return
 	}
@@ -1716,15 +1737,52 @@ func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
 		err = msgp.WrapError(err, "Options", "NeedAddTime")
 		return
 	}
+	// write "IsShared"
+	err = en.Append(0xa8, 0x49, 0x73, 0x53, 0x68, 0x61, 0x72, 0x65, 0x64)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.IsShared)
+	if err != nil {
+		err = msgp.WrapError(err, "IsShared")
+		return
+	}
+	// write "HasTraceSources"
+	err = en.Append(0xaf, 0x48, 0x61, 0x73, 0x54, 0x72, 0x61, 0x63, 0x65, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x73)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.HasTraceSources)
+	if err != nil {
+		err = msgp.WrapError(err, "HasTraceSources")
+		return
+	}
+	// write "TraceSources"
+	err = en.Append(0xac, 0x54, 0x72, 0x61, 0x63, 0x65, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x73)
+	if err != nil {
+		return
+	}
+	err = en.WriteArrayHeader(uint32(len(z.TraceSources)))
+	if err != nil {
+		err = msgp.WrapError(err, "TraceSources")
+		return
+	}
+	for za0010 := range z.TraceSources {
+		err = z.TraceSources[za0010].EncodeMsg(en)
+		if err != nil {
+			err = msgp.WrapError(err, "TraceSources", za0010)
+			return
+		}
+	}
 	return
 }
 
 // MarshalMsg implements msgp.Marshaler
 func (z *ResultTableDetail) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 21
+	// map header, size 24
 	// string "PhysicalTables"
-	o = append(o, 0xde, 0x0, 0x15, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
+	o = append(o, 0xde, 0x0, 0x18, 0xae, 0x50, 0x68, 0x79, 0x73, 0x69, 0x63, 0x61, 0x6c, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x73)
 	o = msgp.AppendMapHeader(o, uint32(len(z.PhysicalTables)))
 	for za0001, za0002 := range z.PhysicalTables {
 		o = msgp.AppendString(o, za0001)
@@ -1830,6 +1888,22 @@ func (z *ResultTableDetail) MarshalMsg(b []byte) (o []byte, err error) {
 	// string "NeedAddTime"
 	o = append(o, 0xab, 0x4e, 0x65, 0x65, 0x64, 0x41, 0x64, 0x64, 0x54, 0x69, 0x6d, 0x65)
 	o = msgp.AppendBool(o, z.Options.NeedAddTime)
+	// string "IsShared"
+	o = append(o, 0xa8, 0x49, 0x73, 0x53, 0x68, 0x61, 0x72, 0x65, 0x64)
+	o = msgp.AppendBool(o, z.IsShared)
+	// string "HasTraceSources"
+	o = append(o, 0xaf, 0x48, 0x61, 0x73, 0x54, 0x72, 0x61, 0x63, 0x65, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x73)
+	o = msgp.AppendBool(o, z.HasTraceSources)
+	// string "TraceSources"
+	o = append(o, 0xac, 0x54, 0x72, 0x61, 0x63, 0x65, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x73)
+	o = msgp.AppendArrayHeader(o, uint32(len(z.TraceSources)))
+	for za0010 := range z.TraceSources {
+		o, err = z.TraceSources[za0010].MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "TraceSources", za0010)
+			return
+		}
+	}
 	return
 }
 
@@ -1861,14 +1935,12 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			if z.PhysicalTables == nil {
 				z.PhysicalTables = make(map[string]PhysicalTable, zb0002)
 			} else if len(z.PhysicalTables) > 0 {
-				for key := range z.PhysicalTables {
-					delete(z.PhysicalTables, key)
-				}
+				clear(z.PhysicalTables)
 			}
 			for zb0002 > 0 {
-				var za0001 string
 				var za0002 PhysicalTable
 				zb0002--
+				var za0001 string
 				za0001, bts, err = msgp.ReadStringBytes(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "PhysicalTables")
@@ -1983,14 +2055,12 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			if z.FieldAlias == nil {
 				z.FieldAlias = make(map[string]string, zb0005)
 			} else if len(z.FieldAlias) > 0 {
-				for key := range z.FieldAlias {
-					delete(z.FieldAlias, key)
-				}
+				clear(z.FieldAlias)
 			}
 			for zb0005 > 0 {
-				var za0005 string
 				var za0006 string
 				zb0005--
+				var za0005 string
 				za0005, bts, err = msgp.ReadStringBytes(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "FieldAlias")
@@ -2062,14 +2132,12 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			if z.Labels == nil {
 				z.Labels = make(map[string]string, zb0007)
 			} else if len(z.Labels) > 0 {
-				for key := range z.Labels {
-					delete(z.Labels, key)
-				}
+				clear(z.Labels)
 			}
 			for zb0007 > 0 {
-				var za0008 string
 				var za0009 string
 				zb0007--
+				var za0008 string
 				za0008, bts, err = msgp.ReadStringBytes(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "Labels")
@@ -2152,6 +2220,37 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					}
 				}
 			}
+		case "IsShared":
+			z.IsShared, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "IsShared")
+				return
+			}
+		case "HasTraceSources":
+			z.HasTraceSources, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "HasTraceSources")
+				return
+			}
+		case "TraceSources":
+			var zb0010 uint32
+			zb0010, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "TraceSources")
+				return
+			}
+			if cap(z.TraceSources) >= int(zb0010) {
+				z.TraceSources = (z.TraceSources)[:zb0010]
+			} else {
+				z.TraceSources = make([]TraceSource, zb0010)
+			}
+			for za0010 := range z.TraceSources {
+				bts, err = z.TraceSources[za0010].UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "TraceSources", za0010)
+					return
+				}
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -2199,7 +2298,10 @@ func (z *ResultTableDetail) Msgsize() (s int) {
 			s += msgp.StringPrefixSize + len(za0008) + msgp.StringPrefixSize + len(za0009)
 		}
 	}
-	s += 8 + 1 + 10 + 1 + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Name) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Type) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Unit) + 12 + msgp.BoolSize
+	s += 8 + 1 + 10 + 1 + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Name) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Type) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Unit) + 12 + msgp.BoolSize + 9 + msgp.BoolSize + 16 + msgp.BoolSize + 13 + msgp.ArrayHeaderSize
+	for za0010 := range z.TraceSources {
+		s += z.TraceSources[za0010].Msgsize()
+	}
 	return
 }
 
@@ -3961,5 +4063,504 @@ func (z *TimeField) UnmarshalMsg(bts []byte) (o []byte, err error) {
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z TimeField) Msgsize() (s int) {
 	s = 1 + 5 + msgp.StringPrefixSize + len(z.Name) + 5 + msgp.StringPrefixSize + len(z.Type) + 5 + msgp.StringPrefixSize + len(z.Unit)
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *TraceHistoryLink) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "TableID":
+			z.TableID, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "TableID")
+				return
+			}
+		case "RouteTenant":
+			z.RouteTenant, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "RouteTenant")
+				return
+			}
+		case "IsShared":
+			z.IsShared, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "IsShared")
+				return
+			}
+		case "SwitchedAt":
+			z.SwitchedAt, err = dc.ReadInt64()
+			if err != nil {
+				err = msgp.WrapError(err, "SwitchedAt")
+				return
+			}
+		case "Retention":
+			z.Retention, err = dc.ReadInt()
+			if err != nil {
+				err = msgp.WrapError(err, "Retention")
+				return
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *TraceHistoryLink) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 5
+	// write "TableID"
+	err = en.Append(0x85, 0xa7, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x49, 0x44)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.TableID)
+	if err != nil {
+		err = msgp.WrapError(err, "TableID")
+		return
+	}
+	// write "RouteTenant"
+	err = en.Append(0xab, 0x52, 0x6f, 0x75, 0x74, 0x65, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.RouteTenant)
+	if err != nil {
+		err = msgp.WrapError(err, "RouteTenant")
+		return
+	}
+	// write "IsShared"
+	err = en.Append(0xa8, 0x49, 0x73, 0x53, 0x68, 0x61, 0x72, 0x65, 0x64)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.IsShared)
+	if err != nil {
+		err = msgp.WrapError(err, "IsShared")
+		return
+	}
+	// write "SwitchedAt"
+	err = en.Append(0xaa, 0x53, 0x77, 0x69, 0x74, 0x63, 0x68, 0x65, 0x64, 0x41, 0x74)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt64(z.SwitchedAt)
+	if err != nil {
+		err = msgp.WrapError(err, "SwitchedAt")
+		return
+	}
+	// write "Retention"
+	err = en.Append(0xa9, 0x52, 0x65, 0x74, 0x65, 0x6e, 0x74, 0x69, 0x6f, 0x6e)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt(z.Retention)
+	if err != nil {
+		err = msgp.WrapError(err, "Retention")
+		return
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *TraceHistoryLink) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 5
+	// string "TableID"
+	o = append(o, 0x85, 0xa7, 0x54, 0x61, 0x62, 0x6c, 0x65, 0x49, 0x44)
+	o = msgp.AppendString(o, z.TableID)
+	// string "RouteTenant"
+	o = append(o, 0xab, 0x52, 0x6f, 0x75, 0x74, 0x65, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74)
+	o = msgp.AppendString(o, z.RouteTenant)
+	// string "IsShared"
+	o = append(o, 0xa8, 0x49, 0x73, 0x53, 0x68, 0x61, 0x72, 0x65, 0x64)
+	o = msgp.AppendBool(o, z.IsShared)
+	// string "SwitchedAt"
+	o = append(o, 0xaa, 0x53, 0x77, 0x69, 0x74, 0x63, 0x68, 0x65, 0x64, 0x41, 0x74)
+	o = msgp.AppendInt64(o, z.SwitchedAt)
+	// string "Retention"
+	o = append(o, 0xa9, 0x52, 0x65, 0x74, 0x65, 0x6e, 0x74, 0x69, 0x6f, 0x6e)
+	o = msgp.AppendInt(o, z.Retention)
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *TraceHistoryLink) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "TableID":
+			z.TableID, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "TableID")
+				return
+			}
+		case "RouteTenant":
+			z.RouteTenant, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "RouteTenant")
+				return
+			}
+		case "IsShared":
+			z.IsShared, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "IsShared")
+				return
+			}
+		case "SwitchedAt":
+			z.SwitchedAt, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "SwitchedAt")
+				return
+			}
+		case "Retention":
+			z.Retention, bts, err = msgp.ReadIntBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Retention")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *TraceHistoryLink) Msgsize() (s int) {
+	s = 1 + 8 + msgp.StringPrefixSize + len(z.TableID) + 12 + msgp.StringPrefixSize + len(z.RouteTenant) + 9 + msgp.BoolSize + 11 + msgp.Int64Size + 10 + msgp.IntSize
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *TraceSource) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "BkTenantID":
+			z.BkTenantID, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "BkTenantID")
+				return
+			}
+		case "BkBizID":
+			z.BkBizID, err = dc.ReadInt()
+			if err != nil {
+				err = msgp.WrapError(err, "BkBizID")
+				return
+			}
+		case "AppName":
+			z.AppName, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "AppName")
+				return
+			}
+		case "IsActive":
+			z.IsActive, err = dc.ReadBool()
+			if err != nil {
+				err = msgp.WrapError(err, "IsActive")
+				return
+			}
+		case "Retention":
+			z.Retention, err = dc.ReadInt()
+			if err != nil {
+				err = msgp.WrapError(err, "Retention")
+				return
+			}
+		case "UpdatedAt":
+			z.UpdatedAt, err = dc.ReadInt64()
+			if err != nil {
+				err = msgp.WrapError(err, "UpdatedAt")
+				return
+			}
+		case "HistoryLinkInfo":
+			var zb0002 uint32
+			zb0002, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "HistoryLinkInfo")
+				return
+			}
+			if cap(z.HistoryLinkInfo) >= int(zb0002) {
+				z.HistoryLinkInfo = (z.HistoryLinkInfo)[:zb0002]
+			} else {
+				z.HistoryLinkInfo = make([]TraceHistoryLink, zb0002)
+			}
+			for za0001 := range z.HistoryLinkInfo {
+				err = z.HistoryLinkInfo[za0001].DecodeMsg(dc)
+				if err != nil {
+					err = msgp.WrapError(err, "HistoryLinkInfo", za0001)
+					return
+				}
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *TraceSource) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 7
+	// write "BkTenantID"
+	err = en.Append(0x87, 0xaa, 0x42, 0x6b, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x49, 0x44)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.BkTenantID)
+	if err != nil {
+		err = msgp.WrapError(err, "BkTenantID")
+		return
+	}
+	// write "BkBizID"
+	err = en.Append(0xa7, 0x42, 0x6b, 0x42, 0x69, 0x7a, 0x49, 0x44)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt(z.BkBizID)
+	if err != nil {
+		err = msgp.WrapError(err, "BkBizID")
+		return
+	}
+	// write "AppName"
+	err = en.Append(0xa7, 0x41, 0x70, 0x70, 0x4e, 0x61, 0x6d, 0x65)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.AppName)
+	if err != nil {
+		err = msgp.WrapError(err, "AppName")
+		return
+	}
+	// write "IsActive"
+	err = en.Append(0xa8, 0x49, 0x73, 0x41, 0x63, 0x74, 0x69, 0x76, 0x65)
+	if err != nil {
+		return
+	}
+	err = en.WriteBool(z.IsActive)
+	if err != nil {
+		err = msgp.WrapError(err, "IsActive")
+		return
+	}
+	// write "Retention"
+	err = en.Append(0xa9, 0x52, 0x65, 0x74, 0x65, 0x6e, 0x74, 0x69, 0x6f, 0x6e)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt(z.Retention)
+	if err != nil {
+		err = msgp.WrapError(err, "Retention")
+		return
+	}
+	// write "UpdatedAt"
+	err = en.Append(0xa9, 0x55, 0x70, 0x64, 0x61, 0x74, 0x65, 0x64, 0x41, 0x74)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt64(z.UpdatedAt)
+	if err != nil {
+		err = msgp.WrapError(err, "UpdatedAt")
+		return
+	}
+	// write "HistoryLinkInfo"
+	err = en.Append(0xaf, 0x48, 0x69, 0x73, 0x74, 0x6f, 0x72, 0x79, 0x4c, 0x69, 0x6e, 0x6b, 0x49, 0x6e, 0x66, 0x6f)
+	if err != nil {
+		return
+	}
+	err = en.WriteArrayHeader(uint32(len(z.HistoryLinkInfo)))
+	if err != nil {
+		err = msgp.WrapError(err, "HistoryLinkInfo")
+		return
+	}
+	for za0001 := range z.HistoryLinkInfo {
+		err = z.HistoryLinkInfo[za0001].EncodeMsg(en)
+		if err != nil {
+			err = msgp.WrapError(err, "HistoryLinkInfo", za0001)
+			return
+		}
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *TraceSource) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 7
+	// string "BkTenantID"
+	o = append(o, 0x87, 0xaa, 0x42, 0x6b, 0x54, 0x65, 0x6e, 0x61, 0x6e, 0x74, 0x49, 0x44)
+	o = msgp.AppendString(o, z.BkTenantID)
+	// string "BkBizID"
+	o = append(o, 0xa7, 0x42, 0x6b, 0x42, 0x69, 0x7a, 0x49, 0x44)
+	o = msgp.AppendInt(o, z.BkBizID)
+	// string "AppName"
+	o = append(o, 0xa7, 0x41, 0x70, 0x70, 0x4e, 0x61, 0x6d, 0x65)
+	o = msgp.AppendString(o, z.AppName)
+	// string "IsActive"
+	o = append(o, 0xa8, 0x49, 0x73, 0x41, 0x63, 0x74, 0x69, 0x76, 0x65)
+	o = msgp.AppendBool(o, z.IsActive)
+	// string "Retention"
+	o = append(o, 0xa9, 0x52, 0x65, 0x74, 0x65, 0x6e, 0x74, 0x69, 0x6f, 0x6e)
+	o = msgp.AppendInt(o, z.Retention)
+	// string "UpdatedAt"
+	o = append(o, 0xa9, 0x55, 0x70, 0x64, 0x61, 0x74, 0x65, 0x64, 0x41, 0x74)
+	o = msgp.AppendInt64(o, z.UpdatedAt)
+	// string "HistoryLinkInfo"
+	o = append(o, 0xaf, 0x48, 0x69, 0x73, 0x74, 0x6f, 0x72, 0x79, 0x4c, 0x69, 0x6e, 0x6b, 0x49, 0x6e, 0x66, 0x6f)
+	o = msgp.AppendArrayHeader(o, uint32(len(z.HistoryLinkInfo)))
+	for za0001 := range z.HistoryLinkInfo {
+		o, err = z.HistoryLinkInfo[za0001].MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "HistoryLinkInfo", za0001)
+			return
+		}
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *TraceSource) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "BkTenantID":
+			z.BkTenantID, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "BkTenantID")
+				return
+			}
+		case "BkBizID":
+			z.BkBizID, bts, err = msgp.ReadIntBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "BkBizID")
+				return
+			}
+		case "AppName":
+			z.AppName, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "AppName")
+				return
+			}
+		case "IsActive":
+			z.IsActive, bts, err = msgp.ReadBoolBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "IsActive")
+				return
+			}
+		case "Retention":
+			z.Retention, bts, err = msgp.ReadIntBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Retention")
+				return
+			}
+		case "UpdatedAt":
+			z.UpdatedAt, bts, err = msgp.ReadInt64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "UpdatedAt")
+				return
+			}
+		case "HistoryLinkInfo":
+			var zb0002 uint32
+			zb0002, bts, err = msgp.ReadArrayHeaderBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "HistoryLinkInfo")
+				return
+			}
+			if cap(z.HistoryLinkInfo) >= int(zb0002) {
+				z.HistoryLinkInfo = (z.HistoryLinkInfo)[:zb0002]
+			} else {
+				z.HistoryLinkInfo = make([]TraceHistoryLink, zb0002)
+			}
+			for za0001 := range z.HistoryLinkInfo {
+				bts, err = z.HistoryLinkInfo[za0001].UnmarshalMsg(bts)
+				if err != nil {
+					err = msgp.WrapError(err, "HistoryLinkInfo", za0001)
+					return
+				}
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *TraceSource) Msgsize() (s int) {
+	s = 1 + 11 + msgp.StringPrefixSize + len(z.BkTenantID) + 8 + msgp.IntSize + 8 + msgp.StringPrefixSize + len(z.AppName) + 9 + msgp.BoolSize + 10 + msgp.IntSize + 10 + msgp.Int64Size + 16 + msgp.ArrayHeaderSize
+	for za0001 := range z.HistoryLinkInfo {
+		s += z.HistoryLinkInfo[za0001].Msgsize()
+	}
 	return
 }

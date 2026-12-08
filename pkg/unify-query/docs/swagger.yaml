@@ -297,6 +297,17 @@ definitions:
           negative is invalid. Configured ceiling defaults to 6.
         minimum: 0
         type: integer
+      node_info_types:
+        description: Resource types whose reached nodes also get the Info fields of
+          <type>_info_relation, read after traversal on the same grid and window and
+          attached only to frames where the node is reachable. Never adds nodes, changes
+          roots, traversal or partial; per field the lexicographically larger value
+          wins. Types must exist in the schema (unknown types are rejected with 400);
+          duplicates are ignored. Empty or omitted reads nothing and the item has no
+          node_info_status.
+        items:
+          type: string
+        type: array
       relation_groups:
         description: 'Relation group allowlist derived from the schema: BELONG_TO
           (static relations marked is_belongs_to) and SERVICE_CALL (dynamic relations).
@@ -373,6 +384,28 @@ definitions:
         type: string
       timestamp:
         type: integer
+    type: object
+  cmdb.TopologyNodeInfoStatus:
+    properties:
+      failed_batches:
+        description: Batches whose Info fields were not (completely) attached because
+          of error or truncated; omitted when zero.
+        type: integer
+      failed_nodes:
+        description: Reached nodes in those batches; omitted when zero.
+        type: integer
+      status:
+        description: 'ok: every batch was read (a type without Info fields, without
+          reached nodes, or removed by target_types is ok with no reads). no_route:
+          <type>_info_relation has no route in this space. error: some or all batches
+          failed or came back incomplete. truncated: a single identity still exceeded
+          the backend response-byte boundary. error wins over truncated when both occur.'
+        enum:
+        - ok
+        - no_route
+        - error
+        - truncated
+        type: string
     type: object
   cmdb.TopologySource:
     properties:
@@ -1252,6 +1285,13 @@ definitions:
         type: integer
       message:
         type: string
+      node_info_status:
+        additionalProperties:
+          $ref: '#/definitions/cmdb.TopologyNodeInfoStatus'
+        description: 'NodeInfoStatus is present only when node_info_types was requested
+          and the query succeeded, in both formats: one entry per requested resource
+          type. It never changes code or partial.'
+        type: object
       point_count:
         type: integer
       response_format:

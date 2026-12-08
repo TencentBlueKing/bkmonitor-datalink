@@ -74,7 +74,8 @@ func CMDBRelationQualityInc(ctx context.Context, entry, mode, quality, reasons s
 		switch reason {
 		case "backend_partial", "vm_storage_coverage_mismatch", "relation_no_physical_route",
 			"source_info_no_route", "target_info_failed",
-			"max_response_bytes", "max_shared_topology_points":
+			"max_response_bytes", "max_shared_topology_points",
+			"node_info_no_route", "node_info_error", "node_info_truncated":
 		default:
 			reason = "other"
 		}
@@ -84,6 +85,16 @@ func CMDBRelationQualityInc(ctx context.Context, entry, mode, quality, reasons s
 		seen[reason] = struct{}{}
 		counterInc(ctx, cmdbRelationQualityTotal.WithLabelValues(entry, mode, quality, reason))
 	}
+}
+
+// CMDBTopologyNodeInfoInc 记录 node_info_types 读取未完成的类型：reasons 为 node_info_no_route、node_info_error、
+// node_info_truncated 以 ";" 连接，每个查询每个原因计一次。计入 quality=node_info，与 partial 分开：节点属性读不到
+// 不改变拓扑和 partial。
+func CMDBTopologyNodeInfoInc(ctx context.Context, mode, reasons string) {
+	if !timeGraphQueryMode(mode) || reasons == "" {
+		return
+	}
+	CMDBRelationQualityInc(ctx, CMDBRelationEntryTopology, mode, "node_info", reasons)
 }
 
 // CMDBTimeGraphErrorResult 使用错误类型分类，错误原文和请求字段不进入指标标签。
@@ -163,7 +174,7 @@ func CMDBTimeGraphStageObserve(ctx context.Context, stage, result string, durati
 
 // CMDBTimeGraphSizeObserve 记录通过校验的逻辑 Matrix 规模，包含请求内复用。
 func CMDBTimeGraphSizeObserve(ctx context.Context, stage, kind string, count int) {
-	if (stage != "source-info" && stage != "relation-edge" && stage != "target-info") || count < 0 {
+	if !timeGraphLoadStage(stage) || count < 0 {
 		return
 	}
 	switch kind {
@@ -172,6 +183,15 @@ func CMDBTimeGraphSizeObserve(ctx context.Context, stage, kind string, count int
 		return
 	}
 	observe(ctx, cmdbTimeGraphSize.WithLabelValues(stage, kind), float64(count))
+}
+
+// timeGraphLoadStage 是按取数阶段聚合输入规模的阶段：根属性、关系、目标属性和节点属性（node_info_types）。
+func timeGraphLoadStage(stage string) bool {
+	switch stage {
+	case "source-info", "relation-edge", "target-info", "node-info":
+		return true
+	}
+	return false
 }
 
 func timeGraphQueryMode(mode string) bool {
@@ -189,7 +209,7 @@ func timeGraphResult(result string) bool {
 
 func timeGraphStage(stage string) bool {
 	switch stage {
-	case "build", "source-info", "relation-edge", "frontier-probe", "target-info", "topology-traversal", "topology-state", "topology-materialize", "topology-convert", "topology-encode", "apply-relation", "apply-source-info", "apply-target-info", "matrix-validation", "topology-propagation", "cleanup", "admission", "admission-release":
+	case "build", "source-info", "relation-edge", "frontier-probe", "target-info", "node-info", "topology-traversal", "topology-state", "topology-materialize", "topology-convert", "topology-encode", "apply-relation", "apply-source-info", "apply-target-info", "apply-node-info", "matrix-validation", "topology-propagation", "cleanup", "admission", "admission-release":
 		return true
 	}
 	return false

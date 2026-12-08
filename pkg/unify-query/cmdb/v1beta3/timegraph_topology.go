@@ -61,6 +61,9 @@ type SharedTopologyQuery struct {
 	BelongsTo         map[string]struct{}
 	PartialTimestamps map[int64]string
 	RootBits          map[uint64]timeBitmap // nil means no extra per-frame root constraint
+	// Reachable 非 nil 时是已冻结的最终可达集合（node_info_types 写属性之前求出），两种输出直接用它、
+	// 不再传播：带回的属性不参与根匹配和遍历。nil 时由输出路径自己传播。
+	Reachable map[uint64]timeBitmap
 }
 
 type timeGraphTopologyEdgeKey struct {
@@ -216,11 +219,16 @@ func (q *TimeGraph) prepareSharedTopologyFrames(ctx context.Context, grid Topolo
 	span.Set("graph-node-count", len(nodeBits))
 	span.Set("graph-edge-count", len(edges))
 
-	reachable, seedCount, err := q.propagateSharedTopology(ctx, grid, query, nodeBits, edges)
-	span.Set("source-match-node-count", seedCount)
-	if err != nil {
-		return nil, err
+	reachable := query.Reachable
+	if reachable == nil {
+		var seedCount int
+		reachable, seedCount, err = q.propagateSharedTopology(ctx, grid, query, nodeBits, edges)
+		span.Set("source-match-node-count", seedCount)
+		if err != nil {
+			return nil, err
+		}
 	}
+	span.Set("reachable-frozen", query.Reachable != nil)
 	span.Set("reachable-node-count", len(reachable))
 	span.Set("traversal-level-count", query.MaxHops)
 	edges = canonicalTopologyEdges(edges, query.BelongsTo)

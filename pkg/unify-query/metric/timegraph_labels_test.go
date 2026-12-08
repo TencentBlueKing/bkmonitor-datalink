@@ -53,9 +53,9 @@ func TestTopologyMetricsPreserveSupportedLabels(t *testing.T) {
 		}
 	}
 	for _, stage := range []string{
-		"build", "source-info", "relation-edge", "target-info", "topology-traversal",
+		"build", "source-info", "relation-edge", "target-info", "node-info", "topology-traversal",
 		"topology-state", "topology-materialize", "topology-convert", "topology-encode", "apply-relation",
-		"apply-source-info", "apply-target-info", "matrix-validation", "topology-propagation", "cleanup", "admission", "admission-release",
+		"apply-source-info", "apply-target-info", "apply-node-info", "matrix-validation", "topology-propagation", "cleanup", "admission", "admission-release",
 	} {
 		t.Run(stage, func(t *testing.T) {
 			requireHistogramObservation(t, cmdbTimeGraphStageSeconds.WithLabelValues(stage, "success"), 1, func() {
@@ -63,7 +63,7 @@ func TestTopologyMetricsPreserveSupportedLabels(t *testing.T) {
 			})
 		})
 	}
-	for _, stage := range []string{"source-info", "relation-edge", "target-info"} {
+	for _, stage := range []string{"source-info", "relation-edge", "target-info", "node-info"} {
 		for _, kind := range []string{"series", "points"} {
 			t.Run(stage+"/"+kind, func(t *testing.T) {
 				requireHistogramObservation(t, cmdbTimeGraphSize.WithLabelValues(stage, kind), 2, func() {
@@ -79,6 +79,7 @@ func TestTopologyReasonMetricsKeepKnownReasonsAndDeduplicate(t *testing.T) {
 	for _, reason := range []string{
 		"backend_partial", "vm_storage_coverage_mismatch", "relation_no_physical_route", "source_info_no_route",
 		"target_info_failed", "max_response_bytes", "max_shared_topology_points", "other",
+		"node_info_no_route", "node_info_error", "node_info_truncated",
 	} {
 		t.Run("quality/"+reason, func(t *testing.T) {
 			counter := cmdbRelationQualityTotal.WithLabelValues("compat", "instant", "partial", reason)
@@ -103,6 +104,21 @@ func TestTopologyReasonMetricsKeepKnownReasonsAndDeduplicate(t *testing.T) {
 		requireCounterIncrease(t, cmdbRelationQualityTotal.WithLabelValues("compat", "range", "partial", "relation_no_physical_route"), 0, func() {
 			CMDBRelationQualityInc(ctx, "topology", "range", "partial", "relation_no_physical_route:metric_a")
 		})
+	})
+	// 节点属性读不到单独计入 quality=node_info：每个查询每个原因一次，未知原因归入 other，非法模式不计。
+	requireCounterIncrease(t, cmdbRelationQualityTotal.WithLabelValues("topology", "range", "node_info", "node_info_error"), 1, func() {
+		requireCounterIncrease(t, cmdbRelationQualityTotal.WithLabelValues("topology", "range", "node_info", "node_info_no_route"), 1, func() {
+			requireCounterIncrease(t, cmdbRelationQualityTotal.WithLabelValues("topology", "range", "partial", "node_info_error"), 0, func() {
+				CMDBTopologyNodeInfoInc(ctx, "range", "node_info_error;node_info_no_route;node_info_error")
+			})
+		})
+	})
+	requireCounterIncrease(t, cmdbRelationQualityTotal.WithLabelValues("topology", "instant", "node_info", "other"), 1, func() {
+		CMDBTopologyNodeInfoInc(ctx, "instant", "node_info_unknown")
+	})
+	requireCounterIncrease(t, cmdbRelationQualityTotal.WithLabelValues("topology", "instant", "node_info", "node_info_truncated"), 0, func() {
+		CMDBTopologyNodeInfoInc(ctx, "private-mode", "node_info_truncated")
+		CMDBTopologyNodeInfoInc(ctx, "instant", "")
 	})
 	for _, reason := range []string{
 		"invalid_request", "max_shared_topology_points", "max_response_bytes", "max_topology_queries", "max_topology_request_bytes",

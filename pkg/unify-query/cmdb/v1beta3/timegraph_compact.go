@@ -45,11 +45,16 @@ func (q *TimeGraph) FindCompactTopology(ctx context.Context, grid TopologyGrid, 
 	if err != nil {
 		return nil, err
 	}
-	reachable, seeds, err := q.propagateSharedTopology(ctx, grid, query, nodeBits, edges)
-	if err != nil {
-		return nil, err
+	reachable := query.Reachable
+	if reachable == nil {
+		var seeds int
+		reachable, seeds, err = q.propagateSharedTopology(ctx, grid, query, nodeBits, edges)
+		if err != nil {
+			return nil, err
+		}
+		span.Set("source-match-node-count", seeds)
 	}
-	span.Set("source-match-node-count", seeds)
+	span.Set("reachable-frozen", query.Reachable != nil)
 	edges = canonicalTopologyEdges(edges, query.BelongsTo)
 	result = &cmdb.CompactTopology{
 		Version: 1, Timestamps: append([]int64(nil), grid.timestamps...),

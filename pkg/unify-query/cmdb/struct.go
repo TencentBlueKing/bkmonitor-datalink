@@ -96,6 +96,27 @@ type SharedTopologyQuery struct {
 	RelationGroups []string `json:"relation_groups,omitempty" enums:"BELONG_TO,SERVICE_CALL"`
 	// Positive Go duration used by count_over_time observation windows, independent of step. Empty uses configured lookback (built-in 24h); observed edges do not prove exact simultaneous existence.
 	LookBackDelta string `json:"look_back_delta,omitempty" default:"24h"`
+	// Resource types whose reached nodes also get the Info fields of <type>_info_relation, read after traversal on the same grid and window and attached only to frames where the node is reachable. Never adds nodes, changes roots, traversal or partial; per field the lexicographically larger value wins. Types must exist in the schema (unknown types are rejected with 400); duplicates are ignored. Empty or omitted reads nothing and the item has no node_info_status.
+	NodeInfoTypes []Resource `json:"node_info_types,omitempty"`
+}
+
+// 节点属性读取状态，取值有界。
+const (
+	TopologyNodeInfoOK        = "ok"
+	TopologyNodeInfoNoRoute   = "no_route"
+	TopologyNodeInfoError     = "error"
+	TopologyNodeInfoTruncated = "truncated"
+)
+
+// TopologyNodeInfoStatus 是 node_info_types 中一类资源的属性读取结果。读不到属性不改变拓扑和
+// partial，只在这里报告。
+type TopologyNodeInfoStatus struct {
+	// ok: every batch was read (a type without Info fields, without reached nodes, or removed by target_types is ok with no reads). no_route: <type>_info_relation has no route in this space. error: some or all batches failed or came back incomplete. truncated: a single identity still exceeded the backend response-byte boundary. error wins over truncated when both occur.
+	Status string `json:"status" enums:"ok,no_route,error,truncated"`
+	// Batches whose Info fields were not (completely) attached because of error or truncated; omitted when zero.
+	FailedBatches int `json:"failed_batches,omitempty"`
+	// Reached nodes in those batches; omitted when zero.
+	FailedNodes int `json:"failed_nodes,omitempty"`
 }
 
 // TopologySource selects roots of one resource type.
@@ -119,8 +140,10 @@ type SharedTopologyResult struct {
 	EndTime    int64
 	Step       string
 	PointCount int
-	Snapshots  []SharedTopologySnapshot
-	Compact    *CompactTopology
+	// NodeInfoStatus 按资源类型报告 node_info_types 的读取状态；未请求时为 nil。
+	NodeInfoStatus map[string]TopologyNodeInfoStatus
+	Snapshots      []SharedTopologySnapshot
+	Compact        *CompactTopology
 }
 
 // SharedTopologyNode 是响应中的节点身份和维度信息。
@@ -151,13 +174,14 @@ type SharedTopologySnapshot struct {
 
 // SharedTopologyResponseData 是一个 query_list 项的 HTTP 响应。
 type SharedTopologyResponseData struct {
-	Code       int                      `json:"code"`
-	StartTime  int64                    `json:"start_time"`
-	EndTime    int64                    `json:"end_time"`
-	Step       string                   `json:"step"`
-	PointCount int                      `json:"point_count"`
-	Snapshots  []SharedTopologySnapshot `json:"snapshots"`
-	Message    string                   `json:"message,omitempty"`
+	Code           int                               `json:"code"`
+	StartTime      int64                             `json:"start_time"`
+	EndTime        int64                             `json:"end_time"`
+	Step           string                            `json:"step"`
+	PointCount     int                               `json:"point_count"`
+	NodeInfoStatus map[string]TopologyNodeInfoStatus `json:"node_info_status,omitempty"`
+	Snapshots      []SharedTopologySnapshot          `json:"snapshots"`
+	Message        string                            `json:"message,omitempty"`
 }
 
 // SharedTopologyResponse 是共享拓扑 HTTP 响应。

@@ -1982,7 +1982,7 @@ func (s *SpacePusher) ComposeVMShortLinkTableIdValuesBySpace(shortLinkRecords []
 
 	for _, record := range shortLinkRecords {
 		if record.IsGlobal {
-			routerConfig, err := parseQueryRouterConfig(record.QueryRouterConfig, record.SpaceType)
+			routerConfig, err := parseQueryRouterConfig(record.QueryRouterConfig, record.SpaceType, false)
 			if err != nil {
 				logger.Warnf("skip invalid short link query_router_config, tenant [%s], table [%s]: %v", record.BkTenantId, record.TableId, err)
 				continue
@@ -2011,6 +2011,7 @@ const (
 	vmShortLinkFilterKeyBkBizID   = "bk_biz_id"
 	vmShortLinkFilterValueSpaceID = "space_id"
 	vmShortLinkFilterValueBkBizID = "bk_biz_id"
+	queryRouterFilterValueNone    = "none"
 )
 
 type queryRouterConfig struct {
@@ -2039,6 +2040,9 @@ func vmShortLinkGlobalSpaceKey(spaceType, bkTenantId string) string {
 
 // filters 返回 nil 时保留已有归属路由；空切片表示显式豁免。
 func (config queryRouterConfig) filters(sp space.Space, isOwner, shortLink bool) []map[string]any {
+	if config.FilterValue == queryRouterFilterValueNone {
+		return []map[string]any{}
+	}
 	if isOwner {
 		if config.ExemptOwner == nil && !shortLink {
 			return nil
@@ -2101,7 +2105,8 @@ func (s *SpacePusher) ComposeGlobalTableIdValuesBySpace(
 			continue
 		}
 
-		config, err := parseGlobalQueryRouterConfig(option)
+		allowNoFilter := rt.BkBizId == 0 && rt.DefaultStorage == models.StorageTypeES
+		config, err := parseGlobalQueryRouterConfig(option, allowNoFilter)
 		if err != nil {
 			logger.Warnf(
 				"compose global table ids: invalid query_router_config skipped, tenant [%s], table_id [%s], error [%s]",
@@ -2146,7 +2151,7 @@ func defaultQueryRouterConfig(defaultSpaceType string) queryRouterConfig {
 
 // parseQueryRouterConfig 与 metadata 的通用 query_router_config 解析保持一致：
 // 缺失或空值使用调用方默认值，space_type/filter_value 仅接受当前协议支持的取值。
-func parseQueryRouterConfig(rawConfigJSON, defaultSpaceType string) (queryRouterConfig, error) {
+func parseQueryRouterConfig(rawConfigJSON, defaultSpaceType string, allowNoFilter bool) (queryRouterConfig, error) {
 	config := defaultQueryRouterConfig(defaultSpaceType)
 	if rawConfigJSON == "" {
 		if !isValidQueryRouterSpaceType(config.SpaceType) {
@@ -2195,7 +2200,13 @@ func parseQueryRouterConfig(rawConfigJSON, defaultSpaceType string) (queryRouter
 			config.FilterValue = filterValue
 		}
 	}
-	if config.FilterValue != vmShortLinkFilterValueSpaceID && config.FilterValue != vmShortLinkFilterValueBkBizID {
+	switch config.FilterValue {
+	case vmShortLinkFilterValueSpaceID, vmShortLinkFilterValueBkBizID:
+	case queryRouterFilterValueNone:
+		if !allowNoFilter || rawConfig["space_type"] != models.SpaceTypeBKCC {
+			return config, errors.Errorf("filter_value [%s] requires a global ES table and explicit bkcc scope", config.FilterValue)
+		}
+	default:
 		return config, errors.Errorf("filter_value [%s] is invalid", config.FilterValue)
 	}
 	if raw, exists := rawConfig["exempt_owner"]; exists {
@@ -2214,7 +2225,7 @@ func isValidQueryRouterSpaceType(spaceType string) bool {
 		spaceType == models.SpaceTypeDefault || spaceType == models.SpaceTypeAll
 }
 
-func parseGlobalQueryRouterConfig(option resulttable.ResultTableOption) (queryRouterConfig, error) {
+func parseGlobalQueryRouterConfig(option resulttable.ResultTableOption, allowNoFilter bool) (queryRouterConfig, error) {
 	config := defaultQueryRouterConfig(models.SpaceTypeAll)
 	if option.Value == "" {
 		return config, errors.New("query_router_config is empty")
@@ -2223,7 +2234,7 @@ func parseGlobalQueryRouterConfig(option resulttable.ResultTableOption) (queryRo
 		return config, errors.Errorf("value_type [%s] is not dict", option.ValueType)
 	}
 
-	config, err := parseQueryRouterConfig(option.Value, models.SpaceTypeAll)
+	config, err := parseQueryRouterConfig(option.Value, models.SpaceTypeAll, allowNoFilter)
 	if err != nil {
 		return config, err
 	}

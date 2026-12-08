@@ -66,6 +66,15 @@ var hostFields = []string{
 	"bk_os_version",
 	"bk_cpu_module",
 	"bk_cpu",
+	// 物理位置与负载均衡，写进 host_info_relation 的标签
+	"rack",
+	"idc_unit_id",
+	"idc_id",
+	"sub_zone_id",
+	"sub_zone",
+	"idc_city_id",
+	"idc_city_name",
+	"clb_vip",
 }
 
 // AlarmHostInfo 告警主机信息
@@ -105,6 +114,16 @@ type AlarmHostInfo struct {
 	SvrDeviceClass      string   `json:"svr_device_class"`
 	DockerClientVersion string   `json:"docker_client_version"`
 	DockerServerVersion string   `json:"docker_server_version"`
+
+	// 物理位置与负载均衡，没有值时不进缓存，缓存内容与之前相同
+	Rack        string `json:"rack,omitempty"`
+	IdcUnitId   string `json:"idc_unit_id,omitempty"`
+	IdcId       string `json:"idc_id,omitempty"`
+	SubZoneId   string `json:"sub_zone_id,omitempty"`
+	SubZone     string `json:"sub_zone,omitempty"`
+	IdcCityId   string `json:"idc_city_id,omitempty"`
+	IdcCityName string `json:"idc_city_name,omitempty"`
+	ClbVip      string `json:"clb_vip,omitempty"`
 
 	// 补充字段
 	IP          string `json:"ip"`
@@ -226,6 +245,15 @@ func NewAlarmHostInfoByListBizHostsTopoDataInfo(info *cmdb.ListBizHostsTopoDataI
 		SvrDeviceClass:      info.Host.SvrDeviceClass,
 		DockerClientVersion: info.Host.DockerClientVersion,
 		DockerServerVersion: info.Host.DockerServerVersion,
+
+		Rack:        physicalValue(info.Host.Rack),
+		IdcUnitId:   physicalValue(info.Host.IdcUnitId),
+		IdcId:       physicalValue(info.Host.IdcId),
+		SubZoneId:   physicalValue(info.Host.SubZoneId),
+		SubZone:     physicalValue(info.Host.SubZone),
+		IdcCityId:   physicalValue(info.Host.IdcCityId),
+		IdcCityName: physicalValue(info.Host.IdcCityName),
+		ClbVip:      physicalValue(info.Host.ClbVip),
 
 		IP:          info.Host.BkHostInnerip,
 		BkSetIds:    bkSetIds,
@@ -386,6 +414,10 @@ func (m *HostAndTopoCacheManager) RefreshByBiz(ctx context.Context, bkBizId int)
 // HostToRelationInfos 主机信息转关联缓存信息
 func (m *HostAndTopoCacheManager) HostToRelationInfos(hosts []*AlarmHostInfo) []*relation.Info {
 	infos := make([]*relation.Info, 0, len(hosts))
+	conflicts := newPhysicalConflictChecker()
+	if len(hosts) > 0 {
+		defer conflicts.report(hosts[0].BkBizId)
+	}
 	for _, h := range hosts {
 		if h.BkHostId == 0 {
 			continue
@@ -422,6 +454,16 @@ func (m *HostAndTopoCacheManager) HostToRelationInfos(hosts []*AlarmHostInfo) []
 		}
 		if hostInfo.Expands[relation.Host] != nil {
 			hostInfo.Expands[relation.Host][relation.HostName] = h.BkHostName
+		}
+
+		// 物理位置与负载均衡标签单独存放，由指标构建合进主机的 host_info_relation（自有扩展、继承扩展都合入），
+		// 不放进 Expands：否则原本继承集群、模块扩展的主机会变成自有扩展，丢掉上层的版本、环境标签
+		if labels := hostPhysicalLabels(h); labels != nil {
+			conflicts.add(labels)
+			if h.BkHostName != "" {
+				labels[relation.HostName] = h.BkHostName
+			}
+			hostInfo.Attributes = labels
 		}
 
 		for _, tplink := range h.TopoLinks {

@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/mitchellh/mapstructure"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -33,10 +34,40 @@ func TestPhysicalValue(t *testing.T) {
 		{"", ""},
 		{"  r-01 ", "r-01"},
 		{float64(12), "12"},
+		// 7 位以上的数字（JSON 解码成 float64）不能出科学计数法
+		{float64(1234567), "1234567"},
 		{12, "12"},
 	} {
-		assert.Equal(t, c.want, physicalValue(c.in), fmt.Sprintf("%#v", c.in))
+		assert.Equal(t, c.want, physicalValue("rack", c.in), fmt.Sprintf("%#v", c.in))
 	}
+}
+
+// 非 nil 但转不出字符串的形状（列表、对象）当作没有值，按字段计数；能转的值不计数。
+func TestPhysicalValueUnsupportedShapeCounted(t *testing.T) {
+	counted := func(field string) float64 {
+		return testutil.ToFloat64(physicalValueUnsupported.WithLabelValues(field))
+	}
+	vipBefore, unitBefore, rackBefore := counted("clb_vip"), counted("idc_unit_id"), counted("rack")
+
+	assert.Equal(t, "", physicalValue("clb_vip", []any{"192.0.2.1", "192.0.2.2"}))
+	assert.Equal(t, "", physicalValue("idc_unit_id", map[string]any{"id": 3}))
+	assert.Equal(t, "rack-1", physicalValue("rack", "rack-1"))
+	assert.Equal(t, "", physicalValue("rack", nil))
+
+	assert.Equal(t, vipBefore+1, counted("clb_vip"))
+	assert.Equal(t, unitBefore+1, counted("idc_unit_id"))
+	assert.Equal(t, rackBefore, counted("rack"))
+
+	// 经 CMDB 响应解码的同一条路径：clb_vip 配成列表类型时主机照常解码，这个字段没有值并计数
+	raw := map[string]any{
+		"host": map[string]any{"bk_host_id": 8, "bk_biz_id": 2, "rack": "rack-7", "clb_vip": []any{"192.0.2.1"}},
+	}
+	var info cmdb.ListBizHostsTopoDataInfo
+	require.NoError(t, mapstructure.Decode(raw, &info))
+	host := NewAlarmHostInfoByListBizHostsTopoDataInfo(&info)
+	assert.Equal(t, "rack-7", host.Rack)
+	assert.Equal(t, "", host.ClbVip)
+	assert.Equal(t, vipBefore+2, counted("clb_vip"))
 }
 
 func TestNormalizeClbVips(t *testing.T) {

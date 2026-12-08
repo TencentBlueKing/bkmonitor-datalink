@@ -51,12 +51,24 @@ var clbVipTruncated = physicalFactory.NewCounter(prometheus.CounterOpts{
 	Help: "Hosts whose clb_vip list exceeded the per-host limit and was truncated.",
 })
 
-// physicalValue 把 CMDB 自定义属性的值转成字符串，nil、空白都当作没有值
-func physicalValue(v any) string {
+var physicalValueUnsupported = physicalFactory.NewCounterVec(prometheus.CounterOpts{
+	Name: "bmw_cmdb_host_physical_value_unsupported_total",
+	Help: "Host physical attribute values from CMDB that are not nil but cannot be read as a string (a list, an object), by CMDB field; such a value is treated as no value.",
+}, []string{"field"})
+
+// physicalValue 把 CMDB 自定义属性 field 的值转成字符串，nil、空白都当作没有值。字符串、数字、布尔照常转换；
+// 列表、对象这类转不出字符串的形状也当作没有值，但按字段计数（field 是 8 个固定的 CMDB 属性名），
+// 某个环境把属性配成列表类型时一读就能定位。
+func physicalValue(field string, v any) string {
 	if v == nil {
 		return ""
 	}
-	return strings.TrimSpace(cast.ToString(v))
+	s, err := cast.ToStringE(v)
+	if err != nil {
+		physicalValueUnsupported.WithLabelValues(field).Inc()
+		return ""
+	}
+	return strings.TrimSpace(s)
 }
 
 // normalizeClbVips 按逗号拆开，去掉空白和空项，去重、排序后用逗号接回；超过上限时截断

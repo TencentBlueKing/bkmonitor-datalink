@@ -155,9 +155,40 @@ func TestQueryLabelNamesLeavesOutTheSystemLabel(t *testing.T) {
 		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
 	}})
 	ctx := metadata.InitHashID(context.Background())
-	names, err := instance.QueryLabelNames(ctx, &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`}, time.Unix(0, 0), time.Unix(600, 0))
+	names, err := instance.QueryLabelNames(ctx, &metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`, SaltSwitchovers: saltedFromStart}, time.Unix(0, 0), time.Unix(600, 0))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"__name__", "namespace"}, names)
+}
+
+// saltedFromStart is a table that has had Salt since before the tests' time ranges (Unix 0 on).
+var saltedFromStart = []metadata.SaltSwitchover{{Kind: "enable", From: -86400, Applied: true}}
+
+// A listing decides by its own table alone: a table without a switchover lists bk_salt as an ordinary label, with the
+// switch on; a table with any switchover - later than the range, or long disabled - hides it whatever the range, as
+// VM's indexes reach outside it; the switch off, every label is listed.
+func TestQueryLabelNamesDecidePerTable(t *testing.T) {
+	switchSystemLabel(t, true)
+	instance, _ := serveVM(t, "names-per-table", map[string]any{"result": true, "code": OK, "data": map[string]any{
+		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
+	}})
+	names := func(switchovers []metadata.SaltSwitchover, start, end time.Time) []string {
+		got, err := instance.QueryLabelNames(metadata.InitHashID(context.Background()),
+			&metadata.Query{VmRt: "2_rt", VmCondition: `__name__="m_value"`, SaltSwitchovers: switchovers}, start, end)
+		require.NoError(t, err)
+		return got
+	}
+	all, hidden := []string{"__name__", "bk_salt", "namespace"}, []string{"__name__", "namespace"}
+	disabledAt := int64(86400 + 600)
+	later := []metadata.SaltSwitchover{{Kind: "enable", From: 30 * 86400}}
+	disabled := []metadata.SaltSwitchover{
+		{Kind: "enable", From: -86400, Applied: true},
+		{Kind: "disable", From: 86400, To: &disabledAt, Applied: true},
+	}
+	assert.Equal(t, all, names(nil, time.Unix(0, 0), time.Unix(600, 0)))
+	assert.Equal(t, hidden, names(later, time.Unix(0, 0), time.Unix(600, 0)), "a switchover after the range")
+	assert.Equal(t, hidden, names(disabled, time.Unix(10*86400, 0), time.Unix(10*86400+600, 0)), "long disabled")
+	switchSystemLabel(t, false)
+	assert.Equal(t, all, names(saltedFromStart, time.Unix(0, 0), time.Unix(600, 0)), "the switch is the emergency stop")
 }
 
 func TestQueryLabelValuesOfTheSystemLabel(t *testing.T) {
@@ -265,16 +296,21 @@ func allSystemLabelCounts(t *testing.T) map[string]float64 {
 	return out
 }
 
-// Off, a bk_salt label is an ordinary label (a customer's own report may carry one): every series comes back as VM
-// returned it, nothing is merged and nothing is counted, on both result paths and the label-name path.
-func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
-	switchSystemLabel(t, false)
-	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-off")
+// A request that did not decide on the label (no table it reads may hold it, or the switch is off) keeps a bk_salt label
+// as an ordinary label - a customer's own report may carry one - even with the switch on: every series comes back as
+// VM returned it, nothing is merged and nothing is counted, on both result paths and the label-name path.
+func TestUndecidedRequestLeavesVMResultsAsBefore(t *testing.T) {
+	switchSystemLabel(t, true)
+	ctx, span := trace.NewSpan(metadata.InitHashID(context.Background()), "system-label-undecided")
 	var spanErr error
 	defer span.End(&spanErr)
 	counts := allSystemLabelCounts(t)
+	require.True(t, keepSystemLabels(ctx), "undecided")
+	metadata.GetQueryParams(ctx).SetSystemLabelActive(true)
+	require.False(t, keepSystemLabels(ctx), "decided on the label")
+	metadata.GetQueryParams(ctx).SetSystemLabelActive(false)
 
-	for _, keep := range []bool{false, true} {
+	for _, keep := range []bool{keepSystemLabels(ctx)} {
 		got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, switchSeries()), span, keep, false)
 		require.NoError(t, err)
 		require.Len(t, got, 3, "keep=%v", keep)
@@ -287,18 +323,18 @@ func TestSwitchOffLeavesVMResultsAsBefore(t *testing.T) {
 		{Metric: Metric{"pod": "p1"}, Value: Value{180, "20"}},
 		{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{180, "3"}},
 	}
-	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, false, false)
+	vec, err := (&Instance{}).vectorFormat(ctx, vmResponse(t, VectorType, series), span, keepSystemLabels(ctx), false)
 	require.NoError(t, err)
 	require.Len(t, vec, 2)
 	assert.Equal(t, "7", labels.New(vec[1].Metric...).Get("bk_salt"))
 
-	// Two salted series with the same labels apart from bk_salt: not a collision while off.
+	// Two salted series with the same labels apart from bk_salt: not a collision for such a request.
 	_, _, err = (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, []Series{
 		{Metric: Metric{"pod": "w", "bk_salt": "3"}, Values: []Value{{60, "1"}}},
 		{Metric: Metric{"pod": "w", "bk_salt": "4"}, Values: []Value{{60, "2"}}},
-	}), span, false, true)
+	}), span, keepSystemLabels(ctx), true)
 	require.NoError(t, err)
-	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted while off")
+	assert.Equal(t, counts, allSystemLabelCounts(t), "nothing is counted")
 
 	instance, _ := serveVM(t, "names-off", map[string]any{"result": true, "code": OK, "data": map[string]any{
 		"list": []any{map[string]any{"data": []string{"__name__", "bk_salt", "namespace"}}},
@@ -348,4 +384,47 @@ func TestRelabeledResultIsNotMerged(t *testing.T) {
 	got, _, err := (&Instance{}).matrixFormat(ctx, vmResponse(t, MatrixType, matrix), span, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, []float64{2}, values(got))
+}
+
+// The result paths take the request's decision before the storage call: the query params live in a cache whose entries
+// expire after a minute, and a query running longer would read fresh, empty params when VM answers. Here the params are
+// emptied while VM answers; the salted series still comes back without the label.
+func TestDecisionIsTakenBeforeTheStorageCall(t *testing.T) {
+	switchSystemLabel(t, true)
+	mock.Init()
+	matrix := map[string]any{"result": true, "code": OK, "data": map[string]any{"list": []any{map[string]any{"data": Data{
+		ResultType: MatrixType,
+		Result:     []Series{{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Values: []Value{{60, "1"}}}},
+	}}}}}
+	vector := map[string]any{"result": true, "code": OK, "data": map[string]any{"list": []any{map[string]any{"data": Data{
+		ResultType: VectorType,
+		Result:     []Series{{Metric: Metric{"pod": "p1", "bk_salt": "7"}, Value: Value{60, "1"}}},
+	}}}}}
+	for name, body := range map[string]any{"range": matrix, "instant": vector} {
+		t.Run(name, func(t *testing.T) {
+			ctx := metadata.InitHashID(context.Background())
+			metadata.SetExpand(ctx, &metadata.VmExpand{ResultTableList: []string{"2_rt"}, MetricFilterCondition: map[string]string{"a": `__name__="a_value"`}})
+			metadata.GetQueryParams(ctx).SetSystemLabelActive(true)
+			target := "http://system-label-expiry-" + name + ".test/query_sync"
+			httpmock.RegisterResponder(http.MethodPost, target, func(*http.Request) (*http.Response, error) {
+				metadata.GetQueryParams(ctx).SetSystemLabelActive(false)
+				return httpmock.NewJsonResponse(http.StatusOK, body)
+			})
+			instance := &Instance{url: target, timeout: 5 * time.Second, curl: &curl.HttpCurl{}}
+			var ls labels.Labels
+			if name == "range" {
+				m, _, err := instance.DirectQueryRange(ctx, `a`, time.Unix(0, 0), time.Unix(600, 0), time.Minute)
+				require.NoError(t, err)
+				require.Len(t, m, 1)
+				ls = m[0].Metric
+			} else {
+				v, _, err := instance.DirectQueryWithPartial(ctx, `a`, time.Unix(60, 0))
+				require.NoError(t, err)
+				require.Len(t, v, 1)
+				ls = v[0].Metric
+			}
+			assert.Equal(t, "", ls.Get("bk_salt"))
+			assert.Equal(t, "p1", ls.Get("pod"))
+		})
+	}
 }

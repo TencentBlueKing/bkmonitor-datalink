@@ -39,9 +39,6 @@ type Result struct {
 	// Explicit is set when the expression itself groups, matches or relabels on Salt. Such an expression is left as
 	// written and its result keeps Salt.
 	Explicit bool
-	// Off is set when the switch was off: the expression is left as written, so its result keeps Salt even if the
-	// switch is turned on before the result comes back.
-	Off bool
 	// WithoutAdded counts the without groupings Salt was added to.
 	WithoutAdded int
 	// IgnoringAdded counts the vector matchings Salt was added to as an ignored label.
@@ -63,13 +60,10 @@ type Result struct {
 // (saltFree). conditions maps a reference to the VM filter condition the gateway puts in its place
 // (VmExpand.MetricFilterCondition); nil reads the expression as written. It changes expr in place and returns it. An
 // expression that uses Salt itself (see Explicit) is returned unchanged. Rewriting twice gives the same expression as
-// rewriting once. With the switch off (Enabled) the expression is returned untouched with only Result.Off set.
+// rewriting once. Whether to rewrite at all is the request's decision (Active), not this function's: a request that
+// reads no table that may hold Salt, or runs with the switch off, does not call it.
 func Rewrite(expr parser.Expr, conditions map[string]string) (parser.Expr, Result) {
 	var res Result
-	if !Enabled() {
-		res.Off = true
-		return expr, res
-	}
 	if expr == nil {
 		return expr, res
 	}
@@ -462,11 +456,11 @@ func stringArg(e parser.Node) string {
 	return ""
 }
 
-// Labels builds sorted labels from a series' label map. With the switch on and keep unset, Salt is left out and
-// stripped reports whether the map had it. Off, every label is kept; the sort only fixes the order, which the map gave
-// at random before.
+// Labels builds sorted labels from a series' label map. With keep unset, Salt is left out and stripped reports whether
+// the map had it. With keep set - the request decided Salt away (Active) or its expression uses it - every label is
+// kept; the sort only fixes the order, which the map gave at random before.
 func Labels(m map[string]string, keep bool) (ls labels.Labels, stripped bool) {
-	strip := Enabled() && !keep
+	strip := !keep
 	ls = make(labels.Labels, 0, len(m))
 	for name, value := range m {
 		if strip && name == Salt {
@@ -676,11 +670,8 @@ func pairUp(n int, labelsOf func(int) labels.Labels, salted []bool) (groups [][]
 	return groups, collisions
 }
 
-// WithoutSalt drops Salt from a list of label names.
+// WithoutSalt drops Salt from a list of label names. The caller calls it only for a table that may hold Salt.
 func WithoutSalt(names []string) []string {
-	if !Enabled() {
-		return names
-	}
 	return slices.DeleteFunc(names, func(name string) bool { return name == Salt })
 }
 
@@ -705,8 +696,8 @@ func SpansMetrics(conditions map[string]string) bool {
 	return false
 }
 
-// Hidden tells whether a series listing leaves the label name out: Salt, unless the request names it. Always false with
-// the switch off.
+// Hidden tells whether a series listing leaves the label name out: Salt, unless the request names it. The caller asks
+// only for a table that may hold Salt.
 func Hidden(name string, named bool) bool {
-	return Enabled() && name == Salt && !named
+	return name == Salt && !named
 }

@@ -49,10 +49,16 @@ func TestQuoteIdentifier(t *testing.T) {
 	if got := QuoteIdentifier("", "alarm_alarmlevel"); got != "`alarm_alarmlevel`" {
 		t.Fatalf("default quote = %q", got)
 	}
-	if got := QuoteIdentifier(DriverDM, "alarm_alarmlevel"); got != `"alarm_alarmlevel"` {
+	if got := QuoteIdentifier(DriverDM, "alarm_alarmlevel"); got != `"ALARM_ALARMLEVEL"` {
 		t.Fatalf("dm quote = %q", got)
 	}
-	if got := QuoteIdentifier(DriverDM, `a"b`); got != `"a""b"` {
+	if got := QuoteIdentifier(DriverDM, `"AlarmLevels"`); got != `"AlarmLevels"` {
+		t.Fatalf("dm explicit quoted = %q", got)
+	}
+	if got := QuoteIdentifier(DriverMySQL, `"AlarmLevels"`); got != "`AlarmLevels`" {
+		t.Fatalf("mysql explicit quoted = %q", got)
+	}
+	if got := QuoteIdentifier(DriverDM, `a"b`); got != `"A""B"` {
 		t.Fatalf("dm escaped quote = %q", got)
 	}
 }
@@ -169,7 +175,7 @@ func TestDMDialectorQuotingAndDryRunSQL(t *testing.T) {
 		Find(&rows).Statement
 
 	gotSQL := stmt.SQL.String()
-	wantSQL := `SELECT id, name FROM "alarm_collect_alarmsource" WHERE bk_tenant_id = ? AND linkd_source_id = ? LIMIT ?`
+	wantSQL := `SELECT id, name FROM "ALARM_COLLECT_ALARMSOURCE" WHERE bk_tenant_id = ? AND linkd_source_id = ? LIMIT ?`
 	if gotSQL != wantSQL {
 		t.Fatalf("dry-run SQL =\n  %s\nwant:\n  %s", gotSQL, wantSQL)
 	}
@@ -180,10 +186,24 @@ func TestDMDialectorQuotingAndDryRunSQL(t *testing.T) {
 		t.Fatalf("dm dialector emitted MySQL backticks: %s", gotSQL)
 	}
 
-	var buf strings.Builder
-	dialector.QuoteTo(&buf, "kingeye.metric")
-	if buf.String() != `"kingeye"."metric"` {
-		t.Fatalf("QuoteTo(kingeye.metric) = %q", buf.String())
+	quoteCases := []struct {
+		in   string
+		want string
+	}{
+		{in: "app_schema.metric", want: `"APP_SCHEMA"."METRIC"`},
+		{in: `"mixedCase".metric`, want: `"mixedCase"."METRIC"`},
+		{in: `".part"`, want: `".part"`},
+		{in: `"a.b"`, want: `"a.b"`},
+		{in: `"a""b".col`, want: `"a""b"."COL"`},
+		{in: `a"b`, want: `"A""B"`},
+		{in: `a"b.col`, want: `"A""B"."COL"`},
+	}
+	for _, tc := range quoteCases {
+		var buf strings.Builder
+		dialector.QuoteTo(&buf, tc.in)
+		if buf.String() != tc.want {
+			t.Fatalf("QuoteTo(%q) = %q, want %q", tc.in, buf.String(), tc.want)
+		}
 	}
 }
 

@@ -97,14 +97,14 @@ func TestDynamicRelationPodToPodDoesNotEmitSystemEdges(t *testing.T) {
 	metricCount := make(map[string]int)
 	pairs := [2]Node{
 		{
-			StandardSpan: StandardSpan{Collections: map[string]string{
+			StandardSpan: StandardSpan{Collections: packSpanCollections(map[string]string{
 				core.K8sNamespace.DisplayKey(): "default",
-			}},
+			})},
 		},
 		{
-			StandardSpan: StandardSpan{Collections: map[string]string{
+			StandardSpan: StandardSpan{Collections: packSpanCollections(map[string]string{
 				core.K8sNamespace.DisplayKey(): "default",
-			}},
+			})},
 		},
 	}
 
@@ -143,8 +143,8 @@ func TestDynamicRelationIncompletePodDoesNotBecomeSystem(t *testing.T) {
 			labels := make([]string, 0)
 			metricCount := make(map[string]int)
 			pairs := [2]Node{
-				{StandardSpan: StandardSpan{Collections: map[string]string{core.K8sNamespace.DisplayKey(): tc.callerNamespace}}},
-				{StandardSpan: StandardSpan{Collections: map[string]string{core.K8sNamespace.DisplayKey(): tc.calleeNamespace}}},
+				{StandardSpan: StandardSpan{Collections: packSpanCollections(map[string]string{core.K8sNamespace.DisplayKey(): tc.callerNamespace})}},
+				{StandardSpan: StandardSpan{Collections: packSpanCollections(map[string]string{core.K8sNamespace.DisplayKey(): tc.calleeNamespace})}},
 			}
 
 			processor.addDynamicRelationFlowMetrics(

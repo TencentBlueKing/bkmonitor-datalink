@@ -10,7 +10,6 @@
 package storage
 
 import (
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -149,37 +148,38 @@ func (c *flowMetricsCollector) Collect() prompb.WriteRequest {
 }
 
 func (c *flowMetricsCollector) convert() prompb.WriteRequest {
-	copyLabels := func(labels []prompb.Label) []prompb.Label {
-		newLabels := make([]prompb.Label, len(labels))
+	if len(c.data) == 0 {
+		return prompb.WriteRequest{}
+	}
+
+	copyLabels := func(labels []prompb.Label, extra int) []prompb.Label {
+		newLabels := make([]prompb.Label, len(labels), len(labels)+extra)
 		copy(newLabels, labels)
 		return newLabels
 	}
-	var series []prompb.TimeSeries
-	var metricsName []string
+	series := make([]prompb.TimeSeries, 0, len(c.data)*(4+len(c.buckets)))
 
 	ts := time.Now().UnixMilli()
 	for key, stats := range c.data {
 		name, labels := dimensionKeyToNameAndLabel(key, true)
 
-		metricsName = append(metricsName, name)
-
 		series = append(series, prompb.TimeSeries{
-			Labels:  append(copyLabels(labels), prompb.Label{Name: "__name__", Value: fmt.Sprintf("%s%s", name, "_min")}),
+			Labels:  append(copyLabels(labels, 1), prompb.Label{Name: "__name__", Value: name + "_min"}),
 			Samples: []prompb.Sample{{Value: stats.FlowDurationMin, Timestamp: ts}},
 		})
 
 		series = append(series, prompb.TimeSeries{
-			Labels:  append(copyLabels(labels), prompb.Label{Name: "__name__", Value: fmt.Sprintf("%s%s", name, "_max")}),
+			Labels:  append(copyLabels(labels, 1), prompb.Label{Name: "__name__", Value: name + "_max"}),
 			Samples: []prompb.Sample{{Value: stats.FlowDurationMax, Timestamp: ts}},
 		})
 
 		series = append(series, prompb.TimeSeries{
-			Labels:  append(copyLabels(labels), prompb.Label{Name: "__name__", Value: fmt.Sprintf("%s%s", name, "_sum")}),
+			Labels:  append(copyLabels(labels, 1), prompb.Label{Name: "__name__", Value: name + "_sum"}),
 			Samples: []prompb.Sample{{Value: stats.FlowDurationSum, Timestamp: ts}},
 		})
 
 		series = append(series, prompb.TimeSeries{
-			Labels:  append(copyLabels(labels), prompb.Label{Name: "__name__", Value: fmt.Sprintf("%s%s", name, "_count")}),
+			Labels:  append(copyLabels(labels, 1), prompb.Label{Name: "__name__", Value: name + "_count"}),
 			Samples: []prompb.Sample{{Value: stats.FlowDurationCount, Timestamp: ts}},
 		})
 
@@ -190,7 +190,7 @@ func (c *flowMetricsCollector) convert() prompb.WriteRequest {
 			}
 			series = append(series, prompb.TimeSeries{
 				Labels: append(
-					copyLabels(labels), []prompb.Label{
+					copyLabels(labels, 2), []prompb.Label{
 						{Name: "__name__", Value: name + "_bucket"},
 						{Name: "le", Value: le},
 					}...),

@@ -72,6 +72,13 @@ func (m *Model) QuerySharedTopologyFrames(ctx context.Context, request cmdb.Shar
 	span.Set("direction", request.Direction)
 	span.Set("relation-group-count", len(request.RelationGroups))
 	span.Set("look-back-delta", request.LookBackDelta)
+	// node-info-reads 是 node_info_types 发出的 info 查询数，成功和失败都计；未请求时不记录。
+	nodeInfoReads := 0
+	defer func() {
+		if len(request.NodeInfoTypes) > 0 {
+			span.Set("node-info-reads", nodeInfoReads)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -152,6 +159,13 @@ func (m *Model) QuerySharedTopologyFrames(ctx context.Context, request cmdb.Shar
 		return err
 	}
 	primary := sources[0]
+	nodeInfoTypes, err := normalizeNodeInfoTypes(request.SpaceUID, provider, request.NodeInfoTypes)
+	if err != nil {
+		return err
+	}
+	if len(nodeInfoTypes) > 0 {
+		span.Set("node-info-types", nodeInfoTypes)
+	}
 
 	_, relationSpan := trace.NewSpan(ctx, "timegraph-resolve-topology-relations")
 	var relationErr error
@@ -262,6 +276,28 @@ func (m *Model) QuerySharedTopologyFrames(ctx context.Context, request cmdb.Shar
 	span.Set("query-start", header.StartTime)
 	span.Set("query-end", header.EndTime)
 	span.Set("point-count", header.PointCount)
+	if len(nodeInfoTypes) > 0 {
+		// 属性只写入这份冻结的可达集合，两种输出直接用它：带回的属性不改变根和遍历。partial 已在上面
+		// 求出，读 info 不进入 partial，只报 node_info_status。
+		reachable, reachErr := graph.sharedTopologyReachable(queryCtx, grid, topologyQuery)
+		if reachErr != nil {
+			return errors.WithMessage(reachErr, "find shared topology")
+		}
+		topologyQuery.Reachable = reachable
+		lookBackDuration, parseErr := time.ParseDuration(lookBack)
+		if parseErr != nil {
+			return errors.WithMessage(parseErr, "parse look back delta")
+		}
+		statuses, infoErr := m.attachTopologyNodeInfo(queryCtx, graph, request.SpaceUID, nodeInfoTypes, reachable, topologyOutputTypes(sources, request.TargetTypes), start, end, step, lookBackDuration, &nodeInfoReads)
+		if infoErr != nil {
+			return errors.WithMessage(infoErr, "attach node info")
+		}
+		header.NodeInfoStatus = statuses
+		if reasons := nodeInfoMetricReasons(statuses); reasons != "" {
+			span.Set("node-info-reasons", reasons)
+			metric.CMDBTopologyNodeInfoInc(queryCtx, queryMode, reasons)
+		}
+	}
 	if request.ResponseFormat == cmdb.CompactTopologyFormat {
 		compact, compactErr := graph.FindCompactTopology(queryCtx, grid, topologyQuery, request.TargetTypes)
 		if compactErr != nil {

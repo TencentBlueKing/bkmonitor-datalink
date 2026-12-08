@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/victoriaMetrics"
+	routerInfluxdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/router/influxdb"
 )
 
 func systemLabelCount(t *testing.T, action string) float64 {
@@ -256,15 +258,39 @@ func TestInfoAPIsHideTheSystemLabel(t *testing.T) {
 	})
 }
 
-// switchSystemLabel sets the system label switch for one test and restores it afterwards. The package mock is
-// initialised first: its one-time configuration load sets the switch from the configuration (off), and would undo a
-// switch set before it.
+// switchSystemLabel sets the system label switch for one test and restores it afterwards. On, it also gives every mocked
+// VM table a salt switchover long before the tests' queries, so that their requests decide on the label; tests of the
+// per table decision itself use setSystemLabel and saltTables instead. The package mock is initialised first: its
+// one-time configuration load sets the switch from the configuration, and would undo a switch set before it.
 func switchSystemLabel(t *testing.T, on bool) {
+	t.Helper()
+	setSystemLabel(t, on)
+	if on {
+		saltTables(t, saltedSince2023)
+	}
+}
+
+// setSystemLabel sets only the switch, for one test.
+func setSystemLabel(t *testing.T, on bool) {
 	t.Helper()
 	mock.Init()
 	old := systemlabel.Enabled()
 	systemlabel.SetEnabled(on)
 	t.Cleanup(func() { systemlabel.SetEnabled(old) })
+}
+
+// saltedSince2023 is a switchover long before every query of these tests: the ingestion started writing bk_salt in
+// November 2023 and the switchover took effect.
+var saltedSince2023 = routerInfluxdb.SaltSwitchover{Kind: "enable", From: 1700000000, To: int64Ptr(1700000300), Applied: true}
+
+func int64Ptr(v int64) *int64 { return &v }
+
+// saltTables gives every mocked VM table these switchovers for one test, as metadata publishes them with the route.
+func saltTables(t *testing.T, switchovers ...routerInfluxdb.SaltSwitchover) {
+	t.Helper()
+	ctx := metadata.InitHashID(context.Background())
+	influxdb.MockSpaceRouter(ctx)
+	t.Cleanup(influxdb.MockSaltAllVMTables(ctx, switchovers))
 }
 
 func allSystemLabelCounts(t *testing.T) map[string]float64 {
@@ -559,16 +585,18 @@ func TestNamedOutputsHideTheSystemLabel(t *testing.T) {
 	}
 }
 
-// The switch can be reloaded while a query runs: an expression sent as written with the switch off keeps bk_salt in its
-// result even if the switch is on by the time the result comes back.
-func TestSwitchTurnedOnMidQueryKeepsTheLabel(t *testing.T) {
-	switchSystemLabel(t, false)
+// A request decides once, when its VmExpand is built: one that decided the label away runs as written even if the switch
+// is turned on before it is done, and nothing re-reads the switch.
+func TestDecisionIsTheRequestsOwn(t *testing.T) {
+	setSystemLabel(t, false)
 	ctx := metadata.InitHashID(context.Background())
+	metadata.GetQueryParams(ctx).SetSystemLabelActive(false)
 	expr, err := parser.ParseExpr(`sum without (pod) (a)`)
 	require.NoError(t, err)
-	assert.Equal(t, `sum without (pod) (a)`, hideSystemLabels(ctx, expr, nil).String())
 	systemlabel.SetEnabled(true)
-	assert.True(t, metadata.GetQueryParams(ctx).KeepSystemLabels)
+	assert.Equal(t, `sum without (pod) (a)`, hideSystemLabels(ctx, expr, nil).String())
+	assert.False(t, metadata.GetQueryParams(ctx).SystemLabelActive)
+	assert.False(t, metadata.GetQueryParams(ctx).KeepSystemLabels)
 }
 
 // GET /capabilities answers without authentication, like the health check, and follows the switch.
@@ -591,7 +619,7 @@ func TestCapabilities(t *testing.T) {
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), w.Body.String())
 		want := "disabled"
 		if on {
-			want = "enabled"
+			want = "per_table"
 		}
 		assert.Equal(t, map[string]any{
 			"capabilities": map[string]any{"bk_salt_system_label": want},
@@ -607,23 +635,331 @@ func TestCapabilities(t *testing.T) {
 	assert.NotEqual(t, http.StatusOK, w.Code)
 }
 
-// The /check preview shows the statement the query path would send: as written while off, rewritten while on.
-func TestCheckPreviewFollowsTheSwitch(t *testing.T) {
+// The /check preview shows the statement the query path would send, deciding the same way from the expression and the
+// tables it reads: as written over tables without a switchover, rewritten over a salted one, with the switch on.
+func TestCheckPreviewFollowsTheDecision(t *testing.T) {
+	setSystemLabel(t, true)
 	ctx := vmCheckMetricqlTestCtx(t)
-	qr := metadata.QueryReference{
-		"a": {{QueryList: []*metadata.Query{{VmRt: "rt_a", VmCondition: `__name__="a_value", result_table_id="rt_a"`}}}},
-		"b": {{QueryList: []*metadata.Query{{VmRt: "rt_b", VmCondition: `__name__="b_value", result_table_id="rt_b"`}}}},
-	}
-	preview := func(on bool) string {
-		switchSystemLabel(t, on)
+	start, end := time.Unix(1718865258, 0), time.Unix(1718868858, 0)
+	metadata.GetQueryParams(ctx).SetTime(start, start, end, time.Minute, "s", "UTC").SetLookBackDelta(5 * time.Minute)
+	preview := func(switchovers []routerInfluxdb.SaltSwitchover) string {
+		qr := metadata.QueryReference{
+			"a": {{QueryList: []*metadata.Query{{TableID: "t.a", VmRt: "rt_a", VmCondition: `__name__="a_value", result_table_id="rt_a"`, SaltSwitchovers: switchovers}}}},
+			"b": {{QueryList: []*metadata.Query{{TableID: "t.b", VmRt: "rt_b", VmCondition: `__name__="b_value", result_table_id="rt_b"`}}}},
+		}
 		got, err := vmCheckMetricql(ctx, queryTsMinimalForVmCheck(t, ctx, `sum without (pod) (a) / b`, "a", "b"), qr)
 		require.NoError(t, err)
 		return got
 	}
-	off := preview(false)
-	assert.NotContains(t, off, systemlabel.Salt)
-	assert.Contains(t, off, "sum without (pod) (")
-	on := preview(true)
-	assert.Contains(t, on, "sum without (pod, bk_salt) (")
-	assert.Contains(t, on, "/ ignoring (bk_salt) ")
+	plain := preview(nil)
+	assert.NotContains(t, plain, systemlabel.Salt)
+	assert.Contains(t, plain, "sum without (pod) (")
+	salted := preview([]routerInfluxdb.SaltSwitchover{saltedSince2023})
+	assert.Contains(t, salted, "sum without (pod, bk_salt) (")
+	assert.Contains(t, salted, "/ ignoring (bk_salt) ")
+}
+
+// queryPromQLSeries runs one PromQL request against the mocked space over [start, end] with a 10m step.
+func queryPromQLSeries(t *testing.T, q string, start, end time.Time) []systemLabelSeries {
+	t.Helper()
+	ctx := metadata.InitHashID(context.Background())
+	metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+	body, _ := json.Marshal(&structured.QueryPromQL{
+		PromQL: q, Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()),
+		Step: "10m", Timezone: "Asia/Shanghai",
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "", bytes.NewReader(body))
+	w := &Writer{}
+	HandlerQueryPromQL(&gin.Context{Request: req, Writer: w})
+	var resp struct {
+		Series []systemLabelSeries `json:"series"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(w.body()), &resp), w.body())
+	return resp.Series
+}
+
+// With the switch on, a request decides by the tables it reads: one whose tables never had a switchover, or whose read
+// window ends before a table's switchover (less the late margin), is sent as written and keeps a bk_salt label of its
+// data as an ordinary dimension, uncounted; only a request reading salted data is rewritten. The mocked VM answers the
+// written and the rewritten statement differently.
+func TestQueryPromQLDecidesPerTable(t *testing.T) {
+	setSystemLabel(t, true)
+	mock.Init()
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
+	ctx := metadata.InitHashID(context.Background())
+	influxdb.MockSpaceRouter(ctx)
+	promql.MockEngine()
+
+	start, end := time.Unix(1741056443, 0), time.Unix(1741060043, 0)
+	answer := func(value string, metric victoriaMetrics.Metric) victoriaMetrics.Data {
+		return victoriaMetrics.Data{ResultType: victoriaMetrics.MatrixType, Result: []victoriaMetrics.Series{
+			{Metric: metric, Values: []victoriaMetrics.Value{{1741056600, value}}},
+		}}
+	}
+	set := map[string]any{}
+	for stmt, data := range map[string]victoriaMetrics.Data{
+		`sum without (pod) (a)`:          answer("1", victoriaMetrics.Metric{"namespace": "n1", "bk_salt": "7"}),
+		`sum without (pod, bk_salt) (a)`: answer("2", victoriaMetrics.Metric{"namespace": "n1"}),
+	} {
+		for _, s := range []int64{start.Unix(), 1741056000} {
+			set[fmt.Sprintf("query_range:%d%d600%s", s, end.Unix(), stmt)] = data
+		}
+	}
+	mock.Vm.Set(set)
+	const q = `sum without (pod) (container_cpu_usage_seconds_total)`
+
+	asWritten := func(t *testing.T) {
+		before := allSystemLabelCounts(t)
+		got := queryPromQLSeries(t, q, start, end)
+		require.Len(t, got, 1)
+		assert.Equal(t, []string{"bk_salt", "namespace"}, got[0].GroupKeys, "an ordinary dimension")
+		assert.Equal(t, float64(1), got[0].Values[0][1])
+		assert.Equal(t, before, allSystemLabelCounts(t))
+	}
+	t.Run("tables without a switchover", asWritten)
+	t.Run("a switchover after the read window", func(t *testing.T) {
+		// The window ends at end; the table starts getting Salt 2h later, more than the 1h late margin.
+		saltTables(t, routerInfluxdb.SaltSwitchover{Kind: "enable", From: end.Unix() + 2*3600})
+		asWritten(t)
+	})
+	t.Run("a salted table", func(t *testing.T) {
+		saltTables(t, saltedSince2023)
+		before := systemLabelCount(t, "without_added")
+		got := queryPromQLSeries(t, q, start, end)
+		require.Len(t, got, 1)
+		assert.Equal(t, []string{"namespace"}, got[0].GroupKeys)
+		assert.Equal(t, float64(2), got[0].Values[0][1])
+		assert.Equal(t, before+1, systemLabelCount(t, "without_added"))
+	})
+}
+
+// GET /capabilities?table_id= lists the table's switchovers as the query path resolves it: through the router's local
+// store and memory cache, in the request's tenant, not by reading Redis (which the mocked router never wrote them to).
+func TestCapabilitiesListsTheTablesSwitchovers(t *testing.T) {
+	setDefaultConfig()
+	setSystemLabel(t, true)
+	ctx := metadata.InitHashID(context.Background())
+	influxdb.MockSpaceRouter(ctx)
+	engine, _, private := newEngine()
+	registerOtherHandlers(endpoint.NewRegisterHandler(context.Background(), private))
+	saltTable := func(t *testing.T, query string) (any, bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, viper.GetString(CapabilitiesHandlePathConfigPath)+query, nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var got map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got), w.Body.String())
+		v, ok := got["salt_table"]
+		return v, ok
+	}
+
+	_, ok := saltTable(t, "")
+	assert.False(t, ok, "only when a table is named")
+	for _, query := range []string{"?table_id=a%20b", "?table_id=" + strings.Repeat("x", 257), "?table_id=t.x&bk_tenant_id=a/b"} {
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, viper.GetString(CapabilitiesHandlePathConfigPath)+query, nil))
+		assert.Equal(t, http.StatusBadRequest, w.Code, query)
+	}
+	got, _ := saltTable(t, "?table_id="+influxdb.ResultTableVM)
+	assert.Equal(t, []any{}, got, "no switchover yet")
+	got, _ = saltTable(t, "?table_id=no.such_table")
+	assert.Equal(t, []any{}, got)
+
+	saltTables(t, saltedSince2023, routerInfluxdb.SaltSwitchover{Kind: "rekey", From: 1765000000})
+	got, _ = saltTable(t, "?table_id="+influxdb.ResultTableVM)
+	assert.Equal(t, []any{float64(1700000000), float64(1765000000)}, got, "every from, not only the first")
+
+	t.Run("each tenant's own table", func(t *testing.T) {
+		router, err := influxdb.GetSpaceTsDbRouter()
+		require.NoError(t, err)
+		old := influxdb.MultiTenantMode
+		influxdb.MultiTenantMode = true
+		t.Cleanup(func() { influxdb.MultiTenantMode = old })
+		detail := routerInfluxdb.ResultTableDetail{TableId: influxdb.ResultTableVM, VmRt: "2_bcs_prom_computation_result_table",
+			SaltSwitchovers: []routerInfluxdb.SaltSwitchover{saltedSince2023}}
+		key := influxdb.ResultTableVM + "|tenant-a"
+		require.NoError(t, router.Add(ctx, routerInfluxdb.ResultTableDetailKey, key, &detail))
+		t.Cleanup(func() { _ = router.Delete(ctx, routerInfluxdb.ResultTableDetailKey, key) })
+
+		got, _ := saltTable(t, "?table_id="+influxdb.ResultTableVM+"&bk_tenant_id=tenant-a")
+		assert.Equal(t, []any{float64(1700000000)}, got)
+		got, _ = saltTable(t, "?table_id="+influxdb.ResultTableVM+"&bk_tenant_id=tenant-b")
+		assert.Equal(t, []any{}, got)
+	})
+}
+
+// A structured query with an aligned time aggregation is rendered with offset -(step-1ms) (align_influxdb_result, on by
+// default). The offset reads up to a step later than the query's end, no more: a table whose switchover comes (less the
+// late margin) a little after the end decides on the label through it, one whose switchover comes later does not, and
+// a salted one does.
+func TestStructuredTimeAggregationDecidesPerTable(t *testing.T) {
+	setSystemLabel(t, true)
+	influxdb.MockSpaceRouter(metadata.InitHashID(context.Background()))
+	old := AlignInfluxdbResult
+	AlignInfluxdbResult = true
+	t.Cleanup(func() { AlignInfluxdbResult = old })
+
+	const end = int64(1741060043)
+	decide := func(t *testing.T) (string, bool) {
+		t.Helper()
+		ctx := metadata.InitHashID(context.Background())
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		q := &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: "1741056443", End: fmt.Sprintf("%d", end), Step: "1m",
+			MetricMerge: "a", QueryList: []*structured.Query{{
+				TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total",
+				ReferenceName:       "a",
+				TimeAggregation:     structured.TimeAggregation{Function: "count_over_time", Window: "1m"},
+				AggregateMethodList: structured.AggregateMethodList{{Method: "sum", Without: true, Dimensions: []string{"pod"}}},
+			}}}
+		_, stmt, _, err := queryTsToInstanceAndStmt(ctx, q)
+		require.NoError(t, err)
+		return stmt, metadata.GetQueryParams(ctx).SystemLabelActive
+	}
+	late := int64(systemlabel.LateMargin().Seconds())
+	for _, c := range []struct {
+		name string
+		from int64
+		want bool
+	}{
+		// The window reads to end plus a step (the range end rounded up) plus 59.999s (the offset): 90s after end is
+		// within it, 5m after is not.
+		{"switchover reached only through the offset", end + late + 90, true},
+		{"switchover after what the offset reads", end + late + 300, false},
+		{"salted", saltedSince2023.From, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			saltTables(t, routerInfluxdb.SaltSwitchover{Kind: "enable", From: c.from})
+			stmt, active := decide(t)
+			assert.Contains(t, stmt, "offset -", "the aligned rendering")
+			assert.Equal(t, c.want, active)
+			assert.Equal(t, c.want, strings.Contains(stmt, "bk_salt"), stmt)
+		})
+	}
+}
+
+// A request that does not decide on the label answers exactly as with the switch off, the version before the label
+// existed: the same request with the switch off and on gives the same response body byte for byte, over tables without a
+// switchover, on /query/ts (an aligned time aggregation), /query/ts/promql, named outputs, series and tag keys. The mocked VM answers whatever it is sent with data carrying
+// bk_salt, so a request that rewrote, stripped or merged would show.
+func TestUndecidedRequestsAnswerAsWithTheSwitchOff(t *testing.T) {
+	setSystemLabel(t, false)
+	mock.Vm.Clear()
+	t.Cleanup(mock.Vm.Clear)
+	influxdb.MockSpaceRouter(metadata.InitHashID(context.Background()))
+	promql.MockEngine()
+	oldAlign := AlignInfluxdbResult
+	AlignInfluxdbResult = true
+	t.Cleanup(func() { AlignInfluxdbResult = oldAlign })
+
+	start, end := time.Unix(1741056443, 0), time.Unix(1741060043, 0)
+	wrap := func(data any) any {
+		resp := mock.VmResponse{Result: true, Code: "00"}
+		resp.Data.List = append(resp.Data.List, mock.VmList{Data: data})
+		return resp
+	}
+	series := []victoriaMetrics.Series{
+		{Metric: victoriaMetrics.Metric{"namespace": "n1", "pod": "p1", "bk_salt": "7"}, Values: []victoriaMetrics.Value{{1741056600, "1"}, {1741057200, "2"}}},
+		{Metric: victoriaMetrics.Metric{"namespace": "n1", "pod": "p1"}, Values: []victoriaMetrics.Value{{1741056600, "3"}}},
+		{Metric: victoriaMetrics.Metric{"namespace": "n2", "pod": "p2", "bk_salt": "9"}, Values: []victoriaMetrics.Value{{1741056600, "4"}}},
+	}
+	mock.Vm.SetFallback(func(key string) (any, bool) {
+		switch {
+		case strings.HasPrefix(key, "query_range:"):
+			return wrap(victoriaMetrics.Data{ResultType: victoriaMetrics.MatrixType, Result: series}), true
+		case strings.HasPrefix(key, "labels:"):
+			return wrap([]string{"__name__", "bk_salt", "namespace"}), true
+		case strings.HasPrefix(key, "series:"):
+			return wrap([]map[string]string{
+				{"__name__": "container_cpu_usage_seconds_total_value", "namespace": "default", "bk_salt": "3"},
+				{"__name__": "container_cpu_usage_seconds_total_value", "namespace": "default"},
+			}), true
+		}
+		return nil, false
+	})
+	t.Cleanup(func() { mock.Vm.SetFallback(nil) })
+
+	newCtx := func() context.Context {
+		ctx := metadata.InitHashID(context.Background())
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		return ctx
+	}
+	handle := func(handler func(*gin.Context), body any) string {
+		ctx := newCtx()
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1/", bytes.NewReader(raw))
+		w := &Writer{}
+		handler(&gin.Context{Request: req, Writer: w})
+		return w.body()
+	}
+	queryTs := func() *structured.QueryTs {
+		return &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()),
+			Step: "10m", Timezone: "Asia/Shanghai", MetricMerge: "a", QueryList: []*structured.Query{{
+				TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total", ReferenceName: "a",
+				TimeAggregation:     structured.TimeAggregation{Function: "count_over_time", Window: "10m"},
+				AggregateMethodList: structured.AggregateMethodList{{Method: "sum", Without: true, Dimensions: []string{"pod"}}},
+			}}}
+	}
+	info := &Params{TableID: "result_table.vm", Metric: "container_cpu_usage_seconds_total",
+		Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()), Limit: 10}
+	requests := map[string]func() string{
+		"query_ts": func() string { return handle(HandlerQueryTs, queryTs()) },
+		"promql without": func() string {
+			return handle(HandlerQueryPromQL, &structured.QueryPromQL{PromQL: `sum without (pod) (container_cpu_usage_seconds_total)`,
+				Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()), Step: "10m", Timezone: "Asia/Shanghai"})
+		},
+		"promql selector": func() string {
+			return handle(HandlerQueryPromQL, &structured.QueryPromQL{PromQL: `container_cpu_usage_seconds_total`,
+				Start: fmt.Sprintf("%d", start.Unix()), End: fmt.Sprintf("%d", end.Unix()), Step: "10m", Timezone: "Asia/Shanghai"})
+		},
+		"named outputs": func() string {
+			q := queryTs()
+			q.ResponseContract = structured.NamedOutputsV1
+			q.LegacyOutputRef = "A"
+			q.OutputList = []structured.QueryOutput{{ReferenceName: "A", Expression: "a"}}
+			result, err := queryTsNamedOutputs(newCtx(), q)
+			require.NoError(t, err)
+			raw, err := json.Marshal(result)
+			require.NoError(t, err)
+			return string(raw)
+		},
+		"series":   func() string { return handle(HandlerSeries, info) },
+		"tag keys": func() string { return handle(HandlerTagKeys, info) },
+	}
+	for _, state := range []string{"no switchover"} {
+		t.Run(state, func(t *testing.T) {
+			for name, request := range requests {
+				systemlabel.SetEnabled(false)
+				off := request()
+				systemlabel.SetEnabled(true)
+				on := request()
+				assert.Contains(t, off, "bk_salt", "%s: the data carries the label", name)
+				assert.Equal(t, off, on, name)
+			}
+		})
+	}
+}
+
+// /check from the routes, through checkQueryTsData: the preview of a query over a table without a switchover is the
+// statement as written, over a salted table it is rewritten, as the query path sends them.
+func TestCheckPreviewFromTheRoutes(t *testing.T) {
+	setSystemLabel(t, true)
+	influxdb.MockSpaceRouter(metadata.InitHashID(context.Background()))
+	preview := func(t *testing.T) string {
+		t.Helper()
+		ctx := metadata.InitHashID(context.Background())
+		metadata.SetUser(ctx, &metadata.User{SpaceUID: influxdb.SpaceUid})
+		q := &structured.QueryTs{SpaceUid: influxdb.SpaceUid, Start: "1741056443", End: "1741060043", Step: "1m",
+			MetricMerge: "sum without (pod) (a)", QueryList: []*structured.Query{{
+				TableID: structured.TableID(influxdb.ResultTableVM), FieldName: "container_cpu_usage_seconds_total", ReferenceName: "a",
+			}}}
+		_, _, err := checkQueryTsData(ctx, q)
+		require.NoError(t, err)
+		return metadata.GetCheckPreviewMetricQL(ctx)
+	}
+	plain := preview(t)
+	assert.Contains(t, plain, "sum without (pod) (")
+	assert.NotContains(t, plain, systemlabel.Salt)
+	saltTables(t, saltedSince2023)
+	assert.Contains(t, preview(t), "sum without (pod, bk_salt) (")
 }

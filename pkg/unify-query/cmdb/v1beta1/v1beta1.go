@@ -27,6 +27,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb/prometheus"
@@ -596,59 +597,30 @@ func (r *model) doRequest(ctx context.Context, path []string, opt QueryResourceO
 	if err != nil {
 		return nil, err
 	}
-
-	queryReference, err := queryTs.ToQueryReference(ctx)
+	infoQueryTs, err := queryMaker.MakeTargetInfoQueryTs()
 	if err != nil {
 		return nil, err
 	}
 
-	var instance tsdb.Instance
-
-	qb := metadata.GetQueryParams(ctx)
-
-	realPromQL, err := queryTs.ToPromQL(ctx)
-	if err == nil {
+	if realPromQL, promQLErr := queryTs.ToPromQL(ctx); promQLErr == nil {
 		span.Set("query-promql", realPromQL)
 	}
 
-	promQL, err := queryTs.ToPromExpr(ctx, nil)
+	matrix, err := runRelationQueryTs(ctx, queryTs, opt.Instant, lookBackDelta)
 	if err != nil {
-		return nil, fmt.Errorf("query ts to prom expr error: %s", err)
+		return nil, err
 	}
-
-	if qb.IsDirectQuery() {
-		var vmExpand *metadata.VmExpand
-		vmExpand, err = query.ToVmExpandForExpression(ctx, queryReference, promQL)
+	if infoQueryTs != nil && len(matrix) > 0 {
+		if infoPromQL, promQLErr := infoQueryTs.ToPromQL(ctx); promQLErr == nil {
+			span.Set("query-target-info-promql", infoPromQL)
+		}
+		var infoMatrix pl.Matrix
+		infoMatrix, err = runRelationQueryTs(ctx, infoQueryTs, opt.Instant, lookBackDelta)
 		if err != nil {
 			return nil, err
 		}
-		metadata.SetExpand(ctx, vmExpand)
-		instance = prometheus.GetTsDbInstance(ctx, &metadata.Query{
-			StorageType: metadata.VictoriaMetricsStorageType,
-		})
-		if instance == nil {
-			err = fmt.Errorf("%s storage get error", metadata.VictoriaMetricsStorageType)
-			return nil, err
-		}
-	} else {
-		instance = prometheus.NewInstance(ctx, promql.GlobalEngine, &prometheus.QueryRangeStorage{
-			QueryMaxRouting: QueryMaxRouting,
-			Timeout:         Timeout,
-		}, lookBackDelta, QueryMaxRouting)
-	}
-
-	statement := promQL.String()
-
-	var matrix pl.Matrix
-	var vector pl.Vector
-	if opt.Instant {
-		vector, err = instance.DirectQuery(ctx, statement, qb.End)
-		matrix = vectorToMatrix(vector)
-	} else {
-		matrix, _, err = instance.DirectQueryRange(ctx, statement, qb.AlignStart, qb.End, qb.Step)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("instance query error: %s", err)
+		span.Set("query-target-info-series", len(infoMatrix))
+		matrix = mergeTargetInfo(matrix, infoMatrix, ResourcesIndex(opt.Target), ResourcesInfo(opt.Target))
 	}
 	pointCount := 0
 	for _, series := range matrix {
@@ -691,6 +663,54 @@ func (r *model) doRequest(ctx context.Context, path []string, opt QueryResourceO
 	})
 
 	return ret, nil
+}
+
+// runRelationQueryTs 执行一个关联查询：直查时经 VM 展开，否则走 UQ 的 prometheus 引擎；instant 查询
+// 的结果转成单点矩阵。主查询和 target_info_show 的 info 查询都经这里，路由与执行方式相同。
+func runRelationQueryTs(ctx context.Context, queryTs *structured.QueryTs, instant bool, lookBackDelta time.Duration) (pl.Matrix, error) {
+	queryReference, err := queryTs.ToQueryReference(ctx)
+	if err != nil {
+		return nil, err
+	}
+	promQL, err := queryTs.ToPromExpr(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("query ts to prom expr error: %s", err)
+	}
+
+	qb := metadata.GetQueryParams(ctx)
+	var instance tsdb.Instance
+	if qb.IsDirectQuery() {
+		vmExpand, expandErr := query.ToVmExpandForExpression(ctx, queryReference, promQL)
+		if expandErr != nil {
+			return nil, expandErr
+		}
+		metadata.SetExpand(ctx, vmExpand)
+		instance = prometheus.GetTsDbInstance(ctx, &metadata.Query{
+			StorageType: metadata.VictoriaMetricsStorageType,
+		})
+		if instance == nil {
+			return nil, fmt.Errorf("%s storage get error", metadata.VictoriaMetricsStorageType)
+		}
+	} else {
+		instance = prometheus.NewInstance(ctx, promql.GlobalEngine, &prometheus.QueryRangeStorage{
+			QueryMaxRouting: QueryMaxRouting,
+			Timeout:         Timeout,
+		}, lookBackDelta, QueryMaxRouting)
+	}
+
+	statement := promQL.String()
+	var matrix pl.Matrix
+	if instant {
+		var vector pl.Vector
+		vector, err = instance.DirectQuery(ctx, statement, qb.End)
+		matrix = vectorToMatrix(vector)
+	} else {
+		matrix, _, err = instance.DirectQueryRange(ctx, statement, qb.AlignStart, qb.End, qb.Step)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("instance query error: %s", err)
+	}
+	return matrix, nil
 }
 
 func vectorToMatrix(vector pl.Vector) pl.Matrix {

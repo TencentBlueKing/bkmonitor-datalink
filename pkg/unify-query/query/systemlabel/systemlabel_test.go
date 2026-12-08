@@ -525,12 +525,12 @@ func TestMergeLeavesUnknownEntitiesApart(t *testing.T) {
 	assert.Equal(t, 1, collisions)
 }
 
-// Off, the labels come sorted too: the sort only fixes the order the map gave at random.
-func TestLabelsSortedWithTheSwitchOff(t *testing.T) {
-	switchOff(t)
+// Kept - the request decided Salt away or its expression uses it - the labels come sorted too and Salt stays: the sort
+// only fixes the order the map gave at random.
+func TestLabelsSortedWhenKept(t *testing.T) {
 	m := map[string]string{"pod": "p1", Salt: "7", "namespace": "n", "a": "1", "z": "2"}
 	for i := 0; i < 20; i++ {
-		ls, stripped := Labels(m, false)
+		ls, stripped := Labels(m, true)
 		assert.False(t, stripped)
 		assert.Equal(t, labels.FromMap(m), ls)
 	}

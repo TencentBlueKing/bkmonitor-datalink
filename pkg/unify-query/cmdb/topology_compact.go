@@ -39,14 +39,15 @@ type CompactTopologyPartial struct {
 }
 
 type CompactTopologyResponseData struct {
-	Code           int              `json:"code"`
-	StartTime      int64            `json:"start_time"`
-	EndTime        int64            `json:"end_time"`
-	Step           string           `json:"step"`
-	PointCount     int              `json:"point_count"`
-	ResponseFormat string           `json:"response_format"`
-	Compact        *CompactTopology `json:"compact"`
-	Message        string           `json:"message,omitempty"`
+	Code           int                               `json:"code"`
+	StartTime      int64                             `json:"start_time"`
+	EndTime        int64                             `json:"end_time"`
+	Step           string                            `json:"step"`
+	PointCount     int                               `json:"point_count"`
+	ResponseFormat string                            `json:"response_format"`
+	NodeInfoStatus map[string]TopologyNodeInfoStatus `json:"node_info_status,omitempty"`
+	Compact        *CompactTopology                  `json:"compact"`
+	Message        string                            `json:"message,omitempty"`
 }
 
 const CompactTopologyFormat = "compact-v1"

@@ -68,11 +68,24 @@ type alarmLevelSource struct {
 	driver, table, tenant string
 }
 
+func alarmLevelQuery(driver, table string) string {
+	quotedTable := sqldb.QuoteIdentifier(driver, table)
+	// 在排序和 LIMIT 257 之前执行精确大小写租户过滤：
+	// - MySQL：使用 CAST(? AS BINARY) 避免默认 _ci collation 串租户（兼容 5.7/8.x/9.x，无 BINARY 关键字弃用告警）。
+	// - 达梦 DM8：原生 SQL 支持 BINARY <expr> 比较前缀（《DM8 SQL 语言使用手册》），在默认 COMPATIBLE_MODE=0 与
+	//   CASE_SENSITIVE=0/1 下均强制按大小写敏感比较，且优先级高于实例与会话级 CASE_SENSITIVE；
+	//   不能复用 CAST(... AS VARBINARY)，DM8 会将 VARCHAR 转 VARBINARY 按十六进制解码并报 -6147。
+	whereTenant := "bk_tenant_id = CAST(? AS BINARY)"
+	if sqldb.NormalizeDriver(driver) == sqldb.DriverDM {
+		whereTenant = "BINARY bk_tenant_id = ?"
+	}
+	return "SELECT name, priority FROM " + quotedTable + " WHERE " + whereTenant + " ORDER BY priority, name LIMIT 257"
+}
+
 func (s *alarmLevelSource) Read(ctx context.Context) (json.RawMessage, error) {
-	// table 已由配置限定为普通标识符；业务租户始终绑定参数。完整 SELECT 同时观察
+	// table 已由配置限定为单段标识符白名单；业务租户始终绑定参数。完整 SELECT 同时观察
 	// 新增、删除和 bulk_update 的排序变化，不能依赖可能不更新的 updated_at。
-	quotedTable := sqldb.QuoteIdentifier(s.driver, s.table)
-	rows, err := s.db.QueryContext(ctx, "SELECT name, priority FROM "+quotedTable+" WHERE bk_tenant_id = ? ORDER BY priority, name LIMIT 257", s.tenant) //nolint:gosec // G202: 表名经标识符白名单验证，租户使用绑定参数。
+	rows, err := s.db.QueryContext(ctx, alarmLevelQuery(s.driver, s.table), s.tenant)
 	if err != nil {
 		return nil, err
 	}

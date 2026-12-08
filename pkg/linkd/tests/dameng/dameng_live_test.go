@@ -76,7 +76,7 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open admin dm connection: %v", err)
 	}
-	defer func() { _ = adminDB.Close() }()
+	t.Cleanup(func() { _ = adminDB.Close() })
 	if err := adminDB.PingContext(ctx); err != nil {
 		t.Fatalf("ping dm: %v", err)
 	}
@@ -88,7 +88,9 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 	t.Cleanup(func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanCancel()
-		_, _ = adminDB.ExecContext(cleanCtx, "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE")
+		if _, err := adminDB.ExecContext(cleanCtx, "DROP SCHEMA IF EXISTS "+schemaName+" CASCADE"); err != nil {
+			t.Errorf("drop test schema %s: %v", schemaName, err)
+		}
 	})
 
 	// 2. 在测试 schema 中创建全部 15 张 Kingeye 外部表并灌入真实样例数据。
@@ -105,7 +107,7 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open setup dm connection: %v", err)
 	}
-	defer func() { _ = setupDB.Close() }()
+	t.Cleanup(func() { _ = setupDB.Close() })
 
 	seedAllKingeyeTables(t, ctx, setupDB)
 
@@ -235,6 +237,13 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 		}
 		defer func() { _ = pr.Close() }()
 
+		// 4.1 通过 Policy Runtime 自身延迟建连与目录装配路径验证 DM 连接链路。
+		scope, err := pr.Targets.ResolvePolicyScope(ctx, "tenant-dm", "bkcc__2")
+		if err != nil || scope.TenantID != "tenant-dm" || scope.SpaceCode != "bkcc__2" || !scope.Global {
+			t.Fatalf("pr.Targets.ResolvePolicyScope = (%+v, err=%v)", scope, err)
+		}
+
+		// 4.2 逐项验证 MetadataStore 全部四组目录查询（含空串及 NULL bk_cmdb_obj_id 过滤）。
 		dir, err := metadatastore.New(setupDB)
 		if err != nil {
 			t.Fatalf("metadatastore.New: %v", err)
@@ -242,6 +251,10 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 		modelDef, found, err := dir.Model(ctx, "tenant-dm", "cw-Host")
 		if err != nil || !found || modelDef.CMDBObjectID != "host" || len(modelDef.AttributeTypes) != 2 {
 			t.Fatalf("Directory.Model = (%+v, found=%v, err=%v)", modelDef, found, err)
+		}
+		nullModel, found, err := dir.Model(ctx, "tenant-dm", "custom-NullCMDB")
+		if err != nil || !found || nullModel.CMDBObjectID != "" || len(nullModel.AttributeTypes) != 1 {
+			t.Fatalf("Directory.Model(custom-NullCMDB) = (%+v, found=%v, err=%v)", nullModel, found, err)
 		}
 		cmdbModels, err := dir.CMDBModels(ctx, "tenant-dm")
 		if err != nil || len(cmdbModels) != 1 || cmdbModels[0].ModelID != "cw-Host" {
@@ -257,19 +270,20 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 		}
 	})
 
-	// 5. 验证 DynamicConfig 告警等级来源入口（alarm_alarmlevel + 双引号标识符）。
+	// 5. 验证 DynamicConfig 告警等级来源入口（普通默认表、大小写租户精确隔离及显式混合大小写表）。
 	t.Run("dynamic_config_alarmlevel", func(t *testing.T) {
+		dmDBCfg := &config.DatabaseConfig{
+			Driver:   config.DatabaseDriverDM,
+			Address:  address,
+			Database: schemaName,
+			Username: username,
+			Password: password,
+		}
 		src, err := dynamicconfig.OpenSource(config.DynamicSourceConfig{
 			Type:       config.DynamicSourceAlarmLevel,
 			BKTenantID: "tenant-dm",
 			Table:      "alarm_alarmlevel",
-			Database: &config.DatabaseConfig{
-				Driver:   config.DatabaseDriverDM,
-				Address:  address,
-				Database: schemaName,
-				Username: username,
-				Password: password,
-			},
+			Database:   dmDBCfg,
 		}, config.DynamicBinding{Source: "levels"})
 		if err != nil {
 			t.Fatalf("dynamicconfig.OpenSource(dm): %v", err)
@@ -286,6 +300,75 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 		}
 		if len(levels) != 2 || levels[0].Name != "fatal" || levels[0].Priority != 0 || levels[1].Name != "warning" {
 			t.Fatalf("unexpected levels: %+v", levels)
+		}
+
+		// 5.1 大小写不同租户（TenantA vs tenanta）双向隔离：在 CASE_SENSITIVE=0 与 CASE_SENSITIVE=1 下均不得串租户。
+		var caseSensitive int
+		if err := setupDB.QueryRowContext(ctx, "SELECT SF_GET_CASE_SENSITIVE_FLAG()").Scan(&caseSensitive); err != nil {
+			t.Fatalf("query SF_GET_CASE_SENSITIVE_FLAG: %v", err)
+		}
+		var plainCount int
+		if err := setupDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM alarm_alarmlevel WHERE bk_tenant_id = ?", "TenantA").Scan(&plainCount); err != nil {
+			t.Fatalf("query plain tenant match count: %v", err)
+		}
+		t.Logf("dm instance SF_GET_CASE_SENSITIVE_FLAG=%d, plain WHERE count('TenantA')=%d", caseSensitive, plainCount)
+		if caseSensitive == 0 && plainCount < 2 {
+			t.Fatalf("CASE_SENSITIVE=0 control check expected plain WHERE to match both case variants, got %d", plainCount)
+		}
+
+		for _, tc := range []struct {
+			tenant       string
+			wantName     string
+			wantPriority int
+		}{
+			{tenant: "TenantA", wantName: "tenant_upper_fatal", wantPriority: 0},
+			{tenant: "tenanta", wantName: "tenant_lower_leaked", wantPriority: 1},
+		} {
+			srcCaseTenant, err := dynamicconfig.OpenSource(config.DynamicSourceConfig{
+				Type:       config.DynamicSourceAlarmLevel,
+				BKTenantID: tc.tenant,
+				Table:      "alarm_alarmlevel",
+				Database:   dmDBCfg,
+			}, config.DynamicBinding{Source: "levels_case"})
+			if err != nil {
+				t.Fatalf("dynamicconfig.OpenSource(dm case tenant %s): %v", tc.tenant, err)
+			}
+			rawCase, readErr := srcCaseTenant.Read(ctx)
+			_ = srcCaseTenant.Close()
+			if readErr != nil {
+				t.Fatalf("alarmLevelSource.Read(%s): %v", tc.tenant, readErr)
+			}
+			var caseLevels []config.SeverityLevel
+			if err := json.Unmarshal(rawCase, &caseLevels); err != nil {
+				t.Fatalf("unmarshal %s levels: %v (raw=%s)", tc.tenant, err, string(rawCase))
+			}
+			if len(caseLevels) != 1 || caseLevels[0].Name != tc.wantName || caseLevels[0].Priority != tc.wantPriority {
+				t.Fatalf("tenant %s levels leaked other case-variant tenant: %+v", tc.tenant, caseLevels)
+			}
+		}
+
+		// 5.2 显式外层双引号指向混合大小写表（"AlarmLevels"），兼容 CASE_SENSITIVE=1 与 CASE_SENSITIVE=0。
+		srcMixedTable, err := dynamicconfig.OpenSource(config.DynamicSourceConfig{
+			Type:       config.DynamicSourceAlarmLevel,
+			BKTenantID: "tenant-dm",
+			Table:      `"AlarmLevels"`,
+			Database:   dmDBCfg,
+		}, config.DynamicBinding{Source: "levels_mixed"})
+		if err != nil {
+			t.Fatalf("dynamicconfig.OpenSource(dm mixed table): %v", err)
+		}
+		defer func() { _ = srcMixedTable.Close() }()
+
+		rawMixed, err := srcMixedTable.Read(ctx)
+		if err != nil {
+			t.Fatalf("alarmLevelSource.Read(\"AlarmLevels\"): %v", err)
+		}
+		var mixedLevels []config.SeverityLevel
+		if err := json.Unmarshal(rawMixed, &mixedLevels); err != nil {
+			t.Fatalf("unmarshal mixed table levels: %v (raw=%s)", err, string(rawMixed))
+		}
+		if len(mixedLevels) != 1 || mixedLevels[0].Name != "mixed_critical" || mixedLevels[0].Priority != 0 {
+			t.Fatalf("unexpected mixed-case table levels: %+v", mixedLevels)
 		}
 	})
 
@@ -385,7 +468,7 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 			model_id VARCHAR(128) NOT NULL,
 			model_name VARCHAR(255) NOT NULL,
 			datasource VARCHAR(64) NOT NULL,
-			bk_cmdb_obj_id VARCHAR(128) NOT NULL,
+			bk_cmdb_obj_id VARCHAR(128),
 			display_fields TEXT NOT NULL,
 			inst_display_name VARCHAR(128) NOT NULL,
 			host_related_field VARCHAR(128) NOT NULL,
@@ -426,6 +509,12 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 			condition_list CLOB NOT NULL
 		)`,
 		`CREATE TABLE alarm_alarmlevel (
+			id BIGINT PRIMARY KEY,
+			bk_tenant_id VARCHAR(64) NOT NULL,
+			name VARCHAR(64) NOT NULL,
+			priority INT NOT NULL
+		)`,
+		`CREATE TABLE "AlarmLevels" (
 			id BIGINT PRIMARY KEY,
 			bk_tenant_id VARCHAR(64) NOT NULL,
 			name VARCHAR(64) NOT NULL,
@@ -536,7 +625,12 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 	mustExec(t, ctx, db,
 		`INSERT INTO object_model_v2 (object_model_id, bk_tenant_id, model_id, model_name, datasource, bk_cmdb_obj_id, display_fields, inst_display_name, host_related_field, attribute_config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		1002, "tenant-dm", "custom-App", "自定义应用", "cmdb", "",
-		`[]`, "name", "", `{"config":[]}`,
+		`[]`, "name", "bk_host_id", `{"config":[]}`,
+	)
+	mustExec(t, ctx, db,
+		`INSERT INTO object_model_v2 (object_model_id, bk_tenant_id, model_id, model_name, datasource, bk_cmdb_obj_id, display_fields, inst_display_name, host_related_field, attribute_config) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		1003, "tenant-dm", "custom-NullCMDB", "空映射模型", "cmdb", nil,
+		`[]`, "name", "bk_host_id", `{"config":[{"bk_property_id":"env","bk_property_type":"string"}]}`,
 	)
 
 	// 9. core_v1alpha1_collect
@@ -575,7 +669,7 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 		301, "tenant-dm", "cw-Host", "bkcc__2", `[{"field":"env","operator":"eq","value":"prod"}]`,
 	)
 
-	// 12. alarm_alarmlevel
+	// 12. alarm_alarmlevel（含仅大小写不同的两个租户，用于校验 CASE_SENSITIVE=0 租户精确隔离）与显式混合大小写表 "AlarmLevels"
 	mustExec(t, ctx, db,
 		`INSERT INTO alarm_alarmlevel (id, bk_tenant_id, name, priority) VALUES (?, ?, ?, ?)`,
 		1, "tenant-dm", "fatal", 0,
@@ -583,6 +677,18 @@ func seedAllKingeyeTables(t *testing.T, ctx context.Context, db *sql.DB) {
 	mustExec(t, ctx, db,
 		`INSERT INTO alarm_alarmlevel (id, bk_tenant_id, name, priority) VALUES (?, ?, ?, ?)`,
 		2, "tenant-dm", "warning", 1,
+	)
+	mustExec(t, ctx, db,
+		`INSERT INTO alarm_alarmlevel (id, bk_tenant_id, name, priority) VALUES (?, ?, ?, ?)`,
+		3, "TenantA", "tenant_upper_fatal", 0,
+	)
+	mustExec(t, ctx, db,
+		`INSERT INTO alarm_alarmlevel (id, bk_tenant_id, name, priority) VALUES (?, ?, ?, ?)`,
+		4, "tenanta", "tenant_lower_leaked", 1,
+	)
+	mustExec(t, ctx, db,
+		`INSERT INTO "AlarmLevels" (id, bk_tenant_id, name, priority) VALUES (?, ?, ?, ?)`,
+		1, "tenant-dm", "mixed_critical", 0,
 	)
 }
 

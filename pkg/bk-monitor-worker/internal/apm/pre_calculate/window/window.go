@@ -74,13 +74,13 @@ func kafkaBizIDToString(bkBizId int) string {
 	return strconv.Itoa(bkBizId)
 }
 
-func exactStandardFields(standardSpan StandardSpan, originSpan Span) map[string]string {
-	res := make(map[string]string)
+func exactStandardFields(standardSpan StandardSpan, originSpan Span) spanCollections {
+	var collections spanCollectionBuilder
 
 	attrVal := originSpan.Attributes
 	resourceVal := originSpan.Resource
 
-	for _, f := range core.StandardFields {
+	for index, f := range core.StandardFields {
 		var valueStr string
 		found := false
 
@@ -114,11 +114,11 @@ func exactStandardFields(standardSpan StandardSpan, originSpan Span) map[string]
 		}
 
 		if found {
-			res[f.FullKey] = valueStr
+			collections.append(index, f.FullKey, valueStr)
 		}
 	}
 
-	return res
+	return collections.build()
 }
 
 func ToStandardSpanFromMapping(originSpan map[string]any) *StandardSpan {
@@ -144,12 +144,12 @@ func ToStandardSpanFromMapping(originSpan map[string]any) *StandardSpan {
 	return &standardSpan
 }
 
-func exactStandardFieldsFromMapping(standardSpan StandardSpan, originSpan map[string]any) map[string]string {
-	res := make(map[string]string)
+func exactStandardFieldsFromMapping(standardSpan StandardSpan, originSpan map[string]any) spanCollections {
+	var collections spanCollectionBuilder
 	attrVal := originSpan["attributes"].(map[string]any)
 	resourceVal := originSpan["resource"].(map[string]any)
 
-	for _, f := range core.StandardFields {
+	for index, f := range core.StandardFields {
 		var valueStr string
 		var found bool
 		var targetVal map[string]any
@@ -183,11 +183,11 @@ func exactStandardFieldsFromMapping(standardSpan StandardSpan, originSpan map[st
 		}
 
 		if found {
-			res[f.FullKey] = valueStr
+			collections.append(index, f.FullKey, valueStr)
 		}
 	}
 
-	return res
+	return collections.build()
 }
 
 type CollectTrace struct {
@@ -210,14 +210,14 @@ type StandardSpan struct {
 
 	StatusCode  core.SpanStatusCode
 	Kind        int
-	Collections map[string]string
+	Collections spanCollections
 
 	fromHistory bool
 }
 
 func (s *StandardSpan) GetFieldValue(f ...core.CommonField) string {
 	for _, item := range f {
-		if value := s.Collections[item.DisplayKey()]; value != "" {
+		if value, _ := s.Collections.fieldValue(item); value != "" {
 			return value
 		}
 	}

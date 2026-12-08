@@ -10,9 +10,11 @@
 package datasources
 
 import (
+	"strings"
 	"testing"
 
 	"gorm.io/gorm"
+	"linkd/internal/sqldb"
 )
 
 func TestDatabaseReadersShareOneDatabase(t *testing.T) {
@@ -53,5 +55,37 @@ func TestConfigEffectiveDatabase(t *testing.T) {
 	}
 	if _, err := (Config{}).effectiveDatabase(); err == nil {
 		t.Fatal("empty config unexpectedly accepted")
+	}
+}
+
+func TestBuildSQLConfigSetsDamengTimeouts(t *testing.T) {
+	t.Parallel()
+	dmSQL := buildSQLConfig(DatabaseConfig{
+		Driver:   sqldb.DriverDM,
+		Address:  "127.0.0.1:5236",
+		Database: "APP_SCHEMA",
+		Username: "SYSDBA",
+	})
+	if dmSQL.Timeout != dmConnectTimeout || dmSQL.ReadTimeout != dmSocketTimeout || dmSQL.WriteTimeout != dmSocketTimeout {
+		t.Fatalf("dm timeouts = (%v, %v, %v), want (%v, %v, %v)",
+			dmSQL.Timeout, dmSQL.ReadTimeout, dmSQL.WriteTimeout, dmConnectTimeout, dmSocketTimeout, dmSocketTimeout)
+	}
+	dsn, err := sqldb.BuildDMDSN(dmSQL)
+	if err != nil {
+		t.Fatalf("BuildDMDSN: %v", err)
+	}
+	if !strings.Contains(dsn, "connectTimeout=5000") || !strings.Contains(dsn, "socketTimeout=10") {
+		t.Fatalf("dm DSN missing default timeouts: %q", dsn)
+	}
+
+	mysqlSQL := buildSQLConfig(DatabaseConfig{
+		Driver:   sqldb.DriverMySQL,
+		Address:  "127.0.0.1:3306",
+		Database: "app_schema",
+		Username: "reader",
+	})
+	if mysqlSQL.Timeout != 0 || mysqlSQL.ReadTimeout != 0 || mysqlSQL.WriteTimeout != 0 {
+		t.Fatalf("mysql default timeouts unexpectedly changed: (%v, %v, %v)",
+			mysqlSQL.Timeout, mysqlSQL.ReadTimeout, mysqlSQL.WriteTimeout)
 	}
 }

@@ -519,6 +519,61 @@
           "namespace": "",
           "name": "service_type",
           "required": false
+        },
+        {
+          "namespace": "",
+          "name": "bk_host_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "rack_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "rack_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_unit_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_unit_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "sub_zone_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "sub_zone_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_city_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_city_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "clb_vip",
+          "required": false
         }
       ],
       "labels": null,

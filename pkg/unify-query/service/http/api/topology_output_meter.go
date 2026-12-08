@@ -32,19 +32,21 @@ func (m *topologyEncodeMeter) wirePart(n int) error {
 
 // 以下是逐段编码使用的外层 DTO，字段与 cmdb 响应 DTO 的 JSON 名称一致。
 type topologyResponseHeader struct {
-	Code   int    `json:"code"`
-	Start  int64  `json:"start_time"`
-	End    int64  `json:"end_time"`
-	Step   string `json:"step"`
-	Points int    `json:"point_count"`
+	Code     int                                    `json:"code"`
+	Start    int64                                  `json:"start_time"`
+	End      int64                                  `json:"end_time"`
+	Step     string                                 `json:"step"`
+	Points   int                                    `json:"point_count"`
+	NodeInfo map[string]cmdb.TopologyNodeInfoStatus `json:"node_info_status,omitempty"`
 }
 type topologyCompactResponseHeader struct {
-	Code   int    `json:"code"`
-	Start  int64  `json:"start_time"`
-	End    int64  `json:"end_time"`
-	Step   string `json:"step"`
-	Points int    `json:"point_count"`
-	Format string `json:"response_format"`
+	Code     int                                    `json:"code"`
+	Start    int64                                  `json:"start_time"`
+	End      int64                                  `json:"end_time"`
+	Step     string                                 `json:"step"`
+	Points   int                                    `json:"point_count"`
+	Format   string                                 `json:"response_format"`
+	NodeInfo map[string]cmdb.TopologyNodeInfoStatus `json:"node_info_status,omitempty"`
 }
 type topologySnapshotHeader struct {
 	Timestamp int64 `json:"timestamp"`
@@ -118,6 +120,9 @@ var topologyCompactWholeItemBytes int64 = 64 * topologyChunkTargetBytes
 // returns the complete answer.
 func topologyCompactEncoderBound(ctx context.Context, item cmdb.CompactTopologyResponseData, stop int64) (int64, error) {
 	n := int64(1024) + topologyJSONStringBound(item.Step) + topologyJSONStringBound(item.ResponseFormat) + topologyJSONStringBound(item.Message)
+	for resource, status := range item.NodeInfoStatus {
+		n += 96 + topologyJSONStringBound(resource) + topologyJSONStringBound(status.Status)
+	}
 	if item.Compact == nil {
 		return n, nil
 	}
@@ -210,7 +215,7 @@ func marshalTopologySnapshotItem(ctx context.Context, item cmdb.SharedTopologyRe
 func (enc *topologyItemEncoder) snapshots(item cmdb.SharedTopologyResponseData, count int, source topologySnapshotSource) error {
 	m := enc.meter
 
-	header, err := m.marshal(topologyResponseHeader{item.Code, item.StartTime, item.EndTime, item.Step, item.PointCount})
+	header, err := m.marshal(topologyResponseHeader{item.Code, item.StartTime, item.EndTime, item.Step, item.PointCount, item.NodeInfoStatus})
 	if err != nil {
 		return err
 	}
@@ -262,7 +267,7 @@ func (enc *topologyItemEncoder) compact(item cmdb.CompactTopologyResponseData) e
 		enc.parts = append(enc.parts, encoded)
 		return nil
 	}
-	header, err := m.marshal(topologyCompactResponseHeader{item.Code, item.StartTime, item.EndTime, item.Step, item.PointCount, item.ResponseFormat})
+	header, err := m.marshal(topologyCompactResponseHeader{item.Code, item.StartTime, item.EndTime, item.Step, item.PointCount, item.ResponseFormat, item.NodeInfoStatus})
 	if err != nil {
 		return err
 	}

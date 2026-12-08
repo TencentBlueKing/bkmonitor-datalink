@@ -12,9 +12,8 @@ package systemlabel
 import (
 	"os"
 	"testing"
+	"time"
 
-	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,47 +31,26 @@ func switchOff(t *testing.T) {
 	t.Cleanup(func() { SetEnabled(true) })
 }
 
-// Off, every entry returns what the query path had before this package: the expression as written, the labels as VM
-// returned them (bk_salt included), the label names unfiltered, nothing hidden.
-func TestSwitchOffLeavesEverythingAsWritten(t *testing.T) {
+// The switch is the emergency stop: off, no request is active whatever its tables read, and the capabilities endpoint
+// reports it disabled.
+func TestSwitchOffMakesNoRequestActive(t *testing.T) {
+	to := int64(1300)
+	salted := map[string][]Switchover{"t": {{Kind: "enable", From: 1000, To: &to, Applied: true}}}
+	all := Window{Unbounded: true}
+	require.True(t, Active(salted, all))
 	switchOff(t)
-	for _, c := range oracleQueries {
-		expr, err := parser.ParseExpr(c.q)
-		require.NoError(t, err)
-		want := expr.String()
-		got, res := Rewrite(expr, nil)
-		assert.Same(t, expr, got, c.q)
-		assert.Equal(t, want, got.String(), c.q)
-		assert.Equal(t, Result{Off: true}, res, c.q)
-	}
-	for _, explicit := range []string{`sum by (bk_salt) (a)`, `a / on (bk_salt) b`} {
-		expr, err := parser.ParseExpr(explicit)
-		require.NoError(t, err)
-		_, res := Rewrite(expr, nil)
-		assert.False(t, res.Explicit, "nothing is reported as explicit while off: %s", explicit)
-	}
-
-	m := map[string]string{"pod": "p1", Salt: "7", "namespace": "n"}
-	for _, keep := range []bool{false, true} {
-		ls, stripped := Labels(m, keep)
-		assert.False(t, stripped)
-		assert.Equal(t, labels.FromMap(m), labels.New(ls...))
-	}
-
-	names := []string{"__name__", Salt, "namespace"}
-	assert.Equal(t, []string{"__name__", Salt, "namespace"}, WithoutSalt(names))
-	assert.False(t, Hidden(Salt, false))
-	assert.Equal(t, "disabled", CapabilityState())
+	assert.False(t, Active(salted, all))
+	assert.Equal(t, Disabled, CapabilityState())
 }
 
-func TestSwitchOnHidesTheLabel(t *testing.T) {
+func TestSwitchOnDecidesPerTable(t *testing.T) {
+	assert.Equal(t, PerTable, CapabilityState())
 	assert.True(t, Hidden(Salt, false))
 	assert.False(t, Hidden(Salt, true), "named by the request")
 	assert.False(t, Hidden("pod", false))
-	assert.Equal(t, "enabled", CapabilityState())
 }
 
-// The switch is off unless the configuration turns it on.
+// The switch is on unless the configuration turns it off.
 func TestSwitchFollowsTheConfiguration(t *testing.T) {
 	old := viper.Get(EnabledConfigPath)
 	t.Cleanup(func() {
@@ -82,13 +60,34 @@ func TestSwitchFollowsTheConfiguration(t *testing.T) {
 	setDefaultConfig()
 	viper.Set(EnabledConfigPath, nil)
 	LoadConfig()
-	assert.False(t, Enabled(), "default")
+	assert.True(t, Enabled(), "default")
 
-	viper.Set(EnabledConfigPath, true)
-	LoadConfig()
-	assert.True(t, Enabled())
-
-	viper.Set(EnabledConfigPath, "false")
+	viper.Set(EnabledConfigPath, false)
 	LoadConfig()
 	assert.False(t, Enabled())
+
+	viper.Set(EnabledConfigPath, "true")
+	LoadConfig()
+	assert.True(t, Enabled())
+}
+
+// The late margin defaults to 1h, follows the configuration, and falls back to the default when not positive.
+func TestLateMarginFollowsTheConfiguration(t *testing.T) {
+	old := viper.Get(LateMarginConfigPath)
+	t.Cleanup(func() {
+		viper.Set(LateMarginConfigPath, old)
+		SetLateMargin(time.Hour)
+	})
+	setDefaultConfig()
+	viper.Set(LateMarginConfigPath, nil)
+	LoadConfig()
+	assert.Equal(t, time.Hour, LateMargin())
+
+	viper.Set(LateMarginConfigPath, "30m")
+	LoadConfig()
+	assert.Equal(t, 30*time.Minute, LateMargin())
+
+	viper.Set(LateMarginConfigPath, "0s")
+	LoadConfig()
+	assert.Equal(t, time.Hour, LateMargin())
 }

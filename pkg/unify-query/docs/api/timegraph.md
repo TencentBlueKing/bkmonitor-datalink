@@ -75,6 +75,7 @@ UQ 按 URL 固定选择引擎。v1beta3 的查询错误直接返回调用方。�
 | direction | both（默认）、out、in。out 沿动态关系从调用方到被调方、沿归属关系从子到父；in 相反。其余静态关系没有方向，始终双向遍历 |
 | target_types | **遍历后**保留这些类型及全部选择器 source_type 的可达节点。删除其他类型及其关联边；不会把中间节点折叠为新边。空为保留全部可达类型 |
 | response_format | 单项选择 snapshots（省略/空时默认）或 compact-v1；同批次允许混用 |
+| node_info_types | 资源类型列表，例如 `["host"]`。遍历结束后按到达节点的主键分批读 `<类型>_info_relation`（时间网格与窗口同本次遍历），把 Info 字段按帧挂到节点 dimensions 上，只挂节点可达的帧；同一节点同一帧有多条时按字段取字典序较大的值，切换帧可能混组。不新增节点，不改变根、遍历、边和 partial；`source_info` 里写的 Info 字段不会因此多匹配出根。类型必须在 Schema 里，未知类型逐项 400；重复类型只读一次。省略或空不读，响应与不带该字段时逐字节相同 |
 
 时间输入小于 `1e12` 按 Unix 秒解释，否则按 Unix 毫秒解释；必须对应整秒，不接受负数或亚秒精度。所有图响应 start_time/end_time/timestamp/timestamps 均为**毫秒**。range 点数为 `(end-start)/step+1`；上限内置 60，配置可降低。超限拒绝，不更改 step 或丢帧。
 
@@ -215,6 +216,17 @@ compact 版本为 `version:1`；timestamps 是整份网格，节点/边按属性
 ```
 
 后一个示例是排队期间请求期限到达；本地验收把执行槽设为 1，不是部署默认配置。
+
+带 `node_info_types` 的成功项在单项这一层（与 `code` 同级，两种格式相同）多一个 `node_info_status`，按类型给出读取状态：
+
+| status | 含义 | 附带计数 |
+| --- | --- | --- |
+| `ok` | 各批都读到；没有 Info 字段、没有到达节点或被 target_types 过滤掉的类型也是 ok，不读 | 无 |
+| `no_route` | `<类型>_info_relation` 在本空间没有路由，不访问后端 | 无 |
+| `error` | 部分或全部批次失败，或后端报告不完整（已返回的序列照常挂上） | `failed_batches`、`failed_nodes` |
+| `truncated` | 按身份对半拆到单个身份仍超过单次响应边界 | `failed_batches`、`failed_nodes` |
+
+非 ok 时拓扑、partial 与不带参数时相同，节点只是少了属性；不要把非 ok 类型的节点没有属性解释为属性为空。计数器 `cmdb_relation_quality_total{entry="topology",quality="node_info"}` 的 reason 为 `node_info_no_route/node_info_error/node_info_truncated`，trace 的 `node-info-reads` 记发出的 info 查询数（成功和失败都计）。
 
 旧 `multi_resource` / `multi_resource_range` 的 v1beta3 适配按兼容合同保留已有结果，质量信息只写指标和 trace，不增加响应字段。
 

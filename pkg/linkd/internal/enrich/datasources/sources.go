@@ -22,7 +22,29 @@ import (
 	"linkd/internal/sqldb"
 )
 
-const databaseMaxLifetime = 30 * time.Minute
+const (
+	databaseMaxLifetime = 30 * time.Minute
+	// DM8 Go 驱动底层 TCP 拨号不透传 ctx，为 Enrich 的达梦连接配置有界默认超时避免不可达时长时间阻塞。
+	dmConnectTimeout = 5 * time.Second
+	dmSocketTimeout  = 10 * time.Second
+)
+
+func buildSQLConfig(dbCfg DatabaseConfig) sqldb.Config {
+	cfg := sqldb.Config{
+		Driver:    dbCfg.Driver,
+		Address:   dbCfg.Address,
+		Database:  dbCfg.Database,
+		Username:  dbCfg.Username,
+		Password:  dbCfg.Password,
+		ParseTime: true,
+	}
+	if sqldb.NormalizeDriver(dbCfg.Driver) == sqldb.DriverDM {
+		cfg.Timeout = dmConnectTimeout
+		cfg.ReadTimeout = dmSocketTimeout
+		cfg.WriteTimeout = dmSocketTimeout
+	}
+	return cfg
+}
 
 // DatabaseConfig 定义单个策略数据源的外部只读关系型数据库连接参数（支持 mysql / dm）。
 type DatabaseConfig struct {
@@ -89,14 +111,7 @@ func Open(ctx context.Context, config Config, maxConnections int) (_ *Runtime, e
 	if maxConnections < 1 {
 		return nil, fmt.Errorf("open enrich datasources: max connections must be positive")
 	}
-	database, sqlDatabase, err := sqldb.OpenGORM(ctx, sqldb.Config{
-		Driver:    dbCfg.Driver,
-		Address:   dbCfg.Address,
-		Database:  dbCfg.Database,
-		Username:  dbCfg.Username,
-		Password:  dbCfg.Password,
-		ParseTime: true,
-	}, max(maxConnections, 8), max(maxConnections/2, 2), databaseMaxLifetime)
+	database, sqlDatabase, err := sqldb.OpenGORM(ctx, buildSQLConfig(*dbCfg), max(maxConnections, 8), max(maxConnections/2, 2), databaseMaxLifetime)
 	if err != nil {
 		return nil, fmt.Errorf("open enrich database datasource: %w", err)
 	}

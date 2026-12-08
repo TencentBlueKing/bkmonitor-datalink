@@ -87,11 +87,12 @@ func (q *QueryFactory) MakeQueryTs() (*structured.QueryTs, error) {
 
 	// target_info_show is a projection switch. Targets with no Info fields
 	// have nothing to expand; ignore the flag instead of failing the relation query.
-	if q.ExpandShow {
+	// With a relation path the Info fields come from a second query (MakeTargetInfoQueryTs)
+	// joined in code: a PromQL group_left fails as soon as one target has two info series in
+	// a step (a host moving rack, a renamed host), which an info-only query does not.
+	if q.ExpandShow && q.metricMerge == "" {
 		infoIndex := ResourcesInfo(q.Target)
 		if len(infoIndex) > 0 {
-			targetIndex := ResourcesIndex(q.Target)
-
 			ref := string(rune(ascii + q.index))
 			queries, err := q.buildInfoQuery(q.Target, q.IndexMatcher, q.ExpandMatcher)
 			if err != nil {
@@ -99,15 +100,7 @@ func (q *QueryFactory) MakeQueryTs() (*structured.QueryTs, error) {
 			}
 
 			queryList = append(queryList, queries)
-
-			allIndex := append([]string{}, targetIndex...)
-			allIndex = append(allIndex, infoIndex...)
-
-			if q.metricMerge == "" {
-				q.metricMerge = fmt.Sprintf("count(%s) by (%s)", ref, strings.Join(allIndex, ","))
-			} else {
-				q.metricMerge = fmt.Sprintf("(%s) * on(%s) group_left(%s) %s", q.metricMerge, strings.Join(targetIndex, ","), strings.Join(infoIndex, ","), ref)
-			}
+			q.metricMerge = fmt.Sprintf("count(%s) by (%s)", ref, strings.Join(targetInfoFields(q.Target), ","))
 		}
 	}
 
@@ -153,6 +146,36 @@ func (q *QueryFactory) buildConditionFields(allIndex []string, indexMatcher, exp
 		FieldList:     fieldList,
 		ConditionList: conditionList,
 	}
+}
+
+// targetInfoFields 是目标资源的主键加 Info 字段，即 info 查询按它聚合的维度。
+func targetInfoFields(resource cmdb.Resource) []string {
+	fields := append([]string{}, ResourcesIndex(resource)...)
+	return append(fields, ResourcesInfo(resource)...)
+}
+
+// MakeTargetInfoQueryTs 返回 target_info_show 在有关联路径时的第二个查询：目标资源的
+// <target>_info_relation 按主键和 Info 字段计数，条件、步长与改动前 group_left 的右侧相同。
+// 调用方按主键和时间戳把 Info 字段合到主查询的结果上（mergeTargetInfo）。不需要时返回 nil：
+// 没开 target_info_show、目标没有 Info 字段，或者没有关联路径（那时 MakeQueryTs 本身就是 info 查询）。
+func (q *QueryFactory) MakeTargetInfoQueryTs() (*structured.QueryTs, error) {
+	if !q.ExpandShow || len(q.Path) < 2 || len(ResourcesInfo(q.Target)) == 0 {
+		return nil, nil
+	}
+	info := &QueryFactory{Step: q.Step}
+	ref := string(rune(ascii + info.index))
+	query, err := info.buildInfoQuery(q.Target, q.IndexMatcher, q.ExpandMatcher)
+	if err != nil {
+		return nil, err
+	}
+	return &structured.QueryTs{
+		QueryList:    []*structured.Query{query},
+		MetricMerge:  fmt.Sprintf("count(%s) by (%s)", ref, strings.Join(targetInfoFields(q.Target), ",")),
+		Start:        q.Start,
+		End:          q.End,
+		Step:         q.Step,
+		NotTimeAlign: true,
+	}, nil
 }
 
 func (q *QueryFactory) buildInfoQuery(resource cmdb.Resource, indexMatcher, expandMatcher cmdb.Matcher) (query *structured.Query, err error) {
@@ -222,7 +245,9 @@ func (q *QueryFactory) buildRelationQueries(path cmdb.Relation) (queries []*stru
 			return queries, err
 		}
 		queries = append(queries, infoQuery)
-		ref = fmt.Sprintf("%s * on(%s) group_left() (%s)", ref, sourceIndex, infoRef)
+		// 右侧先按主键计数：同一源在一个步长里有两条 info 序列（换机架、改名的切换时刻）时，
+		// 未聚合的右侧会让 group_left 报重复；这里只取左侧标签，计数不改变结果。
+		ref = fmt.Sprintf("%s * on(%s) group_left() (count(%s) by (%s))", ref, sourceIndex, infoRef, sourceIndex)
 	}
 
 	if q.metricMerge == "" {

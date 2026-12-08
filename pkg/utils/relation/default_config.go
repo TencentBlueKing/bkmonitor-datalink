@@ -228,6 +228,19 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 			{Name: "env_type", Required: false},
 			{Name: "service_version", Required: false},
 			{Name: "service_type", Required: false},
+			// 主机名、物理位置与负载均衡：BMW 写进 host_info_relation 的标签（不经扩展字段白名单），
+			// 读方按需经 topology_range 的 node_info_types 或 target_info_show 带回
+			{Name: "bk_host_name", Required: false},
+			{Name: "rack_id", Required: false},
+			{Name: "rack_name", Required: false},
+			{Name: "idc_unit_id", Required: false},
+			{Name: "idc_unit_name", Required: false},
+			{Name: "idc_id", Required: false},
+			{Name: "sub_zone_id", Required: false},
+			{Name: "sub_zone_name", Required: false},
+			{Name: "idc_city_id", Required: false},
+			{Name: "idc_city_name", Required: false},
+			{Name: "clb_vip", Required: false},
 		},
 	},
 }

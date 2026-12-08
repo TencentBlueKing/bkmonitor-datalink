@@ -107,6 +107,7 @@ func MockSpaceRouter(ctx context.Context) {
 			"kube_pod_info",
 			"node_with_pod_relation",
 			"node_with_system_relation",
+			"host_with_system_relation",
 			"deployment_with_replicaset_relation",
 			"pod_with_replicaset_relation",
 			"apm_service_instance_with_pod_relation",

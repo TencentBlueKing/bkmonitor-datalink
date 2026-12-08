@@ -246,7 +246,8 @@ func (q *QueryFactory) buildRelationQueries(path cmdb.Relation) (queries []*stru
 		}
 		queries = append(queries, infoQuery)
 		// 右侧先按主键计数：同一源在一个步长里有两条 info 序列（换机架、改名的切换时刻）时，
-		// 未聚合的右侧会让 group_left 报重复；这里只取左侧标签，计数不改变结果。
+		// 未聚合的右侧会让 group_left 报重复；这里只取左侧标签，计数不改变结果标签。
+		// 结果的值是左侧乘右侧的计数（改动前乘的是未聚合的 info 值）；读方只用标签和时间戳、不读值。
 		ref = fmt.Sprintf("%s * on(%s) group_left() (count(%s) by (%s))", ref, sourceIndex, infoRef, sourceIndex)
 	}
 

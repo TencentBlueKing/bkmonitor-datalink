@@ -43,6 +43,8 @@ type targetInfoPoint struct {
 //   - 空值的 Info 字段不带（group_left 复制空标签等于没有这个标签）。
 //
 // 一条主序列在 Info 字段变化前后拆成多条输出序列；输出按标签排序，与读取顺序无关。
+// 值取主查询的值；改动前 group_left 的值是两边相乘（count_over_time 窗口内样本数可以大于 1）。
+// 读方（doRequest 汇总结果处）只用标签和时间戳、不读值，所以结果不变；以后加读值的地方要留意这一点。
 func mergeTargetInfo(main, info pl.Matrix, targetIndex, infoFields []string) pl.Matrix {
 	infoAt := make(map[targetInfoPoint]map[string]string)
 	for _, series := range info {

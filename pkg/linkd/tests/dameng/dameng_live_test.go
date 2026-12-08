@@ -302,28 +302,49 @@ func TestDamengExternalReadOnlyTables(t *testing.T) {
 			t.Fatalf("unexpected levels: %+v", levels)
 		}
 
-		// 5.1 大小写不同租户（TenantA vs tenanta）隔离：在 CASE_SENSITIVE=0 与 CASE_SENSITIVE=1 下均不得串租户。
-		srcCaseTenant, err := dynamicconfig.OpenSource(config.DynamicSourceConfig{
-			Type:       config.DynamicSourceAlarmLevel,
-			BKTenantID: "TenantA",
-			Table:      "alarm_alarmlevel",
-			Database:   dmDBCfg,
-		}, config.DynamicBinding{Source: "levels_case"})
-		if err != nil {
-			t.Fatalf("dynamicconfig.OpenSource(dm case tenant): %v", err)
+		// 5.1 大小写不同租户（TenantA vs tenanta）双向隔离：在 CASE_SENSITIVE=0 与 CASE_SENSITIVE=1 下均不得串租户。
+		var caseSensitive int
+		if err := setupDB.QueryRowContext(ctx, "SELECT SF_GET_CASE_SENSITIVE_FLAG()").Scan(&caseSensitive); err != nil {
+			t.Fatalf("query SF_GET_CASE_SENSITIVE_FLAG: %v", err)
 		}
-		defer func() { _ = srcCaseTenant.Close() }()
+		var plainCount int
+		if err := setupDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM alarm_alarmlevel WHERE bk_tenant_id = ?", "TenantA").Scan(&plainCount); err != nil {
+			t.Fatalf("query plain tenant match count: %v", err)
+		}
+		t.Logf("dm instance SF_GET_CASE_SENSITIVE_FLAG=%d, plain WHERE count('TenantA')=%d", caseSensitive, plainCount)
+		if caseSensitive == 0 && plainCount < 2 {
+			t.Fatalf("CASE_SENSITIVE=0 control check expected plain WHERE to match both case variants, got %d", plainCount)
+		}
 
-		rawCase, err := srcCaseTenant.Read(ctx)
-		if err != nil {
-			t.Fatalf("alarmLevelSource.Read(TenantA): %v", err)
-		}
-		var caseLevels []config.SeverityLevel
-		if err := json.Unmarshal(rawCase, &caseLevels); err != nil {
-			t.Fatalf("unmarshal TenantA levels: %v (raw=%s)", err, string(rawCase))
-		}
-		if len(caseLevels) != 1 || caseLevels[0].Name != "tenant_upper_fatal" || caseLevels[0].Priority != 0 {
-			t.Fatalf("TenantA levels leaked other case-variant tenant: %+v", caseLevels)
+		for _, tc := range []struct {
+			tenant       string
+			wantName     string
+			wantPriority int
+		}{
+			{tenant: "TenantA", wantName: "tenant_upper_fatal", wantPriority: 0},
+			{tenant: "tenanta", wantName: "tenant_lower_leaked", wantPriority: 1},
+		} {
+			srcCaseTenant, err := dynamicconfig.OpenSource(config.DynamicSourceConfig{
+				Type:       config.DynamicSourceAlarmLevel,
+				BKTenantID: tc.tenant,
+				Table:      "alarm_alarmlevel",
+				Database:   dmDBCfg,
+			}, config.DynamicBinding{Source: "levels_case"})
+			if err != nil {
+				t.Fatalf("dynamicconfig.OpenSource(dm case tenant %s): %v", tc.tenant, err)
+			}
+			rawCase, readErr := srcCaseTenant.Read(ctx)
+			_ = srcCaseTenant.Close()
+			if readErr != nil {
+				t.Fatalf("alarmLevelSource.Read(%s): %v", tc.tenant, readErr)
+			}
+			var caseLevels []config.SeverityLevel
+			if err := json.Unmarshal(rawCase, &caseLevels); err != nil {
+				t.Fatalf("unmarshal %s levels: %v (raw=%s)", tc.tenant, err, string(rawCase))
+			}
+			if len(caseLevels) != 1 || caseLevels[0].Name != tc.wantName || caseLevels[0].Priority != tc.wantPriority {
+				t.Fatalf("tenant %s levels leaked other case-variant tenant: %+v", tc.tenant, caseLevels)
+			}
 		}
 
 		// 5.2 显式外层双引号指向混合大小写表（"AlarmLevels"），兼容 CASE_SENSITIVE=1 与 CASE_SENSITIVE=0。

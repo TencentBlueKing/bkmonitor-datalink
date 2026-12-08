@@ -190,7 +190,7 @@ func TestDMDialectorQuotingAndDryRunSQL(t *testing.T) {
 		in   string
 		want string
 	}{
-		{in: "kingeye.metric", want: `"KINGEYE"."METRIC"`},
+		{in: "app_schema.metric", want: `"APP_SCHEMA"."METRIC"`},
 		{in: `"mixedCase".metric`, want: `"mixedCase"."METRIC"`},
 		{in: `".part"`, want: `".part"`},
 		{in: `"a.b"`, want: `"a.b"`},

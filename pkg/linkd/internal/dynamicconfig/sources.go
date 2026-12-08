@@ -70,7 +70,11 @@ type alarmLevelSource struct {
 
 func alarmLevelQuery(driver, table string) string {
 	quotedTable := sqldb.QuoteIdentifier(driver, table)
-	// 无论 MySQL 默认 _ci collation 还是达梦 CASE_SENSITIVE=0，均在排序和 LIMIT 之前执行精确大小写租户过滤。
+	// 在排序和 LIMIT 257 之前执行精确大小写租户过滤：
+	// - MySQL：使用 CAST(? AS BINARY) 避免默认 _ci collation 串租户（兼容 5.7/8.x/9.x，无 BINARY 关键字弃用告警）。
+	// - 达梦 DM8：原生 SQL 支持 BINARY <expr> 比较前缀（《DM8 SQL 语言使用手册》），在默认 COMPATIBLE_MODE=0 与
+	//   CASE_SENSITIVE=0/1 下均强制按大小写敏感比较，且优先级高于实例与会话级 CASE_SENSITIVE；
+	//   不能复用 CAST(... AS VARBINARY)，DM8 会将 VARCHAR 转 VARBINARY 按十六进制解码并报 -6147。
 	whereTenant := "bk_tenant_id = CAST(? AS BINARY)"
 	if sqldb.NormalizeDriver(driver) == sqldb.DriverDM {
 		whereTenant = "BINARY bk_tenant_id = ?"

@@ -59,6 +59,8 @@ var physicalValueUnsupported = physicalFactory.NewCounterVec(prometheus.CounterO
 // physicalValue 把 CMDB 自定义属性 field 的值转成字符串，nil、空白都当作没有值。字符串、数字、布尔照常转换；
 // 列表、对象这类转不出字符串的形状也当作没有值，但按字段计数（field 是 8 个固定的 CMDB 属性名），
 // 某个环境把属性配成列表类型时一读就能定位。
+// 已知限制：CMDB 响应经 JSON 解码进 any 时数字是 float64，超过 2^53 的整数会丢精度；机架、机房这类 ID
+// 不到这个量级，需要时再在响应解码处改用 json.Number。
 func physicalValue(field string, v any) string {
 	if v == nil {
 		return ""

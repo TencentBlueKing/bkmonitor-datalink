@@ -176,6 +176,12 @@ func TestHostPhysicalLabelsKeepInheritedExpands(t *testing.T) {
 		},
 	}}
 	builder := relation.GetRelationMetricsBuilder()
+	// 全局构建器在同一测试进程里共用：用例结束清掉本用例写入的业务 97 资源，
+	// 不影响后面不按业务过滤、比对全部指标的用例
+	t.Cleanup(func() {
+		builder.ClearResourceWithID(bizID, relation.Set, "5101")
+		builder.ClearResourceWithID(bizID, relation.Host, "17001")
+	})
 	ctx := context.Background()
 	require.NoError(t, builder.BuildInfosCache(ctx, bizID, relation.Set, []*relation.Info{{
 		ID: "5101", Resource: relation.Set, Label: map[string]string{"bk_set_id": "5101"},

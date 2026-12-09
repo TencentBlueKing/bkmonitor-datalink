@@ -304,3 +304,48 @@ func TestFreezeSlotContractRefusesARecordItsOwnObjectDoesNotVouchFor(t *testing.
 		t.Fatalf("record skew line must name the Slot and the Plan: trace=%+v facts=%+v", last.Trace, last.StateGenerationSkew)
 	}
 }
+
+// A Slot's contract peeked ahead of its Runner reports no skew where its freeze reports it (016 B5, B6): a Worker on
+// another formula seals the peek under the recorded generation and reports nothing, as a record its object does not
+// vouch for refuses the peek and reports nothing; the freeze beside each reports the skew once. A peek is no Slot
+// frozen, and each realtime group's peeks would otherwise multiply what the skew counts.
+func TestAPeekReportsNoSkewWhereItsFreezeDoes(t *testing.T) {
+	ctx := context.Background()
+	_, leaderSemantics := runtimePlanCompiler(t)
+	publication := publishWithSemantics(t, leaderSemantics)
+	moved, movedSink := publication.workerRuntime(t, otherFormula(leaderSemantics))
+	if fact, err := moved.PeekSlotContractFact(ctx, publication.request()); err != nil || len(fact.DuePlans) != 1 ||
+		fact.DuePlans[0].StateGeneration != publication.recorded || !fact.DuePlans[0].StateGenerationFormulaSkew {
+		t.Fatalf("a peek on another formula: fact %+v err %v, want sealed under the recorded generation, its skew said", fact.DuePlans, err)
+	}
+	if reported := movedSink.reported(); len(reported) != 0 {
+		t.Errorf("a peek on another formula reported skew %v, want none", reported)
+	}
+	if _, err := moved.FreezeSlotContract(ctx, publication.request()); err != nil {
+		t.Fatal(err)
+	}
+	if reported := movedSink.reported(); len(reported) != 1 || reported[0] != "formula" {
+		t.Fatalf("the freeze beside it reported %v, want the formula skew once", reported)
+	}
+
+	tampered := publishWithSemantics(t, leaderSemantics)
+	timelineKey := generationSkewPrefix + ":schedule_timeline:" + string(tampered.queryGroup)
+	timeline := readJSONObject(t, ctx, tampered.client, timelineKey)
+	segment := timeline["segments"].([]any)[0].(map[string]any)
+	selected := segment["plans"].([]any)[0].(map[string]any)["fact"].(map[string]any)["Selected"].(map[string]any)
+	selected["StateGeneration"] = strings.Repeat("f", 64)
+	writeJSONObject(t, ctx, tampered.client, timelineKey, timeline)
+	cold, coldSink := tampered.workerRuntime(t, leaderSemantics)
+	if _, err := cold.PeekSlotContractFact(ctx, tampered.request()); err == nil {
+		t.Fatal("a record naming a generation its object does not carry was peeked")
+	}
+	if reported := coldSink.reported(); len(reported) != 0 {
+		t.Errorf("a refused peek reported skew %v, want none", reported)
+	}
+	if _, err := cold.FreezeSlotContract(ctx, tampered.request()); err == nil {
+		t.Fatal("a record naming a generation its object does not carry was frozen")
+	}
+	if reported := coldSink.reported(); len(reported) != 1 || reported[0] != "record" {
+		t.Fatalf("the freeze beside it reported %v, want the record skew once", reported)
+	}
+}

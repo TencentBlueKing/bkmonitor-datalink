@@ -21,6 +21,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
@@ -49,6 +50,11 @@ type noDataRound struct {
 	absenceStarts map[string]int64
 	// said is how many series the round handed on.
 	said int
+	// cross is a piece's round's changes to its hashes and its record's facts (nodata.CrossPieceDelta); nil for a
+	// Plan not split, or a round that read no group.
+	cross *nodata.CrossPieceDelta
+	// judging is what piece 0 judged of its split's period (crossPieceJudging); nil on any other piece.
+	judging *crossPieceJudging
 }
 
 // seriesDimensionsFor is the dimensions of every series this Slot saw for one
@@ -83,7 +89,7 @@ func (stream *streamedExecution) primaryDimensionsOf(entry preparedSeries) (map[
 	} else if consumers := stream.prepared.consumersByPlan[entry.due.Identity]; len(consumers) != 0 {
 		inputs := stream.completionInputs
 		for _, requirement := range stream.prepared.requirementsByConsumer[consumers[0]] {
-			binding, err := stream.completedBinding(consumers[0], entry.identity, requirement, inputs.physical, inputs.bindings)
+			binding, err := stream.inputReader().completedBinding(consumers[0], entry.identity, requirement, inputs.physical, inputs.bindings)
 			if err == nil {
 				first = append(first, binding)
 			}
@@ -192,11 +198,15 @@ func (stream *streamedExecution) noDataCompletedSeries(
 			Kind: execution.SeriesKindNoData, RequirementIDs: []execution.RequirementID{noDataRequirementID},
 			Inputs: []execution.NamedInputBinding{binding},
 		}},
+		// A member of its Plan's no-data family is read, and checked in
+		// that family's sampled round, as a real member is in its own (014
+		// next9 ⑥); a split strategy's piece is told as a real one's.
 		item: execution.StatePreflightItem{
 			Identity: execution.StateKeyIdentity{
 				Plan: view.Identity, StateGeneration: view.StateGeneration, SeriesIdentityDigest: series,
 			},
-			ApplyVersion: version,
+			ApplyVersion: version, Sharded: !view.Shard.IsZero(),
+			VerifyCached: stream.segments.sampled(view, view.StateGeneration, segment.FamilyNoData),
 		},
 	}, nil
 }
@@ -223,14 +233,55 @@ func (stream *streamedExecution) noDataCompletedSeries(
 func (stream *streamedExecution) evaluateNoData(
 	ctx context.Context, prepared []preparedSeries, batchLimit int,
 ) error {
+	// The synthetic series are read a batch ahead as the real ones are
+	// (evaluateSeries): a full batch's State read starts as the batch is
+	// full, and the batch is evaluated once the next one is full, or at the
+	// end, so the read of one batch overlaps the evaluation and merge of the
+	// one before (014 next9 ⑦). The series of two batches are different
+	// keys: a key names its Plan, and a Plan's round says each of its groups
+	// once - a present group with the present keys, a stored one outside the
+	// present set once by name (takePage keeps each name once), the rest
+	// from Finish, which judges only the groups no stored entry named. No
+	// real batch is read beside them: evaluateSeries flushed every one, its
+	// last read come back, before it got here.
 	pending := make([]completedSeries, 0, batchLimit)
-	flush := func() error {
+	var read struct {
+		batch []completedSeries
+		state *preflightRead
+	}
+	// No read outlives the evaluation that started it, whichever way it
+	// returns: at the end, on a batch's failure, on a cancelled context.
+	defer func() {
+		if read.state != nil {
+			<-read.state.done
+		}
+	}()
+	evaluateRead := func() error {
+		if read.state == nil {
+			return nil
+		}
+		batch, state := read.batch, read.state
+		read.batch, read.state = nil, nil
+		return stream.evaluateReadBatch(ctx, batch, state)
+	}
+	// next starts the full batch's read and evaluates the batch before it.
+	// The batch read goes on with its own slice: the next one is a new one.
+	next := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		err := stream.evaluateCompletedSeriesBatch(ctx, pending)
-		pending = pending[:0]
+		batch := pending
+		pending = make([]completedSeries, 0, batchLimit)
+		state := stream.startPreflightRead(ctx, batch, true)
+		err := evaluateRead()
+		read.batch, read.state = batch, state
 		return err
+	}
+	flush := func() error {
+		if err := next(); err != nil {
+			return err
+		}
+		return evaluateRead()
 	}
 	emit := func(entry completedSeries) error {
 		// After every prepared series: a window landed before it lets all of
@@ -242,11 +293,12 @@ func (stream *streamedExecution) evaluateNoData(
 		// only -- which is where a write is a write -- they put written above
 		// read on a live deployment by exactly their number, and the census
 		// read as a renewal covering a negative population.
-		stream.seriesCensus.Due++
-		stream.seriesCensus.Read++
+		stream.addShared(func() {
+			stream.seriesCensus.Due, stream.seriesCensus.Read = stream.seriesCensus.Due+1, stream.seriesCensus.Read+1
+		})
 		pending = append(pending, entry)
 		if len(pending) >= batchLimit {
-			return flush()
+			return next()
 		}
 		return nil
 	}
@@ -295,6 +347,10 @@ func (stream *streamedExecution) evaluateNoData(
 		if round.mutation != nil {
 			stream.noDataMutations = append(stream.noDataMutations, *round.mutation)
 		}
+		if round.cross != nil || round.judging != nil {
+			stream.crossPieces = append(stream.crossPieces,
+				crossPieceWriteOf(stream.header, due, round, stream.crossConfirmed[due.Identity].returnedDrop))
+		}
 	}
 	return flush()
 }
@@ -318,10 +374,28 @@ func (stream *streamedExecution) noteAnswerTruncation(binding execution.NamedInp
 	if binding.Role != execution.InputRolePrimary || route.Truncation == nil {
 		return
 	}
+	stream.sharedMu.Lock()
+	defer stream.sharedMu.Unlock()
 	if stream.answerTruncated == nil {
 		stream.answerTruncated = map[execution.PlanIdentity]bool{}
 	}
 	stream.answerTruncated[binding.Consumer.Plan] = true
+}
+
+// noteNoDataWithheld marks the binding's Plan when the binding is a primary
+// input and its physical query says the Plan judges no absence this round.
+func (stream *streamedExecution) noteNoDataWithheld(binding execution.NamedInputBinding, route execution.ProviderRouteFacts) {
+	if binding.Role != execution.InputRolePrimary || route.NoDataWithheld == "" {
+		return
+	}
+	stream.sharedMu.Lock()
+	defer stream.sharedMu.Unlock()
+	if stream.noDataWithheld == nil {
+		stream.noDataWithheld = map[execution.PlanIdentity]string{}
+	}
+	if stream.noDataWithheld[binding.Consumer.Plan] == "" {
+		stream.noDataWithheld[binding.Consumer.Plan] = route.NoDataWithheld
+	}
 }
 
 // noDataCompleteness is whether this Slot saw the whole period for one Plan.
@@ -380,20 +454,30 @@ func (coordinator *SlotExecutionCoordinator) applyNoDataMemory(
 	ctx context.Context, request execution.SlotExecutionRequest, duePlans []execution.DuePlan,
 	mutations []execution.PlanNoDataMutation,
 ) error {
+	_, err := coordinator.storeNoDataMemory(ctx, request, duePlans, mutations)
+	return err
+}
+
+// storeNoDataMemory is applyNoDataMemory, saying which of the memories the store kept: applied, or already applied.
+// A piece of a split Plan whose memory was not kept records its period incomplete (crossPieceWrite).
+func (coordinator *SlotExecutionCoordinator) storeNoDataMemory(
+	ctx context.Context, request execution.SlotExecutionRequest, duePlans []execution.DuePlan,
+	mutations []execution.PlanNoDataMutation,
+) (map[execution.PlanNoDataIdentity]bool, error) {
 	if len(mutations) == 0 {
-		return nil
+		return nil, nil
 	}
-	defer retainedOwnerFrom(ctx).enter(slotPhaseNoDataWrite)()
+	defer enterOwnerPhase(ctx, slotPhaseNoDataWrite)()
 	held, mutations, refused, err := coordinator.holdNoDataFirstWrites(ctx, request, mutations)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer coordinator.letGoRetained(retainedOwnerFrom(ctx), held)
 	for _, item := range refused {
 		coordinator.observeNoDataMemoryRefusal(ctx, request, item)
 	}
 	if len(mutations) == 0 {
-		return nil
+		return nil, nil
 	}
 	// What each memory lives for: its own Plan's retention, the one the load
 	// renews it to.
@@ -401,25 +485,36 @@ func (coordinator *SlotExecutionCoordinator) applyNoDataMemory(
 	for _, mutation := range mutations {
 		due, ok := duePlan(duePlans, mutation.Identity.Plan)
 		if !ok {
-			return fmt.Errorf("alarmd worker: no-data memory for a Plan that is not due")
+			return nil, fmt.Errorf("alarmd worker: no-data memory for a Plan that is not due")
 		}
 		written = append(written, due)
 	}
 	retention, err := generationRetentionOf(written...)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	// The memory's scripts take it by its header, not by owner fence: a step
+	// of its own, the fence checked just before it (014 ⑩ F1), and the Slot
+	// begun.
+	fenceStep(ctx)
+	cleared, notCleared := coordinator.beforeWrite(ctx, true)
+	if notCleared != nil {
+		return nil, notCleared
+	}
+	ctx = cleared
 	if err := execution.EnterCommit(ctx, execution.SlotStageState); err != nil {
-		return err
+		return nil, err
 	}
 	result, err := coordinator.ports.NoData.ApplyNoData(ctx, execution.NoDataApplyRequest{
 		Contract: request.Contract, Items: mutations, Retention: retention,
 		Attempt: execution.NoDataWriteAttempt{OwnerEpoch: request.OwnerFence.OwnerEpoch, AttemptNo: request.AttemptNo},
 	})
 	if err != nil {
-		return fmt.Errorf("alarmd worker: store no-data memory: %w", err)
+		return nil, fmt.Errorf("alarmd worker: store no-data memory: %w", err)
 	}
+	stored := make(map[execution.PlanNoDataIdentity]bool, len(result.Items))
 	for _, item := range result.Items {
+		stored[item.Identity] = execution.NoDataWriteStored(item.Status)
 		switch item.Status {
 		case execution.NoDataApplied, execution.NoDataAlreadyApplied, execution.NoDataStale,
 			execution.NoDataConflict, execution.NoDataRetryable:
@@ -446,7 +541,7 @@ func (coordinator *SlotExecutionCoordinator) applyNoDataMemory(
 			coordinator.observeNoDataMemoryRefusal(ctx, request, item)
 		}
 	}
-	return nil
+	return stored, nil
 }
 
 // observeNoDataMemoryWrite reports what became of one Plan's memory write.
@@ -601,6 +696,15 @@ func (stream *streamedExecution) closeNoDataBeyondSlotBudget(ctx context.Context
 		}
 	}
 	stream.noDataMutations = kept
+	// The pieces' rounds go with their memory: a piece whose round is cut writes no change to its hashes, and its
+	// record says it kept no memory of the period (crossPieceWrites).
+	var landedPieces []crossPieceWrite
+	for _, write := range stream.crossPieces {
+		if _, whole := landed[write.piece.Plan]; whole {
+			landedPieces = append(landedPieces, write)
+		}
+	}
+	stream.crossPieces = landedPieces
 	seen := 0
 	for _, due := range stream.header.DuePlans {
 		if due.CompiledPlan.NoData() == nil {
@@ -651,7 +755,8 @@ func (stream *streamedExecution) observeNoDataAbsence(
 			Outcome: string(round.outcome), HorizonSeconds: round.horizon, HorizonSource: round.horizonSource,
 			RosterSource: string(facts.RosterSource),
 			Expected:     facts.Expected, Present: facts.Present, Absent: facts.Absent, Unavailable: facts.Unavailable,
-			Dropped: facts.Dropped, Expired: facts.Expired, Suppressed: facts.Suppressed, ManualClosed: facts.ManualClosed,
+			Dropped: facts.Dropped, Expired: facts.Expired, Suppressed: facts.Suppressed,
+			ManualClosed: facts.ManualClosed + crossPieceManualClosed(round.judging),
 			AbsentAges: observability.NoDataAbsentAges{
 				ThisRound: facts.AbsentAges.ThisRound, UnderHour: facts.AbsentAges.UnderHour,
 				UnderDay: facts.AbsentAges.UnderDay, DayOrMore: facts.AbsentAges.DayOrMore,

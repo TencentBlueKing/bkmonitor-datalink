@@ -50,6 +50,15 @@ type catalogIndexEntry struct {
 	Plans            []execution.PlanKey
 	QueryRevision    execution.QueryRevision
 	ScheduleRevision execution.ScheduleRevision
+	// Realtime is a Query Group with a Plan carrying a realtime part
+	// (ContentEntry.Realtime).
+	Realtime bool
+	// Split is a Query Group with a Plan that is a piece of a split strategy
+	// and detects no-data (ContentEntry.Split).
+	Split bool
+	// Piece is a Query Group a piece of a realtime one split by series hash
+	// (ContentEntry.Piece).
+	Piece bool
 }
 
 type catalogIndex struct {
@@ -92,11 +101,14 @@ func indexFromCatalog(catalog Catalog) (map[execution.QueryGroupIdentity]catalog
 		if _, duplicate := groups[group.Identity]; duplicate {
 			return nil, errors.New("alarmd controlplane: catalog contains a duplicate Query Group")
 		}
-		digest, err := DeriveQueryGroupObjectDigest(group)
+		object := BuildQueryGroupObject(group)
+		digest, err := queryGroupObjectDigest(object)
 		if err != nil {
 			return nil, err
 		}
-		groups[group.Identity] = catalogIndexEntry{Group: group.Identity, Digest: digest, Plans: planKeys(group), QueryRevision: group.QueryPlan.QueryRevision, ScheduleRevision: group.ScheduleRevision}
+		groups[group.Identity] = catalogIndexEntry{Group: group.Identity, Digest: digest, Plans: planKeys(group), QueryRevision: group.QueryPlan.QueryRevision,
+			ScheduleRevision: group.ScheduleRevision, Realtime: planObjectsCarryRealtime(object.Plans),
+			Split: planObjectsArePiecesDetectingNoData(object.Plans), Piece: planObjectsArePiecesOfASeriesHashSplit(object.Plans)}
 	}
 	return groups, nil
 }
@@ -108,6 +120,26 @@ type ContentEntry struct {
 	Digest execution.ObjectDigest
 	Plans  []execution.PlanKey
 	Refs   []execution.OutputContextRef
+	// Realtime is a Query Group with a Plan carrying a realtime part: its
+	// object is of the contract a worker that does not read realtime input
+	// refuses by name (queryGroupObjectContractVersionV5), so the Leader
+	// places it only on workers that declare it (016 B7).
+	Realtime bool
+	// Split is a Query Group with a Plan that is a piece of a split strategy -
+	// any shard, whatever cuts it - and detects no-data: absence over groups
+	// spanning its pieces is judged only by workers that declare
+	// ownership.CapabilityCrossPieceNoData, so the Leader places it only on
+	// those (016 B9 6.2). A piece that judges thresholds alone is placed as
+	// before.
+	Split bool
+	// Piece is a Query Group whose Plans are pieces of one split by series
+	// hash: a worker takes of its input its piece's series alone only when it
+	// declares ownership.CapabilitySeriesHashPieces, and one that does not
+	// judges every series of the input in each piece it holds, so the Leader
+	// places it only on those (016 B9 section 5). The split itself waits for
+	// every ready worker to declare it; this keeps a piece off a worker that
+	// joins after, one rolled back among them.
+	Piece bool
 }
 
 // PublishedContent is a publication seen through the manifest and the
@@ -286,7 +318,8 @@ func contentFromManifest(
 			refs = append(refs, execution.OutputContextRef{Plan: plan.PlanIdentity, Digest: digest})
 		}
 		sort.Slice(refs, func(i, j int) bool { return lessPlanIdentity(refs[i].Plan, refs[j].Plan) })
-		content.Groups[entry.QueryGroup] = ContentEntry{Digest: entry.ObjectDigest, Plans: append([]execution.PlanKey(nil), indexed.Plans...), Refs: refs}
+		content.Groups[entry.QueryGroup] = ContentEntry{Digest: entry.ObjectDigest, Plans: append([]execution.PlanKey(nil), indexed.Plans...), Refs: refs,
+			Realtime: indexed.Realtime, Split: indexed.Split, Piece: indexed.Piece}
 	}
 	return content, nil
 }
@@ -351,7 +384,9 @@ func (repository *RedisCatalogRepository) ensureCatalogIndex(
 			for _, plan := range object.Plans {
 				plans = append(plans, plan.Key())
 			}
-			ensured.entries[entry.QueryGroup] = catalogIndexEntry{Group: object.Identity, Digest: entry.ObjectDigest, Plans: plans, QueryRevision: object.QueryPlan.QueryRevision, ScheduleRevision: object.ScheduleRevision}
+			ensured.entries[entry.QueryGroup] = catalogIndexEntry{Group: object.Identity, Digest: entry.ObjectDigest, Plans: plans, QueryRevision: object.QueryPlan.QueryRevision,
+				ScheduleRevision: object.ScheduleRevision, Realtime: planObjectsCarryRealtime(object.Plans),
+				Split: planObjectsArePiecesDetectingNoData(object.Plans), Piece: planObjectsArePiecesOfASeriesHashSplit(object.Plans)}
 			repository.controlReads.index.misses.Add(1)
 		}
 	}

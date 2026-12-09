@@ -39,6 +39,7 @@ func TestEveryScriptOfTheBinaryHasItsName(t *testing.T) {
 		"controlplane_publish_snapshot", "controlplane_rebuild_activation_body", "controlplane_rebuild_activation_header",
 		"controlplane_refresh_snapshot_publication", "controlplane_renew_current_activation_objects",
 		"controlplane_write_catalog_manifest",
+		"feed_lock_release",
 		"fleet_publish_summarized",
 		"list_push_trim_expire",
 		"ownership_acquire", "ownership_check_fence", "ownership_fence_clock_probe", "ownership_fenced_cas",
@@ -50,7 +51,8 @@ func TestEveryScriptOfTheBinaryHasItsName(t *testing.T) {
 		"rollout_create", "rollout_put", "rollout_read", "rollout_release", "rollout_take",
 		"sre_node_cancel", "sre_node_create", "sre_node_dispatch", "sre_node_replace",
 		"state_apply_hash_delta", "state_compare_and_set", "state_discard_staged_hash", "state_fenced_batch_write",
-		"state_record_hash_field", "state_renew_if_below", "state_stage_hash_segment", "state_swap_staged_hash",
+		"state_record_hash_field", "state_remove_staged_fields", "state_renew_if_below", "state_seal_staged_in_place",
+		"state_segment_renew", "state_segment_write", "state_stage_hash_segment", "state_swap_staged_hash",
 	}
 	if got := redisscript.Names(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("the binary's scripts = %v\nwant %v", got, want)

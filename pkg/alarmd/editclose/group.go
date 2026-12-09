@@ -50,7 +50,8 @@ type Group struct {
 // (OutcomeGroupDimensionsUndecided, OutcomeGroupLevelUndecided).
 //
 // The version is ordered as Decide orders it: a group at the current
-// version is never a candidate, and neither is one past it - the
+// version is not a candidate unless it drifted (NoteGroupingDrift), and
+// neither is one past it - the
 // publication has not caught up with the source (revision_ahead). A group's
 // version is one this process's own publications named, so it is an
 // execution revision (the publisher's microsecond-time versions predate the
@@ -66,6 +67,9 @@ func DecideGroup(plan Plan, group Group) (decision, note string) {
 	case !RevisionsComparable(group.Revision, plan.Revision):
 		return OutcomeRevisionIncomparable, ""
 	case group.Revision == plan.Revision:
+		if groupDrifted(plan, group) {
+			return OutcomeDimensionsChanged, NoteGroupingDrift
+		}
 		return OutcomeCurrentRevision, ""
 	case group.Revision > plan.Revision:
 		return OutcomeRevisionAhead, ""
@@ -113,6 +117,11 @@ func DecideGroup(plan Plan, group Group) (decision, note string) {
 		}
 		return OutcomeKept, note
 	}
+	if facts.DimensionDigest != "" && plan.DynamicDimensions {
+		// Raised under a fixed grouping; the Plans group by every dimension
+		// now, as Decide decides each alert of it.
+		return OutcomeDimensionsChanged, ""
+	}
 	if facts.DimensionDigest == "" || current == "" {
 		return OutcomeGroupDimensionsUndecided, ""
 	}
@@ -120,6 +129,27 @@ func DecideGroup(plan Plan, group Group) (decision, note string) {
 		return OutcomeDimensionsChanged, ""
 	}
 	return groupLevelVerdict(plan, group), ""
+}
+
+// groupDrifted is groupingDrifted for a bucket at the current version: its
+// facts and the Plans' both of the schema this build reads, and the
+// grouping it was raised under not the Plans' (driftedFrom).
+func groupDrifted(plan Plan, group Group) bool {
+	if plan.Facts == nil || plan.Facts.Schema != contract.StrategyFactsSchemaV2 {
+		return false
+	}
+	facts := group.Facts
+	if facts.Schema != contract.StrategyFactsSchemaV2 || facts.MetricDigest == "" || facts.ConditionMD5 == "" ||
+		!knownConditionBasis(facts.ConditionBasis) {
+		return false
+	}
+	switch group.Family {
+	case familyNoData:
+		return driftedFrom(plan, facts.DimensionDigest, true)
+	case familyMetricAlgorithm:
+		return driftedFrom(plan, facts.DimensionDigest, false)
+	}
+	return false
 }
 
 // groupLevelVerdict keeps a threshold group whose version's every level

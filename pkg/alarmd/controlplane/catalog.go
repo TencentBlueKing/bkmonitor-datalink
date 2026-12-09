@@ -121,8 +121,8 @@ type BuildRequest struct {
 	// observed set was first found absent (PENDING_REMOVAL.AbsentSince). Nil
 	// means no grace history.
 	PreviousDispositions []ObjectDisposition
-	// Now is the round's clock, what an absence is measured against. Zero
-	// means the wall clock.
+	// Now is the round's clock, what an absence is measured against and what
+	// a REAL_TIME item waiting for its channel is. Zero means the wall clock.
 	Now time.Time
 	// WriterHoldsLastGood is the writer's statement, made about the very
 	// active set this observation read (SourceChangeSignal.HoldsLastGoodFor),
@@ -132,6 +132,13 @@ type BuildRequest struct {
 	// round that finds it absent. Without it the strategy serves
 	// AbsenceGracePeriod first.
 	WriterHoldsLastGood bool
+	// MultiDetect is whether this round admits the Plans of items detected
+	// over several inputs. The zero value admits none.
+	MultiDetect MultiDetectAdmission
+	// Realtime is what this round knows of the realtime input: whether it is
+	// admitted, and the channel records. The zero value reads every REAL_TIME
+	// item as it was read before the realtime path: polled.
+	Realtime RealtimeInput
 }
 
 // AbsenceGracePeriod is how long a LastGood strategy absent from the
@@ -517,6 +524,18 @@ type Catalog struct {
 	SnapshotRevision execution.SnapshotRevision
 	QueryGroups      []QueryGroup
 	Dispositions     []ObjectDisposition
+	// realtimeMissingAt is the earliest a REAL_TIME item polled as pending
+	// turns missing, zero when none is pending: a round that would reuse
+	// this Catalog past it builds instead, so the note moves on time.
+	realtimeMissingAt time.Time
+	// realtimeRoutes is which way each REAL_TIME item in the Catalog is
+	// read: true from its table's topic in process, false polled. The
+	// reconciler compares it with the last one it published
+	// (RealtimeRouteSwitches).
+	realtimeRoutes map[contract.RealtimeItemKey]bool
+	// pieceSplits are the realtime Query Groups this build split into more
+	// pieces than the last publication had (RealtimePieceSplit).
+	pieceSplits []RealtimePieceSplit
 	// RetainedStaleRevisions counts the last-good Plans this build did not
 	// retain because their persisted facts no longer hold under this binary,
 	// under either refusal. Zero on every build within one release.
@@ -619,6 +638,10 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	if request.Planner == nil || request.Strategies == nil {
 		return Catalog{}, errors.New("alarmd controlplane: incomplete catalog build request")
 	}
+	now := request.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
 	planner, compilerIdentity, err := compilerForRound(request.Planner)
 	if err != nil {
 		return Catalog{}, err
@@ -634,6 +657,15 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// and the same piece twice is the duplicate.
 	seenPlans := make(map[execution.PlanKey]struct{}, len(request.Strategies))
 	lastGood := indexLastGoodPlans(request.LastGood)
+	// The pieces each realtime Query Group is split into this round, decided
+	// from the last publication as the round's key was (RealtimeInput.decided).
+	pieces, err := request.Realtime.piecesOf(request.LastGood)
+	if err != nil {
+		return Catalog{}, err
+	}
+	// The groups a realtime Plan of this round was read in, by the identity
+	// they have unsplit: whose splits the Catalog reports.
+	realtimeBases := map[execution.QueryGroupIdentity]bool{}
 	addPlan := func(facts execution.QueryPlanFacts, plan FrozenPlan) error {
 		if _, duplicate := seenPlans[plan.Key()]; duplicate {
 			return errors.New("alarmd controlplane: duplicate Plan identity")
@@ -682,25 +714,32 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// strategy whose document cannot currently be compiled. It leaves the
 	// Catalog, named and counted, until its document compiles again, and
 	// the other strategies keep evaluating.
+	//
+	// A split strategy is retained whole, every piece it was published as, or
+	// not at all: one piece alone would leave the others' series unjudged.
 	retainLastGood := func(sourceID string, current *SourceIdentity) (bool, error) {
-		entry, ok := lastGood[sourceID]
+		entries, ok := lastGood[sourceID]
 		if !ok {
 			return false, nil
 		}
-		if reason := lastGoodRefusal(entry.facts); reason != "" {
-			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
-				Disposition: DispositionConfigRejected, Reason: reason})
-			catalog.RetainedStaleRevisions++
-			return false, nil
+		for _, entry := range entries {
+			if reason := lastGoodRefusal(entry.facts); reason != "" {
+				catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
+					Disposition: DispositionConfigRejected, Reason: reason})
+				catalog.RetainedStaleRevisions++
+				return false, nil
+			}
+			if !lastGoodIdentityHolds(current, entry) {
+				catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
+					Disposition: DispositionConfigRejected, Reason: reasonLastGoodIdentityChanged})
+				catalog.LastGoodIdentityChanged++
+				return false, nil
+			}
 		}
-		if !lastGoodIdentityHolds(current, entry) {
-			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
-				Disposition: DispositionConfigRejected, Reason: reasonLastGoodIdentityChanged})
-			catalog.LastGoodIdentityChanged++
-			return false, nil
-		}
-		if err := addPlan(entry.facts, entry.plan); err != nil {
-			return false, err
+		for _, entry := range entries {
+			if err := addPlan(entry.facts, entry.plan); err != nil {
+				return false, err
+			}
 		}
 		return true, nil
 	}
@@ -743,7 +782,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			catalog.Dispositions = append(catalog.Dispositions, disposition)
 			continue
 		}
-		candidate, err := request.Cache.build(ctx, planner, source, request.OutputProtocol, request.TargetSources, request.NoDataPolicy)
+		candidate, err := request.Cache.build(ctx, planner, source, request.OutputProtocol, request.TargetSources, request.NoDataPolicy, now)
 		recordGlobal(source, candidate)
 		if err != nil {
 			if len(candidate.dispositions) > 0 {
@@ -769,14 +808,60 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			}
 			continue
 		}
+		if candidate.multiDetect != "" && !request.MultiDetect.Admitted {
+			// Compiled whole, and held out of the Catalog until every ready
+			// worker can run it: a reversible capability refusal, the alerts
+			// it holds left open, the Plan back on the round that admits it.
+			catalog.Dispositions = append(catalog.Dispositions, candidate.dispositions...)
+			catalog.Dispositions = append(catalog.Dispositions, multiDetectWithheld(source.SourceID, candidate.multiDetect, request.MultiDetect))
+			continue
+		}
 		if _, duplicate := seenPlans[candidate.plan.Key()]; duplicate {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionConfigRejected, Reason: "DUPLICATE_STRATEGY_IDENTITY"})
 			continue
 		}
-		if err := addPlan(candidate.facts, candidate.plan); err != nil {
-			return Catalog{}, err
+		// A Plan read in process may be split into pieces, each a Plan of its own.
+		pieceFacts, piecePlans, notes := []execution.QueryPlanFacts{candidate.facts}, []FrozenPlan{candidate.plan}, []ObjectDisposition(nil)
+		if candidate.realtime != nil {
+			// Which way a REAL_TIME item is read is this round's: in process
+			// when its channel has applied it under an admitted input, polled
+			// as before otherwise, with why (016 section 5.4).
+			route, err := request.Realtime.route(source.Identity, candidate.realtime, candidate.facts, now)
+			if err != nil {
+				return Catalog{}, err
+			}
+			if catalog.realtimeRoutes == nil {
+				catalog.realtimeRoutes = make(map[contract.RealtimeItemKey]bool)
+			}
+			catalog.realtimeRoutes[candidate.realtime.key] = route.realtime
+			if route.realtime {
+				// Split into the pieces the round decided for its group, each
+				// piece a Query Group of its own (016 B9 section 4).
+				base, count, held, err := pieces.of(route.facts)
+				if err != nil {
+					return Catalog{}, err
+				}
+				realtimeBases[base] = true
+				if held != "" {
+					notes = append(notes, pieceSplitHeldNote(source.SourceID, held))
+				}
+				if pieceFacts, piecePlans, err = seriesHashPieces(route.facts, route.plan, count); err != nil {
+					return Catalog{}, err
+				}
+			} else {
+				notes = append(notes, realtimePolledNote(source.SourceID, route))
+				if !route.missingAt.IsZero() && (catalog.realtimeMissingAt.IsZero() || route.missingAt.Before(catalog.realtimeMissingAt)) {
+					catalog.realtimeMissingAt = route.missingAt
+				}
+			}
+		}
+		for index := range piecePlans {
+			if err := addPlan(pieceFacts[index], piecePlans[index]); err != nil {
+				return Catalog{}, err
+			}
 		}
 		catalog.Dispositions = append(catalog.Dispositions, candidate.dispositions...)
+		catalog.Dispositions = append(catalog.Dispositions, notes...)
 		catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionAccepted})
 	}
 	// Reaching this point means the upstream strategy id list was read
@@ -789,10 +874,6 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// moment it was first found absent travels on the disposition, so every
 	// round of the grace publishes the same audit and the rounds inside it
 	// are UNCHANGED; a removal that served no grace carries no moment.
-	now := request.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
 	absentSince := indexAbsentSince(request.PreviousDispositions)
 	// An active set read whole and empty is a list like any other, and every
 	// strategy is absent from it. It used to be held without a time bound as
@@ -858,6 +939,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	if err != nil {
 		return Catalog{}, err
 	}
+	catalog.pieceSplits = pieces.splitsOf(realtimeBases)
 	request.Cache.endRound()
 	return catalog, nil
 }
@@ -985,14 +1067,15 @@ func (cache *CandidateCache) beginRound(protocol, compiler, sources, noDataPolic
 // earlier round compiled the same document. Errors are cached with the
 // candidate: a document the compiler rejects is rejected the same way every
 // round, and recompiling it each time only to reject it again is the cost
-// this cache exists to remove.
-func (cache *CandidateCache) build(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, protocol string, sources TargetSources, policy NoDataPolicy) (sourceCandidate, error) {
+// this cache exists to remove. now is the round's clock; a candidate keeps
+// the one it was first built in.
+func (cache *CandidateCache) build(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, protocol string, sources TargetSources, policy NoDataPolicy, now time.Time) (sourceCandidate, error) {
 	if cache == nil {
-		return buildCandidate(ctx, planner, source, protocol, sources, policy)
+		return buildCandidate(ctx, planner, source, protocol, sources, policy, now)
 	}
 	digest, err := strategyDigest(source)
 	if err != nil {
-		return buildCandidate(ctx, planner, source, protocol, sources, policy)
+		return buildCandidate(ctx, planner, source, protocol, sources, policy, now)
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -1003,7 +1086,7 @@ func (cache *CandidateCache) build(ctx context.Context, planner PrimaryQueryComp
 		cache.reused++
 		return entry.candidate, entry.err
 	}
-	candidate, err := buildCandidate(ctx, planner, source, protocol, sources, policy)
+	candidate, err := buildCandidate(ctx, planner, source, protocol, sources, policy, now)
 	cache.entries[digest] = cachedCandidate{candidate: candidate, err: err}
 	cache.compiled++
 	return candidate, err
@@ -1070,17 +1153,38 @@ type lastGoodPlan struct {
 	plan  FrozenPlan
 }
 
-func indexLastGoodPlans(snapshot *PublishedSnapshot) map[string]lastGoodPlan {
-	result := make(map[string]lastGoodPlan)
+// indexLastGoodPlans is the last publication's Plans by strategy: every
+// piece of a split one, in the order of their index, one for any other
+// (016 B9 section 11, 3d).
+func indexLastGoodPlans(snapshot *PublishedSnapshot) map[string][]lastGoodPlan {
+	result := make(map[string][]lastGoodPlan)
 	if snapshot == nil {
 		return result
 	}
 	for _, group := range snapshot.QueryGroups {
 		for _, plan := range group.Plans {
-			result[plan.Identity.StrategyID] = lastGoodPlan{facts: group.QueryPlan, plan: plan}
+			result[plan.Identity.StrategyID] = append(result[plan.Identity.StrategyID], lastGoodPlan{facts: group.QueryPlan, plan: plan})
 		}
 	}
+	for _, entries := range result {
+		sort.Slice(entries, func(left, right int) bool {
+			return execution.ShardOf(entries[left].plan.Shard).Index < execution.ShardOf(entries[right].plan.Shard).Index
+		})
+	}
 	return result
+}
+
+// lastGoodPiece is the strategy's last-good Plan of the piece key names
+// whose group's facts are split as facts are - the same piece of the same
+// count - so a Plan that stands in for one built this round runs over the
+// series it would have.
+func lastGoodPiece(entries []lastGoodPlan, key execution.PlanKey, facts execution.QueryPlanFacts) (lastGoodPlan, bool) {
+	for _, entry := range entries {
+		if entry.plan.Key() == key && execution.ShardOf(entry.facts.Shard) == execution.ShardOf(facts.Shard) {
+			return entry, true
+		}
+	}
+	return lastGoodPlan{}, false
 }
 
 // lastGoodRefusal says why a last-good Plan's persisted facts cannot be
@@ -1234,9 +1338,19 @@ type sourceCandidate struct {
 	// facts.
 	querySource   string
 	globalRefusal string
+	// multiDetect is what an item detected over several inputs compiled to
+	// (multiDetectCompiledDetail), empty for any other: such a Plan enters
+	// the Catalog only on a round that admits it (BuildRequest.MultiDetect).
+	// Decided by the round and not here, so the candidate cache keeps the
+	// compiled Plan whichever way the next round's admission goes.
+	multiDetect string
+	// realtime is what a REAL_TIME item's document compiles to beside its
+	// polled Plan, nil for any other item. Which way the item is read is the
+	// round's (BuildRequest.Realtime), for the same reason as multiDetect.
+	realtime *realtimeCandidate
 }
 
-func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, outputProtocol string, sources TargetSources, policy NoDataPolicy) (sourceCandidate, error) {
+func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, outputProtocol string, sources TargetSources, policy NoDataPolicy, now time.Time) (sourceCandidate, error) {
 	candidate := sourceCandidate{}
 	targetPlanDocument := compileTargetPlanDocument(source)
 	if targetPlanDocument.refusal != nil {
@@ -1346,24 +1460,39 @@ func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source So
 	}
 	var facts execution.QueryPlanFacts
 	var fallbacks []aggMethodFallback
-	if noting, ok := planner.(aggMethodNotingCompiler); ok {
-		facts, fallbacks, err = noting.compilePrimaryQueryNoted(querySource)
-	} else {
-		facts, err = planner.CompilePrimaryQuery(ctx, querySource)
-	}
-	if err != nil {
-		var compileFailure *QueryPlanCompileError
-		if errors.As(err, &compileFailure) && compileFailure.Disposition != "" && compileFailure.Reason != "" {
-			disposition := ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: compileFailure.Disposition, Reason: compileFailure.Reason}
-			if compileFailure.FieldPath != "" {
-				disposition.FieldPath = "items[0]." + compileFailure.FieldPath
-			}
-			if compileFailure.Err != nil {
-				disposition.Detail = dispositionDetail(compileFailure.Err.Error())
-			}
-			candidate.dispositions = append(candidate.dispositions, disposition)
+	var detected *MultiDetect
+	if queryOutputContractOf(item.QueryOutputConfig) == execution.MultiDetectContract {
+		// An item detected over several inputs: its first input is the
+		// Plan's PRIMARY, and the Query Group's query.
+		multi, refusal, err := compileMultiDetectItem(ctx, planner, source.SourceID, item, querySource)
+		if refusal != nil {
+			candidate.dispositions = append(candidate.dispositions, *refusal)
 		}
-		return candidate, fmt.Errorf("QUERY_PLAN_INVALID: %w", err)
+		if err != nil {
+			return candidate, err
+		}
+		detected, facts, fallbacks = &multi, multi.Inputs[0].Facts, multi.fallbacks
+		for _, input := range multi.Inputs[1:] {
+			if err := validateQueryIdentity(source.Identity, input.Facts); err != nil {
+				return candidate, err
+			}
+		}
+	} else {
+		if refusal := algorithmInputRefRefusal(source.SourceID, item); refusal != nil {
+			candidate.dispositions = append(candidate.dispositions, *refusal)
+			return candidate, errors.New(refusal.Reason + ": " + refusal.Detail)
+		}
+		if noting, ok := planner.(aggMethodNotingCompiler); ok {
+			facts, fallbacks, err = noting.compilePrimaryQueryNoted(querySource)
+		} else {
+			facts, err = planner.CompilePrimaryQuery(ctx, querySource)
+		}
+		if err != nil {
+			if disposition, named := compileFailureDisposition(source.SourceID, err); named {
+				candidate.dispositions = append(candidate.dispositions, disposition)
+			}
+			return candidate, fmt.Errorf("QUERY_PLAN_INVALID: %w", err)
+		}
 	}
 	candidate.querySource = GlobalQuerySource(facts)
 	if err := validateQueryIdentity(source.Identity, facts); err != nil {
@@ -1375,6 +1504,9 @@ func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source So
 		return candidate, errors.New(ReasonGlobalStrategyUnsupported + ": " + refusal.Detail)
 	}
 	compiledInputs := compiledPlanInputs{primary: facts, aggMethodFallbacks: fallbacks}
+	if detected != nil {
+		compiledInputs.multiDetect, compiledInputs.multiDetectAll = detected.Inputs[1:], detected.Inputs
+	}
 	for _, label := range itemDataTypes(item) {
 		if label == "log" || label == "event" {
 			compiledInputs.missingHistoryAsZero = true
@@ -1400,6 +1532,9 @@ func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source So
 	if err != nil {
 		candidate.dispositions = append(candidate.dispositions, dispositions...)
 		return candidate, err
+	}
+	if detected != nil {
+		candidate.multiDetect = multiDetectCompiledDetail(*detected, plan)
 	}
 	if refusal := globalBusinessDimensionRefusal(source.SourceID, source.Identity, facts, plan); refusal != nil {
 		candidate.dispositions = append(candidate.dispositions, *refusal)
@@ -1435,6 +1570,18 @@ func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source So
 		candidate.globalRefusal = GlobalBusinessOutputProtocol
 		return candidate, errors.New(ReasonGlobalStrategyUnsupported + ": " + refusal.Detail)
 	}
+	if candidate.multiDetect != "" && format == contract.WireFormatPythonCompatible {
+		// The compatible event carries one value, the item's, and the
+		// platform's pipeline compares it with each threshold; an item
+		// detected over several inputs has a value for each and none for the
+		// item. Held as the capability refusal it is: the deployment's
+		// output decides it, and the alerts it holds stay as they are.
+		held := ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionUnsupported, Reason: "MULTI_DETECT_NOT_ENABLED",
+			FieldPath: "items[0].query_output_config",
+			Detail:    dispositionDetail(candidate.multiDetect + "; held: the Python-compatible output carries one value an event, and an item detected over several inputs has one for each")}
+		candidate.dispositions = append(candidate.dispositions, held)
+		return candidate, errors.New("MULTI_DETECT_NOT_ENABLED: " + held.Detail)
+	}
 	plan.WireFormat = format
 	// Beside the wire format and for the same reason: the sink writes one
 	// event at a time with no Plan in hand, and no record says whether it came
@@ -1469,6 +1616,11 @@ func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source So
 		RequirementTemplates: compiledInputs.requirements, QueryPlans: compiledInputs.queryPlans,
 		DataUnitFacts: compiled.DataUnitFacts,
 	}
+	realtime, err := compileRealtimeCandidate(source, item, candidate.plan, now)
+	if err != nil {
+		return sourceCandidate{}, err
+	}
+	candidate.realtime = realtime
 	candidate.dispositions = append(candidate.dispositions, dispositions...)
 	if priorityIgnored {
 		candidate.dispositions = append(candidate.dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionConfigNoted, Reason: ReasonPriorityIgnored})
@@ -2100,6 +2252,11 @@ type legacyAlgorithm struct {
 	Type       string          `json:"type"`
 	UnitPrefix string          `json:"unit_prefix"`
 	Config     json.RawMessage `json:"config"`
+	// InputRef names the input of an item detected over several
+	// (multi_detect/v1) the algorithm detects; empty on every other item,
+	// and omitted when empty, so the revision of every strategy taken from a
+	// digest of this struct stays what it was.
+	InputRef string `json:"input_ref,omitempty"`
 }
 type legacyDetect struct {
 	Level     uint32          `json:"level"`
@@ -2371,9 +2528,18 @@ type compiledPlanInputs struct {
 	// each noted on the Plan.
 	aggMethodFallbacks []aggMethodFallback
 	osRestartHistory   *execution.QueryPlanFacts
-	requirements       []execution.DataRequirementTemplate
-	queryPlans         map[execution.LogicalQueryRef]execution.QueryPlanFacts
-	seenRequirements   map[execution.RequirementID]struct{}
+	// multiDetect is every input after the first of an item detected over
+	// several (MultiDetect.Inputs[1:]): each read over primary's own window
+	// as a requirement of its own (InputRoleMultiDetectInput). The first is
+	// primary.
+	multiDetect []MultiDetectInput
+	// multiDetectAll is every input of an item detected over several, the
+	// first among them, by which its algorithms find the input they judge
+	// and its unit; nil for every other item.
+	multiDetectAll   []MultiDetectInput
+	requirements     []execution.DataRequirementTemplate
+	queryPlans       map[execution.LogicalQueryRef]execution.QueryPlanFacts
+	seenRequirements map[execution.RequirementID]struct{}
 }
 
 // frozenSubjectFacts freezes the strategy facts the subject projection reads
@@ -2451,6 +2617,12 @@ func compilePlan(
 	// Every rule of an item detects its one expression today, so the item's
 	// expression is the one asked about.
 	expressionUnit := unitOfDetectedExpression(item, item.Expression)
+	multiDetect := inputs != nil && len(inputs.multiDetectAll) > 0
+	if multiDetect {
+		// The Plan's value is its PRIMARY's, the first input's, in that
+		// input's own unit; each algorithm reads its own input's below.
+		expressionUnit = expressionDataUnit{unit: inputs.multiDetectAll[0].Unit, basis: DataUnitBasisExpressionUnit}
+	}
 	unit := expressionUnit.projectionUnit()
 	var rawLevels []DataUnitRawLevel
 	dimensionFields := append([]string(nil), dataset.IdentityFields...)
@@ -2477,6 +2649,21 @@ func compilePlan(
 	rawAlgorithms := make(map[uint32][]legacyAlgorithm)
 	for _, raw := range item.Algorithms {
 		rawAlgorithms[raw.Level] = append(rawAlgorithms[raw.Level], raw)
+	}
+	if multiDetect {
+		// Each level of an item detected over several inputs judges every
+		// input once (multiDetectAlgorithmRefusal), in the order of the
+		// inputs whatever order the level was written in: its events say the
+		// inputs in that order, and its levels alike.
+		order := make(map[string]int, len(inputs.multiDetectAll))
+		for index, input := range inputs.multiDetectAll {
+			order[input.Ref] = index
+		}
+		for level := range rawAlgorithms {
+			sort.SliceStable(rawAlgorithms[level], func(left, right int) bool {
+				return order[rawAlgorithms[level][left].InputRef] < order[rawAlgorithms[level][right].InputRef]
+			})
+		}
 	}
 	levelIDs := make([]int, 0, len(rawAlgorithms))
 	for level := range rawAlgorithms {
@@ -2579,7 +2766,8 @@ func compilePlan(
 				Detail: refused})
 			continue
 		}
-		levelInputs := compiledPlanInputs{missingHistoryAsZero: inputs.missingHistoryAsZero, primary: inputs.primary, osRestartHistory: inputs.osRestartHistory}
+		levelInputs := compiledPlanInputs{missingHistoryAsZero: inputs.missingHistoryAsZero, primary: inputs.primary, osRestartHistory: inputs.osRestartHistory,
+			multiDetect: inputs.multiDetect, multiDetectAll: inputs.multiDetectAll}
 		compiledAlgorithms := make([]contract.AlgorithmIRV2, 0, len(rawAlgorithms[levelID]))
 		invalid := false
 		for _, raw := range rawAlgorithms[levelID] {
@@ -2594,16 +2782,32 @@ func compilePlan(
 				invalid = true
 				break
 			}
-			algorithmUnit := unit
+			algorithmUnit, readUnit := unit, expressionUnit
+			// The input an algorithm of an item detected over several judges:
+			// every input, the first among them, reads its own point, so that
+			// a round some input has no point at - the first's included - is
+			// undecided rather than read from another input's record.
+			var peer *MultiDetectInput
+			if multiDetect {
+				input := multiDetectInputOf(inputs.multiDetectAll, raw.InputRef)
+				readUnit = expressionDataUnit{unit: input.Unit, basis: DataUnitBasisExpressionUnit}
+				peer = &input
+			}
 			if algorithmReadsUnit(raw.Type) {
-				reading := readAlgorithmUnit(expressionUnit, raw.UnitPrefix)
+				reading := readAlgorithmUnit(readUnit, raw.UnitPrefix)
 				if reading.note != "" && algorithmReadsPrefix(raw.Type) && !levelNoted(rawLevels, levelID, reading.note) {
-					dispositions = append(dispositions, unitNote(sourceID, levelID, expressionUnit, raw.UnitPrefix, reading.note))
-					rawLevels = append(rawLevels, DataUnitRawLevel{LevelID: levelID, Reason: reading.note, Unit: expressionUnit.unit, Prefix: raw.UnitPrefix})
+					dispositions = append(dispositions, unitNote(sourceID, levelID, readUnit, raw.UnitPrefix, reading.note))
+					rawLevels = append(rawLevels, DataUnitRawLevel{LevelID: levelID, Reason: reading.note, Unit: readUnit.unit, Prefix: raw.UnitPrefix})
 				}
 				raw.UnitPrefix, algorithmUnit = reading.prefix, reading.dataUnit
 			}
-			config, err := compileAlgorithmConfig(raw, algorithmUnit, levelID, projection, dataset.IdentityFields, interval, step.Seconds, &levelInputs)
+			var config json.RawMessage
+			var err error
+			if peer != nil {
+				config, err = multiDetectThresholdConfig(raw, algorithmUnit, levelID, projection, dataset.IdentityFields, interval, step.Seconds, &levelInputs, *peer)
+			} else {
+				config, err = compileAlgorithmConfig(raw, algorithmUnit, levelID, projection, dataset.IdentityFields, interval, step.Seconds, &levelInputs)
+			}
 			if err != nil {
 				reason := "ALGORITHM_CONFIG_INVALID"
 				if raw.Type == strategy.DetectorKindThreshold {
@@ -2617,6 +2821,9 @@ func compilePlan(
 			detectorKind := raw.Type
 			if raw.Type == SourceAlgorithmTypePingUnreachable {
 				detectorKind = strategy.DetectorKindThreshold
+			}
+			if peer != nil {
+				detectorKind = strategy.DetectorKindMultiDetectThreshold
 			}
 			compiledAlgorithms = append(compiledAlgorithms, contract.AlgorithmIRV2{Type: detectorKind, Version: 1, Config: config})
 		}
@@ -2706,6 +2913,11 @@ func compilePlan(
 		connector := contract.LevelConnectorAND
 		if strings.EqualFold(detect.Connector, "or") {
 			connector = contract.LevelConnectorOR
+		}
+		if multiDetect {
+			// The inputs of an item detected over several, each one
+			// Threshold: joined strictly, whatever the item's connector.
+			connector = contract.LevelConnectorStrictAND
 		}
 		if borrowed {
 			dispositions = append(dispositions, ObjectDisposition{SourceID: sourceID, Scope: "LEVEL", LevelID: levelID, Disposition: DispositionConfigNoted, Reason: ReasonLevelTriggerBorrowed,
@@ -3038,6 +3250,24 @@ func (inputs *compiledPlanInputs) buildRequirements(
 	result := []execution.DataRequirementTemplate{primary}
 	inputs.addRequirement(primary)
 	inputs.addQuery(primaryRef, inputs.primary)
+	// Each further input of an item detected over several reads primary's
+	// window, step and alignment, no more and no less: the inputs are judged
+	// point by point side by side, so the provider is asked the same start,
+	// end and step for each.
+	for _, input := range inputs.multiDetect {
+		ref := execution.LogicalQueryRef(input.Facts.QueryRevision)
+		peer, err := execution.BuildDataRequirementTemplate(execution.DataRequirementTemplate{
+			DatasetName: multiDetectDatasetName(input.Ref), Role: execution.InputRoleMultiDetectInput, ConsumerLevelID: levelID,
+			LogicalQueryRef: ref, RelativeWindow: primary.RelativeWindow, StepMillis: primary.StepMillis, AlignmentMillis: primary.AlignmentMillis,
+			ResultWindowPolicy: primary.ResultWindowPolicy, ReadinessClass: primary.ReadinessClass, InputProjection: projection,
+		})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, peer)
+		inputs.addRequirement(peer)
+		inputs.addQuery(ref, input.Facts)
+	}
 
 	switch kind {
 	case strategy.DetectorKindSimpleRingRatio:

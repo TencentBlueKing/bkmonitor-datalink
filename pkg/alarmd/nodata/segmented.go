@@ -371,6 +371,8 @@ type SegmentedResult struct {
 	PresentKeys []string
 	// Mutation is nil when nothing moved or the round is not judged.
 	Mutation *execution.PlanNoDataMutation
+	// CrossPiece is PlanJudgement.CrossPiece.
+	CrossPiece *CrossPieceDelta
 	// StagedDiffers says why the groups staged ahead of the statement are
 	// not this round's to put in place (StagedDiffersReasons), empty when
 	// they are or none were: the statement then carries every group, and the
@@ -400,7 +402,7 @@ func (round *SegmentedRound) Finish(version execution.ApplyVersion) (SegmentedRe
 	if err != nil {
 		return SegmentedResult{}, err
 	}
-	result := SegmentedResult{Outcome: judgement.Outcome, Facts: judgement.Facts, Judged: judgement.Judged}
+	result := SegmentedResult{Outcome: judgement.Outcome, Facts: judgement.Facts, Judged: judgement.Judged, CrossPiece: judgement.CrossPiece}
 	for _, entry := range rest {
 		if err := round.fold(entry); err != nil {
 			return SegmentedResult{}, err
@@ -410,7 +412,7 @@ func (round *SegmentedRound) Finish(version execution.ApplyVersion) (SegmentedRe
 		}
 	}
 	if !judgement.Judged {
-		return SegmentedResult{Outcome: judgement.Outcome, Facts: judgement.Facts}, nil
+		return SegmentedResult{Outcome: judgement.Outcome, Facts: judgement.Facts, CrossPiece: judgement.CrossPiece}, nil
 	}
 	if judgement.PresentAsOf != round.presentAsOf {
 		// Settled from the present set and found otherwise by the round:

@@ -63,9 +63,14 @@ func TestAPlanIsUnseenOnlyWhenTheSlotReadNothingFromBeforeIt(t *testing.T) {
 			Status:   execution.NoDataMemoryFound, PersistedApplyVersion: earlier}}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			stream := &streamedExecution{header: execution.InternalExecutionHeader{Contract: frozenRenewalContract(),
-				DuePlans: []execution.DuePlan{due}}, state: execution.StatePreflightResult{Items: testCase.views},
-				noData: execution.NoDataLoadResult{Items: testCase.memory}}
+			stream := &streamedExecution{
+				state: execution.StatePreflightResult{Items: testCase.views},
+				slotStream: &slotStream{
+					header: execution.InternalExecutionHeader{Contract: frozenRenewalContract(),
+						DuePlans: []execution.DuePlan{due}},
+					noData: execution.NoDataLoadResult{Items: testCase.memory},
+				},
+			}
 			if _, unseen := stream.unseenPlans()[due.Key()]; unseen != testCase.unseen {
 				t.Fatalf("unseen %t, want %t", unseen, testCase.unseen)
 			}

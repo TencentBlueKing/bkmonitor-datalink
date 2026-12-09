@@ -28,6 +28,11 @@ type namedAlgorithmResult struct {
 	reasonCode       string
 	canonicalDecimal string
 	predicateDigest  string
+	// matchedGroup is the OR group of a threshold an anomalous result met,
+	// where the algorithm judges by one (hasMatchedGroup): its event's facts
+	// name the group, its operator and its limit, as a standard Threshold's do.
+	matchedGroup    int
+	hasMatchedGroup bool
 }
 
 type simpleRingRatioDetector struct{}
@@ -237,6 +242,9 @@ func (evaluator *Evaluator) evaluateNamedInputLevel(
 	var fallbackEvidence ThresholdEvidence
 	var fallbackEvidenceSet bool
 	var evaluations uint64
+	// Every input of a strictly joined Level, as it was read.
+	var inputs []InputEvidence
+	strict := level.compiled.Connector() == contract.LevelConnectorStrictAND
 	standardProjectionEntries := make([]projectionEntry, 0)
 	for ordinal, algorithm := range level.algorithms {
 		if err := ctx.Err(); err != nil {
@@ -271,12 +279,19 @@ func (evaluator *Evaluator) evaluateNamedInputLevel(
 			}
 		} else {
 			result = algorithm.named.Evaluate(ctx, algorithm.compiled, input, record)
+			if result.result == FactResultAnomalous && result.hasMatchedGroup {
+				matchedGroup = result.matchedGroup
+			}
 			*projections = append(*projections, ProjectedValue{ValueRef: namedValueField(algorithm.compiled),
 				NormalizerRef: algorithm.compiled.NormalizedConfigDigest(), CanonicalDecimal: result.canonicalDecimal,
 				Available: result.result == FactResultNormal || result.result == FactResultAnomalous, ReasonCode: result.reasonCode})
 		}
 		currentEvidence := ThresholdEvidence{
 			PredicateDigest: result.predicateDigest, ProjectedValueOrdinal: projectionOrdinal, HasProjectedValue: true,
+		}
+		if strict {
+			inputs = append(inputs, InputEvidence{ProjectedValueOrdinal: projectionOrdinal,
+				Decided: result.result == FactResultNormal || result.result == FactResultAnomalous, Matched: result.result == FactResultAnomalous})
 		}
 		if result.result == FactResultAnomalous {
 			currentEvidence.MatchedAlgorithmOrdinal = uint32(ordinal)
@@ -314,7 +329,8 @@ func (evaluator *Evaluator) evaluateNamedInputLevel(
 		// level: a normal one on an anomalous OR, a matched one on a normal
 		// AND.
 		matched, determined := combineAlgorithmTruth(level.compiled.Connector(), truths)
-		if !decidingEvidenceSet && determined && ((level.compiled.Connector() == contract.LevelConnectorAND && !matched) ||
+		and := level.compiled.Connector() == contract.LevelConnectorAND || level.compiled.Connector() == contract.LevelConnectorStrictAND
+		if !decidingEvidenceSet && determined && ((and && !matched) ||
 			(level.compiled.Connector() == contract.LevelConnectorOR && matched)) {
 			evidence, decidingEvidenceSet = currentEvidence, true
 		}
@@ -322,7 +338,7 @@ func (evaluator *Evaluator) evaluateNamedInputLevel(
 	matched, determined := combineAlgorithmTruth(level.compiled.Connector(), truths)
 	if !determined {
 		fact.Result, fact.ReasonCode = firstUnavailable.result, firstUnavailable.reasonCode
-		fact.Evidence = ThresholdEvidence{ResultReason: firstUnavailable.reasonCode}
+		fact.Evidence = ThresholdEvidence{ResultReason: firstUnavailable.reasonCode, Inputs: inputs}
 		return fact, evaluations, nil
 	}
 	if matched {
@@ -333,6 +349,7 @@ func (evaluator *Evaluator) evaluateNamedInputLevel(
 	if evidence.PredicateDigest == "" && fallbackEvidenceSet {
 		evidence = fallbackEvidence
 	}
+	evidence.Inputs = inputs
 	fact.Evidence = evidence
 	return fact, evaluations, nil
 }

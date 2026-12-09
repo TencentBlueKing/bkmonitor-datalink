@@ -116,7 +116,7 @@ func (p *BoundedLogPolicy) Admit(observation Observation) LogAdmission {
 // function for both, so the two cannot part.
 func Routine(observation Observation) bool {
 	return routineResult(observation.Result) && !evaluationHeldQuery(observation) && !readAtLimitRound(observation) &&
-		!supersededRound(observation)
+		!supersededRound(observation) && !slicedRound(observation)
 }
 
 type LoggingObserver struct {
@@ -339,6 +339,9 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	if f := observation.QueryCooldown; f != nil {
 		attributes = append(attributes, slog.Any("query_cooldown", f))
 	}
+	if f := observation.InputSliceLetGo; f != nil {
+		attributes = append(attributes, slog.Any("input_slice_let_go", f))
+	}
 	// Which outcome, how old the Slot was and how long after the takeover:
 	// a Slot given up on for its age is named by its Query Group and minute
 	// only with these beside them.
@@ -381,6 +384,10 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		// Zero rendered: a Plan bound to no series is the reading this key
 		// exists for, and it is the line a search for the strategy finds.
 		attributes = append(attributes, slog.Int("series_matched", *matched))
+	}
+	if c := observation.CrossPiece; c != nil {
+		// What the Slot's pieces 0 read judging their splits; zero said, not dropped.
+		attributes = append(attributes, slog.Int("cross_piece_candidates", c.Candidates), slog.Int("cross_piece_by_name", c.ByName))
 	}
 	if p := observation.PrimaryInput; p != nil {
 		// What the query answered, on the completion line: the fact a hole on
@@ -540,6 +547,17 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	if f := observation.SlotBudgetUsage; f != nil {
 		attributes = append(attributes, slog.Any("slot_budget_usage", f))
 	}
+	// Flat, so a log query can group a Query Group's failed attempts by them.
+	if f := observation.SliceAttempt; f != nil {
+		attributes = append(attributes,
+			slog.Uint64("input_slices", f.InputSlices),
+			slog.Uint64("input_slice_timeouts", f.InputSliceTimeouts),
+			slog.Uint64("input_slice_timeout_deepening", f.InputSliceTimeoutDeepening),
+			slog.Uint64("shape_leaves", f.ShapeLeaves),
+			slog.String("timed_out_slice", f.TimedOutSlice),
+			slog.Bool("timed_out_slice_truncated", f.TimedOutSliceTruncated),
+			slog.Int("timed_out_slice_bytes", f.TimedOutSliceBytes))
+	}
 	if f := observation.WarmingPeak; f != nil {
 		attributes = append(attributes,
 			slog.Time("warming_hour_start", f.HourStart),
@@ -574,19 +592,27 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	// predates this and is nested, so its members are readable on a row and
 	// not selectable by one.
 	if f := observation.SlotTiming; f != nil {
+		attributes = appendSlotTiming(attributes, f)
+	}
+	if f := observation.SlotExecuteSlow; f != nil {
+		// Flat, as the phases are on slot_completed and under their names, so
+		// a reader filters the slow ones the way it filters the rest.
 		attributes = append(attributes,
-			slog.Uint64("slot_millis", f.Slot),
-			slog.Uint64("input_millis", f.Input),
-			slog.Uint64("preflight_millis", f.Preflight),
-			slog.Uint64("evaluate_millis", f.Evaluate),
-			slog.Uint64("apply_millis", f.Apply),
-			slog.Uint64("record_ids_millis", f.RecordIDs),
-			slog.Uint64("cut_millis", f.Cut),
-			slog.Uint64("merge_millis", f.Merge),
-			slog.Uint64("series_millis", f.Series),
-			slog.Uint64("no_data_read_millis", f.NoDataRead),
-			slog.Uint64("no_data_write_millis", f.NoDataWrite),
-			slog.Uint64("unattributed_millis", f.Unattributed))
+			slog.Int64("period_seconds", f.PeriodSeconds),
+			slog.Int64("threshold_ms", f.ThresholdMillis),
+			slog.Float64("execution_slot_wait_ms", f.ExecutionSlotWaitMillis),
+			slog.Int64("query_permit_wait_ms", f.QueryPermitWaitMillis),
+			slog.Int64("query_permit_wait_ms_max", f.QueryPermitWaitMillisMax),
+			slog.Uint64("query_wait_millis", f.QueryWaitMillis),
+			slog.Uint64("query_body_millis", f.QueryBodyMillis),
+			slog.Uint64("query_wait_millis_max", f.QueryWaitMillisMax),
+			slog.Uint64("query_body_millis_max", f.QueryBodyMillisMax),
+			slog.Uint64("query_body_micros", f.QueryBodyMicros),
+			slog.Uint64("query_body_micros_max", f.QueryBodyMicrosMax),
+			slog.Uint64("input_slices", f.InputSlices),
+			slog.Uint64("input_slice_tail_millis", f.InputSliceTailMillis),
+			slog.Uint64("input_slice_tail_millis_max", f.InputSliceTailMillisMax))
+		attributes = appendSlotTiming(attributes, &f.Timing)
 	}
 	if observation.CapacityBudget != "" {
 		attributes = append(attributes, slog.String("capacity_budget", string(observation.CapacityBudget)))
@@ -607,6 +633,9 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		}
 		if f.HTTPStatus != 0 {
 			attributes = append(attributes, slog.Int("failure_http_status", f.HTTPStatus))
+		}
+		if f.SliceTimeout != "" {
+			attributes = append(attributes, slog.String("slice_timeout", f.SliceTimeout), slog.String("slice_timeout_cause", f.SliceTimeoutCause))
 		}
 		// The class and the provider's trace id only: the excerpt can echo the
 		// request and stays with the Query Group's last failure.
@@ -646,6 +675,10 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	for _, cut := range observation.QueryTruncation {
 		attributes = append(attributes, slog.String("answer_truncation", "terms_cut_suspected"),
 			slog.String("truncation_source", cut.Source), slog.String("truncation_dimension", cut.Dimension))
+	}
+	// The points the answers' normalization let go, by reason.
+	if dropped := observation.QueryPointsDropped; dropped != nil {
+		attributes = append(attributes, slog.Any("points_dropped", dropped))
 	}
 	if observation.RuntimeConfig != nil {
 		attributes = append(attributes, slog.Any("runtime_config", observation.RuntimeConfig))
@@ -696,6 +729,46 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		// Reached only for a wait past the threshold, which is the attempt
 		// that has something to explain.
 		attributes = append(attributes, slog.String("slot_wait", facts.Wait))
+	}
+	if facts := observation.SeriesNotEvaluated; facts != nil {
+		attributes = append(attributes, slog.Any("series_not_evaluated_plans", facts.Plans))
+		if facts.PlansTruncated > 0 {
+			attributes = append(attributes, slog.Int("series_not_evaluated_plans_truncated", facts.PlansTruncated))
+		}
+		if facts.SuppressedSlots > 0 {
+			attributes = append(attributes, slog.Uint64("series_not_evaluated_suppressed_slots", facts.SuppressedSlots),
+				slog.Uint64("series_not_evaluated_suppressed_series", facts.SuppressedSeries))
+		}
+	}
+	if facts := observation.ExecutionSlotWait; facts != nil && facts.Waited() {
+		// Only a dispatch that waited: the line of a Slot that found a slot
+		// free has nothing to say about it.
+		attributes = append(attributes, slog.Float64("execution_slot_wait_ms", facts.WaitMillis),
+			slog.String("execution_slot_wait_cohort", facts.Cohort))
+	}
+	if facts := observation.CrossPieceWatermark; facts != nil {
+		attributes = append(attributes,
+			slog.String("cross_piece_tenant_id", facts.TenantID), slog.String("cross_piece_business_id", facts.BusinessID),
+			slog.String("cross_piece_strategy_id", facts.StrategyID), slog.String("cross_piece_generation", facts.Generation),
+			slog.Int("cross_piece_pieces", facts.Pieces), slog.Int64("cross_piece_confirmed", facts.Confirmed))
+		if facts.StuckReason != "" {
+			attributes = append(attributes, slog.Int64("cross_piece_stuck_since", facts.StuckSince),
+				slog.Int("cross_piece_stuck_piece", facts.StuckPiece), slog.String("cross_piece_stuck_reason", facts.StuckReason))
+		}
+	}
+	if facts := observation.SegmentFallback; facts != nil {
+		attributes = append(attributes,
+			slog.String("segment_fallback_tenant_id", facts.TenantID), slog.String("segment_fallback_business_id", facts.BusinessID),
+			slog.String("segment_fallback_strategy_id", facts.StrategyID), slog.String("segment_fallback_generation", facts.Generation),
+			slog.Int("segment_fallback_page", facts.Page), slog.String("segment_fallback_result", facts.Result),
+			slog.Int64("segment_fallback_since_renewal_ms", facts.SinceRenewalMillis),
+			slog.Int64("segment_fallback_renewal_ttl_ms", facts.RenewalTTLMillis), slog.Int64("segment_fallback_ttl_now_ms", facts.TTLNowMillis),
+			slog.Int64("segment_fallback_interval_s", facts.IntervalSeconds),
+			slog.Int64("segment_fallback_last_mark_evaluation_time", facts.LastMarkEvaluationTime),
+			slog.Uint64("segment_fallback_suppressed", facts.Suppressed))
+		if facts.Shard != "" {
+			attributes = append(attributes, slog.String("segment_fallback_shard", facts.Shard))
+		}
 	}
 	if facts := observation.RangeGate; facts != nil {
 		// The word plus the values it was derived from. Without the values the
@@ -761,6 +834,8 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		attributes = appendHeldByAttributes(attributes, facts.HeldBy)
 	}
 	attributes = appendSlotSkippedAttributes(attributes, observation.SlotSkipped)
+	attributes = appendPlanScopeAttributes(attributes, observation.PlanScope)
+	attributes = appendRequestTargetsAttributes(attributes, observation.RequestTargets)
 	attributes = appendHeldByAttributes(attributes, observation.HeldBy)
 	attributes = appendDivertDecisionAttributes(attributes, observation.DivertDecision)
 	attributes = appendQueryBudgetAttributes(attributes, observation.QueryBudget)
@@ -832,6 +907,14 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	}
 	if observation.GapApplySite != "" {
 		attributes = append(attributes, slog.String("gap_apply_site", observation.GapApplySite))
+	}
+	if call := observation.StoreCall; call != nil {
+		attributes = append(attributes,
+			slog.String("store_call_client", call.Client), slog.String("store_call_caller", call.Caller),
+			slog.String("store_call_reason", call.Reason), slog.Int64("store_call_waited_ms", call.Waited.Milliseconds()))
+		if call.LeftKnown {
+			attributes = append(attributes, slog.Int64("store_call_left_ms", call.Left.Milliseconds()))
+		}
 	}
 	if facts := observation.GapStatements; facts != nil {
 		attributes = append(attributes,
@@ -923,6 +1006,14 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			slog.Int("state_carry_count", facts.Count),
 		)
 	}
+	if facts := observation.StateCacheMismatch; facts != nil {
+		attributes = append(attributes,
+			slog.Int("state_cache_mismatch_count", facts.Count),
+			slog.String("state_cache_mismatch_strategy_id", facts.StrategyID),
+			slog.String("state_cache_mismatch_kind", facts.Kind),
+			slog.String("state_cache_mismatch_field", facts.Field),
+		)
+	}
 	if facts := observation.ActivationHold; facts != nil {
 		attributes = append(attributes,
 			slog.Int("activation_reappeared", facts.Reappeared),
@@ -958,6 +1049,7 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			slog.Int("rebalance_replacements_deferred", facts.Deferred),
 			slog.Int("rebalance_unplaceable", facts.Unplaceable),
 			slog.Int("rebalance_declined_everywhere", facts.DeclinedEverywhere),
+			slog.Int("rebalance_capability_held", facts.CapabilityHeld),
 			slog.Bool("rebalance_paused", facts.Paused),
 			slog.Float64("rebalance_paused_for_seconds", facts.PausedForSeconds),
 			slog.Bool("rebalance_owned_truncated", facts.Truncated),
@@ -982,6 +1074,17 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 				slog.Any("byte_constraint_overloaded", bytes.Overloaded),
 				slog.Int("byte_constraint_planned_moves", bytes.PlannedMoves),
 				slog.Int("byte_constraint_published_moves", bytes.PublishedMoves),
+				// How the round judged and why (014 C1 section 8): by
+				// occupancy or the sum of peaks, the ready Workers whose
+				// missing high-water made it the sum, every Worker over the
+				// line, a new Leader's first hour, and the Query Groups past
+				// every other share. Zeros included: false and none are the
+				// readings a lost field would fake.
+				slog.String("byte_constraint_judgement", bytes.Judgement),
+				slog.Any("byte_constraint_not_reporting", bytes.NotReporting),
+				slog.Bool("byte_constraint_all_over", bytes.AllOver),
+				slog.Bool("byte_constraint_held", bytes.Held),
+				slog.Int("byte_constraint_over_share", bytes.OverShare),
 			)
 		}
 		if gate := facts.ShardAware; gate != nil {
@@ -995,6 +1098,23 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 				slog.Int("shard_unaware_replicas", len(gate.Unaware)),
 				slog.Any("shard_unaware", gate.Unaware),
 				slog.Int("shard_splits_held", gate.SplitsHeld),
+			)
+		}
+		if skip := facts.SegmentSkip; skip != nil {
+			// The segment skip word's gate whenever the round carries it,
+			// zeros included, as the split's: asked, held and by which
+			// replicas, and what the round restated. Without these a line
+			// that names no hold proved nothing about the gate.
+			attributes = append(attributes,
+				slog.Bool("segment_skip_asked", skip.Asked),
+				slog.Int("segment_skip_ready", skip.Ready),
+				slog.String("segment_skip_held", skip.Held),
+				slog.Int("segment_skip_unaware_replicas", len(skip.Unaware)),
+				slog.Any("segment_skip_unaware", skip.Unaware),
+				slog.Int("segment_skip_set", skip.Set),
+				slog.Int("segment_skip_withdrawn", skip.Withdrawn),
+				slog.Int("segment_skip_failed", skip.Failed),
+				slog.Bool("segment_skip_changed", skip.Changed),
 			)
 		}
 	}
@@ -1037,6 +1157,16 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			)
 		}
 	}
+	if facts := observation.Realtime; facts != nil {
+		attributes = append(attributes, realtimeHoldingAttributes(observation.Stage, facts)...)
+	}
+	if facts := observation.RealtimeRoutes; facts != nil {
+		attributes = append(attributes, slog.Int("realtime_items", facts.Realtime), slog.Int("polled_items", facts.Polled))
+	}
+	if facts := observation.RealtimePieceSplit; facts != nil {
+		attributes = append(attributes, slog.String("split_query_group", facts.QueryGroup), slog.Int("pieces_from", facts.From),
+			slog.Int("pieces_to", facts.To), slog.String("split_reason", facts.Reason))
+	}
 	if facts := observation.AssignmentApplied; facts != nil {
 		attributes = append(attributes,
 			slog.Int("assignment_lost", facts.Lost),
@@ -1065,6 +1195,8 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			slog.Int("assignment_sweep_reclaimed", facts.Reclaimed),
 			slog.Int("assignment_sweep_held_by_lease", facts.HeldByLease),
 			slog.Int("assignment_sweep_changed", facts.Changed),
+			slog.String("assignment_sweep_trigger", facts.Trigger),
+			slog.Int("assignment_sweep_scan_pages", facts.ScanPages),
 		)
 	}
 	if facts := observation.AssignmentIndex; facts != nil {
@@ -1336,6 +1468,27 @@ func isURLTerminatorByte(char byte) bool {
 	}
 }
 
+// appendSlotTiming is a Slot's phases, flat under their names: on its
+// slot_completed line and on its slot_execute_slow line alike.
+func appendSlotTiming(attributes []slog.Attr, f *SlotTimingFacts) []slog.Attr {
+	return append(attributes,
+		slog.Uint64("slot_millis", f.Slot),
+		slog.Uint64("input_millis", f.Input),
+		slog.Uint64("preflight_millis", f.Preflight),
+		slog.Uint64("evaluate_millis", f.Evaluate),
+		slog.Uint64("apply_millis", f.Apply),
+		slog.Uint64("apply_wait_millis", f.ApplyWait),
+		slog.Uint64("land_millis", f.Land),
+		slog.Uint64("apply_overlap_millis", f.ApplyOverlap),
+		slog.Uint64("record_ids_millis", f.RecordIDs),
+		slog.Uint64("cut_millis", f.Cut),
+		slog.Uint64("merge_millis", f.Merge),
+		slog.Uint64("series_millis", f.Series),
+		slog.Uint64("no_data_read_millis", f.NoDataRead),
+		slog.Uint64("no_data_write_millis", f.NoDataWrite),
+		slog.Uint64("unattributed_millis", f.Unattributed))
+}
+
 func appendObservationCounts(attributes []slog.Attr, counts Counts) []slog.Attr {
 	values := []struct {
 		name  string
@@ -1432,6 +1585,16 @@ func mandatoryLogStage(stage Stage) bool {
 		// One line per assignment change in place of one per Query Group
 		// acquired, lost or taken over: about 2,100 a Pod at every start.
 		return true
+	case StageSeriesNotEvaluated:
+		// One line per completed Slot that lost series, at most one per Slot
+		// per Query Group: bounded by the Slot rate, and a sampled line would
+		// name the first Query Group and Plan it met and none after.
+		return true
+	case StageSegmentRenewalFallback:
+		// At most one line a Plan in a lifetime, the rest counted on it: a
+		// sampled line would name the first Plan and none after, and the
+		// counts it explains have no Plan.
+		return true
 	case StageSlotSkipped:
 		// Every Slot finalised as skipped, one line each: the gap guard a
 		// GAP_SKIPPED Level is held by goes back to exactly one of them, and
@@ -1487,6 +1650,17 @@ func readAtLimitRound(observation Observation) bool {
 // at its limit is.
 func supersededRound(observation Observation) bool {
 	return observation.SlotSuperseded != nil && observation.SlotSuperseded.Series > 0
+}
+
+// slicedRound is the slot_completed line of a Slot that completed read in
+// slices (its usage's input_slices above one). Its result is success and it
+// is not routine (015 O1): a successful round wrote no line, so a Query
+// Group read in slices had no reading of its slices' series, bytes, seams
+// and reads ahead but on the rounds that failed. Written under the
+// repeated-line limit of its Query Group, an hour's first and the rest
+// merged into the next, as a round read at its limit is.
+func slicedRound(observation Observation) bool {
+	return observation.Stage == StageSlotCompleted && observation.SlotBudgetUsage != nil && observation.SlotBudgetUsage.InputSlices > 1
 }
 
 func repeatedLogObservation(observation Observation) bool {
@@ -1678,4 +1852,33 @@ func joinInt64(values []int64) string {
 		parts[i] = strconv.FormatInt(value, 10)
 	}
 	return strings.Join(parts, ",")
+}
+
+// realtimeHoldingAttributes are a realtime holding line's facts, those of its stage.
+func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.Attr {
+	switch stage {
+	case StageRealtimeHoldWaiting:
+		return []slog.Attr{slog.String("realtime_step", facts.Step), slog.Int("realtime_attempts", facts.Attempts),
+			slog.Int64("realtime_since_ms", facts.SinceUnixMilli)}
+	case StageRealtimeHeld:
+		return []slog.Attr{slog.String("realtime_cluster", facts.Cluster), slog.String("realtime_topic", facts.Topic),
+			slog.Int("realtime_plans", facts.Plans), slog.Int64("realtime_uncommitted_from_ms", facts.UncommittedFromUnixMilli),
+			slog.Int64("realtime_register_wait_ms", facts.RegisterWaitMS)}
+	case StageRealtimeHoldRefused:
+		return []slog.Attr{slog.String("realtime_detail", facts.Detail)}
+	case StageRealtimeCoverageGap:
+		return []slog.Attr{slog.Int("realtime_partition", int(facts.Partition)),
+			slog.Int64("realtime_gap_from_ms", facts.GapFromUnixMilli), slog.Int64("realtime_gap_to_ms", facts.GapToUnixMilli)}
+	case StageRealtimePeriodClosed:
+		return []slog.Attr{slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.String("realtime_closed_by", facts.ClosedBy), slog.Int("realtime_series", facts.Series),
+			slog.Any("realtime_partial_plans", facts.PartialPlans), slog.Any("realtime_no_data_withheld", facts.NoDataWithheld),
+			slog.Int("realtime_repeats", facts.Repeats)}
+	case StageRealtimePieceSourceUnsettled:
+		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
+			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}
+	case StageRealtimePieceSourcesTruncated:
+		return []slog.Attr{slog.Int("realtime_merged_kept", facts.MergedKept), slog.Int("realtime_merged_dropped", facts.MergedDropped)}
+	}
+	return nil
 }

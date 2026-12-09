@@ -133,6 +133,10 @@ func (ports *activationSiblingPorts) CheckActivation(ctx context.Context, reques
 	return ports.Check(ctx, request)
 }
 
+func (*activationSiblingPorts) CheckOwnerFence(context.Context, execution.FrozenExecutionContractRef, execution.OwnerFence) error {
+	return nil
+}
+
 func (ports *activationSiblingPorts) LoadGapsInto(ctx context.Context, request execution.GapLoadRequest, accept func(execution.GapGuardSnapshot) error) error {
 	result, err := ports.LoadGaps(ctx, request)
 	if err != nil {
@@ -202,6 +206,13 @@ func (*activationSiblingPorts) BeginSlot(context.Context, execution.ProgressBegi
 func (ports *activationSiblingPorts) CommitProgress(context.Context, execution.ProgressCommitRequest) (execution.ProgressCommitResult, error) {
 	ports.progressCommits++
 	return execution.ProgressCommitResult{}, errors.New("unexpected Progress commit")
+}
+
+// ReleaseSlotWitnesses keeps no witnesses to let go of.
+func (*activationSiblingPorts) ReleaseSlotWitnesses(execution.SlotIdentity) {}
+
+// ReleaseRuntimeWitnesses holds nothing to let go of: a test double, in no production wiring.
+func (*activationSiblingPorts) ReleaseRuntimeWitnesses(execution.SlotIdentity, []execution.StateKeyIdentity) {
 }
 
 func (ports *activationSiblingPorts) RenewFrozenRuntime(

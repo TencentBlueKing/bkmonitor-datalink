@@ -104,6 +104,18 @@ const (
 // withheldReasonWords has a row; the words table's own test holds that list
 // to the control plane's literals.
 var capabilityByReason = map[string]CapabilityClass{
+	// A REAL_TIME item read polled: noted, so a part of the source read
+	// another way, never the whole strategy out (016 section 5.4).
+	"REALTIME_CHANNEL_ABSENT":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CONDITION_UNSUPPORTED":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CONDITION_INVALID":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_SHAPE_UNSUPPORTED":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_INTERVAL_UNSUPPORTED":         {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_ALGORITHM_UNSUPPORTED":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_INPUT_HELD":                   {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_RULE_REFUSED":                 {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CHANNEL_PENDING":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CHANNEL_MISSING":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"QUERY_SOURCE_NOT_MIGRATED":             {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"QUERY_MIXED_PROMQL_NOT_MIGRATED":       {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"QUERY_OUTPUT_CONFIG_NOT_MIGRATED":      {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
@@ -133,6 +145,14 @@ var capabilityByReason = map[string]CapabilityClass{
 	"HISTORY_OFF_GRID":               {Area: CapabilityAlgorithm, Outcome: CapabilityNotYetSupported},
 	"EVALUATION_STEP_INCONSISTENT":   {Area: CapabilityAlgorithm, Outcome: CapabilityNotYetSupported, Reversible: true},
 	"NO_DATA_TRIGGER_BEYOND_HORIZON": {Area: CapabilityAlgorithm, Outcome: CapabilityNotYetSupported},
+	// A build that reads and checks an item detected over several inputs and
+	// does not yet detect it: the build that turns it on lifts it.
+	"MULTI_DETECT_NOT_ENABLED": {Area: CapabilityAlgorithm, Outcome: CapabilityNotYetSupported, Reversible: true},
+
+	// A realtime group kept at the pieces it has until every ready worker
+	// declares what a split needs: every strategy in it detects, what its
+	// pieces cannot hold refused (016 B9 section 3).
+	"PIECE_SPLIT_HELD": {Area: CapabilitySource, Outcome: CapabilityNotYetSupported, Reversible: true},
 
 	"EFFECTIVE_TIME_SCHEMA_UNSUPPORTED": {Area: CapabilityConfig, Outcome: CapabilityNotYetSupported},
 	"SNAPSHOT_RETENTION_INSUFFICIENT":   {Area: CapabilityConfig, Outcome: CapabilityNotYetSupported, Reversible: true},

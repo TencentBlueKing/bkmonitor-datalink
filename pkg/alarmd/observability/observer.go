@@ -11,6 +11,7 @@ package observability
 
 import (
 	"context"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -84,8 +85,18 @@ const (
 	// StageStateCarryDecided is the Control Leader deciding what an
 	// activation whose state generation moved may carry; StageStateCarried
 	// is a Worker carrying it for each series. See StateCarryFacts.
-	StageStateCarryDecided      = "state_carry_decided"
-	StageStateCarried           = "state_carried"
+	StageStateCarryDecided = "state_carry_decided"
+	StageStateCarried      = "state_carried"
+	// StageStateCacheDiverged is the first defect of the State
+	// cache's compact form the process found: a compact member that parted
+	// from the bytes it was taken in from (014 next9 1). Said once a
+	// process; the count is state_cache_compact_declined_total
+	// {reason="written_diverged"}. See StateCacheMismatchFacts.
+	StageStateCacheDiverged = "state_cache_diverged"
+	// StageStateCacheVerified is a Slot's sampled round finding values the
+	// State cache held that the store did not (014 next7 3.6). See
+	// StateCacheMismatchFacts.
+	StageStateCacheVerified     = "state_cache_verified"
 	StageScheduleCutover        = "schedule_cutover"
 	StageDrainingQGReconciled   = "draining_query_groups"
 	StageAssignmentAcquired     = "assignment_acquired"
@@ -240,7 +251,11 @@ const (
 	// exactly like one where none was ever needed.
 	StageExecutionEvidenceWritten = "execution_evidence_written"
 	StageResourceHard             = "resource_hard"
-	StageOther                    = "_other"
+	// StagePoolOverRelease names a release that would have taken one of the
+	// process's reservation counts below zero (PoolOverReleaseFacts): the
+	// count stops at zero, and the release is said, once a release.
+	StagePoolOverRelease = "pool_over_release"
+	StageOther           = "_other"
 
 	ResultTerminal = "terminal"
 	ResultRetrying = "retrying"
@@ -516,6 +531,24 @@ type NoDataSlotFacts struct {
 // producing two statements for one key. The digests are what let two Slots'
 // lines be compared, and the expected revisions are what say whether the
 // second statement could ever have applied after the first.
+// StoreCallFacts is the store call a failed Slot's error carries when that
+// call failed because the store did not answer (redisfailure.CallError):
+// which client and job made it, why it failed, how long it ran, and how much
+// of its caller's deadline it had when it was issued. The two durations are
+// what tell a store that hung from a call that was issued with almost no
+// time left by the steps before it and was only the last thing to run out:
+// a Waited close to a usual Left is the first, a Left far below the caller's
+// usual budget the second.
+type StoreCallFacts struct {
+	Client string
+	Caller string
+	Reason string
+	Waited time.Duration
+	// Left is meaningful when LeftKnown: the caller's context had a deadline.
+	Left      time.Duration
+	LeftKnown bool
+}
+
 type GapStatementFacts struct {
 	// Shape is "across_lists" or "within_one_list".
 	Shape string
@@ -687,6 +720,29 @@ type NoDataMemoryRenewalFacts struct {
 	TTLSeconds int64
 }
 
+// PoolOverReleaseFacts is a release that would have taken one of the
+// process's reservation counts below zero: the count's kind
+// (PoolOverReleaseKinds), what the release gave back and what the count held
+// then. The count stopped at zero.
+type PoolOverReleaseFacts struct {
+	Kind        string
+	Asked, Held uint64
+}
+
+// The process's reservation counts a release can be past, closed.
+const (
+	PoolOverReleaseSeries        = "series"
+	PoolOverReleaseRetainedBytes = "retained_bytes"
+	PoolOverReleaseStates        = "states"
+	PoolOverReleaseEvents        = "events"
+	PoolOverReleaseGaps          = "gaps"
+	PoolOverReleaseGapFacts      = "gap_facts"
+)
+
+// PoolOverReleaseKinds is every kind.
+var PoolOverReleaseKinds = []string{PoolOverReleaseSeries, PoolOverReleaseRetainedBytes, PoolOverReleaseStates,
+	PoolOverReleaseEvents, PoolOverReleaseGaps, PoolOverReleaseGapFacts}
+
 // ExecutionEvidenceFacts is how far an earlier attempt at a Slot got.
 //
 // One typed fact rather than three loose fields, so a reader that has it has
@@ -746,6 +802,95 @@ type FrozenStateRenewalFacts struct {
 	Fresh   int `json:"fresh"`
 	Missing int `json:"missing"`
 	Failed  int `json:"failed"`
+	// SeriesClasses is the mutations this attempt admitted for writing, by
+	// what their series decided (StateSeriesClass), counted at the admission;
+	// NotWritten is those of them the attempt did not write, by the exit it
+	// left at. They are here, beside Written, so that one observation carries
+	// all three and the Slot's reading holds by construction: the classes sum
+	// to Written plus every NotWritten, on an attempt that completed and on
+	// one that failed.
+	SeriesClasses map[StateSeriesKind]map[StateSeriesClass]int64 `json:"series_classes,omitempty"`
+	NotWritten    map[StateNotWrittenReason]int64                `json:"not_written,omitempty"`
+	// MembersLeft is NotWritten[segment_member_skipped] by the family of the
+	// Plan's series the members were left in, real or no_data (015 O1): what
+	// the skip saved each family, summing to that reason's count.
+	MembersLeft map[StateSeriesKind]int64 `json:"members_left,omitempty"`
+	// WriteReuse is the same admitted mutations by how much of what each
+	// write carries was already stored (state_write_reuse), counted at the
+	// same admission and reported on the observation the classes are, as
+	// its StateWriteReuse: the two sum alike on every observation. Reported
+	// apart at the admission, the write reuse of a Slot still running when
+	// its process stopped was counted and its classes never were, and the
+	// process's last minute read more reuse than classes.
+	WriteReuse StateWriteReuseFacts `json:"-"`
+}
+
+// RecordSeriesClass counts one admitted mutation under its series' class.
+func (facts *FrozenStateRenewalFacts) RecordSeriesClass(class StateSeriesClass, series StateSeriesKind) {
+	if facts.SeriesClasses == nil {
+		facts.SeriesClasses = map[StateSeriesKind]map[StateSeriesClass]int64{}
+	}
+	if facts.SeriesClasses[series] == nil {
+		facts.SeriesClasses[series] = map[StateSeriesClass]int64{}
+	}
+	facts.SeriesClasses[series][NormalizeStateSeriesClass(class)]++
+}
+
+// CloneSeriesWrites gives the facts maps of their own, for a report that
+// must not move with the facts it was taken from.
+func (facts *FrozenStateRenewalFacts) CloneSeriesWrites() {
+	classes := make(map[StateSeriesKind]map[StateSeriesClass]int64, len(facts.SeriesClasses))
+	for series, counts := range facts.SeriesClasses {
+		classes[series] = maps.Clone(counts)
+	}
+	if facts.SeriesClasses == nil {
+		classes = nil
+	}
+	facts.SeriesClasses, facts.NotWritten, facts.MembersLeft = classes, maps.Clone(facts.NotWritten), maps.Clone(facts.MembersLeft)
+	facts.WriteReuse.Counts = maps.Clone(facts.WriteReuse.Counts)
+}
+
+// RecordNotWritten counts admitted mutations the attempt did not write.
+func (facts *FrozenStateRenewalFacts) RecordNotWritten(reason StateNotWrittenReason, mutations int) {
+	if mutations <= 0 {
+		return
+	}
+	if facts.NotWritten == nil {
+		facts.NotWritten = map[StateNotWrittenReason]int64{}
+	}
+	facts.NotWritten[NormalizeStateNotWrittenReason(reason)] += int64(mutations)
+}
+
+// RecordMembersLeft counts mutations the skip left unwritten in a Plan's
+// segments of family series, beside RecordNotWritten's segment_member_skipped.
+func (facts *FrozenStateRenewalFacts) RecordMembersLeft(series StateSeriesKind, mutations int) {
+	if mutations <= 0 {
+		return
+	}
+	if facts.MembersLeft == nil {
+		facts.MembersLeft = map[StateSeriesKind]int64{}
+	}
+	facts.MembersLeft[series] += int64(mutations)
+}
+
+// Admitted is every mutation counted under a class; NotWrittenTotal every one
+// counted as not written.
+func (facts FrozenStateRenewalFacts) Admitted() int64 {
+	total := int64(0)
+	for _, counts := range facts.SeriesClasses {
+		for _, count := range counts {
+			total += count
+		}
+	}
+	return total
+}
+
+func (facts FrozenStateRenewalFacts) NotWrittenTotal() int64 {
+	total := int64(0)
+	for _, count := range facts.NotWritten {
+		total += count
+	}
+	return total
 }
 
 // Record adds one Plan's renewal outcomes to the Slot's.
@@ -1147,6 +1292,16 @@ func normalizeRangeDistanceFacts(facts *RangeDistanceFacts) *RangeDistanceFacts 
 	return &normalized
 }
 
+// InputSliceValuesFacts is one listing of a Query Group's dimension values
+// asked at its cold start (015 C2 section 4.9, (d)): how it came out
+// (InputSliceValuesOutcomes), what it cut the starting slices by
+// (InputSliceValuesCuts), and how long it took.
+type InputSliceValuesFacts struct {
+	Outcome string
+	Cut     string
+	Seconds float64
+}
+
 type ReplayExpiryFacts struct {
 	Reason                    string
 	Distance                  uint32
@@ -1280,6 +1435,7 @@ const ReasonSlotWaitSlow ReasonCode = "SLOT_WAIT_SLOW"
 // hand, so a new reason cannot arrive without a series to count it.
 var ReplayExpiryReasons = []string{
 	"REPLAY_AGE_EXCEEDED", "REPLAY_DISTANCE_EXCEEDED", "REPLAY_WAIT_EXCEEDS_DISTANCE", "REPLAY_RANGE_EXPIRED",
+	"QUERY_COOLDOWN_GAP",
 }
 
 // ReplayTakeoverFacts is one Slot evaluated before this process took its
@@ -1463,6 +1619,22 @@ type StateCarryFacts struct {
 	Count  int
 }
 
+// StateCacheMismatchFacts is a preflight's values the State cache held that
+// the store did not, found by its Plan's sampled round: how many, and of the
+// first, its strategy, the kind the cache held it as (written, readback,
+// compact) and the first field of its view the two differ in ("absent" for a
+// key gone, "bytes" for bytes that differ in no field). No value of either
+// is carried. On StageStateCacheDiverged it is the first defect of the
+// cache's compact form instead: Count 1, Kind compact, and where the member
+// parted from its bytes - a view field, "bytes", the reason the check
+// declined it, "witness" or "member".
+type StateCacheMismatchFacts struct {
+	Count      int
+	StrategyID string
+	Kind       string
+	Field      string
+}
+
 // StateCarryScopes and StateCarryResults are the closed vocabularies of
 // StateCarryFacts; a value outside them is reported as "other".
 var (
@@ -1614,6 +1786,12 @@ type RebalanceFacts struct {
 	// name, with how many workers declined each and the stage each hung in.
 	DeclinedEverywhere       int                        `json:"declined_everywhere"`
 	DeclinedEverywhereSample []DeclinedEverywhereSample `json:"declined_everywhere_sample,omitempty"`
+	// CapabilityHeld is how many Query Groups no ready worker took because
+	// each lacks a capability they need, apart from Unplaceable: a roll on
+	// its way, not a Query Group nothing can run (016 B9 section 11, 3e);
+	// the first few with the capabilities they wait for.
+	CapabilityHeld       int                    `json:"capability_held"`
+	CapabilityHeldSample []CapabilityHeldSample `json:"capability_held_sample,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7), which runs before the count correction above.
 	Bytes *ByteConstraintFacts `json:"bytes,omitempty"`
@@ -1621,6 +1799,29 @@ type RebalanceFacts struct {
 	// 4.7.7): how many ready workers, and which of them do not declare the
 	// split contract. A split is published only while Unaware is empty.
 	ShardAware *ShardAwareFacts `json:"shard_aware,omitempty"`
+	// SegmentSkip is the same round's segment skip word (014 B3 stage 3).
+	SegmentSkip *SegmentSkipFacts `json:"segment_skip,omitempty"`
+}
+
+// SegmentSkipFacts is one round's segment skip word: whether the values
+// asked for it; the gate on the ready set, as the split's, said only when
+// asked; Held, the word SEGMENT_SKIP_HELD when asked for and not set because
+// a ready worker does not declare the contract; and the records the round
+// restated: Set to this Leader's epoch, Withdrawn, and Failed - a conflict
+// with another write or an error, restated by the next round. Changed says
+// the gate is news - a word written or not, or the ask, the hold or the
+// replicas not declaring the contract other than this Leader's previous
+// round found them, a new Leader's first round always - and the round's line
+// is written for it as for a move.
+type SegmentSkipFacts struct {
+	Asked     bool     `json:"asked"`
+	Ready     int      `json:"ready,omitempty"`
+	Unaware   []string `json:"unaware,omitempty"`
+	Held      string   `json:"held,omitempty"`
+	Set       int      `json:"set"`
+	Withdrawn int      `json:"withdrawn"`
+	Failed    int      `json:"failed"`
+	Changed   bool     `json:"changed"`
 }
 
 // ShardAwareFacts is one round's split-contract census over the ready set.
@@ -1660,6 +1861,23 @@ type ByteConstraintFacts struct {
 	// Worker's sum of peaks over its limit, above one overloaded.
 	PublishedFromSessionHolders int     `json:"published_from_session_holders"`
 	MostLoadedShare             float64 `json:"most_loaded_share"`
+	// Judgement is what the round judged by: occupancy, each Worker's
+	// concurrent occupancy, or peak_sum, the sum of its peaks - then
+	// NotReporting names the ready Workers whose missing high-water made it
+	// so. AllOver is every judged Worker over the line, moves made only where
+	// they relieve; Held a new Leader's first hour, no byte move made.
+	// OverShare is how many Query Groups no other Worker's share would hold.
+	Judgement    string   `json:"judgement"`
+	NotReporting []string `json:"not_reporting,omitempty"`
+	AllOver      bool     `json:"all_over,omitempty"`
+	Held         bool     `json:"held,omitempty"`
+	OverShare    int      `json:"over_share,omitempty"`
+	// CutUnread is how many pieces of a re-split were counted at the
+	// estimate for want of their sources' readings, CutUnreadSample up to
+	// five of them: a source that left the roster before a round named its
+	// pieces.
+	CutUnread       int      `json:"cut_unread,omitempty"`
+	CutUnreadSample []string `json:"cut_unread_sample,omitempty"`
 }
 
 // ByteMoveSample is one byte-constraint move with the peak it was judged by.
@@ -1840,6 +2058,17 @@ func normalizeRebalanceFacts(facts *RebalanceFacts) *RebalanceFacts {
 		}
 		normalized.ShardAware = &bounded
 	}
+	if skip := facts.SegmentSkip; skip != nil {
+		// The same copy and bound as the split gate's.
+		bounded := *skip
+		bounded.Unaware = append([]string(nil), skip.Unaware...)
+		if len(bounded.Unaware) > MaxRebalanceOwnedSamples {
+			bounded.Unaware = bounded.Unaware[:MaxRebalanceOwnedSamples]
+		}
+		bounded.Ready, bounded.Set, bounded.Withdrawn, bounded.Failed = max(bounded.Ready, 0), max(bounded.Set, 0),
+			max(bounded.Withdrawn, 0), max(bounded.Failed, 0)
+		normalized.SegmentSkip = &bounded
+	}
 	return &normalized
 }
 
@@ -1864,7 +2093,26 @@ type AssignmentSweepFacts struct {
 	Reclaimed   int `json:"reclaimed"`
 	HeldByLease int `json:"held_by_lease"`
 	Changed     int `json:"changed"`
+	// Trigger is why the round swept (AssignmentSweepTriggers); ScanPages
+	// the SCAN calls it made, none for a recheck of held records by name.
+	Trigger   string `json:"trigger,omitempty"`
+	ScanPages int    `json:"scan_pages"`
 }
+
+// The reasons a control leader's round sweeps the Assignment records, as
+// alarmd_ownership_assignment_sweeps_total labels them: term, the first
+// round of its term (a full sweep); retired, a Query Group of the last
+// round's set gone from this one (a full sweep); owed, a sweep the last one
+// left owed - a full sweep after a failed one, a recheck by name of the
+// records a live lease held.
+const (
+	AssignmentSweepTriggerTerm    = "term"
+	AssignmentSweepTriggerRetired = "retired"
+	AssignmentSweepTriggerOwed    = "owed"
+)
+
+// AssignmentSweepTriggers is every trigger, each a label at startup.
+var AssignmentSweepTriggers = []string{AssignmentSweepTriggerTerm, AssignmentSweepTriggerRetired, AssignmentSweepTriggerOwed}
 
 // MaxAssignmentAppliedSamples bounds the Query Groups an assignment_applied
 // line names in each list; the counts carry the rest.
@@ -2482,6 +2730,44 @@ type RecoveryWithheldFact struct {
 	Levels uint64                 `json:"levels"`
 }
 
+// MultiDetectHeldPosition is where the undecided round stood in a window it
+// held: at its end (the window stepped over) or within it (the window counted
+// as possibly anomalous).
+type MultiDetectHeldPosition string
+
+const (
+	MultiDetectHeldWindowEnd    MultiDetectHeldPosition = "window_end"
+	MultiDetectHeldWindowInside MultiDetectHeldPosition = "window_inside"
+)
+
+// MultiDetectHeldPositions is the closed list.
+var MultiDetectHeldPositions = []MultiDetectHeldPosition{MultiDetectHeldWindowEnd, MultiDetectHeldWindowInside}
+
+// MultiDetectUndecidedReason is why a round of an item detected over several
+// inputs could not be decided (alarmd_multi_detect_undecided_total).
+type MultiDetectUndecidedReason string
+
+const (
+	// MultiDetectUndecidedInputMissing: every input was read whole, and one
+	// holds nothing of the series at the round.
+	MultiDetectUndecidedInputMissing MultiDetectUndecidedReason = "input_missing"
+	// MultiDetectUndecidedInputError: an input was not read - timed out,
+	// unavailable, refused.
+	MultiDetectUndecidedInputError MultiDetectUndecidedReason = "input_error"
+	// MultiDetectUndecidedInputPartial: an input came back PARTIAL.
+	MultiDetectUndecidedInputPartial MultiDetectUndecidedReason = "input_partial"
+	// MultiDetectUndecidedInputStale and MultiDetectUndecidedKeyAmbiguous are
+	// kept for inputs of different periods and for inputs whose series a key
+	// does not name alone; neither occurs yet - every input reads at one
+	// period, by exactly the common dimensions.
+	MultiDetectUndecidedInputStale   MultiDetectUndecidedReason = "input_stale"
+	MultiDetectUndecidedKeyAmbiguous MultiDetectUndecidedReason = "key_ambiguous"
+)
+
+// MultiDetectUndecidedReasons is the closed list.
+var MultiDetectUndecidedReasons = []MultiDetectUndecidedReason{MultiDetectUndecidedInputMissing, MultiDetectUndecidedInputError,
+	MultiDetectUndecidedInputPartial, MultiDetectUndecidedInputStale, MultiDetectUndecidedKeyAmbiguous}
+
 // LevelOutcomeFact is one cell of an evaluation's Level outcomes: the
 // outcome kind, the reason for an UNKNOWN or TERMINAL one, the reason a
 // NORMAL one met its recovery windows and was held NORMAL
@@ -2709,7 +2995,10 @@ type Observation struct {
 	// none did. Its own field rather than only inside the error text: which
 	// write refused is what separates this Slot's other call from a writer in
 	// another process, and that cannot be grouped or counted out of a sentence.
-	GapApplySite  string
+	GapApplySite string
+	// StoreCall is the store call that did not answer, on a Slot's completion
+	// line whose error carries one; nil otherwise.
+	StoreCall     *StoreCallFacts
 	GapStatements *GapStatementFacts
 	GapExtensions []*GapExtensionFacts
 	GapConflict   *GapExtensionFacts
@@ -2753,10 +3042,19 @@ type Observation struct {
 	// guard: a gap guard on such a Plan sits at 0 of N for as long as the
 	// Plan has no input, and read without this number that is a guard
 	// warming. Nil when the line is not a Plan's.
-	PlanSeriesMatched      *int
-	RunOutcome             string
-	Attempted              bool
-	ExecuteOutcome         string
+	PlanSeriesMatched *int
+	RunOutcome        string
+	Attempted         bool
+	ExecuteOutcome    string
+	// SlotStep is, on the slot_completed line of an attempt that returned an
+	// error, the step of Execute it failed in, as slot_not_committed_total
+	// names it (query_failed, complete_failed, apply_failed, output_failed,
+	// progress_commit_failed, query_free_failed); ProgressRefusal, for a
+	// Progress commit the store did not apply, the fact that refused it
+	// (CURSOR_MOVED, ...) or its status. The fleet reads where the row is
+	// stuck by them when no code says.
+	SlotStep               string
+	ProgressRefusal        string
 	ProgressCompletionKind string
 	// ProgressCompletionCause says which of the several conditions that all
 	// complete a Slot as UNAVAILABLE actually happened. The kind alone cannot
@@ -2816,7 +3114,10 @@ type Observation struct {
 	// the result -- the data's; one missing from a round whose query did not
 	// answer was never asked for -- this side's. Nil when the completion
 	// carried no primary fact (a Slot skipped without a query).
-	PrimaryInput      *PrimaryInputFacts
+	PrimaryInput *PrimaryInputFacts
+	// CrossPiece is, on a Slot's progress line, what its pieces 0 of split no-data Plans read judging their splits:
+	// the groups listed absent somewhere and those read by name in every piece's memory (016 B9 section 6.2, item 8).
+	CrossPiece        *CrossPieceFacts
 	Dispatcher        *DispatcherFacts
 	DispatchTurnaway  *DispatchTurnawayFacts
 	PermitWait        *PermitWaitFacts
@@ -2833,7 +3134,10 @@ type Observation struct {
 	CapacityBudget    CapacityBudget
 	CapacityRejection *CapacityRejectionFacts
 	SlotBudgetUsage   *SlotBudgetUsageFacts
-	SlotTiming        *SlotTimingFacts
+	// SliceAttempt is a failed attempt's slices, flat on its line
+	// (SliceAttemptFacts).
+	SliceAttempt *SliceAttemptFacts
+	SlotTiming   *SlotTimingFacts
 	// FollowingSlot is the evaluation time of the Slot after this one, on a
 	// slot_completed line whose execution carried it; zero otherwise. With
 	// the trace's EvaluationTime it is the Query Group's own period.
@@ -2853,6 +3157,7 @@ type Observation struct {
 	NoDataMemoryRead    *NoDataMemoryReadFacts
 	NoDataMemoryRenewal *NoDataMemoryRenewalFacts
 	ExecutionEvidence   *ExecutionEvidenceFacts
+	PoolOverRelease     *PoolOverReleaseFacts
 	FrozenStateRenewal  *FrozenStateRenewalFacts
 	SourceWithheld      *SourceWithheldFacts
 	NoDataCensus        *NoDataCensusFacts
@@ -2871,13 +3176,18 @@ type Observation struct {
 	QueryTruncation []QueryTruncationFacts
 	// QueryRanges is every primary physical query of the completion with the
 	// range it asked and accepts.
-	QueryRanges           []QueryRangeFacts
+	QueryRanges []QueryRangeFacts
+	// QueryPointsDropped is the points the completion's answers'
+	// normalization let go, by reason; nil when none.
+	QueryPointsDropped    *PointDrops
 	QueryUnavailable      []QueryUnavailableFacts
 	QueryTiming           *QueryTimingFacts
 	SlotReadiness         *SlotReadinessFacts
 	ShortPeriodCompletion *ShortPeriodCompletionFacts
 	StateApplyChunk       *StateApplyChunkFacts
 	StateWriteReuse       *StateWriteReuseFacts
+	// SegmentShadow is a Slot's shadow of its Plans' stable segments.
+	SegmentShadow *SegmentShadowFacts
 	// WarmingPeak is the hour a state_warming_peak line reports.
 	WarmingPeak          *WarmingPeakFacts
 	StateAlreadyApplied  *StateAlreadyAppliedFacts
@@ -2885,8 +3195,11 @@ type Observation struct {
 	ActiveQGSet          *ActiveQGSetFacts
 	ScheduleCutover      *ScheduleCutoverFacts
 	ReplayExpiry         *ReplayExpiryFacts
-	ReplayTakeover       *ReplayTakeoverFacts
-	SlotDiversion        *SlotDiversionFacts
+	// InputSliceValues is a listing of a Query Group's dimension values its
+	// cold start asked the provider for.
+	InputSliceValues *InputSliceValuesFacts
+	ReplayTakeover   *ReplayTakeoverFacts
+	SlotDiversion    *SlotDiversionFacts
 	// StateSuperseded is what one skip site left unwritten because a later
 	// Slot had written it, and is counted; SlotSuperseded is the attempt's
 	// series total on its completion line, and is not.
@@ -2918,13 +3231,34 @@ type Observation struct {
 	SlotCompletionKind string
 	RangeDistance      *RangeDistanceFacts
 	// SlotSkipped is one Slot, or range, finalised as skipped.
-	SlotSkipped         *SlotSkippedFacts
-	RangeGate           *RangeGateFacts
-	SlotWait            *SlotWaitFacts
+	SlotSkipped *SlotSkippedFacts
+	// PlanScope is whose the Slot is, on its slot_completed and
+	// slot_skipped lines.
+	PlanScope *PlanScopeFacts
+	// RequestTargets is what a query that came back unavailable had asked
+	// for, on its query_completed and slot_completed lines.
+	RequestTargets     *RequestTargetsFacts
+	RangeGate          *RangeGateFacts
+	SlotWait           *SlotWaitFacts
+	SeriesNotEvaluated *SeriesNotEvaluatedFacts
+	// SlotExecuteSlow is where a slow Slot attempt's time went
+	// (StageSlotExecuteSlow).
+	SlotExecuteSlow *SlotExecuteSlowFacts
+	// InputSliceLetGo is what a slice let go past its limit held, and what
+	// the limit counted beside it (StageInputSliceLetGo).
+	InputSliceLetGo *InputSliceLetGoFacts
+	// ExecutionSlotWait is what a Slot's dispatch waited for an execution
+	// slot (StageSlotStarted); nil for a Slot started without a dispatch.
+	ExecutionSlotWait *ExecutionSlotWaitFacts
+	// SegmentFallback is one Plan's fallback page (StageSegmentRenewalFallback).
+	SegmentFallback *SegmentFallbackFacts
+	// CrossPieceWatermark is one split's watermark as its piece 0 wrote it (StageRealtimeCrossPieceWatermark).
+	CrossPieceWatermark *CrossPieceWatermarkFacts
 	ObjectCatalog       *ObjectCatalogFacts
 	ObjectRead          *ObjectReadFacts
 	StateGenerationSkew *StateGenerationSkewFacts
 	StateCarry          *StateCarryFacts
+	StateCacheMismatch  *StateCacheMismatchFacts
 	ActivationHold      *ActivationHoldFacts
 	DrainingQG          *DrainingQGFacts
 	Rebalance           *RebalanceFacts
@@ -2935,6 +3269,13 @@ type Observation struct {
 	// SlotDrain is one wait for in-flight Slots: a handover's, on
 	// handover_drained, or a stop's, on the shutdown line.
 	SlotDrain *SlotDrainFacts
+	// Realtime is a realtime input holding's line (realtime_hold_waiting,
+	// realtime_held, realtime_hold_refused, realtime_coverage_gap).
+	Realtime *RealtimeHoldingFacts
+	// RealtimeRoutes is a realtime_route_baseline line's publication (RealtimeRouteFacts).
+	RealtimeRoutes *RealtimeRouteFacts
+	// RealtimePieceSplit is a realtime_piece_split line's split (RealtimePieceSplitFacts).
+	RealtimePieceSplit *RealtimePieceSplitFacts
 	// LeaseHolder is the lease a refused takeover ran into, or why it is not
 	// known, on the takeover_completed line that failed.
 	LeaseHolder *LeaseHolderFacts
@@ -3109,6 +3450,8 @@ func NormalizeObservation(observation Observation) Observation {
 	observation.ControlReads = normalizeControlReadFacts(observation.ControlReads)
 	observation.RangeDistance = normalizeRangeDistanceFacts(observation.RangeDistance)
 	observation.SlotSkipped = normalizeSlotSkippedFacts(observation.SlotSkipped)
+	observation.PlanScope = normalizePlanScope(observation.PlanScope)
+	observation.RequestTargets = normalizeRequestTargets(observation.RequestTargets)
 	observation.RangeGate = normalizeRangeGateFacts(observation.RangeGate)
 	observation.HeldBy = normalizeHeldByFacts(observation.HeldBy)
 	if observation.ReplayExpiry != nil {
@@ -4010,10 +4353,17 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentControlPlane, StageActiveQGSet},
 	{ComponentControlPlane, StageDrainingQGReconciled},
 	{ComponentControlPlane, StageFrozenPlanGeneration}, {ComponentControlPlane, StageActivationHold},
-	{ComponentControlPlane, StageStateCarryDecided}, {ComponentState, StageStateCarried},
+	{ComponentControlPlane, StageStateCarryDecided}, {ComponentState, StageStateCarried}, {ComponentState, StageStateCacheVerified},
+	{ComponentState, StageStateCacheDiverged},
 	{ComponentOwnership, StageAssignmentAcquired}, {ComponentOwnership, StageAssignmentLost},
 	{ComponentOwnership, StageRebalancePlanned},
 	{ComponentOwnership, StageControlReadsSpent},
+	// The Leader's read of which Query Groups are realtime, for their placement (016 B7).
+	{ComponentOwnership, StageRealtimePlacementRead},
+	// A Control Leader term's first publication of REAL_TIME items, its switches' baseline (016 B7).
+	{ComponentControlPlane, StageRealtimeRouteBaseline},
+	// A Control Leader's publication that split a realtime Query Group into more pieces (016 B9).
+	{ComponentControlPlane, StageRealtimePieceSplit},
 	{ComponentOwnership, StageAssignmentIndexWritten}, {ComponentOwnership, StageAssignmentIndexRead},
 	{ComponentOwnership, StageAssignmentSwept}, {ComponentOwnership, StageAssignmentApplied},
 	{ComponentOwnership, StageHandoverDrained}, {ComponentRuntime, StageShutdownDrainBegan},
@@ -4033,8 +4383,16 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentScheduler, StageRangeDistanceExpired},
 	{ComponentScheduler, StageSlotSkipped},
 	{ComponentScheduler, StageRangeGateDecided},
-	{ComponentScheduler, StageSlotWait},
+	{ComponentScheduler, StageSlotWait}, {ComponentScheduler, StageSlotExecuteSlow},
+	{ComponentScheduler, StageSeriesNotEvaluated},
+	{ComponentState, StageSegmentRenewalFallback},
+	// A split's watermark as its piece 0 wrote it (016 B9 section 6.2, item 4).
+	{ComponentState, StageRealtimeCrossPieceWatermark},
 	{ComponentAccess, StageQueryCompleted},
+	{ComponentAccess, StageInputSliceLetGo},
+	// A cold start's listing of dimension values: its own families
+	// (worker_input_slice_values_total, worker_input_slice_values_seconds).
+	{ComponentAccess, StageInputSliceValuesListed},
 	{ComponentAccess, StageQueryBudgetResolved},
 	{ComponentAccess, StageSlotReadinessArrival},
 	{ComponentEvaluation, StageEvaluationCompleted},
@@ -4046,6 +4404,9 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentOutput, StageNewOpens},
 	{ComponentAccess, StageTargetResolved},
 	{ComponentProgress, StageExecutionEvidenceWritten},
+	// A release past zero of the process's reservations, stopped there: its
+	// own bounded metric (worker_pool_over_releases_total), no generic cell.
+	{ComponentResource, StagePoolOverRelease},
 	{ComponentState, StageNoDataMemoryRead},
 	{ComponentState, StageNoDataMemoryRenewed},
 	{ComponentState, StageFrozenStateRenewed},
@@ -4060,6 +4421,14 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentState, StageStateApplied}, {ComponentState, StageOutputUnapplied},
 	{ComponentOutput, StageEventACKed}, {ComponentOutput, StageNoDataManualCloseChecked},
 	{ComponentProgress, StageProgressCommitted},
+	// A Worker's realtime input holdings, each a line beside its count (016 B6 section 2).
+	{ComponentAccess, StageRealtimeHoldWaiting}, {ComponentAccess, StageRealtimeHeld},
+	{ComponentAccess, StageRealtimeHoldRefused}, {ComponentAccess, StageRealtimeCoverageGap},
+	{ComponentAccess, StageRealtimePeriodClosed},
+	// A piece's sources taken up unsettled, past their deadline (016 B9 6.1).
+	{ComponentState, StageRealtimePieceSourceUnsettled},
+	// A piece's merge of several sources truncated past its Plan's bound (016 B9 6.1).
+	{ComponentState, StageRealtimePieceSourcesTruncated},
 }
 
 var allComponentStages = append(
@@ -4282,6 +4651,9 @@ var ViewStreamReasons = []ReasonCode{
 	// An install the Worker refused.
 	"DELTA_BASE_MISMATCH", "DELTA_DIGEST_MISMATCH", "SNAPSHOT_INVALID", "SNAPSHOT_INCOMPLETE", "VIEW_FOR_ANOTHER_WORKER",
 	"OBJECTS_NOT_PROBED",
+	// A snapshot asked for because the Leader stayed ahead of the installed
+	// version past a heartbeat interval: a delta sent that never arrived.
+	"HEARTBEAT_VERSION_AHEAD",
 	// A Hello the Leader refused, or why it closed the stream.
 	"NOT_LEADER", "UNKNOWN_WORKER", "BAD_TOKEN", "PROTOCOL_VERSION", "REGISTRY_UNAVAILABLE", "HELLO_EXPECTED",
 	"REPLACED_BY_NEW_STREAM", "IDLE", "SHUTDOWN",
@@ -4324,10 +4696,13 @@ var SchedulerDecisionReasons = func() []ReasonCode {
 // and the refusal a store found against skipping a pruned cursor
 // (CursorRefusals), which said retrying with none; and a slow wait inside a
 // Slot attempt, which said degraded with none; and an execution declined as
-// hung, which said failed with none.
+// hung, which said failed with none; a completed Slot that bound series it
+// never took up; a Plan's page that went half its lifetime unrenewed; and a
+// Slot attempt whose execution ran past half its period.
 var SlotPathReasons = func() []ReasonCode {
-	reasons := make([]ReasonCode, 0, len(RunOutcomes)+len(CursorRefusals)+2)
-	reasons = append(reasons, ReasonSlotWaitSlow, ReasonExecutionHung)
+	reasons := make([]ReasonCode, 0, len(RunOutcomes)+len(CursorRefusals)+5)
+	reasons = append(reasons, ReasonSlotWaitSlow, ReasonExecutionHung, ReasonSeriesNotEvaluated,
+		ReasonSegmentRenewalFallback, ReasonSlotExecuteSlow)
 	for _, outcome := range RunOutcomes {
 		reasons = append(reasons, ReasonCode(outcome))
 	}
@@ -4348,7 +4723,7 @@ var allResourceReasons = joinReasons(
 // allLogReasons is every reason NormalizeReason can return: the limiter keeps
 // a bucket for each, and refuses a reason it has none for, so a catalogue
 // NormalizeReason accepts and this list leaves out has its lines dropped.
-var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 var componentStageSet = makeComponentStageSet(allComponentStages)
 var metricComponentStageSet = makeComponentStageSet(metricComponentStages)
@@ -4586,4 +4961,10 @@ func mergeLevelOutcomes(into, next []LevelOutcomeFact) []LevelOutcomeFact {
 		}
 	}
 	return into
+}
+
+// CrossPieceFacts is what a Slot's pieces 0 read judging their splits' groups spanning pieces.
+type CrossPieceFacts struct {
+	Candidates int
+	ByName     int
 }

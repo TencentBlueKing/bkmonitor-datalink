@@ -82,6 +82,7 @@ func TestProductionRemainingAlgorithms(t *testing.T) {
 					if err != nil {
 						return nil, err
 					}
+					end = askedWindowEnd(end, payload.NotTimeAlign)
 					// A few daily points must not fetch a week of continuous data.
 					if end-start > 180 {
 						return nil, fmt.Errorf("unbounded historical query [%d,%d)", start, end)
@@ -140,7 +141,7 @@ func TestProductionRemainingAlgorithms(t *testing.T) {
 				}
 				for _, slot := range []int64{base, base + 60} {
 					clock.Store(slot + 1)
-					if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+					if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 						t.Fatal(err)
 					}
 				}

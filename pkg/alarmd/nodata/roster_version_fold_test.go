@@ -276,6 +276,8 @@ func TestThePlanJudgeHoldsNoHistoryKeyBeyondTheDeduplication(t *testing.T) {
 		"presentSeen": "the deduplication for present groups",
 		"judged":      "the deduplication for every other group",
 		"facts":       "the Plan-level counts, whose only strings are the roster source and version",
+		"cross": "a piece's changes to its two hashes of groups spanning pieces, which it writes: the groups whose " +
+			"listing or return moved this round, never the expected set",
 	}
 	judgeType := reflect.TypeOf(absenceJudge{})
 	for index := 0; index < judgeType.NumField(); index++ {

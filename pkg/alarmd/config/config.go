@@ -983,6 +983,9 @@ func (c Config) Validate() error {
 	if err := c.SRE.WithUQEndpoint(c.PhaseTwo.Access.UQEndpoint).Validate(); err != nil {
 		return err
 	}
+	if err := c.SRE.Feed.validate(c.EffectiveRoles().Has(roles.Channel)); err != nil {
+		return err
+	}
 
 	return c.validateGoAccessRuntime()
 }

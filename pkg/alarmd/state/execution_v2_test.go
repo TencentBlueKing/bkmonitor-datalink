@@ -33,19 +33,26 @@ type casMemoryBackend struct {
 	// from the map means the key exists with no expiry, which is what a key
 	// written before lifetimes existed looks like.
 	remaining map[string]time.Duration
-	renewals  []renewalCall
+	// ranks is the ranked indexes a merge keeps (NoDataMergeBackend).
+	ranks    map[string]map[string]float64
+	renewals []renewalCall
 	// renewalErr makes the renewal path fail the way an unreachable Redis
 	// does: the batch's effect is unknown, so no key gets an outcome.
 	renewalErr error
 	// writeTTLs is the lifetime each write asked for, so a test can tell a key
 	// written with one from a key written to live forever.
 	writeTTLs map[string]time.Duration
-	// replyFields is how many fields each hash read returned, in the order of
-	// commands' reads, so a test can bound what one command carried.
+	// replyFields is how many fields each hash read returned, or each HDEL
+	// removed, in the order of commands, so a test can bound what one command
+	// carried.
 	replyFields []int
 	// scanRepeat makes every page a scan returns repeat its first field, as
 	// HSCAN may return one field twice.
 	scanRepeat bool
+	// scanned is, for each hash a scan started on, the field names it held
+	// then: a scan keeps its place in them as fields are removed, as HSCAN
+	// returns every field the hash holds from its start to its end.
+	scanned map[string][]string
 }
 
 type renewalCall struct {
@@ -165,21 +172,34 @@ func (backend *casMemoryBackend) ReadHash(_ context.Context, key string) (map[st
 	return copied, nil
 }
 
-// ScanHashPage pages the hash in field-name order, count fields a page, the
-// cursor being the index of the next field; with scanRepeat each page returns
-// its first field twice.
+// ScanHashPage pages the hash in the field-name order it held when the scan
+// started, count names a page, the cursor being the index of the next name;
+// a name removed since is passed over, as HSCAN returns no field the hash no
+// longer holds and loses its place for none. With scanRepeat each page
+// returns its first field twice.
 func (backend *casMemoryBackend) ScanHashPage(_ context.Context, key string, cursor uint64, count int64) ([]HashField, uint64, error) {
 	backend.commands = append(backend.commands, "HSCAN")
-	names := make([]string, 0, len(backend.hashes[key]))
-	for name := range backend.hashes[key] {
-		names = append(names, name)
+	if backend.scanned == nil {
+		backend.scanned = make(map[string][]string)
 	}
-	sort.Strings(names)
+	names, started := backend.scanned[key]
+	if cursor == 0 || !started {
+		names = make([]string, 0, len(backend.hashes[key]))
+		for name := range backend.hashes[key] {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		backend.scanned[key] = names
+	}
 	start := min(int(cursor), len(names))
 	end := min(start+int(count), len(names))
 	page := make([]HashField, 0, end-start+1)
 	for _, name := range names[start:end] {
-		page = append(page, HashField{Name: name, Value: append([]byte(nil), backend.hashes[key][name]...)})
+		value, held := backend.hashes[key][name]
+		if !held {
+			continue
+		}
+		page = append(page, HashField{Name: name, Value: append([]byte(nil), value...)})
 	}
 	if backend.scanRepeat && len(page) != 0 {
 		page = append(page, page[0])
@@ -468,7 +488,7 @@ func TestRuntimeSeriesGuardDeterminesPersistedStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	view := decodeRuntime(raw, mutation.Identity, frozenRef(), mutation.ApplyVersion)
+	view, _ := decodeRuntimeCovered(raw, mutation.Identity, frozenRef(), mutation.ApplyVersion, nil)
 	if view.Status != execution.StateFoundWarming {
 		t.Fatalf("status = %s, want FOUND_WARMING", view.Status)
 	}

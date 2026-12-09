@@ -233,6 +233,10 @@ type Resolution struct {
 	NodesForeign []string
 	// StaleAge is the largest StaleAge among the selectors, for the facts.
 	StaleAge time.Duration
+	// PublishedAt is when the host snapshot the selectors read was published,
+	// zero when none was read. The pieces of a split Plan each resolve its
+	// target on their own worker; theirs are compared by it.
+	PublishedAt time.Time
 }
 
 // Contains answers the admission filter from the included sources minus

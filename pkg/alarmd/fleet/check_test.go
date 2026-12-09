@@ -219,7 +219,7 @@ func TestTheCheckTableIsClosedAtTwenty(t *testing.T) {
 	// such data arrived and names its instance in labels the target does
 	// not read, and filed as EMPTY_EVERY_ROUND it waited an hour, read
 	// CAUSE_UNKNOWN and sent the strategy's owner to a source that was
-	// fine, or filed nowhere at all (leader 10-17, design 582cf16b).
+	// fine, or filed nowhere at all (design 582cf16b).
 	// Forty-one: SERIES_SPARSER_THAN_WINDOW is a rule over dimensions the
 	// rows already carry - the worst window's and each named window's valid
 	// count against its positions, and the holes' verdicts - because a
@@ -231,7 +231,7 @@ func TestTheCheckTableIsClosedAtTwenty(t *testing.T) {
 	// carry before - whether an empty round's primary is a grouped count its
 	// provider does not zero-fill - because a log count's empty answer is
 	// the same for a quiet group and a missing one, and NO_DATA_PERSISTENT or
-	// EMPTY_EVERY_ROUND told it back as data missing (leader 10-20: log
+	// EMPTY_EVERY_ROUND told it back as data missing (log
 	// counts are not widened, the diagnosis is made honest instead).
 	// Forty-four: WINDOW_REWARMING is a rule over a dimension the rows did
 	// not carry before - whether the guard holding a window was raised by

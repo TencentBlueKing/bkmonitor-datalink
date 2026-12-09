@@ -155,7 +155,7 @@ func TestProductionPhaseTwoG4UnavailableQueryGroupDoesNotStopHealthySibling(t *t
 		t.Fatal(err)
 	}
 	clock.Store(base + 1)
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("run controlled sibling Slot: %v", err)
 	}
 
@@ -295,7 +295,7 @@ func runControlledG4Golden(
 	}
 	for _, evaluationTime := range []int64{base, base + 60} {
 		clock.Store(evaluationTime + 1)
-		if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+		if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 			t.Fatalf("run controlled Slot %d: %v", evaluationTime, err)
 		}
 	}
@@ -466,9 +466,10 @@ type controlledG4UQRequest struct {
 	QueryList []struct {
 		TableID string `json:"table_id"`
 	} `json:"query_list"`
-	MetricMerge string `json:"metric_merge"`
-	StartTime   string `json:"start_time"`
-	EndTime     string `json:"end_time"`
+	MetricMerge  string `json:"metric_merge"`
+	StartTime    string `json:"start_time"`
+	EndTime      string `json:"end_time"`
+	NotTimeAlign bool   `json:"not_time_align"`
 }
 
 type controlledRoundTripper func(*http.Request) (*http.Response, error)
@@ -488,6 +489,7 @@ func controlledG4UQClient(t *testing.T, base int64, table string) *http.Client {
 		if err != nil {
 			return nil, fmt.Errorf("controlled UQ end_time=%q: %w", payload.EndTime, err)
 		}
+		end = askedWindowEnd(end, payload.NotTimeAlign)
 		return controlledG4UQResponse(request, table, controlledG4UQSeries(base, end, table, payload.MetricMerge))
 	})}
 }
@@ -511,12 +513,16 @@ func controlledG4UQResponse(request *http.Request, table string, series map[stri
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(encoded.Bytes())), Request: request}, nil
 }
 
+// g4Wall is the wall clock controlledG4Base reads. A case not run in
+// parallel may stand it in, as one whose run crosses a minute boundary.
+var g4Wall = time.Now
+
 func controlledG4Base(t *testing.T) int64 {
 	t.Helper()
-	wall := time.Now()
-	if remaining := time.Until(wall.Truncate(time.Minute).Add(time.Minute)); remaining < 10*time.Second {
+	wall := g4Wall()
+	if remaining := wall.Truncate(time.Minute).Add(time.Minute).Sub(wall); remaining < 10*time.Second {
 		time.Sleep(remaining + 10*time.Millisecond) // fixed-wait: aligns the case to a wall-clock minute boundary, the behaviour the case is built on
-		wall = time.Now()
+		wall = g4Wall()
 	}
 	base := wall.Unix()
 	return base - base%60

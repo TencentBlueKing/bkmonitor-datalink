@@ -152,6 +152,32 @@ func TestDiagnoseEnvironmentIsIncompleteWhenAPageDoesNotProveItself(t *testing.T
 	}
 }
 
+// An eviction policy evicts only once used memory reaches maxmemory: a server with no ceiling (maxmemory 0) evicts
+// nothing whatever its policy, so its policy is no finding; a server with a ceiling, or one whose ceiling is not
+// reported, is held to noeviction.
+func TestRedisEvictionPolicyIsAFindingOnlyUnderACeiling(t *testing.T) {
+	server := func(role, limit string) map[string]any {
+		fields := map[string]any{"maxmemory_policy": "volatile-lru", "evicted_keys": "0", "used_memory": "500"}
+		if limit != "" {
+			fields["maxmemory"] = limit
+		}
+		return map[string]any{"roles": []any{role}, "address": role + ":1", "status": "ok", "fields": fields}
+	}
+	findings, _ := redisFindings(map[string]any{"servers": []any{server("uncapped", "0"), server("capped", "1000"), server("unread", "")}})
+	flagged := map[string]bool{}
+	for _, f := range findings {
+		if f.Code == FindingRedisEvictionPolicy {
+			flagged[f.Scope] = true
+		}
+	}
+	if flagged["[uncapped]@uncapped:1"] {
+		t.Errorf("a server with no ceiling was flagged for its policy: %+v", findings)
+	}
+	if !flagged["[capped]@capped:1"] || !flagged["[unread]@unread:1"] {
+		t.Errorf("a server with a ceiling, or with one not reported, was not flagged for volatile-lru: %+v", findings)
+	}
+}
+
 // Memory past 80% of maxmemory is a finding, at 80% it is not: one point on
 // each side of the line, with no rounding between them. No limit is no
 // finding and reads as "不限" on the standing; a count not reported is an

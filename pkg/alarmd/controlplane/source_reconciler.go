@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
@@ -136,6 +137,17 @@ type SourceRefreshResult struct {
 	// are evaluated, and only their absence detection is off.
 	Suspended   WithheldReport
 	Composition CatalogComposition
+	// RealtimeSwitches is this round's publication against the one before it
+	// (RealtimeRouteSwitches): set on a round whose publication succeeded,
+	// published or unchanged, and zero on one that lost the publication to
+	// another or failed, which leaves the one before it to compare with.
+	RealtimeSwitches RealtimeRouteSwitches
+	// PieceSplits are the realtime Query Groups this round's publication split
+	// into more pieces than the publication it stood on (016 B9 section 11,
+	// 3c): set as RealtimeSwitches is, on a round whose publication succeeded.
+	// A round that lost it carries none, and the next decides again from the
+	// winner's.
+	PieceSplits []RealtimePieceSplit
 }
 
 // sourceRoundMemory is what this reconciler last read from the source, kept
@@ -227,6 +239,19 @@ type SourceReconciler struct {
 	// Nil means the zero policy, which is a horizon of zero: absence tracked
 	// indefinitely, the behaviour every Plan had before the horizon existed.
 	noDataPolicy func() NoDataPolicy
+	// multiDetect is the round's admission of items detected over several
+	// inputs, read once per round as noDataPolicy is and for the same
+	// reason: the round key covers it, so a fleet whose last worker came to
+	// declare the capability gets those Plans on the next round, whatever
+	// the documents did. Nil admits none.
+	multiDetect func(context.Context) MultiDetectAdmission
+	// realtime is the round's realtime input - whether it is admitted and
+	// the channel records - read once per round as multiDetect is and for
+	// the same reason: the round key covers it, so an item its channel
+	// applies, or an admission that opens, reaches the Catalog on the next
+	// round whatever the documents did. Nil reads every REAL_TIME item
+	// polled.
+	realtime func(context.Context) RealtimeInput
 	// candidates carries the compiler's output from one round to the next,
 	// so a round compiles only the documents that changed. It lives on the
 	// reconciler because that is the object that survives between rounds; a
@@ -254,6 +279,11 @@ type SourceReconciler struct {
 	// the object catalog after a restart; the whole snapshot body is no
 	// longer read for it.
 	lastGood *PublishedSnapshot
+	// realtimeRoutes is the routes of the last Catalog this reconciler
+	// published in its term, nil before its term's first
+	// (RealtimeRouteSwitches). Round-owned: a new term, a stepped-down
+	// round's or ForgetTerm's, starts it over.
+	realtimeRoutes map[contract.RealtimeItemKey]bool
 	// namedWithheld is the withheld objects this process has already written
 	// out, so a round reports only what changed since it last said something.
 	//
@@ -350,6 +380,43 @@ func (reconciler *SourceReconciler) ConfigureNoDataPolicy(policy func() NoDataPo
 	return nil
 }
 
+// ConfigureMultiDetectAdmission sets where each round reads whether it admits
+// the Plans of items detected over several inputs: every ready worker
+// declares the capability. Nothing configured admits none, which keeps them
+// withheld as MULTI_DETECT_NOT_ENABLED.
+func (reconciler *SourceReconciler) ConfigureMultiDetectAdmission(admission func(context.Context) MultiDetectAdmission) error {
+	if reconciler == nil {
+		return errors.New("alarmd controlplane: no source reconciler")
+	}
+	reconciler.multiDetect = admission
+	return nil
+}
+
+// ConfigureRealtimeInput sets where each round reads its realtime input
+// (016 section 5.4). Nothing configured reads every REAL_TIME item polled,
+// noted REALTIME_CHANNEL_ABSENT.
+func (reconciler *SourceReconciler) ConfigureRealtimeInput(input func(context.Context) RealtimeInput) error {
+	if reconciler == nil {
+		return errors.New("alarmd controlplane: no source reconciler")
+	}
+	reconciler.realtime = input
+	return nil
+}
+
+func (reconciler *SourceReconciler) effectiveRealtime(ctx context.Context) RealtimeInput {
+	if reconciler == nil || reconciler.realtime == nil {
+		return RealtimeInput{}
+	}
+	return reconciler.realtime(ctx)
+}
+
+func (reconciler *SourceReconciler) effectiveMultiDetect(ctx context.Context) MultiDetectAdmission {
+	if reconciler == nil || reconciler.multiDetect == nil {
+		return MultiDetectAdmission{}
+	}
+	return reconciler.multiDetect(ctx)
+}
+
 // effectiveNoDataPolicy is the policy this round builds under.
 func (reconciler *SourceReconciler) effectiveNoDataPolicy() NoDataPolicy {
 	if reconciler == nil || reconciler.noDataPolicy == nil {
@@ -409,6 +476,7 @@ func (reconciler *SourceReconciler) Refresh(
 	reconciler.refreshed = true
 	if reconciler.steppedDown.Swap(false) {
 		reconciler.reusable = nil
+		reconciler.realtimeRoutes = nil
 	}
 	// Every outcome of a round that built a Catalog reports how it was built
 	// and how its source was read; both are filled at the end rather than
@@ -459,10 +527,33 @@ func (reconciler *SourceReconciler) Refresh(
 		return SourceRefreshResult{}, err
 	}
 	policy := reconciler.effectiveNoDataPolicy()
+	multiDetect := reconciler.effectiveMultiDetect(ctx)
 	roundKey, err := catalogRoundKey(planner, reconciler.outputProtocol, reconciler.targetSources, policy)
 	if err != nil {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitBuildCatalog, err)
 	}
+	// The candidate cache is keyed by the four parts above; the admission
+	// decides after it, so it joins the round's key alone.
+	roundKey += "\x00" + multiDetect.key()
+	realtime := reconciler.effectiveRealtime(ctx)
+	// The pieces realtime Query Groups are split into are decided from the
+	// last publication, and the key carries them: a round whose readings call
+	// for a split is not the unchanged round before it (016 B9 section 11,
+	// 3d). Read first only where an item may be read in process at all.
+	// The snapshot alone: the audit is read after the reuse below, as it was.
+	var current *PublishedSnapshot
+	var audit *SourceAuditState
+	loaded, contentRead := false, false
+	if realtime.readsInProcess() {
+		if current, contentRead, err = reconciler.loadCurrentSnapshot(ctx); err != nil {
+			return SourceRefreshResult{}, exitAt(SourceRefreshExitLastGood, err)
+		}
+		loaded = true
+		if realtime, err = realtime.decided(current); err != nil {
+			return SourceRefreshResult{}, exitAt(SourceRefreshExitBuildCatalog, err)
+		}
+	}
+	roundKey += "\x00" + realtime.key()
 	// Nothing this round would build from has moved since the previous round
 	// ended UNCHANGED: publish that round's Catalog again rather than build
 	// the same one. The publication step is the one an UNCHANGED round always
@@ -488,9 +579,15 @@ func (reconciler *SourceReconciler) Refresh(
 	if err != nil {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitObservationID, err)
 	}
-	current, audit, err := reconciler.loadCurrent(ctx)
-	if err != nil {
-		return SourceRefreshResult{}, exitAt(SourceRefreshExitLastGood, err)
+	switch {
+	case !loaded:
+		if current, audit, err = reconciler.loadCurrent(ctx); err != nil {
+			return SourceRefreshResult{}, exitAt(SourceRefreshExitLastGood, err)
+		}
+	case contentRead:
+		if audit, err = reconciler.loadAudit(ctx); err != nil {
+			return SourceRefreshResult{}, exitAt(SourceRefreshExitLastGood, err)
+		}
 	}
 	latest = current
 	var previousDispositions []ObjectDisposition
@@ -504,7 +601,7 @@ func (reconciler *SourceReconciler) Refresh(
 		Strategies: cycle.strategies, Planner: planner, LastGood: current, PreviousDispositions: previousDispositions,
 		Now: reconciler.now(), WriterHoldsLastGood: reconciler.memory.Load().holdsLastGood,
 		OutputProtocol: reconciler.outputProtocol, TargetSources: reconciler.targetSources, Cache: reconciler.candidates,
-		NoDataPolicy: policy,
+		NoDataPolicy: policy, MultiDetect: multiDetect, Realtime: realtime,
 	})
 	if err != nil {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitBuildCatalog, err)
@@ -556,7 +653,7 @@ func (reconciler *SourceReconciler) Refresh(
 	remember := func() *reusableRound {
 		return &reusableRound{catalog: catalog, composition: composition, current: current, roundKey: roundKey,
 			retainedStaleRevisions: retainedStaleRevisions, lastGoodIdentityChanged: lastGoodIdentityChanged,
-			until: absenceGraceEnd(catalog.Dispositions)}
+			until: earliestOf(absenceGraceEnd(catalog.Dispositions), catalog.realtimeMissingAt)}
 	}
 	// The Catalog the fleet already runs: restore its publication and say
 	// nothing changed.
@@ -707,7 +804,7 @@ func (reconciler *SourceReconciler) publish(
 		}
 		reconciler.rememberLastGood(snapshot.Publication, catalog)
 		return SourceRefreshResult{Status: status, Observation: catalog.ObservationID,
-			Publication: snapshot.Publication}, nil
+			Publication: snapshot.Publication, RealtimeSwitches: reconciler.switchRealtimeRoutes(catalog), PieceSplits: catalog.pieceSplits}, nil
 	}
 	if activationErr != nil && !errors.Is(activationErr, ErrActivationUnavailable) {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitActivation, activationErr)
@@ -731,16 +828,31 @@ func (reconciler *SourceReconciler) publish(
 	if err != nil {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitPublish, err)
 	}
-	return SourceRefreshResult{Status: status, Observation: catalog.ObservationID, Publication: snapshot.Publication}, nil
+	return SourceRefreshResult{Status: status, Observation: catalog.ObservationID, Publication: snapshot.Publication,
+		RealtimeSwitches: reconciler.switchRealtimeRoutes(catalog), PieceSplits: catalog.pieceSplits}, nil
 }
 
 func (reconciler *SourceReconciler) loadCurrent(ctx context.Context) (*PublishedSnapshot, *SourceAuditState, error) {
-	publication, err := reconciler.repository.LoadLatestPublication(ctx)
-	if errors.Is(err, ErrSnapshotUnavailable) {
-		return nil, nil, nil
+	snapshot, contentRead, err := reconciler.loadCurrentSnapshot(ctx)
+	if err != nil || !contentRead {
+		return snapshot, nil, err
 	}
+	audit, err := reconciler.loadAudit(ctx)
 	if err != nil {
 		return nil, nil, err
+	}
+	return snapshot, audit, nil
+}
+
+// loadCurrentSnapshot is the latest publication with its content, and whether
+// the content was read: an audit goes with read content alone.
+func (reconciler *SourceReconciler) loadCurrentSnapshot(ctx context.Context) (*PublishedSnapshot, bool, error) {
+	publication, err := reconciler.repository.LoadLatestPublication(ctx)
+	if errors.Is(err, ErrSnapshotUnavailable) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
 	}
 	snapshot, err := reconciler.currentSnapshot(ctx, publication)
 	if errors.Is(err, ErrSnapshotUnavailable) {
@@ -748,19 +860,24 @@ func (reconciler *SourceReconciler) loadCurrent(ctx context.Context) (*Published
 		// immutable payload expired. A round that reads the same source can
 		// then recreate identical content at the same occurrence without
 		// guessing any LastGood Plan body.
-		return &PublishedSnapshot{Publication: publication}, nil, nil
+		return &PublishedSnapshot{Publication: publication}, false, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
+	return &snapshot, true, nil
+}
+
+// loadAudit is the latest audit, none when the store holds none.
+func (reconciler *SourceReconciler) loadAudit(ctx context.Context) (*SourceAuditState, error) {
 	audit, err := reconciler.repository.LoadLatestAudit(ctx)
 	if errors.Is(err, ErrSnapshotUnavailable) {
-		return &snapshot, nil, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return &snapshot, &audit, nil
+	return &audit, nil
 }
 
 // rememberLastGood keeps the content of a publication this process just

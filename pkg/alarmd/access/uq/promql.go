@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/tracing"
 	"io"
 	"net/http"
@@ -59,6 +60,8 @@ type RangeResult struct {
 	Code    string
 	Message string
 	Partial bool
+	// Dropped is the rows let go for missing the time or the value column.
+	Dropped observability.PointDrops
 }
 
 // RangeSeries is one series of a range answer: its group labels, as the
@@ -149,6 +152,11 @@ func (client *Client) Range(ctx context.Context, request RangeRequest) (RangeRes
 	// A connection the server dropped while idle is re-dialed by the
 	// transport, as for an evaluation query (markReplayable).
 	markReplayable(httpRequest)
+	// A PromQL range asks as its window ends, as every PromQL query does
+	// (requestEnd): counted beside the evaluation path's requests.
+	if client.observeEnd != nil {
+		client.observeEnd(observability.QueryRequestEndSourceNotEligible)
+	}
 
 	response, err := client.httpClient.Do(httpRequest)
 	if err != nil {
@@ -196,6 +204,7 @@ func (client *Client) Range(ctx context.Context, request RangeRequest) (RangeRes
 		}
 		for _, values := range series.Values {
 			if timeColumn >= len(values) || valueColumn >= len(values) {
+				result.Dropped.RowMissingColumns++
 				continue
 			}
 			point := RangePoint{AtUnixMilli: int64(values[timeColumn]), Value: values[valueColumn]}
@@ -204,6 +213,7 @@ func (client *Client) Range(ctx context.Context, request RangeRequest) (RangeRes
 		}
 		result.Series = append(result.Series, kept)
 	}
+	client.notePointsDropped(result.Dropped)
 	return result, nil
 }
 

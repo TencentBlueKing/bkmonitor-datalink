@@ -79,6 +79,9 @@ func TestEarlierReadIsReservedOnceAndComparedOnlyWithTheFormalFirstRead(t *testi
 			if calls != 1 || f.group("qg").prepared != nil {
 				t.Fatalf("%d earlier reads, retained trial=%+v", calls, f.group("qg").prepared)
 			}
+			if kinds := f.readKinds(); len(kinds) != 1 || kinds[0] != execution.LookbackReadEarlier {
+				t.Fatalf("reads %v, want the one trial asked as an earlier read", kinds)
+			}
 		})
 	}
 }
@@ -406,7 +409,7 @@ func TestTheEarlierReadStartsAsEarlyAsTheGroupsReadsTake(t *testing.T) {
 	q = heldQuery(slow)
 	slow.engine.mu.Lock()
 	slowState := slow.engine.groupLocked(q, slow.clock.now())
-	slowState.requests.add(8 * time.Second)
+	slowState.requests.add(time.Time{}, 8*time.Second)
 	slow.engine.mu.Unlock()
 	slow.engine.Prepare(q)
 	if trial := slowState.prepared; trial == nil || !trial.at.Equal(trial.readyAt.Add(-8*time.Second)) {

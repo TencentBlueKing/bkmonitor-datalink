@@ -55,9 +55,64 @@ type StoreOptions struct {
 	// Observer is optional. It receives observation-only facts about Progress
 	// decisions that replace a persisted value, such as a superseded projection.
 	Observer observability.Observer
+	// Reads is optional. It is told of every read the owner's calls make of
+	// the record, by caller and by whether the key or the owner's record
+	// answered it (progress_reads_total).
+	Reads func(caller, source string)
+	// Superseded is optional. It is told of every field of an unfinished
+	// Slot's projection a fenced BeginSlot replaced with its attempt's, once
+	// a field, when the write applied (SupersededProjectionFields,
+	// progress_projection_superseded_total).
+	Superseded func(field string)
+	// Conflicts is optional. It is told of every BeginSlot, commit and
+	// expired range the record refused as a conflict, once a call, by the
+	// operation (ProgressConflictOperations) and the fact that refused it
+	// (execution.ProgressConflicts, progress_conflicts_total).
+	Conflicts func(operation, reason string)
+	// AppliedWhole is optional. It is told of every query-free completion
+	// committed for a Slot an earlier attempt had applied whole, by its
+	// kind, when the write applied (progress_query_free_applied_total): how
+	// often an attempt ends between its apply and its commit.
+	AppliedWhole func(kind string)
 }
 
-type Store struct{ options StoreOptions }
+// The fields of an unfinished Slot's projection a later fenced attempt of
+// the same Slot can change, the closed vocabulary of
+// progress_projection_superseded_total and of the superseded line's
+// differing fields: the contract, the earliest query deadline, the
+// keep-until derivation, the due Plan targets.
+const (
+	SupersededContract       = "contract"
+	SupersededDeadline       = "deadline"
+	SupersededKeepUntil      = "keep_until"
+	SupersededDuePlanTargets = "due_plan_targets"
+)
+
+// SupersededProjectionFields lists them, for the metric's cells.
+var SupersededProjectionFields = []string{SupersededContract, SupersededDeadline, SupersededKeepUntil, SupersededDuePlanTargets}
+
+// The operations a conflict is counted under (StoreOptions.Conflicts): a
+// BeginSlot, a commit, an expired range's begin or commit.
+const (
+	ProgressConflictBegin  = "begin"
+	ProgressConflictCommit = "commit"
+	ProgressConflictRange  = "range"
+)
+
+// ProgressConflictOperations lists them, for the metric's cells.
+var ProgressConflictOperations = []string{ProgressConflictBegin, ProgressConflictCommit, ProgressConflictRange}
+
+// QueryFreeAppliedKinds are the completions a Slot applied whole by an
+// earlier attempt can be committed as (StoreOptions.AppliedWhole), for the
+// metric's cells.
+var QueryFreeAppliedKinds = []string{string(execution.CompletionGapSkipped), string(execution.CompletionSnapshotUnavailable)}
+
+type Store struct {
+	options StoreOptions
+	// owned is each Query Group's record as its owner last read or wrote it
+	// (owner_record.go).
+	owned ownerRecords
+}
 
 type envelope struct {
 	Schema   string                     `json:"schema"`
@@ -244,10 +299,41 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 	if err != nil {
 		return execution.ProgressBeginResult{}, err
 	}
-	raw, missing, err := store.options.Control.ReadControl(ctx, request.Identity.QueryGroup, name)
-	if err != nil {
-		return execution.ProgressBeginResult{Status: execution.ProgressRetryableIO, ReasonCode: execution.ReasonCode(contract.ReasonRedisUnavailable)}, nil
+	unread := execution.ProgressBeginResult{Status: execution.ProgressRetryableIO, ReasonCode: execution.ReasonCode(contract.ReasonRedisUnavailable)}
+	// A projection the attempt supersedes is reported once, from the record
+	// the write ended on: a write that conflicts on the owner's record and is
+	// made again would otherwise report it twice (fencedWrite). Its line is
+	// written however the write ended; its fields are counted only when the
+	// write replaced the projection.
+	var superseded func(replaced bool)
+	result, err := fencedWrite(ctx, store, ProgressReadBegin, request.Identity.QueryGroup, name, request.OwnerFence, unread,
+		func(result execution.ProgressBeginResult) bool {
+			// Judged on the owner's record, now read again: what that pass
+			// would have reported goes with it, though the read fails.
+			if result.Status == execution.ProgressConflict {
+				superseded = nil
+				return true
+			}
+			return false
+		},
+		func(raw []byte, missing bool) (execution.ProgressBeginResult, error) {
+			superseded = nil
+			return store.beginSlotOn(ctx, request, name, raw, missing, &superseded)
+		})
+	if superseded != nil {
+		superseded(err == nil && result.Status == execution.ProgressCommitted)
 	}
+	// Counted once, from the pass the write ended on, as a commit is.
+	if err == nil && result.Status == execution.ProgressConflict && store.options.Conflicts != nil {
+		store.options.Conflicts(ProgressConflictBegin, execution.ConflictWord(result.Conflict))
+	}
+	return result, err
+}
+
+// beginSlotOn is BeginSlot on the record raw (missing when there is none).
+func (store *Store) beginSlotOn(ctx context.Context, request execution.ProgressBeginRequest, name string, raw []byte, missing bool,
+	superseded *func(replaced bool)) (execution.ProgressBeginResult, error) {
+	var err error
 	current := execution.ScheduleProgress{Identity: request.Identity, NextSlot: request.Projection.Contract.Slot.EvaluationTime}
 	// abandoned is the unfinished Slot a later Segment skipped, reported once
 	// the write that records the skip applies.
@@ -258,10 +344,10 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 			return execution.ProgressBeginResult{}, &DeterministicInvalidError{Err: err}
 		}
 		if current.Identity != request.Identity {
-			return execution.ProgressBeginResult{Status: execution.ProgressConflict}, nil
+			return beginConflict(execution.ConflictIdentityMismatch, 0, 0), nil
 		}
 		if current.UnfinishedRange != nil {
-			return execution.ProgressBeginResult{Status: execution.ProgressConflict}, nil
+			return beginConflict(execution.SkipRefusalRangeInFlight, 0, 0), nil
 		}
 		if current.UnfinishedSlot != nil {
 			persisted := *current.UnfinishedSlot
@@ -273,18 +359,20 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 				// committed for it, so its projection replaces the persisted one,
 				// whether the Segment is the same or a later one now owns the time.
 				if !persisted.Equal(request.Projection) {
-					store.observeSupersededProjection(ctx, request.Identity.QueryGroup, persisted, request.Projection)
+					*superseded = func(replaced bool) {
+						store.observeSupersededProjection(ctx, request.Identity.QueryGroup, persisted, request.Projection, replaced)
+					}
 				}
 			case current.NextSlot != requested && newerSegment:
 				// A later Segment owns the unfinished Slot's time and moves the
 				// cursor: the persisted contract can never be re-frozen.
 				abandonedAt := current.NextSlot
-				conflict, abandonErr := store.abandonUnfinishedSlot(ctx, &current, requested)
+				next, abandonErr := store.abandonUnfinishedSlot(ctx, &current, requested)
 				if abandonErr != nil {
 					return execution.ProgressBeginResult{}, abandonErr
 				}
-				if conflict {
-					return execution.ProgressBeginResult{Status: execution.ProgressConflict}, nil
+				if next != requested {
+					return beginConflict(execution.SkipRefusalCursorMoved, next, abandonedAt), nil
 				}
 				if requested > abandonedAt {
 					abandoned = &persisted
@@ -292,7 +380,10 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 			default:
 				// Another Slot on the same or an older Segment, or the same Slot
 				// seen through an older Segment, is not the latest view.
-				return execution.ProgressBeginResult{Status: execution.ProgressConflict}, nil
+				if current.NextSlot == requested {
+					return beginConflict(execution.ConflictSegmentOlder, 0, 0), nil
+				}
+				return beginConflict(execution.SkipRefusalCursorMoved, current.NextSlot, current.NextSlot), nil
 			}
 		} else if current.NextSlot != request.Projection.Contract.Slot.EvaluationTime {
 			// A cutover can leave the persisted cursor on the old Schedule grid.
@@ -303,7 +394,7 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 				return execution.ProgressBeginResult{}, resolveErr
 			}
 			if currentNext != request.Projection.Contract.Slot.EvaluationTime {
-				return execution.ProgressBeginResult{Status: execution.ProgressConflict}, nil
+				return beginConflict(execution.SkipRefusalCursorMoved, currentNext, current.NextSlot), nil
 			}
 			current.NextSlot = currentNext
 		}
@@ -318,6 +409,7 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 		Fence: request.OwnerFence, Namespace: name, ContentScope: request.ContentScope,
 		ExpectedMissing: missing, Expected: raw, Value: encoded, TTL: 0,
 	})
+	store.settleWrite(request.Identity.QueryGroup, request.OwnerFence, status, missing, raw, encoded)
 	switch status {
 	case ownership.FencedCASApplied:
 		if abandoned != nil {
@@ -325,7 +417,7 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 		}
 		return execution.ProgressBeginResult{Status: execution.ProgressCommitted}, nil
 	case ownership.FencedCASConflict:
-		return execution.ProgressBeginResult{Status: execution.ProgressConflict}, nil
+		return beginConflict(execution.SkipRefusalCASConflict, 0, 0), nil
 	case ownership.FencedCASStaleOwner:
 		return execution.ProgressBeginResult{Status: execution.ProgressStaleOwner}, nil
 	case ownership.FencedCASContentMoved:
@@ -347,10 +439,45 @@ func (store *Store) CommitProgress(ctx context.Context, request execution.Progre
 	if err != nil {
 		return execution.ProgressCommitResult{}, err
 	}
-	raw, missing, err := store.options.Control.ReadControl(ctx, request.Identity.QueryGroup, name)
-	if err != nil {
-		return retryable(), nil
+	result, err := fencedWrite(ctx, store, ProgressReadCommit, request.Identity.QueryGroup, name, request.OwnerFence, retryable(),
+		func(result execution.ProgressCommitResult) bool { return result.Status == execution.ProgressConflict },
+		func(raw []byte, missing bool) (execution.ProgressCommitResult, error) {
+			return store.commitProgressOn(ctx, request, name, raw, missing)
+		})
+	// Counted once, from the pass the write ended on: a conflict met on the
+	// owner's record is read again and written once more (fencedWrite).
+	if err == nil && result.Status == execution.ProgressConflict && store.options.Conflicts != nil {
+		store.options.Conflicts(ProgressConflictCommit, execution.ConflictWord(result.Conflict))
 	}
+	return result, err
+}
+
+// commitConflict is a commit refused by the fact refusal names.
+func commitConflict(refusal execution.ProgressSkipRefusal) execution.ProgressCommitResult {
+	return execution.ProgressCommitResult{Status: execution.ProgressConflict, Conflict: refusal}
+}
+
+// beginConflict is a BeginSlot refused by the fact refusal names; for a
+// cursor not at the requested Slot, the Slot the record's completed facts
+// derive as next and the cursor it stores.
+func beginConflict(refusal execution.ProgressSkipRefusal, recordNext, storedNext execution.EvaluationTime) execution.ProgressBeginResult {
+	return execution.ProgressBeginResult{Status: execution.ProgressConflict, Conflict: refusal, RecordNext: recordNext, StoredNext: storedNext}
+}
+
+// queryFreeAppliedWhole is a query-free completion of a Slot an earlier
+// attempt applied whole: it evaluated every Plan, sent its events and wrote
+// its State, and ended before it wrote its Slot down - the crash window
+// between the apply and the commit. Such a completion is no gap
+// (shouldFoldRecentGap).
+func queryFreeAppliedWhole(completion execution.SlotCompletion) bool {
+	return (completion.Kind == execution.CompletionGapSkipped || completion.Kind == execution.CompletionSnapshotUnavailable) &&
+		completion.Evidence != nil && completion.Evidence.FullyApplied()
+}
+
+// commitProgressOn is CommitProgress on the record raw (missing when there
+// is none).
+func (store *Store) commitProgressOn(ctx context.Context, request execution.ProgressCommitRequest, name string, raw []byte, missing bool) (
+	execution.ProgressCommitResult, error) {
 	var current execution.ScheduleProgress
 	if !missing {
 		var decodeErr error
@@ -362,21 +489,23 @@ func (store *Store) CommitProgress(ctx context.Context, request execution.Progre
 			return execution.ProgressCommitResult{}, &DeterministicInvalidError{Err: fmt.Errorf("persisted identity does not match commit identity")}
 		}
 		if current.UnfinishedRange != nil {
-			return execution.ProgressCommitResult{Status: execution.ProgressConflict}, nil
+			return commitConflict(execution.SkipRefusalRangeInFlight), nil
 		}
 		currentNext, resolveErr := store.resolveCurrentNextSlot(ctx, current)
 		if resolveErr != nil {
 			return execution.ProgressCommitResult{}, resolveErr
 		}
 		if currentNext != request.ExpectedNextSlot {
-			return execution.ProgressCommitResult{Status: execution.ProgressConflict}, nil
+			refused := commitConflict(execution.SkipRefusalCursorMoved)
+			refused.RecordNext, refused.StoredNext = currentNext, current.NextSlot
+			return refused, nil
 		}
 		if !request.Projection.IsZero() &&
 			(current.UnfinishedSlot == nil || !current.UnfinishedSlot.Equal(request.Projection)) {
 			return execution.ProgressCommitResult{}, &DeterministicInvalidError{Err: fmt.Errorf("persisted unfinished Slot projection does not match completion")}
 		}
 	} else if !request.Projection.IsZero() {
-		return execution.ProgressCommitResult{Status: execution.ProgressConflict}, nil
+		return commitConflict(execution.SkipRefusalProgressMissing), nil
 	}
 	nextSlot, err := store.options.Slots.NextSlotAfter(ctx, request.Identity.QueryGroup, request.ExpectedNextSlot)
 	if err != nil {
@@ -407,6 +536,9 @@ func (store *Store) CommitProgress(ctx context.Context, request execution.Progre
 		next.LastFullSlot = current.LastFullSlot
 		next.CurrentOrRecentGap = current.CurrentOrRecentGap
 	}
+	// Which Plans consumed their pieces' sources is kept as an anchor is,
+	// less a Plan whose activation no longer names those sources.
+	next.SourcesConsumed = execution.MergeSourcesConsumed(current.SourcesConsumed, request.Completion.Sources)
 	if request.Completion.Primary != nil && request.Completion.Primary.Completeness == execution.CompletenessFull {
 		next.LastFullSlot = request.ExpectedNextSlot
 	}
@@ -422,11 +554,15 @@ func (store *Store) CommitProgress(ctx context.Context, request execution.Progre
 		Fence: request.OwnerFence, Namespace: name, ContentScope: request.ContentScope,
 		ExpectedMissing: missing, Expected: raw, Value: encoded, TTL: 0,
 	})
+	store.settleWrite(request.Identity.QueryGroup, request.OwnerFence, status, missing, raw, encoded)
 	switch status {
 	case ownership.FencedCASApplied:
+		if queryFreeAppliedWhole(request.Completion) && store.options.AppliedWhole != nil {
+			store.options.AppliedWhole(string(request.Completion.Kind))
+		}
 		return execution.ProgressCommitResult{Status: execution.ProgressCommitted}, nil
 	case ownership.FencedCASConflict:
-		return execution.ProgressCommitResult{Status: execution.ProgressConflict}, nil
+		return commitConflict(execution.SkipRefusalCASConflict), nil
 	case ownership.FencedCASStaleOwner:
 		return execution.ProgressCommitResult{Status: execution.ProgressStaleOwner}, nil
 	case ownership.FencedCASContentMoved:
@@ -510,7 +646,11 @@ func shouldFoldRecentGap(
 		// fact -- no-data, expired ranges -- have to keep seeing it: the cost of
 		// one gap too many is one extra evaluation, and the cost of one too few
 		// is a miss nobody can see.
-		return completion.Evidence == nil || !completion.Evidence.FullyApplied()
+		//
+		// Not folded, the completion moves neither the last full Slot nor the
+		// gap; the continuity anchor reads it from the completion summary
+		// (ContinuityAnchor).
+		return !queryFreeAppliedWhole(completion)
 	case execution.CompletionPartialGap, execution.CompletionTerminal:
 		return true
 	case execution.CompletionUnavailable:
@@ -555,22 +695,32 @@ func (store *Store) observeSupersededProjection(
 	queryGroup execution.QueryGroupIdentity,
 	persisted execution.UnfinishedSlotProjection,
 	request execution.UnfinishedSlotProjection,
+	replaced bool,
 ) {
-	if store.options.Observer == nil {
-		return
-	}
 	var fields []string
 	if persisted.Contract != request.Contract {
-		fields = append(fields, "contract")
+		fields = append(fields, SupersededContract)
 	}
 	if persisted.EarliestQueryDeadlineUnixMilli != request.EarliestQueryDeadlineUnixMilli {
-		fields = append(fields, "deadline")
+		fields = append(fields, SupersededDeadline)
 	}
 	if persisted.KeepUntilUnixMilli != request.KeepUntilUnixMilli {
-		fields = append(fields, "keep_until")
+		fields = append(fields, SupersededKeepUntil)
 	}
 	if !persisted.DuePlanTargets.Equal(request.DuePlanTargets) {
-		fields = append(fields, "due_plan_targets")
+		fields = append(fields, SupersededDuePlanTargets)
+	}
+	// Counted once the write replaced the projection - a refused write, or
+	// one whose outcome is unknown, replaced nothing and is tried again - and
+	// whether or not anything observes: the line is the only other trace of
+	// a supersede, and progress_committed is no stage of observation_total.
+	if replaced && store.options.Superseded != nil {
+		for _, field := range fields {
+			store.options.Superseded(field)
+		}
+	}
+	if store.options.Observer == nil {
+		return
 	}
 	defer func() { _ = recover() }()
 	store.options.Observer.Observe(ctx, observability.Observation{
@@ -588,14 +738,14 @@ func (store *Store) observeSupersededProjection(
 // cursor to the successor the completed facts prove. A later requested Slot
 // means the abandoned Slot was skipped, so it is first recorded in the recent
 // gap summary exactly as a GAP_SKIPPED completion would be; an earlier one
-// means the new grid still reaches that time, so nothing is recorded. A
-// requested Slot that is not the proven successor conflicts and nothing is
-// written.
+// means the new grid still reaches that time, so nothing is recorded. It
+// returns the proven successor: a requested Slot that is not it conflicts,
+// the cursor left where it was, and nothing is written.
 func (store *Store) abandonUnfinishedSlot(
 	ctx context.Context,
 	current *execution.ScheduleProgress,
 	requested execution.EvaluationTime,
-) (bool, error) {
+) (execution.EvaluationTime, error) {
 	abandoned := current.NextSlot
 	current.UnfinishedSlot = nil
 	if requested > abandoned {
@@ -606,13 +756,12 @@ func (store *Store) abandonUnfinishedSlot(
 	}
 	next, err := store.resolveCurrentNextSlot(ctx, *current)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	if next != requested {
-		return true, nil
+	if next == requested {
+		current.NextSlot = next
 	}
-	current.NextSlot = next
-	return false, nil
+	return next, nil
 }
 
 func (store *Store) resolveCurrentNextSlot(
@@ -657,6 +806,11 @@ func encodeValidated(progress execution.ScheduleProgress) ([]byte, error) {
 			schema = schemaRangeV2
 		}
 		progress.LastCompletion = rangeLastCompletion(progress.LastCompletion)
+		// Nor which Plans consumed their pieces' sources, which the range
+		// decoder before it rejects: after the range a Plan whose own records
+		// are gone or older than its sources reads them again (016 B9 6.1,
+		// known scope).
+		progress.SourcesConsumed = nil
 	}
 	raw, err := json.Marshal(envelope{Schema: schema, Progress: progress})
 	if err == nil && progress.UnfinishedRange != nil && len(raw) > execution.MaxExpiredRangeProjectionBytes {
@@ -838,10 +992,18 @@ func (store *Store) SkipPrunedRange(ctx context.Context, request execution.Progr
 	if err != nil {
 		return execution.ProgressSkipResult{}, err
 	}
-	raw, missing, err := store.options.Control.ReadControl(ctx, request.Identity.QueryGroup, name)
-	if err != nil {
-		return execution.ProgressSkipResult{Status: execution.ProgressRetryableIO}, nil
-	}
+	return fencedWrite(ctx, store, ProgressReadSkip, request.Identity.QueryGroup, name, request.OwnerFence,
+		execution.ProgressSkipResult{Status: execution.ProgressRetryableIO},
+		func(result execution.ProgressSkipResult) bool { return result.Status == execution.ProgressConflict },
+		func(raw []byte, missing bool) (execution.ProgressSkipResult, error) {
+			return store.skipPrunedRangeOn(ctx, request, name, raw, missing)
+		})
+}
+
+// skipPrunedRangeOn is SkipPrunedRange on the record raw (missing when there
+// is none).
+func (store *Store) skipPrunedRangeOn(ctx context.Context, request execution.ProgressSkipPrunedRequest, name string, raw []byte,
+	missing bool) (execution.ProgressSkipResult, error) {
 	if missing {
 		return execution.ProgressSkipResult{Status: execution.ProgressConflict, Refusal: execution.SkipRefusalProgressMissing}, nil
 	}
@@ -873,6 +1035,9 @@ func (store *Store) SkipPrunedRange(ctx context.Context, request execution.Progr
 	// before the cursor are gone from the timeline. The two facts about
 	// records are not anchors and survive it, as they survive any skip.
 	noteDataAndEmptyRun(&next, current, execution.CompletionGapSkipped, request.ExpectedNextSlot)
+	// Nor is which Plans consumed their pieces' sources: a pruned Slot is not
+	// a source read again.
+	next.SourcesConsumed = current.SourcesConsumed
 	encoded, err := encode(next)
 	if err != nil {
 		return execution.ProgressSkipResult{}, err
@@ -881,6 +1046,7 @@ func (store *Store) SkipPrunedRange(ctx context.Context, request execution.Progr
 		Fence: request.OwnerFence, Namespace: name,
 		ExpectedMissing: false, Expected: raw, Value: encoded, TTL: 0,
 	})
+	store.settleWrite(request.Identity.QueryGroup, request.OwnerFence, status, false, raw, encoded)
 	switch status {
 	case ownership.FencedCASApplied:
 		return execution.ProgressSkipResult{Status: execution.ProgressCommitted, InFlightSlot: inFlight}, nil
@@ -907,5 +1073,6 @@ func (store *Store) observeAbandonedSlot(ctx context.Context, request execution.
 	}, observability.OperationWrite, observability.SlotSkippedFacts{
 		Path: observability.SlotSkippedProgressStore, FirstSlot: evaluation, LastSlot: evaluation, SlotCount: 1,
 		Reason: contract.ReasonGapSkipped, GapGuard: observability.SkipGapProgressOnly,
+		PlanScope: abandoned.DuePlanTargets.PlanScope(),
 	})
 }

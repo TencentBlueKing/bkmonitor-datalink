@@ -16,13 +16,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/inputslice"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // readAheadEnd is how a read ahead ended: handed to the Slot, or let go
 // because the next slice was another, because it yielded to a reservation of
-// the Slot's own, or because it failed before it was handed on.
+// the Slot's own, or because it failed before it was handed on; or refused,
+// its read having ended with its context ended (context_ended): what it
+// answered then may be short of the read, and is not taken for it.
 type readAheadEnd int
 
 const (
@@ -30,8 +34,26 @@ const (
 	readAheadOtherLeaf
 	readAheadYielded
 	readAheadFailed
+	readAheadContextEnded
 	readAheadEnds
 )
+
+// ErrReadAheadContextEnded is a read ahead the Slot had taken on whose read
+// ended with its context ended: its series are the Slot's already, and what
+// came after them may be missing, so the Slot fails rather than complete on
+// part of a slice - by its own name, READ_AHEAD_CONTEXT_ENDED, on the query
+// line and the Slot's alike (QueryFailure).
+var ErrReadAheadContextEnded error = readAheadContextEndedError{}
+
+type readAheadContextEndedError struct{}
+
+func (readAheadContextEndedError) Error() string {
+	return "alarmd worker: a slice read ahead ended with its context ended"
+}
+
+func (readAheadContextEndedError) QueryFailure() (string, string) {
+	return observability.QueryFailureCategoryDelivery, contract.ReasonReadAheadContextEnded
+}
 
 // sliceReadAheadOff, set only by the alarmd_measure build, reads every slice
 // on the Slot's goroutine: the measurement's reading without the read ahead.
@@ -49,7 +71,7 @@ var sliceReadWidthForMeasurement atomic.Int32
 var readAheadWaitsForMeasurement atomic.Pointer[func(waited time.Duration)]
 
 // windowSizesForMeasurement, set only by the alarmd_measure build, is told
-// each window's bytes (windows.bytes) and series as it is let go: the
+// each window's bytes (stream.fill.bytes) and series as it is let go: the
 // measurement's reading of the windows' sizes.
 var windowSizesForMeasurement atomic.Pointer[func(bytes uint64, series int)]
 
@@ -95,6 +117,9 @@ type sliceReadAhead struct {
 	held       uint64
 	completion execution.QueryExecutionCompletion
 	err        error
+	// contextEnded is a read that ended with its context ended: what it
+	// answered may be short of the read (readAheadContextEnded).
+	contextEnded bool
 }
 
 // startSliceReadAheads reads ahead the slices after the one the Slot is on,
@@ -145,16 +170,48 @@ func (stream *streamedExecution) startSliceReadAhead(ctx context.Context, reques
 		cancel: cancel, done: make(chan struct{}), targets: stream.ResolvedTargets(), groups: stream.ResolvedScopeGroups()}
 	ahead.changed = sync.NewCond(&ahead.mu)
 	request.Slice = leaf.Slice
+	// Read while the slice before completed: never the Slot's first read.
+	request.FollowingRead = true
 	ahead.contract = request.Contract
 	stream.aheads = append(stream.aheads, ahead)
+	// Begun as the read before ended: the Slot's own read is not in flight.
+	stream.handRead(0, true)
 	query := stream.coordinator.ports.Query
 	go func() {
 		defer close(ahead.done)
 		completion, err := query.Execute(readCtx, request, ahead)
 		ahead.mu.Lock()
 		ahead.completion, ahead.err = completion, err
+		ahead.contextEnded = readCtx.Err() != nil
 		ahead.mu.Unlock()
 	}()
+}
+
+// handRead is every slice read handed out, as it is handed and before it can
+// begin: the Slot's own read on its one stream, a slice handed to one of k
+// consumers, or a read ahead begun (readAhead). It counts the read by how
+// many reads are in flight with it: own, the Slot's own read (1 when it is
+// that read), and every read ahead not yet ended, this one included (015
+// O1). A Slot whose reads ahead keep up reads at its width; one whose reads
+// wait on it, at 1. It tells sliceReadHandedForTest of it: with k consumers
+// on the dispatch's goroutine, in its order with the slices it holds. A read
+// handed any other way is neither counted nor seen by the cases that hold
+// the dispatch to handing none while a slice waits.
+func (stream *streamedExecution) handRead(own int, readAhead bool) {
+	if note := sliceReadHandedForTest.Load(); note != nil {
+		(*note)(readAhead)
+	}
+	flying := own
+	for _, ahead := range stream.aheads {
+		select {
+		case <-ahead.done:
+		default:
+			flying++
+		}
+	}
+	stream.sharedMu.Lock()
+	stream.readsInFlight[min(max(flying, 1), len(stream.readsInFlight))-1]++
+	stream.sharedMu.Unlock()
 }
 
 func (ahead *sliceReadAhead) Begin(ctx context.Context, header execution.InternalExecutionHeader) error {
@@ -180,8 +237,23 @@ func (ahead *sliceReadAhead) ResolvedScopeGroups() execution.ScopeGroupMembershi
 // read's end once it is let go. A read that waits keeps what it took and
 // reads no more of its answer; it is woken when the Slot takes it on or lets
 // it go. Caller holds ahead.mu.
-func (ahead *sliceReadAhead) keep(ctx context.Context, bytes uint64) (*streamedExecution, error) {
+func (ahead *sliceReadAhead) keep(ctx context.Context, bytes uint64) (pass *streamedExecution, err error) {
 	var waitedFrom time.Time
+	defer func() {
+		if !waitedFrom.IsZero() {
+			ahead.countWait(waitedFrom, time.Now(), readAheadWaitOutcome(pass, err, ahead.stopped))
+		}
+	}()
+	defer func() {
+		if !waitedFrom.IsZero() && ahead.stream != nil {
+			waited := time.Since(waitedFrom).Milliseconds()
+			for longest := ahead.stream.readAheadWaitMax.Load(); waited > longest; longest = ahead.stream.readAheadWaitMax.Load() {
+				if ahead.stream.readAheadWaitMax.CompareAndSwap(longest, waited) {
+					break
+				}
+			}
+		}
+	}()
 	if note := readAheadWaitsForMeasurement.Load(); note != nil {
 		defer func() {
 			if !waitedFrom.IsZero() {
@@ -206,15 +278,94 @@ func (ahead *sliceReadAhead) keep(ctx context.Context, bytes uint64) (*streamedE
 		}
 		if waitedFrom.IsZero() {
 			waitedFrom = time.Now()
+			if ahead.stream != nil {
+				ahead.stream.readAheadWaitBegan(waitedFrom)
+			}
 		}
 		ahead.changed.Wait()
 	}
 }
 
-// fitsShare reports whether bytes more fit the stream's share beside all it
-// holds, its reads ahead included, read from the read's goroutine
-// (retainedNow). Reads ahead judging at once may each pass with one batch:
-// the Slot's own reservation past the share then has them yield.
+// readAheadWaitOutcome is how a wait for room ended, an index of
+// observability.SliceReadAheadWaitOutcomes: kept, passed, stopped, canceled.
+func readAheadWaitOutcome(pass *streamedExecution, err error, stopped bool) int {
+	switch {
+	case err == nil && pass == nil:
+		return 0
+	case pass != nil:
+		return 1
+	case stopped:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// ReadAheadWaitCounter is told of every wait of a read ahead for room as it
+// ends, however its Slot ends - a read let go as the Slot ends waits past
+// the Slot's usage, and one whose Slot fails has none: by how it ended and
+// how long it took (observability.SliceReadAheadWaitOutcomes,
+// SliceReadAheadWaitDurations); and of the Slot time with at least one read
+// ahead waiting, as the last of them ends. The metric recorder is one.
+type ReadAheadWaitCounter interface {
+	RecordReadAheadWait(outcome, duration string, waited time.Duration)
+	RecordReadAheadWaiting(waited time.Duration)
+}
+
+// countWait tells the counter of one wait for room that began at from and
+// ended at to, and, the last of the stream's to end, of its time with one
+// waiting.
+func (ahead *sliceReadAhead) countWait(from, to time.Time, outcome int) {
+	var counter ReadAheadWaitCounter
+	if ahead.coordinator != nil {
+		counter = ahead.coordinator.ports.ReadAheadWaits
+	}
+	waited := to.Sub(from)
+	if counter != nil {
+		counter.RecordReadAheadWait(observability.SliceReadAheadWaitOutcomes[outcome],
+			observability.SliceReadAheadWaitDurations[observability.SliceReadAheadWaitDuration(waited)], waited)
+	}
+	if ahead.stream == nil {
+		return
+	}
+	if waiting, last := ahead.stream.readAheadWaitEnded(to); last && counter != nil {
+		counter.RecordReadAheadWaiting(waiting)
+	}
+}
+
+// readAheadWaitBegan and readAheadWaitEnded keep the time at least one read
+// ahead of the stream waits for room: from the first of them to begin while
+// none waits, to the last to end.
+func (stream *streamedExecution) readAheadWaitBegan(at time.Time) {
+	stream.readAheadWaitingMu.Lock()
+	defer stream.readAheadWaitingMu.Unlock()
+	if stream.readAheadWaitingNow == 0 {
+		stream.readAheadWaitingSince = at
+	}
+	stream.readAheadWaitingNow++
+}
+
+// readAheadWaitEnded ends one wait and, when it was the last of the
+// stream's, reports the time since the first of them began.
+func (stream *streamedExecution) readAheadWaitEnded(at time.Time) (time.Duration, bool) {
+	stream.readAheadWaitingMu.Lock()
+	defer stream.readAheadWaitingMu.Unlock()
+	if stream.readAheadWaitingNow == 0 {
+		return 0, false
+	}
+	stream.readAheadWaitingNow--
+	if stream.readAheadWaitingNow > 0 {
+		return 0, false
+	}
+	return max(at.Sub(stream.readAheadWaitingSince), 0), true
+}
+
+// fitsShare reports whether bytes more fit the Slot's side of its share -
+// half of it, the other half the windows its apply goroutine writes (014
+// next9 4) - beside all the Slot's side holds, its reads ahead included, read
+// from the read's goroutine (retainedNow). Reads ahead judging at once may
+// each pass with one batch: the Slot's own reservation past the share then
+// has them yield.
 func (ahead *sliceReadAhead) fitsShare(bytes uint64) bool {
 	share := ahead.coordinator.qgShareBytes()
 	if share == 0 || ahead.stream == nil {
@@ -224,7 +375,12 @@ func (ahead *sliceReadAhead) fitsShare(bytes uint64) bool {
 	for phase := range ahead.stream.retainedNow {
 		held += ahead.stream.retainedNow[phase].Load()
 	}
-	return held+bytes <= share
+	// The Slot's side of the share: what the windows in flight give back as
+	// they land is the apply side's half, as the slice limit counts it
+	// (sliceLimit), and so is what the apply side holds, which retainedNow
+	// does not carry.
+	held -= min(ahead.stream.inflightHeld.Load(), held)
+	return held+bytes <= share/2
 }
 
 // ConsumeSeries keeps the batch, its bytes taken as the stream would charge
@@ -338,14 +494,26 @@ func (stream *streamedExecution) letGoReadAheads(end readAheadEnd) {
 }
 
 // letGoReadAhead lets every read ahead go as the Slot ends, uncounted: a
-// Slot that ends reports no usage.
+// Slot that ends reports no usage. The contexts of the reads replayed end
+// here too: each is a child of the Slot's, which is the Query Group's
+// runner's - the scheduler gives a Slot no context of its own to cancel -
+// and one never cancelled stays among the runner's children, with all the
+// Slot's context carries, for as long as the runner runs.
 func (stream *streamedExecution) letGoReadAhead() {
+	for _, cancel := range stream.replayedCancels {
+		cancel()
+	}
+	stream.replayedCancels = nil
 	aheads := stream.aheads
 	stream.aheads = nil
 	for _, ahead := range aheads {
 		ahead.stop()
 	}
 }
+
+// readAheadYieldWindowBound is the phase a window cut to fit beside the
+// reads ahead yields them in: no reservation was refused there.
+const readAheadYieldWindowBound = "window_bound"
 
 // yieldReadAhead lets go every read ahead that keeps bytes, for a
 // reservation they may stand in the way of, and says whether the caller
@@ -354,18 +522,44 @@ func (stream *streamedExecution) letGoReadAhead() {
 // keeps nothing - its query still waiting for an answer - stands in no
 // reservation's way and is kept: it waits for room when its answer comes
 // (keep). A reservation the Slot's own slice would get without the reads
-// ahead is never refused for them.
-func (stream *streamedExecution) yieldReadAhead() bool {
+// ahead is never refused for them. Each read let go is counted under phase,
+// the phase of the reservation it yielded to, with what it held and how many
+// slices it was from the one being read: which reservations the reads ahead
+// stand in the way of, and whether the far ones would have been enough.
+func (stream *streamedExecution) yieldReadAhead(phase string) bool {
+	if stream != nil && stream.yieldTo != nil {
+		// Asked of the stream that dispatches, as the apply side asks; a
+		// Slot ending meanwhile answers nothing let go.
+		reply := make(chan bool, 1)
+		select {
+		case stream.yieldTo <- yieldRequest{phase: phase, reply: reply}:
+		case <-stream.yieldDone:
+			return false
+		}
+		select {
+		case yielded := <-reply:
+			return yielded
+		case <-stream.yieldDone:
+			return false
+		}
+	}
 	if stream == nil || len(stream.aheads) == 0 {
 		return false
 	}
+	counted := slices.Index(observability.SliceReadAheadYieldPhases[:], phase)
+	if counted < 0 {
+		counted = len(observability.SliceReadAheadYieldPhases) - 1
+	}
 	var keeping, waiting []*sliceReadAhead
-	for _, ahead := range stream.aheads {
+	for index, ahead := range stream.aheads {
 		ahead.mu.Lock()
 		held := ahead.held
 		ahead.mu.Unlock()
 		if held > 0 {
 			keeping = append(keeping, ahead)
+			stream.readAheadYields[counted]++
+			stream.readAheadYieldedBytes += held
+			stream.readAheadYieldDistanceMax = max(stream.readAheadYieldDistanceMax, uint64(index+1))
 		} else {
 			waiting = append(waiting, ahead)
 		}
@@ -385,27 +579,57 @@ func (stream *streamedExecution) yieldReadAhead() bool {
 // goroutine; otherwise the read's completion and error are the slice's, a
 // slice overflow among them, handled as a read the Slot made would be.
 func (stream *streamedExecution) replayReadAhead(ctx context.Context, leaf inputslice.Leaf) (execution.QueryExecutionCompletion, error, bool) {
-	if len(stream.aheads) == 0 {
+	ahead := stream.takeReadAhead(leaf)
+	if ahead == nil {
 		return execution.QueryExecutionCompletion{}, nil, false
+	}
+	return stream.replayAhead(ctx, ahead)
+}
+
+// readAheadOut says a read ahead of leaf is out and not taken yet: the
+// consumer handed leaf takes it (takeReadAhead). On the stream that
+// dispatches the Slot's slices.
+func (stream *streamedExecution) readAheadOut(leaf inputslice.Leaf) bool {
+	return slices.ContainsFunc(stream.aheads, func(ahead *sliceReadAhead) bool { return ahead.leaf.ID == leaf.ID })
+}
+
+// takeReadAhead takes the read ahead of leaf off the Slot's, nil when none
+// is there or the one there failed or ran out of its context - let go and
+// counted. On the stream that dispatches the Slot's slices: a consumer is
+// handed the read ahead of the slice it consumes (replayAhead).
+func (stream *streamedExecution) takeReadAhead(leaf inputslice.Leaf) *sliceReadAhead {
+	if len(stream.aheads) == 0 {
+		return nil
 	}
 	// None for leaf: the slices pending changed - a split - or its read
 	// ahead yielded. The reads ahead of the slices after it are kept for
 	// startSliceReadAheads to judge once leaf is read.
 	index := slices.IndexFunc(stream.aheads, func(ahead *sliceReadAhead) bool { return ahead.leaf.ID == leaf.ID })
 	if index < 0 {
-		return execution.QueryExecutionCompletion{}, nil, false
+		return nil
 	}
 	ahead := stream.aheads[index]
 	ahead.mu.Lock()
-	failed := ahead.err != nil
+	failed, ended := ahead.err != nil, ahead.err == nil && ahead.contextEnded
 	ahead.mu.Unlock()
 	stream.aheads = slices.Delete(stream.aheads, index, index+1)
-	if failed {
+	if failed || ended {
 		ahead.stop()
-		stream.readAheadEnds[readAheadFailed]++
-		return execution.QueryExecutionCompletion{}, nil, false
+		end := readAheadFailed
+		if ended {
+			end = readAheadContextEnded
+		}
+		stream.addShared(func() { stream.readAheadEnds[end]++ })
+		return nil
 	}
-	stream.readAheadEnds[readAheadReplayed]++
+	return ahead
+}
+
+// replayAhead consumes a read ahead taken off the Slot's into this stream:
+// the series it read so far, then the rest as it reads them, and comes back
+// with its completion.
+func (stream *streamedExecution) replayAhead(ctx context.Context, ahead *sliceReadAhead) (execution.QueryExecutionCompletion, error, bool) {
+	stream.addShared(func() { stream.readAheadEnds[readAheadReplayed]++ })
 	replayErr := func() error {
 		ahead.mu.Lock()
 		defer ahead.mu.Unlock()
@@ -438,11 +662,27 @@ func (stream *streamedExecution) replayReadAhead(ctx context.Context, leaf input
 		return execution.QueryExecutionCompletion{}, replayErr, true
 	}
 	// The Slot waits for the rest of the read here: the watchdog reads it as
-	// the input the Slot is reading.
+	// the input the Slot is reading. Its context is the Slot's, not the
+	// stream's: a consumer stopped as the Slot stops its consumers lets the
+	// read go, as the read it made itself would end with it.
 	execution.MarkStage(ctx, execution.SlotStageQuery)
-	<-ahead.done
+	select {
+	case <-ahead.done:
+	case <-ctx.Done():
+		ahead.stop()
+		return execution.QueryExecutionCompletion{}, ctx.Err(), true
+	}
+	// Its context ends with the Slot (letGoReadAhead), as a read the Slot
+	// made itself ends with the Slot's: what the read handed on is the
+	// Slot's now, and nothing of it is judged against a context that ended
+	// before the Slot did.
+	stream.addShared(func() { stream.replayedCancels = append(stream.replayedCancels, ahead.cancel) })
 	ahead.mu.Lock()
 	defer ahead.mu.Unlock()
 	ahead.give(ahead.held)
+	if ahead.err == nil && ahead.contextEnded {
+		stream.addShared(func() { stream.readAheadEnds[readAheadContextEnded]++ })
+		return execution.QueryExecutionCompletion{}, ErrReadAheadContextEnded, true
+	}
 	return ahead.completion, ahead.err, true
 }

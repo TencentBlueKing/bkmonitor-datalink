@@ -35,12 +35,19 @@ func runtimeExpiredZeroBridge(t *testing.T) (*productionReadHolds, *cutoverStall
 		t.Fatal("delay cutover did not create B")
 	}
 	f.queryGroup = next
-	f.runner = settledRunner(f.bundle, next)
+	f.runner = settledRunner(t, f.bundle, next)
 	f.session = f.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup).session
 	_ = runOneSlotFull(t, f)
 	p := f.progress(ctx)
 	if p.LastCompletion == nil || p.LastCompletion.Contract.ReadHoldMillis != 0 || p.LastDataSlot != p.LastCompletion.Slot {
-		t.Fatalf("no real h0 B completion: %+v", p)
+		var completion, gap any
+		if p.LastCompletion != nil {
+			completion = *p.LastCompletion
+		}
+		if p.CurrentOrRecentGap != nil {
+			gap = *p.CurrentOrRecentGap
+		}
+		t.Fatalf("no real h0 B completion: %+v; its last completion %+v; its gap %+v; clock %d", p, completion, gap, f.now().UnixMilli())
 	}
 	actual := f.bundle.dependencies.ReadHolds
 	control, ok := f.production.dependencies.Store.(readhold.Control)

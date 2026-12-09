@@ -349,8 +349,19 @@ func LevelFilter(scope Scope, versions, severities []string) (Filter, error) {
 // enumerationFilter is the strategy's alerts that carry a version, other
 // than the current version's and the buckets already seen: limit 1 of it
 // is the next bucket's sample.
-func enumerationFilter(scope Scope, current string, seen []Bucket) (Filter, error) {
-	mustNot := []any{term(labelVersion, current)}
+func enumerationFilter(scope Scope, current string, currentDigests []string, seen []Bucket) (Filter, error) {
+	// The current version is left out but for its alerts raised under facts
+	// the current Plans' events no longer carry: a digest that is none of
+	// currentDigests (editclose.NoteGroupingDrift decides them). An alert of
+	// it without a digest states no grouping and stays out, and so does the
+	// whole version where the Plans state no facts.
+	var currentVersion any = term(labelVersion, current)
+	if len(currentDigests) > 0 {
+		currentVersion = object{"bool": object{"filter": []any{term(labelVersion, current)},
+			"must_not": []any{object{"bool": object{"filter": []any{exists(labelDigest)},
+				"must_not": []any{terms(labelDigest, currentDigests)}}}}}}
+	}
+	mustNot := []any{currentVersion}
 	for _, bucket := range seen {
 		filter, not := bucket.clauses()
 		inner := object{"filter": filter}

@@ -88,11 +88,13 @@ func retainRuntimeExecutableCatalog(
 	seenPlans := make(map[execution.PlanKey]struct{})
 	lastGoodPlans := indexLastGoodPlans(lastGood)
 	// lastGoodFor is the strategy's last-good Plan when it may stand in for
-	// the one built this round, whole or Level by Level: built for the same
-	// identity as current, the facts this round's document compiled to. A
-	// last-good Plan of another identity is named and counted, and not used.
-	lastGoodFor := func(strategyID string, current execution.QueryPlanFacts) (lastGoodPlan, bool) {
-		entry, ok := lastGoodPlans[strategyID]
+	// the one built this round, whole or Level by Level: the same piece,
+	// built for the same identity as current, the facts this round's document
+	// compiled to. A last-good Plan of another identity is named and counted,
+	// and not used.
+	lastGoodFor := func(built FrozenPlan, current execution.QueryPlanFacts) (lastGoodPlan, bool) {
+		strategyID := built.Identity.StrategyID
+		entry, ok := lastGoodPiece(lastGoodPlans[strategyID], built.Key(), current)
 		if !ok {
 			return lastGoodPlan{}, false
 		}
@@ -146,7 +148,7 @@ func retainRuntimeExecutableCatalog(
 		if !fallBack {
 			return withhold()
 		}
-		entry, ok := lastGoodFor(strategyID, facts)
+		entry, ok := lastGoodFor(sourcePlan, facts)
 		if !ok {
 			return withhold()
 		}
@@ -233,7 +235,7 @@ func retainRuntimeExecutableCatalog(
 				disposition := terminalDisposition(sourcePlan.Identity.StrategyID, "PLAN", *terminal)
 				result.Dispositions = withoutAcceptedPlanDisposition(result.Dispositions, sourcePlan.Identity.StrategyID)
 				if RetainsLastGoodDefinition(disposition.Disposition) {
-					if entry, ok := lastGoodFor(sourcePlan.Identity.StrategyID, sourceGroup.QueryPlan); ok {
+					if entry, ok := lastGoodFor(sourcePlan, sourceGroup.QueryPlan); ok {
 						lastGoodCompiled, executable, err := runtimePlanIsTerminalFree(ctx, entry, compiler, stateSemantics)
 						if err != nil {
 							if err := compileFailed(sourcePlan, sourceGroup.QueryPlan, err, false, disposition); err != nil {
@@ -286,7 +288,7 @@ func retainRuntimeExecutableCatalog(
 			}
 			supplementedLevels := map[uint32]struct{}{}
 			if retainsLastGood {
-				if entry, ok := lastGoodFor(sourcePlan.Identity.StrategyID, sourceGroup.QueryPlan); ok {
+				if entry, ok := lastGoodFor(sourcePlan, sourceGroup.QueryPlan); ok {
 					_, executable, err := runtimePlanIsTerminalFree(ctx, entry, compiler, stateSemantics)
 					if err != nil {
 						if err := compileFailed(sourcePlan, sourceGroup.QueryPlan, err, false, terminalDispositions...); err != nil {

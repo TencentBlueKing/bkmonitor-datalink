@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/filterclose"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/newopens"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/obchannel"
@@ -39,9 +41,16 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/openepisodes"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimecrosscheck"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisscript"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/state"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategycache"
@@ -188,8 +197,42 @@ func TestKnownM0ReasonMapsToBoundedMetricValue(t *testing.T) {
 	if !strings.Contains(got, `reason_code="contract_deterministic"`) {
 		t.Fatalf("known M0 reason was not mapped to the bounded metric value:\n%s", got)
 	}
-	if strings.Contains(got, contract.ReasonRecordIdentityConflict) {
+	// The observation's reason_code label carries the class; the exact word
+	// stands only as slot_completed_reasons_total's own cell.
+	if strings.Contains(got, `reason_code="`+contract.ReasonRecordIdentityConflict+`"`) {
 		t.Fatalf("exact M0 reason leaked into metric labels:\n%s", got)
+	}
+}
+
+// Every word a Slot's end can be counted under is a cell at zero from the
+// start: the three words beside the catalogue and each catalogue code, none
+// twice.
+func TestEverySlotCompletedReasonIsACellFromTheStart(t *testing.T) {
+	t.Parallel()
+
+	recorder := NewRecorder(BuildInfo{})
+	got := scrape(t, recorder)
+	catalogue := contract.ReasonCatalogV2()
+	want := append(append([]string(nil), slotReasonWords...), func() []string {
+		codes := make([]string, 0, len(catalogue))
+		for _, definition := range catalogue {
+			codes = append(codes, definition.Code)
+		}
+		return codes
+	}()...)
+	seen := map[string]bool{}
+	for _, word := range want {
+		if seen[word] {
+			t.Fatalf("slot_completed reason %q is both a standing word and a catalogue code", word)
+		}
+		seen[word] = true
+		if line := `alarmd_slot_completed_reasons_total{reason="` + word + `"} 0`; !strings.Contains(got, line) {
+			t.Errorf("scrape lacks %s", line)
+		}
+	}
+	if len(want) != 136 || len(slotReasonCells()) != len(want) {
+		t.Fatalf("slot_completed reason cells = %d (built %d), want 136: three words and the catalogue's 133",
+			len(want), len(slotReasonCells()))
 	}
 }
 
@@ -248,6 +291,7 @@ const metricFamilySeriesDevelopmentLimit = 50000
 func TestCustomMetricFamilySeriesDevelopmentLimits(t *testing.T) {
 	recorder := NewRecorder(BuildInfo{})
 	bindBudgetSources(t, recorder)
+	bindEverySource(t, recorder)
 	populateAllCustomLabelCombinations(recorder)
 
 	bounds := customMetricFamilySeriesUpperBounds()
@@ -262,11 +306,24 @@ func TestCustomMetricFamilySeriesDevelopmentLimits(t *testing.T) {
 		}
 	}
 	for family := range descriptors {
-		if _, ok := bounds[family]; !ok {
+		_, ok := bounds[family]
+		_, pending := pendingSeriesUpperBounds[family]
+		if !ok && !pending {
 			t.Errorf("registered custom metric family %s has no series upper bound", family)
+		}
+		if ok && pending {
+			t.Errorf("metric family %s has a bound now: take it off pendingSeriesUpperBounds", family)
+		}
+	}
+	for family := range pendingSeriesUpperBounds {
+		if !descriptors[family] {
+			t.Errorf("pending family %s is registered no more: take it off pendingSeriesUpperBounds", family)
 		}
 	}
 	for family, got := range countCustomSeriesByFamily(t, recorder) {
+		if _, pending := pendingSeriesUpperBounds[family]; pending {
+			continue
+		}
 		if got > bounds[family] {
 			t.Errorf("metric family %s registered series = %d, theoretical maximum = %d", family, got, bounds[family])
 		}
@@ -352,6 +409,90 @@ func TestEveryFamilyIsAlarmdsAndCarriesNoConstantLabel(t *testing.T) {
 	}
 }
 
+// pendingSeriesUpperBounds are the families a Bind method registers that had
+// no bound when every Bind method was first bound here (11-17, B3): fleet,
+// object cache, observation memory and store census families, whose labels
+// come from their sources. Each is to be given a bound derived from where
+// its labels come from, and taken off; a family on it that gains a bound or
+// is registered no more fails the test until it is.
+//
+// RETIRE(0.7): the list goes when it is empty - every family on it given a
+// bound derived from its label source and taken off. The test fails for a
+// listed family that gains a bound or is registered no more, so the list
+// only shrinks.
+var pendingSeriesUpperBounds = map[string]string{
+	"alarmd_fleet_anomalies":                         "PENDING bound",
+	"alarmd_fleet_anomaly_oldest_age_seconds":        "PENDING bound",
+	"alarmd_fleet_checks":                            "PENDING bound",
+	"alarmd_fleet_degradations":                      "PENDING bound",
+	"alarmd_fleet_failures":                          "PENDING bound",
+	"alarmd_fleet_gaps":                              "PENDING bound",
+	"alarmd_fleet_handover_objects":                  "PENDING bound",
+	"alarmd_fleet_health":                            "PENDING bound",
+	"alarmd_fleet_losses":                            "PENDING bound",
+	"alarmd_fleet_objects":                           "PENDING bound",
+	"alarmd_fleet_partition_objects":                 "PENDING bound",
+	"alarmd_fleet_query_cooldown_objects":            "PENDING bound",
+	"alarmd_fleet_running_strategies":                "PENDING bound",
+	"alarmd_fleet_stalled_objects":                   "PENDING bound",
+	"alarmd_fleet_workers":                           "PENDING bound",
+	"alarmd_object_cache_decoded_ratio":              "PENDING bound",
+	"alarmd_object_cache_decoded_samples_total":      "PENDING bound",
+	"alarmd_observation_memory_admitted_bytes_total": "PENDING bound",
+	"alarmd_observation_memory_budget_held_bytes":    "PENDING bound",
+	"alarmd_observation_memory_budget_size_bytes":    "PENDING bound",
+	"alarmd_observation_memory_headroom_bytes":       "PENDING bound",
+	"alarmd_observation_memory_held_bytes":           "PENDING bound",
+	"alarmd_observation_memory_over_total":           "PENDING bound",
+	"alarmd_observation_memory_refused_total":        "PENDING bound",
+	"alarmd_store_census_exact":                      "PENDING bound",
+	"alarmd_store_census_family_bytes":               "PENDING bound",
+	"alarmd_store_census_family_keys":                "PENDING bound",
+	"alarmd_store_census_family_samples":             "PENDING bound",
+	"alarmd_store_census_keys":                       "PENDING bound",
+	"alarmd_store_census_timestamp_seconds":          "PENDING bound",
+}
+
+// bindEverySource binds each Bind method bindBudgetSources did not, as the
+// reference test does (describedRecorder), but with a source that answers
+// its zero value rather than panicking: a family a Bind method registers is
+// counted against its bound once it is added, with no list to add it to.
+func bindEverySource(t *testing.T, recorder *Recorder) {
+	t.Helper()
+	bound := map[string]bool{"BindCapacityLoad": true, "BindRetainedReservation": true, "BindSliceMemory": true,
+		"BindQueryPermits": true}
+	value := reflect.ValueOf(recorder)
+	for i := 0; i < value.NumMethod(); i++ {
+		method := value.Type().Method(i)
+		if !strings.HasPrefix(method.Name, "Bind") || bound[method.Name] {
+			continue
+		}
+		args := make([]reflect.Value, 0, method.Type.NumIn()-1)
+		for in := 1; in < method.Type.NumIn(); in++ {
+			param := method.Type.In(in)
+			switch param.Kind() {
+			case reflect.Func:
+				args = append(args, reflect.MakeFunc(param, func([]reflect.Value) []reflect.Value {
+					out := make([]reflect.Value, param.NumOut())
+					for index := range out {
+						out[index] = reflect.Zero(param.Out(index))
+					}
+					return out
+				}))
+			case reflect.Interface:
+				t.Fatalf("%s takes a %s, which this test cannot make", method.Name, param)
+			default:
+				args = append(args, reflect.Zero(param))
+			}
+		}
+		for _, out := range value.Method(i).Call(args) {
+			if err, _ := out.Interface().(error); err != nil {
+				t.Fatalf("%s: %v", method.Name, err)
+			}
+		}
+	}
+}
+
 func bindBudgetSources(t *testing.T, recorder *Recorder) {
 	t.Helper()
 	if err := recorder.BindCapacityLoad(func() CapacityLoad { return fullCapacityLoad() }); err != nil {
@@ -359,6 +500,9 @@ func bindBudgetSources(t *testing.T, recorder *Recorder) {
 	}
 	if err := recorder.BindRetainedReservation(func() uint64 { return 1 }); err != nil {
 		t.Fatalf("BindRetainedReservation() error = %v", err)
+	}
+	if err := recorder.BindSliceMemory(func() SliceMemoryReading { return SliceMemoryReading{} }); err != nil {
+		t.Fatalf("BindSliceMemory() error = %v", err)
 	}
 	if err := recorder.BindQueryPermits(func() QueryPermitOccupancy {
 		return QueryPermitOccupancy{
@@ -557,14 +701,25 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("state_retained_share_approaching_slots_total"): 1,
 		fqName("worker_input_slices_total"):                    2,
 		fqName("worker_sliced_slots_total"):                    1,
-		fqName("worker_first_seen_unseen_total"):               2,
+		fqName("slot_apply_wait_seconds_total"):                1,
+		fqName("slot_land_seconds_total"):                      1,
+		fqName("slot_apply_overlap_seconds_total"):             1,
+		fqName("worker_first_seen_candidates_total"):           len(observability.FirstSeenVerdicts),
+		fqName("worker_pool_over_releases_total"):              len(observability.PoolOverReleaseKinds),
 		fqName("worker_slice_read_ahead_total"):                len(observability.SliceReadAheadOutcomes),
-		fqName("worker_input_slice_timeouts_total"):            len(observability.InputSliceTimeoutOutcomes),
+		fqName("worker_series_not_evaluated_total"):            len(observability.SeriesNotEvaluatedFamilies),
+		fqName("worker_slice_read_ahead_yields_total"):         len(observability.SliceReadAheadYieldPhases),
+		fqName("slot_window_zero_bound_cuts_total"):            len(observability.WindowZeroBoundReasons),
+		fqName("slot_window_accounting_clamped_slots_total"):   len(observability.WindowAccountingClamps),
+		fqName("worker_input_slice_timeouts_total"):            len(observability.InputSliceTimeoutOutcomes) * len(observability.InputSliceTimeoutCauses),
 		fqName("worker_input_slice_shapes_total"):              len(observability.InputSliceShapeOutcomes),
+		fqName("worker_input_slice_consumers_total"):           len(observability.InputSliceConsumersFromSources),
 		fqName("worker_no_data_stage_ahead_total"):             len(observability.NoDataStageAheadOutcomes),
 		fqName("worker_no_data_groups_staged_ahead_total"):     1,
 		fqName("worker_no_data_stage_ahead_differs_total"):     len(nodata.StagedDiffersReasons),
 		fqName("state_write_reuse_total"):                      len(observability.AllStateWriteReuseClasses()) * len(observability.AllStateWriteReuseStored()),
+		fqName("state_series_class_total"):                     len(observability.AllStateSeriesClasses()) * len(observability.AllStateSeriesKinds()),
+		fqName("state_series_not_written_total"):               len(observability.AllStateNotWrittenReasons()),
 		fqName("state_already_applied_total"):                  len(observability.AllStateAlreadyAppliedSites()) * len(observability.AllStateAlreadyAppliedKinds()),
 		fqName("state_version_conflict_total"):                 len(observability.AllStateAlreadyAppliedSites()) * len(observability.AllStateVersionConflictKinds()),
 		fqName("source_observation_total"):                     len(observability.AllSourceKinds()) * len(phaseTwoSourceResults) * len(observability.AllReasons(observability.ComponentControlPlane)),
@@ -580,6 +735,17 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("ownership_refusals_total"):                     len(ownershipRefusalSites) * len(ownership.RefusalReasons),
 		fqName("capacity_budget"):                              len(phaseTwoBudgets) - 1,
 		fqName("capacity_reserved"):                            1,
+		fqName("worker_slice_memory_groups"):                   2,
+		fqName("worker_slice_memory_entries"):                  3,
+		fqName("ownership_assignment_sweeps_total"):            len(observability.AssignmentSweepTriggers) * 2,
+		fqName("ownership_assignment_sweep_scan_pages_total"):  1,
+		fqName("worker_slice_shape_leaves_max"):                1,
+		fqName("state_segment_members_left_total"):             len(observability.AllStateSeriesKinds()),
+		fqName("worker_slice_reads_in_flight"):                 histogramSeries(1, 5),
+		fqName("worker_input_slice_timeout_deepening"):         histogramSeries(1, 10),
+		fqName("worker_input_slice_values_total"):              len(observability.InputSliceValuesOutcomes) * len(observability.InputSliceValuesCuts),
+		fqName("worker_input_slice_values_seconds"):            histogramSeries(1, 6),
+		fqName("slot_windowed_total"):                          3,
 		fqName("container_memory_limit_bytes"):                 len(capacitySources) + 1,
 		fqName("container_cpu_cores"):                          len(capacitySources) + 1,
 		fqName("container_memory_used_bytes"):                  1,
@@ -674,15 +840,21 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		// the flow: two label-free histograms (bounds, +Inf, sum, count; the
 		// query duration has 10 bounds, the decision lag 15), six failure
 		// reasons, one label-free counter
-		fqName("access_query_duration_seconds"):    13,
-		fqName("access_query_answer_bytes"):        histogramSeries(len(observability.PhysicalQueryOutcomes), 12),
-		fqName("access_query_answer_series"):       histogramSeries(len(observability.PhysicalQueryOutcomes), 11),
-		fqName("access_query_answer_records"):      histogramSeries(len(observability.PhysicalQueryOutcomes), 14),
-		fqName("access_query_answer_seconds"):      histogramSeries(len(observability.PhysicalQueryOutcomes), len(QueryAnswerBuckets)),
-		fqName("slot_decision_lag_seconds"):        18,
-		fqName("access_query_failure_total"):       7,
-		fqName("output_events_rejected_all_total"): 1,
-		fqName("access_response_codec_total"):      3 * 3 * 4,
+		fqName("access_query_duration_seconds"):     13,
+		fqName("access_query_answer_bytes"):         histogramSeries(len(observability.PhysicalQueryOutcomes), 12),
+		fqName("access_query_answer_series"):        histogramSeries(len(observability.PhysicalQueryOutcomes), len(QueryAnswerSeriesBuckets)),
+		fqName("access_query_answer_records"):       histogramSeries(len(observability.PhysicalQueryOutcomes), 14),
+		fqName("access_query_answer_seconds"):       histogramSeries(len(observability.PhysicalQueryOutcomes), len(QueryAnswerBuckets)),
+		fqName("access_query_answer_phase_seconds"): histogramSeries(len(observability.PhysicalQueryOutcomes)*len(QueryAnswerPhases), len(QueryAnswerBuckets)),
+		fqName("slot_decision_lag_seconds"):         18,
+		fqName("access_query_failure_total"):        7,
+		// one series a reason, observability.PointDropReasons
+		fqName("access_query_points_dropped_total"): len(observability.PointDropReasons),
+		// one series a side, SharedFrameWaitSides
+		fqName("access_shared_frame_wait_seconds_total"): len(SharedFrameWaitSides),
+		fqName("access_query_request_end_total"):         len(observability.QueryRequestEndOutcomes),
+		fqName("output_events_rejected_all_total"):       1,
+		fqName("access_response_codec_total"):            3 * 3 * 4,
 		// One per source answered through Elasticsearch terms.
 		fqName("uq_answer_truncated_total"): 4,
 		// attempt, no_attempt_reason, no_attempts, other.
@@ -700,6 +872,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("expired_slots_finalized_total"):                2,
 		fqName("unfinished_slots_abandoned_total"):             1,
 		fqName("share_refusal_gaps_total"):                     1,
+		fqName("slot_gaps_total"):                              (len(observability.QueryFreeCompletionKinds) + 1) * (len(observability.QueryFreeCompletionCauses) + 1),
 		fqName("execute_return_total"):                         6,
 		fqName("progress_completed_total"):                     7,
 		fqName("progress_completion_causes_total"):             2 * (len(observability.ProgressCompletionCauses) + 2) * observability.NormalizedReasonCount() * 2,
@@ -715,6 +888,12 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("schedule_timeline_bytes_max"):                  1,
 		fqName("schedule_timeline_bytes"):                      histogramSeries(1, len(scheduleTimelineBytesBuckets)),
 		fqName("schedule_segments_pruned_total"):               1,
+		// Every operation, waited or not, and cohort; the seconds by
+		// operation and cohort.
+		fqName("scheduler_execution_slot_waits_total"):        len(observability.ExecutionSlotWaitOperations) * 2 * len(dispatchTurnawayCohorts),
+		fqName("scheduler_execution_slot_wait_seconds_total"): len(observability.ExecutionSlotWaitOperations) * len(dispatchTurnawayCohorts),
+		// Every operation a slow attempt is counted under.
+		fqName("slot_execute_slow_total"): len(observability.SlotExecuteSlowOperations),
 		// Two fixed results each, and the two are separate metrics on purpose:
 		// rotations and object-turns are different populations counted at
 		// different rates, and one metric holding both invites a ratio between
@@ -745,15 +924,19 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		// settled, unsettled and failed, with the gate.
 		fqName("view_gate_lease_renewal_total"): 3,
 		// The Worker's side: closed failure and refusal words plus other.
-		fqName("view_client_connected"):        1,
-		fqName("view_installed_revision"):      1,
-		fqName("view_objects_missing"):         1,
-		fqName("view_install_total"):           len(viewClientInstallKinds) + 1,
-		fqName("view_install_failure_total"):   len(viewClientInstallFailures) + 1,
-		fqName("view_snapshot_request_total"):  1,
-		fqName("view_client_refusal_total"):    len(viewClientRefusals) + 1,
-		fqName("view_client_connection_total"): 1,
-		fqName("view_discovery_miss_total"):    len(viewClientDiscoveryMisses) + 1,
+		fqName("view_client_connected"):       1,
+		fqName("view_installed_revision"):     1,
+		fqName("view_objects_missing"):        1,
+		fqName("view_install_total"):          len(viewClientInstallKinds) + 1,
+		fqName("view_install_failure_total"):  len(viewClientInstallFailures) + 1,
+		fqName("view_snapshot_request_total"): 1,
+		// 015 R1: the snapshots a heartbeat ahead of the view asked for, and
+		// how long ago the Leader was heard.
+		fqName("view_heartbeat_version_ahead_total"): 1,
+		fqName("control_view_heard_age_seconds"):     1,
+		fqName("view_client_refusal_total"):          len(viewClientRefusals) + 1,
+		fqName("view_client_connection_total"):       1,
+		fqName("view_discovery_miss_total"):          len(viewClientDiscoveryMisses) + 1,
 		// Audited dispatches only -- one Query Group per generation -- which is
 		// why it is its own metric and not a cell on due_index_prediction_total,
 		// whose four cells mix a sampled population with a full one.
@@ -776,8 +959,10 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("object_catalog_written_bytes_total"): 2,
 		// One series per rollout position, all four always emitted so the
 		// graph survives a cutover instead of a series vanishing at it.
-		fqName("canonical_encoding_calls_total"):          2,
+		fqName("canonical_encoding_calls_total"):          3,
 		fqName("canonical_encoding_records_shadow_total"): 2,
+		fqName("canonical_encoder_divergences_total"):     4,
+		fqName("canonical_encoder_checked_total"):         4,
 		// Unlabelled: one count each.
 		fqName("dataset_record_ids_kept_runs_total"):              1,
 		fqName("dataset_record_ids_derived_outside_window_total"): 1,
@@ -795,6 +980,10 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("rebalance_planned_moves"):             1,
 		fqName("level_outcome_total"):                 3 + 3*len(observability.LevelOutcomeReasons()) + len(observability.RecoveryWithheldReasons),
 		fqName("shard_unaware_ready_replicas"):        1,
+		fqName("segment_skip_asked"):                  1,
+		fqName("segment_skip_held"):                   1,
+		fqName("segment_skip_unaware_ready_replicas"): 1,
+		fqName("state_segment_renew_script_seconds"):  histogramSeries(1, len(segmentRenewScriptBuckets)),
 		fqName("rebalance_gap"):                       1,
 		fqName("dispatch_queue_turnaways_total"):      len(dispatchTurnawayOutcomes) * len(dispatchTurnawayCohorts),
 		fqName("handover_drains_total"):               len(handoverDrainOutcomes()),
@@ -806,18 +995,56 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("state_superseded_total"):              len(observability.AllStateSupersededSites()) * len(observability.StateSupersededOperations),
 		fqName("rebalance_byte_overloaded_workers"):   1,
 		fqName("rebalance_byte_most_loaded_share"):    1,
-		fqName("rebalance_byte_unread_groups"):        1,
-		fqName("placement_unfit_total"):               1,
-		fqName("state_series_held"):                   1,
-		fqName("rebalance_paused_total"):              1,
-		fqName("control_read_round_trips_total"):      len(ControlReadKinds),
-		fqName("control_read_keys_total"):             len(ControlReadKinds),
-		fqName("control_record_reads_total"):          len(observability.RecordReadReasons),
-		fqName("control_record_cache_mismatch_total"): len(observability.RecordFields),
-		fqName("control_record_conflicts_total"):      2,
-		fqName("control_read_duration_seconds"):       histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
-		fqName("assignment_index_stale_rounds"):       1,
-		fqName("assignment_index_write_total"):        2,
+		// One series: the Levels a provable PARTIAL round wrote as a hole (016 B3b).
+		fqName("realtime_partial_unavailable_levels_total"): 1,
+		// One series a reason an early event closed with another (016 B5).
+		fqName("realtime_early_event_mismatches_total"): len(observability.RealtimeEarlyMismatchReasons()),
+		fqName("realtime_early_events_compared_total"):  len(observability.RealtimeEarlyComparedResults()),
+		fqName("realtime_early_points_total"):           len(observability.RealtimeEarlyPointResults()),
+		// One series a holding result, and one an outcome of a point, of the realtime input runtime (016 B6).
+		fqName("realtime_holds_total"):         len(realtimeruntime.HoldResults()),
+		fqName("realtime_points_total"):        len(realtimeruntime.PointOutcomes()),
+		fqName("realtime_catchups_total"):      len(realtimeruntime.CatchUpResults()),
+		fqName("realtime_coverage_gaps_total"): 1,
+		// One series a way a realtime period closes, and one a reason a period is read PARTIAL by (016 B8).
+		fqName("realtime_period_closes_total"):   len(realtimeperiod.ClosedByValues()),
+		fqName("realtime_partial_periods_total"): len(realtimeperiod.PeriodPartialReasons()),
+		// One histogram, and one series of clock skews, a path a realtime latency is counted on (016 B8).
+		fqName("realtime_latency_seconds"):           histogramSeries(len(realtimeperiod.LatencyPaths()), len(realtimeLatencyBuckets)),
+		fqName("realtime_latency_clock_skews_total"): len(realtimeperiod.LatencyPaths()),
+		fqName("realtime_early_slot_reads_total"):    len(observability.RealtimeEarlySlotReadResults()),
+		fqName("realtime_channel_reads_total"):       len(controlplane.RealtimeChannelReadResults()),
+		// One series a refresh result of a topic's reader, and one a detail a realtime Slot is read refused by (016 B6).
+		fqName("realtime_partition_refreshes_total"): len(realtimeruntime.RefreshResults()),
+		fqName("realtime_slots_refused_total"):       len(realtimeperiod.RefusalDetails()),
+		fqName("realtime_route_switches_total"):      len(controlplane.RealtimeRouteDirections()),
+		// One series a reason a realtime Query Group is split further by (016 B9 section 11, 3c).
+		fqName("realtime_piece_splits_total"): len(controlplane.RealtimePieceSplitReasons()),
+		// One series a result a Leader's read of the realtime groups' readings went by (016 B9 section 11, 3c).
+		fqName("realtime_series_plan_reads_total"): len(controlplane.SeriesPlanReadResults()),
+		// One series a kind and result a piece took up its sources by, and one a reason a Slot read what its group
+		// consumed itself (016 B9 6.1).
+		fqName("realtime_piece_inherited_total"):      len(observability.PieceInheritedKinds()) * len(observability.PieceInheritedResults()),
+		fqName("realtime_piece_consumed_reads_total"): len(observability.PieceConsumedReadReasons()),
+		// One series a result piece 0's round of its split went by, and one a result a piece read its split's watermark
+		// by (016 B9 section 6.2, item 8).
+		fqName("realtime_piece_no_data_cross_total"):       len(nodata.CrossPieceJudgeResults()),
+		fqName("realtime_piece_cross_confirmations_total"): len(nodata.CrossPieceConfirmationResults()),
+		fqName("realtime_piece_cross_behind_total"):        1,
+		fqName("salt_switchover_reads_total"):              len(saltswitch.ReadResults()),
+		fqName("salt_switchover_rounds_total"):             len(saltswitch.RoundResults()),
+		fqName("rebalance_byte_unread_groups"):             1,
+		fqName("placement_unfit_total"):                    1,
+		fqName("state_series_held"):                        1,
+		fqName("rebalance_paused_total"):                   1,
+		fqName("control_read_round_trips_total"):           len(ControlReadKinds),
+		fqName("control_read_keys_total"):                  len(ControlReadKinds),
+		fqName("control_record_reads_total"):               len(observability.RecordReadReasons),
+		fqName("control_record_cache_mismatch_total"):      len(observability.RecordFields),
+		fqName("control_record_conflicts_total"):           2,
+		fqName("control_read_duration_seconds"):            histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
+		fqName("assignment_index_stale_rounds"):            1,
+		fqName("assignment_index_write_total"):             2,
 		// Closed label sets, every series created at construction; see
 		// control_facts.go.
 		fqName("control_facts_read_total"):                len(controlFactNames),
@@ -855,10 +1082,9 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		// that threw away a Slot in flight under every reason: all created at
 		// construction.
 		fqName("schedule_cursor_advance_total"): (len(observability.CursorAdvanceStatuses) - 1 + len(observability.CursorRefusals) + 1) * len(execution.ForwardSkipReasons),
-		// Every word of the contract catalogue, none, reason_not_reported and
-		// _other, created at construction.
-		// The standing cells, and every word of the contract catalogue a Slot
-		// may end with.
+		// none, reason_not_reported and _other, and every word of the
+		// contract catalogue, created at construction: none of the three is
+		// a catalogue code, so the two lists add up.
 		fqName("slot_completed_reasons_total"):    len(slotReasonWords) + len(contract.ReasonCatalogV2()),
 		fqName("activation_held_query_groups"):    1,
 		fqName("activation_held_age_seconds_max"): 1,
@@ -867,10 +1093,23 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("algorithm_input_total")] = 160
 	bounds[fqName("trigger_recovery_beside_level_total")] = 3
 	bounds[fqName("trigger_recovery_withheld_total")] = len(observability.RecoveryWithheldReasons)
+	bounds[fqName("multi_detect_recovery_held_total")] = len(observability.MultiDetectHeldPositions)
+	bounds[fqName("multi_detect_undecided_total")] = len(observability.MultiDetectUndecidedReasons)
 	bounds[fqName("no_data_end_total")] = len(observability.NoDataEndOutcomes)
 	bounds[fqName("source_liveness_checks_total")] = len(sourceliveness.Kinds) *
 		(1 + len(sourceliveness.UnknownReasons) + len(sourceliveness.UnsupportedReasons))
 	bounds[fqName("source_liveness_probe_deferred_total")] = 1
+	bounds[fqName("realtime_crosschecks_total")] = len(realtimecrosscheck.Triggers()) * len(realtimecrosscheck.Results())
+	bounds[fqName("realtime_channel_phase_reads_total")] = len(realtimecrosscheck.PhaseReads())
+	// The realtime input readers' counts, one series a word of each closed set (016 section 8).
+	bounds[fqName("realtime_messages_total")] = 2
+	bounds[fqName("realtime_decode_failures_total")] = len(realtimeinput.DecodeFailureReasons())
+	bounds[fqName("realtime_bad_points_total")] = len(realtimeinput.BadPointReasons())
+	bounds[fqName("realtime_seeks_total")] = len(realtimeinput.SeekResults())
+	bounds[fqName("realtime_partitions_closed_total")] = len(realtimeinput.PartitionClosedReasons())
+	bounds[fqName("realtime_consumer_lag_messages")] = 1
+	bounds[fqName("realtime_consumer_lag_seconds")] = 1
+	bounds[fqName("realtime_crosscheck_reasks_total")] = len(realtimecrosscheck.ReaskResults())
 	bounds[fqName("source_liveness_answers_evicted_total")] = 1
 	bounds[fqName("source_liveness_held_evicted_total")] = 1
 	bounds[fqName("source_liveness_check_seconds")] = histogramSeries(len(sourceliveness.Kinds), len(sourceLivenessBuckets))
@@ -880,20 +1119,83 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("active_copy_pass_total")] = len(activecopy.Outcomes)
 	bounds[fqName("active_copy_entries")] = 2
 	bounds[fqName("active_copy_link_unsupported")] = 1
+	bounds[fqName("recovery_gate_source")] = len(activecopy.Gates)
+	bounds[fqName("active_copy_misses_forgotten_total")] = 1
+	bounds[fqName("handover_ledger_total")] = len(observability.HandoverLedgerResults)
+	bounds[fqName("lookback_handover_slots_total")] = len(lookback.HandoverSlotResults)
+	bounds[fqName("lookback_handover_series_late_total")] = len(lookback.HandoverLateResults)
+	bounds[fqName("lookback_restored_dedup_series_total")] = len(lookback.RestoredDedupSources)
+	bounds[fqName("handover_ledger_open_alerts_total")] = len(handoverLedgerOwnDirections)
 	// Every stage of the closed list, _other among them, written and limited.
 	bounds[fqName("log_lines_total")] = 2 * len(observability.AllStages())
 	bounds[fqName("observer_panics_total")] = len(observability.ObserverNames)
 	bounds[fqName("absent_strategy_close_total")] = len(absentalerts.Outcomes)
 	bounds[fqName("strategy_edit_close_total")] = len(editclose.Outcomes)
 	bounds[fqName("state_cache_lookups_total")] = len(state.StateCacheLookupResults)
-	bounds[fqName("state_cache_departures_total")] = len(state.StateCacheDepartureReasons)
+	bounds[fqName("state_cache_departures_total")] = len(state.StateCacheDepartureReasons) * len(state.StateCacheKinds)
 	bounds[fqName("state_cache_restored_total")] = len(state.StateCacheRestoreCauses)
 	bounds[fqName("state_cache_restore_declined_total")] = len(state.StateCacheDeclineReasons)
-	bounds[fqName("state_cache_bytes")] = 1
+	// Every caller by both sources; every BeginSlot status; every reason a
+	// begun Slot is not written down: all created at construction.
+	bounds[fqName("progress_reads_total")] = len(progress.ProgressReadCallers) * len(progress.ProgressReadSources)
+	bounds[fqName("slot_begin_total")] = len(execution.SlotBeginResults)
+	bounds[fqName("slot_not_committed_total")] = len(execution.SlotNotCommittedReasons)
+	bounds[fqName("progress_projection_superseded_total")] = len(progress.SupersededProjectionFields)
+	bounds[fqName("progress_conflicts_total")] = len(progress.ProgressConflictOperations) * (len(execution.ProgressConflicts) + 1)
+	bounds[fqName("progress_query_free_applied_total")] = len(progress.QueryFreeAppliedKinds)
+	bounds[fqName("ownership_local_check_total")] = len(ownership.OwnershipCheckCells())
+	// The segment shadow: every outcome and event by every period class and
+	// family, the outcomes in each round.
+	families := len(observability.AllSegmentFamilies())
+	bounds[fqName("state_segment_shadow_total")] = len(observability.AllSegmentShadowOutcomes()) * len(observability.AllSegmentPeriodClasses()) *
+		len(observability.AllSegmentShadowRounds()) * families
+	bounds[fqName("state_segment_sample_total")] = len(observability.AllSegmentPeriodClasses()) * families
+	bounds[fqName("state_segment_degraded_total")] = len(observability.AllSegmentDegradations())
+	bounds[fqName("state_segment_carry_total")] = len(observability.AllSegmentCarries())
+	bounds[fqName("state_segment_shadow_members_total")] = len(observability.AllSegmentShadowEvents()) * len(observability.AllSegmentPeriodClasses()) * families
+	bounds[fqName("state_segment_shadow_page_writes_total")] = len(observability.AllSegmentPeriodClasses())
+	bounds[fqName("state_segment_shadow_page_bytes_total")] = len(observability.AllSegmentPeriodClasses())
+	// A match written all the same by every gate, and the Plans' rounds by
+	// every skip mode, each by every period class.
+	bounds[fqName("state_segment_match_not_skipped_total")] = len(observability.AllSegmentNotSkippedGates()) * len(observability.AllSegmentPeriodClasses())
+	bounds[fqName("state_segment_rounds_total")] = len(segment.SkipModes()) * len(observability.AllSegmentPeriodClasses()) * families
+	// The page cache's plans, pages and bytes.
+	bounds[fqName("worker_segment_shadow_memory")] = 3
+	bounds[fqName("state_segment_shadow_skipped_total")] = len(observability.AllSegmentShadowSkips())
+	bounds[fqName("state_segment_renewal_total")] = len(observability.AllSegmentRenewalResults())
+	bounds[fqName("state_segment_skip_flag_ignored_total")] = len(observability.AllSegmentSkipIgnoredReasons())
+	// The compute cost bands, a sum and a count each.
+	bounds[fqName("worker_compute_cost")] = len(ComputeCostBands)
+	bounds[fqName("worker_compute_cost_query_groups")] = len(ComputeCostBands)
+	bounds[fqName("state_segment_read_total")] = 1 + len(segment.ReadReasons)
+	bounds[fqName("state_segment_write_total")] = len(segment.WriteResults)
+	bounds[fqName("state_segment_extend_total")] = len(segment.Extensions)
+	bounds[fqName("state_segment_cache_drift_total")] = 1
+	// Every wait outcome by every band; one sum.
+	bounds[fqName("worker_slice_read_ahead_waits_total")] = len(observability.SliceReadAheadWaitOutcomes) * len(observability.SliceReadAheadWaitDurations)
+	bounds[fqName("worker_slice_read_ahead_wait_seconds_total")] = 1
+	bounds[fqName("worker_slice_read_ahead_waiting_seconds_total")] = 1
+	bounds[fqName("state_cache_bytes")] = len(state.StateCacheKinds)
 	bounds[fqName("state_cache_budget_bytes")] = 1
 	bounds[fqName("state_cache_query_groups")] = 1
+	bounds[fqName("state_cache_entries")] = len(state.StateCacheEntryKinds)
+	bounds[fqName("state_cache_compact_slot_digests")] = 1
+	bounds[fqName("state_cache_readback_inserted_total")] = len(state.StateCacheReadbackResults)
+	bounds[fqName("state_cache_member_renewed_total")] = len(state.StateCacheMemberRenewalResults)
+	bounds[fqName("state_cache_fallback_mget_total")] = len(state.StateCacheFallbackReasons)
+	bounds[fqName("state_cache_compact_declined_total")] = len(state.StateCacheCompactDeclineReasons)
+	bounds[fqName("state_cache_readback_verify_total")] = len(state.StateCacheVerifyResults)
+	bounds[fqName("state_cache_sweeps_total")] = len(state.StateCacheSweepResults)
+	bounds[fqName("state_cache_sweep_entries_total")] = 1
+	bounds[fqName("state_cache_entry_cells")] = len(state.StateCacheCells())
+	bounds[fqName("state_cache_entry_cell_bytes")] = len(state.StateCacheCells())
+	bounds[fqName("state_redis_reads_total")] = len(state.StateReadPurposes)
+	bounds[fqName("state_redis_read_keys_total")] = len(state.StateReadPurposes)
 	bounds[fqName("state_witness_items")] = 1
 	bounds[fqName("state_witness_bytes")] = 1
+	// window_landed and attempt_ended.
+	bounds[fqName("state_witness_released_total")] = 2
+	bounds[fqName("state_witness_released_bytes_total")] = 2
 	bounds[fqName("container_memory_cgroup_info")] = 1
 	bounds[fqName("container_memory_v1_bytes")] = 5
 	// cmd/alarmd noDataCloseOutcomes: eight words.
@@ -933,6 +1235,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("query_cooldown_saves_total")] = len(QueryCooldownSaveResults)
 	bounds[fqName("fleet_control_facts_writes_total")] = len(ControlFactsWriteResults)
 	bounds[fqName("fleet_plan_carries_reads_total")] = len(PlanCarriesReadResults)
+	bounds[fqName("fleet_plan_segments_reads_total")] = len(PlanCarriesReadResults)
 	bounds[fqName("linkd_filter_close_request_seconds")] = histogramSeries(2*len(filterclose.RequestResults), len(linkdFilterCloseRequestBuckets))
 	bounds[fqName("query_cooldown_loads_total")] = len(QueryCooldownLoadResults)
 	bounds[fqName("event_business_attribution_total")] = len(contract.BusinessAttributionSources)
@@ -971,6 +1274,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	// source and fails when they pass the headroom this number is built from,
 	// so the bound is wrong only if that test is also red.
 	bounds[fqName("catalog_withheld_objects")] = len(controlplane.CatalogDispositions) * catalogReasonHeadroom
+	bounds[fqName("catalog_noted_objects")] = catalogReasonHeadroom
 	// Every source an accepted no-data Plan can declare. There is no other
 	// bucket: a source outside the list cannot be produced, because the same
 	// list is what the classification returns.
@@ -1060,6 +1364,9 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	// typed constants are held to that list by a test of its own.
 	bounds[fqName("replay_expired_total")] = len(observability.ReplayExpiryReasons)
 	bounds[fqName("replay_takeover_slots_total")] = len(observability.ReplayTakeoverOutcomes)
+	// Each query-free kind and cause, and other for each: the labels are
+	// written only from the two lists observability publishes.
+	bounds[fqName("slot_gaps_total")] = (len(observability.QueryFreeCompletionKinds) + 1) * (len(observability.QueryFreeCompletionCauses) + 1)
 	bounds[fqName("slot_diversions_total")] = len(observability.SlotDiversionReasons)
 	// One per word the range gate can put on a round, applied included, and
 	// no more: the label is written from the facts after normalization, which
@@ -1151,7 +1458,7 @@ func countCustomSeriesByFamily(t *testing.T, recorder *Recorder) map[string]int 
 // cardinality bound. It is the same number controlplane's own scan holds its
 // source to, repeated here rather than exported because exporting a test's
 // constant would make it look like a value the package promises.
-const catalogReasonHeadroom = 140
+const catalogReasonHeadroom = 180
 
 // Every route and result pair exists at zero from construction, so "no
 // timeout since the release" reads as zero and not as a missing series; a
@@ -1279,6 +1586,21 @@ func TestPlanCarriesReadResultsArePreCreated(t *testing.T) {
 	}
 	if len(counts) != len(PlanCarriesReadResults) || counts["failed"] != 1 || counts["read"] != 0 || counts["no_open_segment"] != 0 {
 		t.Fatalf("reads = %v, want every result present, failed at 1, nothing else", counts)
+	}
+}
+
+// The plan segments reads are pre-created by the plan carries reads'
+// results, and a result outside them creates no series.
+func TestPlanSegmentsReadResultsArePreCreated(t *testing.T) {
+	r := NewRecorder(BuildInfo{})
+	r.ObservePlanSegmentsRead("no_open_segment")
+	r.ObservePlanSegmentsRead("guessed")
+	counts := map[string]float64{}
+	for _, m := range gatherFamily(t, r, "alarmd_fleet_plan_segments_reads_total") {
+		counts[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+	}
+	if len(counts) != len(PlanCarriesReadResults) || counts["no_open_segment"] != 1 || counts["read"] != 0 || counts["failed"] != 0 {
+		t.Fatalf("reads = %v, want every result present, no_open_segment at 1, nothing else", counts)
 	}
 }
 
@@ -1537,8 +1859,9 @@ func TestDetectionSnapshotsAreCountedByResultAndState(t *testing.T) {
 	for _, m := range gatherFamily(t, r, "alarmd_event_detection_snapshot_ref_states_total") {
 		states[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
 	}
-	if results["whole"] != 2 || results["truncated"] != 1 || results["dropped"] != 1 || len(results) != 3 {
-		t.Fatalf("results %v, want two whole, one truncated and one dropped", results)
+	if results["whole"] != 2 || results["truncated"] != 1 || results["dropped"] != 1 || results["without_inputs"] != 0 ||
+		len(results) != len(DetectionSnapshotResults) {
+		t.Fatalf("results %v, want two whole, one truncated and one dropped, every result a cell", results)
 	}
 	if states["SUCCESS"] != 2 || states["MISSING"] != 1 || states["_other"] != 1 || states["ERROR"] != 0 || len(states) != len(DetectionSnapshotStates) {
 		t.Fatalf("states %v", states)

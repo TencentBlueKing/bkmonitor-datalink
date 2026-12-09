@@ -34,7 +34,7 @@ func TestEveryNoDataClauseIsExistsNeverAValue(t *testing.T) {
 		},
 		"level": func() (Filter, error) { return LevelFilter(testScope, []string{"3"}, []string{"info"}) },
 		"enumeration": func() (Filter, error) {
-			return enumerationFilter(testScope, "5", []Bucket{{Version: "4", NoData: true}, {Version: "4", Digest: digest}})
+			return enumerationFilter(testScope, "5", nil, []Bucket{{Version: "4", NoData: true}, {Version: "4", Digest: digest}})
 		},
 		"strategy":    func() (Filter, error) { return StrategyFilter(testScope) },
 		"version":     func() (Filter, error) { return VersionFilter(testScope, "4") },

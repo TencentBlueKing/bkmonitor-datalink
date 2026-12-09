@@ -25,6 +25,46 @@ type SREConfig struct {
 	// still carrying them must keep loading under strict decoding.
 	Pods []map[string]any `yaml:"pods,omitempty"`
 	UQ   SREUQConfig      `yaml:"uq,omitempty"`
+	Feed SREFeedConfig    `yaml:"feed,omitempty"`
+}
+
+// SREFeedConfig is the Kafka cluster the feed operations write synthetic
+// points to, for end-to-end acceptance: only a test deployment states it.
+// With none the feed operations say they are unavailable; nothing defaults
+// it. The cluster is stated as a realtime input cluster is: brokers, a
+// stated mechanism, and credentials by file only.
+type SREFeedConfig struct {
+	Kafka *RealtimeClusterConfig `yaml:"kafka,omitempty"`
+}
+
+// Configured says the deployment states a feed cluster.
+func (c SREFeedConfig) Configured() bool { return c.Kafka != nil }
+
+// credentialReferences are the feed cluster's credentials.
+func (c SREFeedConfig) credentialReferences() []credentialReference {
+	if c.Kafka == nil {
+		return nil
+	}
+	return []credentialReference{
+		{field: sreFeedField + ".username", value: &c.Kafka.Username, file: &c.Kafka.UsernameFile},
+		{field: sreFeedField + ".password", value: &c.Kafka.Password, file: &c.Kafka.PasswordFile}}
+}
+
+const sreFeedField = "sre.feed.kafka"
+
+// validate refuses a feed cluster stated in a shape no process takes, and
+// for the channel, the one role that opens it, one it cannot reach by.
+func (c SREFeedConfig) validate(channel bool) error {
+	if c.Kafka == nil {
+		return nil
+	}
+	if err := kafkaClusterStated(sreFeedField, c.Kafka); err != nil {
+		return err
+	}
+	if !channel {
+		return nil
+	}
+	return kafkaClusterReachable(sreFeedField, c.Kafka)
 }
 
 type SREUQConfig struct {

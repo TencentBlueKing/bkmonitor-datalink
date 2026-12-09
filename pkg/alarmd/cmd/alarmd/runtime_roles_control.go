@@ -230,7 +230,7 @@ func openProductionControlRoleBundle(
 	if err != nil {
 		return nil, err
 	}
-	eligibility, err := scheduler.NewStaticWorkerEligibility(compatibility)
+	eligibility, err := phaseTwoWorkerEligibility(compatibility, core.RealtimePlacement, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +240,8 @@ func openProductionControlRoleBundle(
 	}
 	assignments.WithTimelineRevisions(core.Repository)
 	controlOwnership, err := newProductionPhaseTwoOwnership(productionPhaseTwoOwnershipDependencies{
-		Roles: cfg.EffectiveRoles(), Store: core.Ownership, WorkerID: cfg.PhaseTwo.Worker.ID,
+		Roles: cfg.EffectiveRoles(), Store: core.Ownership, WorkerID: cfg.PhaseTwo.Worker.ID, SegmentSkip: cfg.PhaseTwo.Control.SegmentSkip, ReadyWorkers: core.ReadyWorkers,
+		RealtimePlacement: core.RealtimePlacement, RealtimeGroups: currentRealtimeGroups(core.Repository),
 		Catalog: core.Catalog, Progress: core.Progress, Now: external.Now, Observer: observer,
 		ControlLeaderTTL: cfg.PhaseTwo.Ownership.ControlLeaderTTL.Duration(), Reconcile: assignments, Activations: core.Repository,
 		LeaseTTL: cfg.PhaseTwo.Ownership.LeaseTTL.Duration(), ReconcileInterval: cfg.PhaseTwo.Control.ReconcileInterval.Duration(),
@@ -262,6 +263,9 @@ func openProductionControlRoleBundle(
 	}
 	fleetStore.Meter(recorder)
 	operatorFleetLoads(fleetStore, observationMemory)
+	// The source round splits realtime groups by their current owners'
+	// readings (016 B9 section 11, 3c).
+	core.RealtimeInput.withSeriesPlans(fleetStore, core.ReadyWorkers.currentOwners, recorder.ObserveRealtimeSeriesPlanRead)
 	// A control process is the preferred candidate: it plans the lookback.
 	controlOwnership.WithLookbackPlanner(fleetStore, true, recorder)
 	service, err := fleet.NewService(controlPlaneExpectation{repository: core.Repository}, registryReplicas{store: core.Ownership},
@@ -281,7 +285,7 @@ func openProductionControlRoleBundle(
 	if err != nil {
 		return nil, err
 	}
-	trends, err := controlTrends(cfg, external)
+	trends, err := controlTrends(cfg, external, recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +370,8 @@ func openProductionControlRoleBundle(
 		CloseResources: func(shutdownCtx context.Context) error {
 			observationMemory.Close()
 			viewServer.Close()
-			return errors.Join(events.Shutdown(shutdownCtx), closeCLI(), closeOwned())
+			return errors.Join(shutdownStep("shut down events", events.Shutdown(shutdownCtx)), shutdownStep("close cli", closeCLI()),
+				shutdownStep("close owned clients", closeOwned()))
 		},
 	})
 	if err != nil {
@@ -403,7 +408,7 @@ func openProductionControlRoleBundle(
 // and trends.get reads them from the handler it binds. The client is the
 // trends' own, at the UQ client's default limits; a control process builds
 // no query execution. Without a UQ endpoint there are no trends.
-func controlTrends(cfg config.Config, external phaseTwoProductionExternalDependencies) (*fleet.Trends, error) {
+func controlTrends(cfg config.Config, external phaseTwoProductionExternalDependencies, recorder *metric.Recorder) (*fleet.Trends, error) {
 	if cfg.PhaseTwo.Access.UQEndpoint == "" {
 		return nil, nil
 	}
@@ -413,5 +418,7 @@ func controlTrends(cfg config.Config, external phaseTwoProductionExternalDepende
 		return nil, err
 	}
 	client.WithNow(external.QueryClock)
+	client.WithPointsDroppedObserver(recorder.RecordQueryPointsDropped)
+	client.WithRequestEndObserver(recorder.RecordQueryRequestEnd)
 	return fleetTrends(client, config.ProcessNamespace(), external.Now), nil
 }

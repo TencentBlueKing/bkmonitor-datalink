@@ -193,7 +193,8 @@ type credentialGroup struct {
 // process - Channel alone included - for the evidence reads its role
 // runtime binds to each of them (deploymentReads). Only Control and Worker
 // open the compatibility output's service Redis and Pod cache, and only
-// they talk to the linkd Console; only Channel serves the CLI.
+// they talk to the linkd Console; only Channel serves the CLI; only Worker
+// sends spans and reads the realtime input clusters.
 //
 // The alarmd chart mirrors this grouping when it mounts each role only the
 // credential keys it reads (credentialConnectionsByRole in the alarmd
@@ -223,12 +224,18 @@ func (c *Config) credentialGroups() []credentialGroup {
 	cli := []credentialReference{
 		{field: "cli.admin_key", value: &c.CLI.AdminKey, file: &c.CLI.AdminKeyFile, environment: CLIAdminKeyEnvironment},
 	}
+	// The realtime input clusters' credentials: the Worker reads realtime input.
+	realtime := c.PhaseTwo.RealtimeInput.credentialReferences()
+	// The feed cluster's credentials: the channel runs the feed operations.
+	feed := c.SRE.Feed.credentialReferences()
 	return []credentialGroup{
 		{references: everyRole, used: true},
 		{references: output, used: business},
 		{references: linkd, used: business},
 		{references: cli, used: selected.Has(roles.Channel)},
 		{references: tracing, used: selected.Has(roles.Worker)},
+		{references: realtime, used: selected.Has(roles.Worker)},
+		{references: feed, used: selected.Has(roles.Channel)},
 	}
 }
 

@@ -23,14 +23,33 @@ func (stream *streamedExecution) retainTargetBytes(ctx context.Context, count in
 	// Covers target copies, the selected-Plan index and mutation lookup tables.
 	// No Dataset or compiled Plan graph is passed into this measurement.
 	retained := 4 * size
-	if err := stream.reserveProvisionalAt(ctx, 0, retained, stream.reservationPhase("normal_gap")); err != nil {
+	if err := stream.reserveProvisionalAt(ctx, 0, retained, stream.reservationPhase("normal_gap"), retainPhaseGap); err != nil {
 		return err
 	}
-	stream.retainBytes(retainPhaseGap, retained)
+	stream.retainedCharged(retainPhaseGap, retained)
 	return nil
 }
 
 func (stream *streamedExecution) loadGapFacts(ctx context.Context, request execution.GapLoadRequest) (execution.GapLoadResult, error) {
+	if err := stream.loadGapFactsInto(ctx, request, &stream.gaps); err != nil {
+		return execution.GapLoadResult{}, err
+	}
+	return stream.gaps, nil
+}
+
+// loadSourceGapFacts reads the markers of a piece's sources (takeUpPieceGaps),
+// each charged as a marker the Slot read and kept apart from the Slot's own.
+func (stream *streamedExecution) loadSourceGapFacts(ctx context.Context, request execution.GapLoadRequest) (execution.GapLoadResult, error) {
+	var sources execution.GapLoadResult
+	if err := stream.loadGapFactsInto(ctx, request, &sources); err != nil {
+		return execution.GapLoadResult{}, err
+	}
+	return sources, nil
+}
+
+// loadGapFactsInto reads request's markers into into, each reserved and
+// charged against the Slot's budget, and validates into against request.
+func (stream *streamedExecution) loadGapFactsInto(ctx context.Context, request execution.GapLoadRequest, into *execution.GapLoadResult) error {
 	err := stream.coordinator.ports.GapGuard.LoadGapsInto(ctx, request, func(snapshot execution.GapGuardSnapshot) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -48,12 +67,14 @@ func (stream *streamedExecution) loadGapFacts(ctx context.Context, request execu
 			} else if err = stream.coordinator.judgeRetainedLocked(stream, retained, stream.reservationPhase("normal_gap")); err == nil {
 				reservations.gapFacts++
 				reservations.retainedBytes += retained
+				stream.coordinator.noteRetainedHighLocked()
+				stream.chargeRetained(retainPhaseGap, retained)
 			}
 			reservations.mu.Unlock()
 			// A refusal the read ahead may stand behind is judged again once
 			// it has yielded.
 			if err != nil {
-				yielded = stream.yieldReadAhead()
+				yielded = stream.yieldReadAhead(stream.reservationPhase("normal_gap"))
 			}
 		}
 		if err != nil {
@@ -64,31 +85,28 @@ func (stream *streamedExecution) loadGapFacts(ctx context.Context, request execu
 			return err
 		}
 		stream.gapFacts++
-		stream.retainBytes(retainPhaseGap, retained)
-		stream.gaps.Items = append(stream.gaps.Items, snapshot)
+		stream.retainedCharged(retainPhaseGap, retained)
+		into.Items = append(into.Items, snapshot)
 		return nil
 	})
 	if err != nil {
-		return execution.GapLoadResult{}, err
+		return err
 	}
-	if err := execution.ValidateGapLoad(request, stream.gaps); err != nil {
-		return execution.GapLoadResult{}, err
-	}
-	return stream.gaps, nil
+	return execution.ValidateGapLoad(request, *into)
 }
 
 func (stream *streamedExecution) retainGapMutation(ctx context.Context, mutation execution.PlanGapMutation) error {
 	retained := 2 * retainedObjectBytes(mutation)
 	delta := effectCounts{gaps: 1}
-	if err := stream.coordinator.acquireEffects(delta, retained, stream, stream.reservationPhase("normal_gap")); err != nil {
+	if err := stream.coordinator.acquireEffects(delta, stream, stream.reservationPhase("normal_gap"), retainedCharges{retainPhaseGap: retained}); err != nil {
 		var exceeded *provisionalBudgetExceededError
 		if errors.As(err, &exceeded) {
 			stream.coordinator.observeCapacityRejection(ctx, stream.request.Operation, exceeded.budget, err)
 		}
 		return err
 	}
-	stream.effects.gaps++
-	stream.retainBytes(retainPhaseGap, retained)
+	stream.addEffects(delta)
+	stream.retainedCharged(retainPhaseGap, retained)
 	return nil
 }
 

@@ -75,6 +75,31 @@ func (targets FrozenDuePlanTargets) Clone() FrozenDuePlanTargets {
 	}
 }
 
+// PlanScope is whose the Slot is, as its lines name it
+// (observability.PlanScopeFacts): the distinct strategy and business ids of
+// the due Plans, sorted, the first observability.PlanScopeSample of each, and
+// how many distinct there are over every Plan. Sorted, every line of a Query
+// Group names the same few whatever order its Plans were frozen in, so a
+// reader counting across lines does not count one strategy twice. Nil
+// without Plans.
+func (targets FrozenDuePlanTargets) PlanScope() *observability.PlanScopeFacts {
+	if len(targets.Plans) == 0 {
+		return nil
+	}
+	strategies := make([]string, 0, len(targets.Plans))
+	businesses := make([]string, 0, len(targets.Plans))
+	for _, plan := range targets.Plans {
+		strategies, businesses = append(strategies, plan.StrategyID), append(businesses, plan.BusinessID)
+	}
+	slices.Sort(strategies)
+	slices.Sort(businesses)
+	strategies, businesses = slices.Compact(strategies), slices.Compact(businesses)
+	return &observability.PlanScopeFacts{
+		StrategyIDs: slices.Clone(strategies[:min(len(strategies), observability.PlanScopeSample)]), StrategyCount: len(strategies),
+		BusinessIDs: slices.Clone(businesses[:min(len(businesses), observability.PlanScopeSample)]), BusinessCount: len(businesses),
+	}
+}
+
 func (targets FrozenDuePlanTargets) Validate(contractRef FrozenExecutionContractRef) error {
 	if targets.DuePlanSetDigest != contractRef.DuePlanSetDigest || len(targets.Plans) == 0 {
 		return errors.New("alarmd execution: frozen due Plan targets do not match the Slot contract")
@@ -223,6 +248,17 @@ type ActivatedPlan struct {
 	// which groups the query returns or what their absence means. Nil
 	// everywhere else, and omitted.
 	NoDataCarry *NoDataCarry `json:",omitempty"`
+	// ShardSources names, on an activation whose Plan changed pieces under the
+	// same state generation - split into more, or joined back into one - the
+	// pieces of earlier activations its series were judged under, by level:
+	// level 0 the activation before's, each next level the sources the level
+	// before named on their own activations. The Worker reads its gap marker
+	// and its no-data memory from the first level that holds them, while its
+	// own piece holds none written under this activation (016 B9 section
+	// 6.1). A pointer for the reason Shard is: nil everywhere else, and
+	// omitted, so a record without it serializes exactly as before, and an
+	// activation stays comparable; compare it through Equal.
+	ShardSources *ShardSourceLevels `json:",omitempty"`
 }
 
 // NoDataCarry is where an activation's no-data state may be carried from.
@@ -316,7 +352,7 @@ func (plan ActivatedPlan) Equal(other ActivatedPlan) bool {
 		plan.StateApplyEpoch == other.StateApplyEpoch && plan.ScheduleRevision == other.ScheduleRevision &&
 		plan.RequiredFullSlots == other.RequiredFullSlots && plan.ForceWarming == other.ForceWarming &&
 		plan.Arrived == other.Arrived && ShardsEqual(plan.Shard, other.Shard) && carriesEqual(plan.Carry, other.Carry) &&
-		noDataCarriesEqual(plan.NoDataCarry, other.NoDataCarry)
+		noDataCarriesEqual(plan.NoDataCarry, other.NoDataCarry) && shardSourcesEqual(plan.ShardSources, other.ShardSources)
 }
 
 // IsZero reports an activation that selected nothing.
@@ -422,6 +458,9 @@ func (result PlanActivationResult) Validate(request PlanActivationRequest) error
 				return err
 			}
 			if err := fact.Selected.NoDataCarry.Validate(fact.Selected); err != nil {
+				return err
+			}
+			if err := ValidateShardSources(fact.Selected); err != nil {
 				return err
 			}
 		default:

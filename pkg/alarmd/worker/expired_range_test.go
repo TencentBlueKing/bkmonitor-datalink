@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,11 @@ import (
 type rangeControl struct {
 	raw           []byte
 	failAt, calls int
+	// failTimes is how many calls from failAt on conflict: the store's
+	// record a write conflicts against is one the owner reads again and
+	// writes once more within the same call, so a conflict the call returns
+	// is two in a row. Zero is one.
+	failTimes int
 	// staleAt is the call the store answers as a stale owner: the Query
 	// Group moved while the Slot ran. movedAt is the call it answers as a
 	// moved content scope. Both come back as the store returns them, the
@@ -37,7 +43,7 @@ func (c *rangeControl) FencedCompareAndSet(_ context.Context, r ownership.Fenced
 	if c.calls == c.movedAt {
 		return ownership.FencedCASContentMoved, ownership.FencedCASRefusalError(ownership.FencedCASContentMoved)
 	}
-	if c.calls == c.failAt || !bytes.Equal(c.raw, r.Expected) {
+	if c.calls >= c.failAt && c.calls < c.failAt+max(c.failTimes, 1) || !bytes.Equal(c.raw, r.Expected) {
 		return ownership.FencedCASConflict, nil
 	}
 	c.raw = append([]byte(nil), r.Value...)
@@ -83,11 +89,18 @@ func workerRangeRequest(t *testing.T) execution.SlotExecutionRequest {
 }
 
 func TestExpiredRangeTailGuardCommitConflictRestartsSameProof(t *testing.T) {
-	testRangeTailGuardCommitConflict(t, false, false)
+	testRangeTailGuardCommitConflict(t, false, false, false)
 }
 
 func TestExpiredRangeV2DistanceGuardCommitConflictRestartsSameProof(t *testing.T) {
-	testRangeTailGuardCommitConflict(t, true, false)
+	testRangeTailGuardCommitConflict(t, true, false, false)
+}
+
+// A range given up while the degraded pool has its Query Group is the pool's
+// gap: committed under the cause QUERY_COOLDOWN, its completion's kind and
+// reason the proof's as for any other range.
+func TestARangeThePoolGivesUpIsCommittedUnderTheCooldownsCause(t *testing.T) {
+	testRangeTailGuardCommitConflict(t, true, false, true)
 }
 
 // A range another attempt committed between this one's begin and its commit
@@ -95,7 +108,7 @@ func TestExpiredRangeV2DistanceGuardCommitConflictRestartsSameProof(t *testing.T
 // cause, so the range's slot_skipped line is written once, by the attempt
 // that wrote it down.
 func TestARangeAnotherAttemptCommittedFirstNamesNoQueryFreeCause(t *testing.T) {
-	testRangeTailGuardCommitConflict(t, false, true)
+	testRangeTailGuardCommitConflict(t, false, true, false)
 }
 
 // committedFirstRanges is a store where another attempt's commit of the same
@@ -109,9 +122,12 @@ func (store committedFirstRanges) CommitRange(ctx context.Context, request execu
 	return store.Store.CommitRange(ctx, request)
 }
 
-func testRangeTailGuardCommitConflict(t *testing.T, distance, committedFirst bool) {
+func testRangeTailGuardCommitConflict(t *testing.T, distance, committedFirst, pooled bool) {
 	ctx := context.Background()
 	request := workerRangeRequest(t)
+	// The Runner's word that the degraded pool has the Query Group, its hold
+	// run out and its probe still to come: the instant the run is given up.
+	request.QueryCooldownProbe = pooled
 	if distance {
 		p := request.ExpiredRange.Clone()
 		p.JudgedAtMillis = p.Last.EarliestQueryDeadlineUnixMilli + 180000
@@ -160,10 +176,16 @@ func testRangeTailGuardCommitConflict(t *testing.T, distance, committedFirst boo
 		}
 		return c
 	}
-	control.failAt = control.calls + 2 // Begin succeeds, Guard writes, Commit CAS conflicts.
+	// Begin succeeds, Guard writes, Commit CAS conflicts, and again when the
+	// commit reads the record again and writes it once more.
+	control.failAt, control.failTimes = control.calls+2, 2
 	result, err := newCoordinator(store).Execute(ctx, request)
 	if err == nil || result.Completed || len(fixture.ports.mutations) != 1 {
 		t.Fatalf("first result=%+v err=%v guards=%d", result, err, len(fixture.ports.mutations))
+	}
+	// The refusal says which fact refused it.
+	if want := "range progress not committed: CONFLICT: CAS_CONFLICT"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("first err=%v, want it to say %q", err, want)
 	}
 	if fixture.ports.mutations[0].ApplyVersion.EvaluationTime != request.Contract.Slot.EvaluationTime {
 		t.Fatal("Guard did not use actual last Slot")
@@ -184,6 +206,9 @@ func testRangeTailGuardCommitConflict(t *testing.T, distance, committedFirst boo
 	// The commit that wrote the range down says so, once: run again, the
 	// range is already committed and the result carries no cause.
 	wantCause := execution.CauseExpiredReplay
+	if pooled {
+		wantCause = execution.CauseQueryCooldown
+	}
 	if committedFirst {
 		wantCause = ""
 	}

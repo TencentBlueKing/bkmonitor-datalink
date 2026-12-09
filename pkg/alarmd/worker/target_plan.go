@@ -31,6 +31,9 @@ type resolvedTarget struct {
 	// definitive is the resolution's own account of whether its members are
 	// the whole target; see Definitive.
 	definitive bool
+	// publishedAt is when the host snapshot it was resolved on was published,
+	// zero when none was read (targetplan.Resolution.PublishedAt).
+	publishedAt time.Time
 }
 
 // summary is what the round's completion carries for this Plan.
@@ -90,11 +93,18 @@ func (target *resolvedTarget) absenceView() *nodata.TargetResolution {
 // says so.
 // An unavailable exclusion keeps its resolution but admits no members.
 func (stream *streamedExecution) ResolvedTargets() execution.TargetMemberships {
-	if len(stream.targetResolutions) == 0 {
+	return targetMemberships(stream.targetResolutions)
+}
+
+// targetMemberships is the members resolutions admit by Plan, as
+// ResolvedTargets hands them over. It reads and writes no Slot: an early
+// judgement of a realtime point hands access the same (016 B5 4b).
+func targetMemberships(resolutions map[execution.PlanIdentity]*resolvedTarget) execution.TargetMemberships {
+	if len(resolutions) == 0 {
 		return nil
 	}
-	targets := make(execution.TargetMemberships, len(stream.targetResolutions))
-	for identity, resolution := range stream.targetResolutions {
+	targets := make(execution.TargetMemberships, len(resolutions))
+	for identity, resolution := range resolutions {
 		if resolution == nil || resolution.unresolved {
 			continue
 		}
@@ -112,14 +122,28 @@ func (stream *streamedExecution) ResolvedTargets() execution.TargetMemberships {
 // touched; a worker without a resolver resolves nothing, and every such
 // Plan is then unresolved by name on both sides.
 func (stream *streamedExecution) resolveTargetPlans(ctx context.Context) {
-	resolver := stream.coordinator.ports.Targets
-	for _, due := range stream.header.DuePlans {
+	stream.targetResolutions = resolvedTargetPlans(ctx, stream.coordinator.ports.Targets, stream.header,
+		func(ctx context.Context, due execution.DuePlan, resolution *targetplan.Resolution) {
+			stream.observeTargetResolution(ctx, due, resolution, false)
+		})
+}
+
+// resolvedTargetPlans is every due Plan of header's target plan, resolved by
+// resolver: a Plan without one is not touched; without a resolver every one
+// is unresolved by name. observe, when given, is told each resolution as it
+// is made. It reads and writes no Slot: called once a Slot, at its first
+// Begin, before which the Slot holds none; an early judgement of a realtime
+// point resolves its Plans by the same code (016 B5 4b).
+func resolvedTargetPlans(ctx context.Context, resolver TargetResolver, header execution.InternalExecutionHeader,
+	observe func(context.Context, execution.DuePlan, *targetplan.Resolution)) map[execution.PlanIdentity]*resolvedTarget {
+	var resolutions map[execution.PlanIdentity]*resolvedTarget
+	for _, due := range header.DuePlans {
 		plan := due.CompiledPlan.TargetPlan()
 		if plan == nil {
 			continue
 		}
-		if stream.targetResolutions == nil {
-			stream.targetResolutions = make(map[execution.PlanIdentity]*resolvedTarget)
+		if resolutions == nil {
+			resolutions = make(map[execution.PlanIdentity]*resolvedTarget)
 		}
 		var resolution *targetplan.Resolution
 		if resolver != nil {
@@ -136,9 +160,12 @@ func (stream *streamedExecution) resolveTargetPlans(ctx context.Context) {
 		}
 		target := newResolvedTarget(resolution)
 		target.unresolved = unresolved
-		stream.targetResolutions[due.Identity] = target
-		stream.observeTargetResolution(ctx, due, resolution, false)
+		resolutions[due.Identity] = target
+		if observe != nil {
+			observe(ctx, due, resolution)
+		}
 	}
+	return resolutions
 }
 
 // ResolvedScopeGroups hands the source the dynamic groups Begin read, so a
@@ -158,14 +185,29 @@ func (stream *streamedExecution) ResolvedScopeGroups() execution.ScopeGroupMembe
 // without the reader reads none, and each is unavailable by name: its
 // condition admits no host, as a target plan nothing resolved admits none.
 func (stream *streamedExecution) resolveScopeGroups(ctx context.Context) {
-	reader := stream.coordinator.ports.ScopeGroups
-	for _, due := range stream.header.DuePlans {
+	stream.scopeGroups = resolvedScopeGroups(ctx, stream.coordinator.ports.ScopeGroups, stream.header,
+		func(ctx context.Context, due execution.DuePlan, resolution *targetplan.Resolution) {
+			stream.observeTargetResolution(ctx, due, resolution, true)
+		})
+}
+
+// resolvedScopeGroups is every dynamic group the due Plans of header's
+// target scopes name, read by reader: without one, each is unavailable by
+// name. observe, when given, is told each Plan's groups as one resolution
+// as they are read. It reads and writes no Slot: called once a Slot, at its
+// first Begin, before which the Slot holds none; an early judgement of a
+// realtime point reads its Plans' groups for access by the same code (016
+// B5 4b).
+func resolvedScopeGroups(ctx context.Context, reader ScopeGroupResolver, header execution.InternalExecutionHeader,
+	observe func(context.Context, execution.DuePlan, *targetplan.Resolution)) execution.ScopeGroupMemberships {
+	var scopeGroups execution.ScopeGroupMemberships
+	for _, due := range header.DuePlans {
 		ids := due.CompiledPlan.TargetScope().DynamicGroupIDs()
 		if len(ids) == 0 {
 			continue
 		}
-		if stream.scopeGroups == nil {
-			stream.scopeGroups = make(execution.ScopeGroupMemberships)
+		if scopeGroups == nil {
+			scopeGroups = make(execution.ScopeGroupMemberships)
 		}
 		interval := time.Duration(due.CompiledPlan.EvaluationSemantics().EvaluationInterval) * time.Second
 		resolution := &targetplan.Resolution{Selectors: make([]targetplan.SelectorResult, 0, len(ids))}
@@ -177,12 +219,15 @@ func (stream *streamedExecution) resolveScopeGroups(ctx context.Context) {
 				// for as long as the longest period that asks for it.
 				selector = reader.ResolveScopeGroup(ctx, due.Identity.TenantID, id, interval)
 			}
-			stream.scopeGroups[execution.ScopeGroupRef{TenantID: due.Identity.TenantID, GroupID: id}] = scopeGroupMembership(selector)
+			scopeGroups[execution.ScopeGroupRef{TenantID: due.Identity.TenantID, GroupID: id}] = scopeGroupMembership(selector)
 			resolution.Selectors = append(resolution.Selectors, selector)
 		}
 		resolution.Compose()
-		stream.observeTargetResolution(ctx, due, resolution, true)
+		if observe != nil {
+			observe(ctx, due, resolution)
+		}
 	}
+	return scopeGroups
 }
 
 // scopeGroupMembership is one group's reading as the admission filter takes
@@ -213,6 +258,7 @@ func newResolvedTarget(resolution *targetplan.Resolution) *resolvedTarget {
 		target.absence.State = nodata.TargetResolutionUnavailable
 	}
 	target.absence.Members = resolution.Members()
+	target.publishedAt = resolution.PublishedAt
 	// A topology reference to a node the topology cache does not list, or to
 	// one under another business, is a resolved, empty answer for that
 	// reference (decision-017 section 3.2): a node the full and fresh

@@ -270,7 +270,9 @@ func TestDecideTheGroupingDigest(t *testing.T) {
 		"alert states no grouping":               {plan, withFacts(threshold(8, "warning", "ip", "nic"), facts("")), OutcomeDimensionsChanged, ""},
 		"alert states no grouping, none dropped": {plan, withFacts(threshold(8, "warning", "ip"), facts("")), OutcomeKept, ""},
 		"Plans state no grouping":                {undigested, withFacts(threshold(8, "warning", "ip", "nic"), facts("grouping-a")), OutcomeDimensionsChanged, ""},
-		"dynamic Plans state no grouping":        {dynamic, withFacts(threshold(8, "warning", "ip", "nic"), facts("grouping-a")), OutcomeKept, ""},
+		// The alert was raised under a fixed grouping and the Plans now group by every dimension: the grouping changed.
+		"dynamic Plans, the alert states a grouping": {dynamic, withFacts(threshold(8, "warning", "ip", "nic"), facts("grouping-a")), OutcomeDimensionsChanged, ""},
+		"dynamic Plans, the alert states none":       {dynamic, withFacts(threshold(8, "warning", "ip", "nic"), facts("")), OutcomeKept, ""},
 		"schema v1": {plan, withFacts(threshold(8, "warning", "ip", "device"),
 			[]byte(`{"schema":"v1","metric_digest":"metric-a","condition_md5":"condition-b","condition_basis":"query","dimension_digest":"grouping-a"}`)), OutcomeKept, OutcomeFactsUnknownSchema},
 	} {
@@ -310,5 +312,46 @@ func TestConditionVerdict(t *testing.T) {
 	}
 	if conditionRuleReleased {
 		t.Fatal("condition_changed is released before the publisher states what a snapshot's conditions are")
+	}
+}
+
+// An alert at the current revision is a candidate only when the strategy
+// facts its opening event carried state a grouping the current Plans no
+// longer have - a compile-side change of the grouping the platform revision
+// did not move - and it is then decided dimensions_changed, by the drift
+// note the caller caps a round by. An alert that states no grouping, or the
+// grouping the Plans have, is the current revision's as before.
+func TestAnAlertAtTheCurrentRevisionClosesOnlyOnAGroupingThePlansNoLongerHave(t *testing.T) {
+	facts := func(dimension string) []byte {
+		return []byte(`{"schema":"v2","metric_digest":"metric-b","condition_md5":"condition-b","condition_basis":"query","dimension_digest":"` + dimension + `"}`)
+	}
+	plan := current()
+	plan.Facts = &contract.StrategyFactsV2{Schema: "v2", MetricDigest: "metric-b", ConditionMD5: "condition-b", ConditionBasis: "query",
+		DimensionDigest: "grouping-b", NoDataDimensionDigest: "no-data-b"}
+	dynamic := plan
+	dynamic.DynamicDimensions = true
+	dynamic.Facts = &contract.StrategyFactsV2{Schema: "v2", MetricDigest: "metric-b", ConditionMD5: "condition-b", ConditionBasis: "query",
+		NoDataDimensionDigest: "no-data-b"}
+	for name, test := range map[string]struct {
+		plan       Plan
+		alert      Alert
+		want, note string
+	}{
+		"the Plans group otherwise now":             {plan, withFacts(threshold(9, "warning", "ip", "device"), facts("grouping-a")), OutcomeDimensionsChanged, NoteGroupingDrift},
+		"the Plans group as the alert was raised":   {plan, withFacts(threshold(9, "warning", "ip", "device"), facts("grouping-b")), OutcomeCurrentRevision, ""},
+		"the alert states no grouping":              {plan, withFacts(threshold(9, "warning", "ip", "device"), facts("")), OutcomeCurrentRevision, ""},
+		"the alert carries no facts":                {plan, threshold(9, "warning", "ip", "device"), OutcomeCurrentRevision, ""},
+		"the Plans group by every dimension now":    {dynamic, withFacts(threshold(9, "warning", "ip"), facts("grouping-a")), OutcomeDimensionsChanged, NoteGroupingDrift},
+		"a dynamic alert under dynamic Plans":       {dynamic, withFacts(threshold(9, "warning", "ip"), facts("")), OutcomeCurrentRevision, ""},
+		"a no-data alert of another no-data group":  {plan, withFacts(noData(9, "ip"), facts("no-data-a")), OutcomeDimensionsChanged, NoteGroupingDrift},
+		"a no-data alert of the same no-data group": {dynamic, withFacts(noData(9, "ip"), facts("no-data-b")), OutcomeCurrentRevision, ""},
+		"facts of another schema": {plan, withFacts(threshold(9, "warning", "ip", "device"),
+			[]byte(`{"schema":"v1","metric_digest":"metric-b","condition_md5":"condition-b","condition_basis":"query","dimension_digest":"grouping-a"}`)), OutcomeCurrentRevision, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, note := Decide(test.plan, test.alert); got != test.want || note != test.note {
+				t.Fatalf("Decide = %s, %q; want %s, %q", got, note, test.want, test.note)
+			}
+		})
 	}
 }

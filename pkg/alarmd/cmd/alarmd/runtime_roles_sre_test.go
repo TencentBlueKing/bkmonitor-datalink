@@ -9,8 +9,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/go-redis/redis/v8"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
@@ -179,11 +182,12 @@ func TestTheRedactionKnowsEveryCredentialTheDeploymentHolds(t *testing.T) {
 	cfg.PlatformCache.DynamicGroupKeyPrefix = &prefix
 	cfg.Kafka.LegacyAdapter.ServiceRedis = *own("service")
 	cfg.Kafka.LegacyAdapter.PodCache = &config.LegacyPodCacheConfig{Connection: *own("pods")}
+	cfg.SRE.Feed.Kafka = &config.RealtimeClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLSCRAMSHA512, Username: "feeder", Password: "fixture-feed-password"}
 	known := map[string]bool{}
 	for _, value := range sreDeploymentSecrets(cfg) {
 		known[value] = true
 	}
-	want := []string{"fixture-admin-key", "fixture-linkd-secret", "fixture-redis-password", "fixture-sentinel-password"}
+	want := []string{"fixture-admin-key", "fixture-linkd-secret", "fixture-redis-password", "fixture-sentinel-password", "fixture-feed-password"}
 	for _, name := range []string{"strategy", "cmdb", "dynamic", "group", "service", "pods"} {
 		want = append(want, "fixture-"+name+"-password", "fixture-"+name+"-sentinel")
 	}
@@ -191,5 +195,60 @@ func TestTheRedactionKnowsEveryCredentialTheDeploymentHolds(t *testing.T) {
 		if !known[want] {
 			t.Fatalf("the redaction does not know %q: %v", want, known)
 		}
+	}
+}
+
+// The feed is built only where the deployment states its cluster, its registry in the runtime store: with no cluster
+// the operations say feed_unconfigured (no reason of the channel's own), and with no store they say why.
+func TestTheFeedIsBuiltOnlyWhereItsClusterIsStated(t *testing.T) {
+	cfg := config.Default()
+	binding := ChannelBinding{EnvironmentID: "env"}
+	if provider, reason := channelFeed(cfg, binding, nil); provider != nil || reason != "" {
+		t.Fatalf("with no feed cluster: provider %v, reason %q", provider, reason)
+	}
+	cfg.SRE.Feed.Kafka = &config.RealtimeClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}
+	if provider, reason := channelFeed(cfg, binding, nil); provider != nil || !strings.HasPrefix(reason, "feed_unavailable") {
+		t.Fatalf("with no runtime store: provider %v, reason %q", provider, reason)
+	}
+	client := redis.NewClient(&redis.Options{Addr: "192.0.2.1:6379"})
+	defer func() { _ = client.Close() }()
+	if provider, reason := channelFeed(cfg, binding, client); provider == nil || reason != "" {
+		t.Fatalf("with a cluster and a store: provider %v, reason %q", provider, reason)
+	}
+}
+
+// feed.events reads the brokers and the topic alarmd writes its trigger events to, and only where the feed is.
+func TestTheFeedReadsEventsWhereAlarmdWritesThem(t *testing.T) {
+	cfg := config.Default()
+	cfg.Kafka.Brokers = []string{"192.0.2.30:9092", "192.0.2.31:9092"}
+	cfg.Kafka.TriggerEvent.Topic = "alarmd_event_test"
+	if source := channelFeedEvents(cfg, nil); source != nil {
+		t.Fatalf("without the feed: %+v", source)
+	}
+	cfg.SRE.Feed.Kafka = &config.RealtimeClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}
+	client := redis.NewClient(&redis.Options{Addr: "192.0.2.1:6379"})
+	defer func() { _ = client.Close() }()
+	feeds, _ := channelFeed(cfg, ChannelBinding{EnvironmentID: "env"}, client)
+	source := channelFeedEvents(cfg, feeds)
+	if source == nil || !reflect.DeepEqual(source.Brokers, cfg.Kafka.Brokers) || source.Topic != "alarmd_event_test" {
+		t.Fatalf("source %+v, want the event brokers and topic", source)
+	}
+	operations, closeProvider, err := channelSREOperations(cfg, ChannelBinding{EnvironmentID: "env"}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeProvider()
+	offered := false
+	for _, operation := range operations {
+		if operation.ID == obchannel.OpFeedEvents {
+			offered = operation.Availability().Available
+		}
+	}
+	if !offered {
+		t.Fatal("the channel does not offer feed.events with the feed and the event brokers stated")
+	}
+	cfg.Kafka.Brokers = nil
+	if source := channelFeedEvents(cfg, feeds); source != nil {
+		t.Fatalf("with no event brokers: %+v", source)
 	}
 }

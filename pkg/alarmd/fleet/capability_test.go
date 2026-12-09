@@ -11,7 +11,10 @@ package fleet
 
 import (
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 )
 
 // Every reason the control plane withholds a strategy for, or notes on one
@@ -107,5 +110,25 @@ func TestTheMostSevereOutcomeWinsWithinAnArea(t *testing.T) {
 	}
 	if got := MoreSevereCapability(CapabilityNotYetSupported, CapabilityUnsupportedByDesign); got != CapabilityNotYetSupported {
 		t.Fatalf("not yet vs by design = %s", got)
+	}
+}
+
+// Every reason a REAL_TIME item is read polled for is a note on a strategy that detects as ever: its cell is the
+// source's, partial - its input is read the polled way - and it asks nothing of the strategy, so a deployment
+// without the realtime path does not have every REAL_TIME item on a line that asks its owner to act (016 section 5.4).
+func TestEveryReasonARealtimeItemIsPolledForIsAPartialSourceCellThatAsksNothing(t *testing.T) {
+	reasons := controlplane.RealtimePolledReasons()
+	if len(reasons) != 10 {
+		t.Fatalf("%d reasons a REAL_TIME item is polled for, want the ten of 016 section 5.4", len(reasons))
+	}
+	for _, reason := range reasons {
+		class, known := ClassifyCapability(dispositionConfigNoted, reason, "PLAN")
+		if !known || class != (CapabilityClass{Area: CapabilitySource, Outcome: CapabilityPartial}) {
+			t.Errorf("%s classified %+v (known %t), want a partial source cell", reason, class, known)
+		}
+		words, known := withheldWordsKnown(reason)
+		if !known || words.Action != ActionNone || !strings.Contains(words.What, "轮询") {
+			t.Errorf("%s words %+v (known %t), want them saying it is read polled and asking nothing", reason, words, known)
+		}
 	}
 }

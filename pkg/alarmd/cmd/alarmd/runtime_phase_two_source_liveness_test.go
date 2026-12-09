@@ -350,12 +350,27 @@ func TestASlowSourceProbeDoesNotHoldTheRound(t *testing.T) {
 // worker, on a time series) both. time_delay is 120 s, two periods.
 func TestTheProbeReadsAtTheStrategysOwnQueryOffset(t *testing.T) {
 	const delay, period = int64(120), int64(60)
+	// Once the run is over the wall clock reads a minute later, as it does
+	// after a run that crossed a minute boundary: the windows are the run's
+	// own start's, whatever the clock says after it. The case is not run in
+	// parallel, and must not be: parallel cases start only once every
+	// sequential one has finished, so standing in the package's wall clock
+	// here reaches no other case.
+	var crossed atomic.Bool
+	g4Wall = func() time.Time {
+		if crossed.Load() {
+			return time.Now().Add(time.Minute)
+		}
+		return time.Now()
+	}
+	t.Cleanup(func() { g4Wall = time.Now })
 	run := runGroupedEventCount(t, eventSpanCase{rounds: 8, native: true, statusSetter: "recovery-nodata", timeDelay: delay,
 		logCount: true, ungrouped: true})
+	crossed.Store(true)
 	if !slices.Contains(run.outcomes[6], "NORMAL:"+contract.RecoveryWithheldSourceUnknown) {
 		t.Fatalf("round 6 outcomes %v, want the present series' end held on its source", run.outcomes[6])
 	}
-	base := controlledG4Base(t)
+	base := run.base
 	if len(run.probeWindows) == 0 {
 		t.Fatal("no probe")
 	}
@@ -660,13 +675,15 @@ func TestTheAbsentProbeNeverReadsTheLastPeriodWithData(t *testing.T) {
 		body, _ := io.ReadAll(request.Body)
 		request.Body = io.NopCloser(bytes.NewReader(body))
 		var payload struct {
-			Start string `json:"start_time"`
-			End   string `json:"end_time"`
+			Start        string `json:"start_time"`
+			End          string `json:"end_time"`
+			NotTimeAlign bool   `json:"not_time_align"`
 		}
 		_ = json.Unmarshal(body, &payload)
 		start, _ := strconv.ParseInt(payload.Start, 10, 64)
 		end, _ := strconv.ParseInt(payload.End, 10, 64)
 		if !isSourceProbe(body) {
+			end = askedWindowEnd(end, payload.NotTimeAlign)
 			// The query service as it labels a bucket: by the bucket's
 			// start, the samples in it half a period later. A series' last
 			// real point is then the start of its last period with data,
@@ -786,8 +803,9 @@ func TestASeriesEndsOnlyOnItsOwnSpansVerdict(t *testing.T) {
 		body, _ := io.ReadAll(request.Body)
 		request.Body = io.NopCloser(bytes.NewReader(body))
 		var payload struct {
-			Start string `json:"start_time"`
-			End   string `json:"end_time"`
+			Start        string `json:"start_time"`
+			End          string `json:"end_time"`
+			NotTimeAlign bool   `json:"not_time_align"`
 		}
 		_ = json.Unmarshal(body, &payload)
 		start, _ := strconv.ParseInt(payload.Start, 10, 64)
@@ -795,6 +813,7 @@ func TestASeriesEndsOnlyOnItsOwnSpansVerdict(t *testing.T) {
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
 		if !isSourceProbe(body) {
+			end := askedWindowEnd(end, payload.NotTimeAlign)
 			series := make([]string, 0, len(fixture.reporting))
 			for _, host := range fixture.reporting {
 				samples[host] = end - period/2

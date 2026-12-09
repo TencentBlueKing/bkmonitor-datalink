@@ -50,6 +50,9 @@ type localViewEntry struct {
 	objectBytes        int
 	outputContextBytes int
 	plans              int
+	// noDataPlans is how many times the object's stored bytes name the
+	// no-data section: what a freeze reports at NoDataHopAssembledBytes.
+	noDataPlans int
 }
 
 type localView struct {

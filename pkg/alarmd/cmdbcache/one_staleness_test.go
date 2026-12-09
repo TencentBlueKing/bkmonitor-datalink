@@ -206,3 +206,22 @@ func TestEveryCallerReadsTheOneJudgementOnTheHostIndex(t *testing.T) {
 		})
 	}
 }
+
+// A target resolution says when the host snapshot it was resolved on was published, zero where it read none: the
+// pieces of a split Plan resolve its target each on their own worker, and theirs are compared by it.
+func TestATargetResolutionSaysWhenItsSnapshotWasPublished(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	builder := newIndexBuilder(now)
+	builder.addFields([]string{"501", hostUnderSet})
+	builder.index.publishedAt = now.Add(-time.Minute)
+	store := &Store{index: builder.index, now: func() time.Time { return now }, maxAge: 10 * time.Minute, publishedMaxAge: 15 * time.Minute}
+	plan := &contract.TargetPlanV1{SchemaVersion: 1, ModelID: "cw-Host", Rule: contract.TargetPlanRuleHostID,
+		Identity: contract.TargetPlanIdentityV1{Dimensions: []string{"bk_host_id"}, HostIdentity: true}, StaticKeys: []string{"501"}}
+	resolved := (&TargetResolver{hosts: store, now: func() time.Time { return now }}).ResolveFor(context.Background(), "tenant-a", plan, time.Minute)
+	if !resolved.PublishedAt.Equal(now.Add(-time.Minute)) {
+		t.Fatalf("resolved on a snapshot published %v, said %v", now.Add(-time.Minute), resolved.PublishedAt)
+	}
+	if none := (&TargetResolver{now: func() time.Time { return now }}).ResolveFor(context.Background(), "tenant-a", plan, time.Minute); !none.PublishedAt.IsZero() {
+		t.Fatalf("resolved on no snapshot, said %v", none.PublishedAt)
+	}
+}

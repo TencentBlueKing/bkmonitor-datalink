@@ -37,6 +37,12 @@ type InternalExecutionHeader struct {
 	// or sent: the contract is the Requirements' query revisions. Nil from a
 	// caller that resolved none.
 	QueryFacts map[LogicalQueryRef]QueryPlanFacts `json:"-"`
+	// Sourced is the Plans of the activation the Slot was frozen with whose
+	// activation names sources, due or not (FrozenSlotContractFact.Sourced):
+	// what the Slot says Sourced as it applies its Plans. Nil where its
+	// frozen Plans did not say, and then the Slot says nothing of sources.
+	// Never validated, digested or sent, as QueryFacts.
+	Sourced *PlansSourced `json:"-"`
 }
 
 // PrimaryQueryFacts is the query facts of plan's primary requirement, when

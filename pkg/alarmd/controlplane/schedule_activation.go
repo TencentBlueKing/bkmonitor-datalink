@@ -320,6 +320,15 @@ func (reconciler *ScheduleActivationReconciler) ensure(
 	if err != nil {
 		return ActivationState{}, err
 	}
+	previousPieces := activationRecordsByPlan(previous.Plans)
+	// Which Query Group each previous piece ran in, for the sources a piece
+	// that changed names (pieceSourcesOf): the previous content's groups.
+	previousGroupOf := make(map[execution.PlanKey]execution.QueryGroupIdentity)
+	for identity, group := range previousContent.groups {
+		for _, plan := range group.Plans {
+			previousGroupOf[execution.PlanKeyOf(plan.Identity, execution.ShardOf(plan.Shard))] = identity
+		}
+	}
 	changedPlans := make(map[execution.PlanKey]changedPlan)
 	for _, group := range changed {
 		for _, plan := range group.Plans {
@@ -352,10 +361,11 @@ func (reconciler *ScheduleActivationReconciler) ensure(
 		if _, unread := unreadContinuing[records[index].Fact.Key()]; unread && !continuouslyActive {
 			previousRecord, continuouslyActive = records[index], true
 		}
-		if !continuouslyActive ||
-			previousRecord.Fact.Selected.StateGeneration != records[index].Fact.Selected.StateGeneration {
+		if !continuouslyActive && !continuousAcrossPieces(previousPieces[records[index].Fact.Plan], records[index]) ||
+			continuouslyActive && previousRecord.Fact.Selected.StateGeneration != records[index].Fact.Selected.StateGeneration {
 			records[index].Fact.Selected.ForceWarming = true
 		}
+		records[index].Fact.Selected.ShardSources = pieceSourcesOf(records[index], previousPieces[records[index].Fact.Plan], previousGroupOf, boundary)
 		// Only a Plan that was not active before may be one that never ran;
 		// one whose generation moved under it ran, and warms up. Nor is one
 		// the previous content listed: without a previous record only because
@@ -387,12 +397,19 @@ func (reconciler *ScheduleActivationReconciler) ensure(
 			uncarried = append(uncarried, outcome)
 		}
 	}
-	// A Query Group that reopens a retired timeline restarts every Plan it
-	// carries through WARMING, including a Plan that stayed active under
-	// other Query Groups in between and so is not caught above. The set is
-	// read from the persisted timelines rather than from the Draining
-	// projection, which forgets a drained Query Group before its timeline
-	// expires; the CAS side appends to the same timelines.
+	// A Query Group that reopens a retired timeline restarts through WARMING
+	// every Plan it carries that was absent with it - the activation before
+	// held no record of it - and carries nothing across the hole: such a
+	// Plan is not new either, its State left under the same identity and
+	// generation. A Plan the activation before held, running all along under
+	// another Query Group, came back without a hole: its State, its gap
+	// marker and its no-data memory are keyed by the Plan and its generation,
+	// not the group (execution.StateKeyIdentity, GapIdentity, NoDataIdentity),
+	// and the other group kept them; it is activated as any Plan continuously
+	// active is (016 B7 section 4.2). The set is read from the persisted
+	// timelines rather than from the Draining projection, which forgets a
+	// drained Query Group before its timeline expires; the CAS side appends
+	// to the same timelines.
 	returned := make(map[int]struct{})
 	if len(returning) > 0 {
 		planGroups := make(map[execution.PlanKey]execution.QueryGroupIdentity)
@@ -402,11 +419,15 @@ func (reconciler *ScheduleActivationReconciler) ensure(
 			}
 		}
 		for index := range records {
-			if _, back := returning[planGroups[records[index].Fact.Key()]]; back {
-				records[index].Fact.Selected.ForceWarming = true
-				records[index].Fact.Selected.Arrived = false
-				returned[index] = struct{}{}
+			if _, back := returning[planGroups[records[index].Fact.Key()]]; !back {
+				continue
 			}
+			if _, active := previousRecords[records[index].Fact.Key()]; active {
+				continue
+			}
+			records[index].Fact.Selected.ForceWarming = true
+			records[index].Fact.Selected.Arrived = false
+			returned[index] = struct{}{}
 		}
 	}
 	_, discontinuous := applyStateCarries(records, carries, returned)
@@ -732,4 +753,135 @@ func (reconciler *ScheduleActivationReconciler) rebuildSkippedRecords(
 		return lessPlanIdentity(candidate.Plans[i].Fact.Plan, candidate.Plans[j].Fact.Plan)
 	})
 	return candidate, nil
+}
+
+// activationRecordsByPlan is records by the Plan each is a record of, every piece of a split one together.
+func activationRecordsByPlan(records []PlanActivationRecord) map[execution.PlanIdentity][]PlanActivationRecord {
+	byPlan := make(map[execution.PlanIdentity][]PlanActivationRecord, len(records))
+	for _, record := range records {
+		byPlan[record.Fact.Plan] = append(byPlan[record.Fact.Plan], record)
+	}
+	return byPlan
+}
+
+// continuousAcrossPieces says record, whose key the previous activation did not hold, is of a Plan continuously
+// active all the same: a piece of it - any - was active before with the same State generation (016 B9 section 6).
+// Its key moved with its piece only: its strategy split into another number of pieces, by series hash or by a
+// matcher, and its series moved to a piece of another index. A series' State is keyed by the Plan, its generation
+// and the series, not the piece (execution.StateKeyIdentity), so a series judged by its piece before up to the
+// boundary is judged by its new piece from the boundary on with its history whole: warming it up would read a
+// window it has as one it has not, and its Levels UNKNOWN until filled again. A generation moved, or no piece of the
+// Plan active before, warms it up as before.
+func continuousAcrossPieces(previous []PlanActivationRecord, record PlanActivationRecord) bool {
+	for _, piece := range previous {
+		if piece.Fact.Selected.StateGeneration == record.Fact.Selected.StateGeneration {
+			return true
+		}
+	}
+	return false
+}
+
+// pieceSourcesOf names, on record, the pieces its series were judged under
+// before its piece changed under the same state generation, for the Worker to
+// read its gap marker and no-data memory from (016 B9 section 6.1).
+//
+// A piece unchanged from the activation before - its key and its ShardRef the
+// same - carries the sources that activation named, since when it named them,
+// so its record does not change for them, and the Worker still reads from
+// them if the piece ran no Slot in between; under a moved generation it
+// carries none, the state of its old generation not its. A changed piece
+// names, at level 0, the pieces of the activation before under its generation
+// that share series with it, and a level up each level of their own sources,
+// every level kept to the pieces that share its series, at most
+// MaxShardSourceLevels; since this activation, from its cutover boundary.
+// Sources once written are not changed in place: a piece that stayed carries
+// the pointer the record before held, and the two records share it. A source
+// whose Query Group the
+// previous content does not name is left out: its state cannot be addressed.
+func pieceSourcesOf(record PlanActivationRecord, previous []PlanActivationRecord,
+	groupOf map[execution.PlanKey]execution.QueryGroupIdentity, boundary execution.EvaluationTime) *execution.ShardSourceLevels {
+	selected := record.Fact.Selected
+	mine, splittable := seriesHashPiece(record.Fact.Shard)
+	if !splittable {
+		return nil
+	}
+	var sharing []PlanActivationRecord
+	for _, before := range previous {
+		if before.Fact.Key() == record.Fact.Key() && execution.ShardsEqual(before.Fact.Shard, record.Fact.Shard) {
+			if before.Fact.Selected.StateGeneration != selected.StateGeneration {
+				return nil
+			}
+			return before.Fact.Selected.ShardSources
+		}
+		if before.Fact.Selected.StateGeneration != selected.StateGeneration {
+			continue
+		}
+		if theirs, ok := seriesHashPiece(before.Fact.Shard); ok && theirs.shares(mine) {
+			sharing = append(sharing, before)
+		}
+	}
+	var levels [][]execution.ShardSource
+	var direct []execution.ShardSource
+	for _, before := range sharing {
+		if group, named := groupOf[before.Fact.Key()]; named {
+			direct = append(direct, execution.ShardSource{QueryGroup: group, Shard: before.Fact.Shard})
+		}
+	}
+	if len(direct) == 0 {
+		return nil
+	}
+	levels = append(levels, direct)
+	for level := 0; len(levels) < execution.MaxShardSourceLevels; level++ {
+		var up []execution.ShardSource
+		// A source two of the pieces it is reached through both name is one
+		// source: keyed by its group and its piece.
+		type sourceKey struct {
+			group execution.QueryGroupIdentity
+			piece hashPiece
+		}
+		seen := map[sourceKey]struct{}{}
+		for _, before := range sharing {
+			theirs := before.Fact.Selected.ShardSources
+			if theirs == nil || level >= len(theirs.Levels) {
+				continue
+			}
+			for _, source := range theirs.Levels[level] {
+				piece, ok := seriesHashPiece(source.Shard)
+				key := sourceKey{group: source.QueryGroup, piece: piece}
+				if _, again := seen[key]; again || !ok || !piece.shares(mine) {
+					continue
+				}
+				seen[key] = struct{}{}
+				up = append(up, source)
+			}
+		}
+		if len(up) == 0 {
+			break
+		}
+		levels = append(levels, up)
+	}
+	return &execution.ShardSourceLevels{Levels: levels, Since: selected.StateApplyEpoch, From: boundary}
+}
+
+// hashPiece is a piece of a Plan split by series hash, the unsplit Plan its
+// one piece of one.
+type hashPiece struct{ index, count int }
+
+// seriesHashPiece is shard as a series-hash piece, ok false for a piece of
+// another dimension, which shares nothing by the hash.
+func seriesHashPiece(shard *execution.ShardRef) (hashPiece, bool) {
+	if shard == nil || shard.IsZero() {
+		return hashPiece{index: 0, count: 1}, true
+	}
+	if shard.Dimension != execution.SeriesHashDimension {
+		return hashPiece{}, false
+	}
+	return hashPiece{index: shard.Index, count: shard.Count}, true
+}
+
+// shares says two pieces hold series in common: of counts that are powers of
+// two, the one of the smaller count holds every series of the other whose
+// index it is modulo that count.
+func (piece hashPiece) shares(other hashPiece) bool {
+	return execution.SeriesHashPiecesShare(piece.index, piece.count, other.index, other.count)
 }

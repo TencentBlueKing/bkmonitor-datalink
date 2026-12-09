@@ -67,6 +67,9 @@ var GapReasonFoldOrder = []string{
 	ReasonQueryUnavailable,
 	ReasonQueryTimeout,
 	ReasonExecutionBudgetExhausted,
+	// Not read on purpose: an input reads across a table's salt switchover and would be biased. As untrustworthy a
+	// round as the one above, and below it as it ends by itself.
+	ReasonSaltSwitchover,
 	ReasonConfigDrift,
 	ReasonPlanReactivated,
 	ReasonQueryPartial,

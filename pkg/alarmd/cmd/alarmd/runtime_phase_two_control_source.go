@@ -52,6 +52,9 @@ type controlSourceState struct {
 	// came back -- what one round's composition cannot say. Nil until the
 	// first composition, so a follower publishes no account of its own.
 	set *fleet.SourceSetLedger
+	// splits is each realtime Query Group's last split this process made
+	// as the Leader, for the fleet.
+	splits fleet.RealtimePieceSplitLedger
 	// composition is what the Catalog this process last saw built is made
 	// of. Kept from the last round that built one: a degraded round and an
 	// activation load compose nothing, and reporting empty then would read
@@ -124,6 +127,7 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		state.lastFailureExit = ""
 		state.lastFailure = ""
 	}
+	state.splits.Note(pieceSplitFactsOf(result.PieceSplits, bundle.dependencies.Now()))
 	if result.Composition != nil {
 		state.composition = result.Composition
 		at := bundle.dependencies.Now()
@@ -135,6 +139,7 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		}
 		state.source = sourceFactsOf(result, at)
 		state.source.Set = state.set.Facts(at)
+		state.source.PieceSplits = state.splits.Facts()
 	}
 	bundle.noteActivationLocked(result.Activation)
 }
@@ -247,7 +252,7 @@ func (bundle *phaseTwoWorkerBundle) catalogComposition() *controlplane.CatalogCo
 // controlSourceFleetFacts is what the fleet snapshot publishes. The ages
 // are absent, not zero, where unknown: a zero would read as just now.
 // sourceFactsOf is the round's composition in the fleet's terms: the
-// partition by disposition and every withheld record, with the source's
+// partition by disposition and every withheld and noted record, with the source's
 // change marker beside them.
 func sourceFactsOf(result phaseTwoControlRefreshResult, at time.Time) *fleet.SourceFacts {
 	composition := result.Composition
@@ -255,9 +260,12 @@ func sourceFactsOf(result phaseTwoControlRefreshResult, at time.Time) *fleet.Sou
 	for disposition, count := range composition.Objects {
 		objects[string(disposition)] = count
 	}
-	withheld := make([]fleet.WithheldObject, 0, len(composition.WithheldObjects))
-	capability := make([]fleet.CapabilityRecord, 0, len(composition.WithheldObjects))
-	for _, object := range composition.WithheldObjects {
+	// The noted records go with the withheld ones: the fleet files them under
+	// its notes, and a noted reason has a capability class like any other.
+	records := append(append([]controlplane.ObjectDisposition(nil), composition.WithheldObjects...), composition.NotedObjects...)
+	withheld := make([]fleet.WithheldObject, 0, len(records))
+	capability := make([]fleet.CapabilityRecord, 0, len(records))
+	for _, object := range records {
 		withheld = append(withheld, fleet.WithheldObject{StrategyID: object.SourceID, Scope: object.Scope,
 			LevelID: object.LevelID, Disposition: string(object.Disposition), Reason: object.Reason, FieldPath: object.FieldPath})
 		capability = append(capability, fleet.CapabilityRecord{StrategyID: object.SourceID, Disposition: string(object.Disposition),
@@ -308,6 +316,16 @@ func sourceSetRoundOf(composition *controlplane.CatalogComposition, at time.Time
 		}
 	}
 	return round
+}
+
+// pieceSplitFactsOf is a round's splits as the fleet keeps them, made at at.
+func pieceSplitFactsOf(splits []controlplane.RealtimePieceSplit, at time.Time) []fleet.RealtimePieceSplitFacts {
+	facts := make([]fleet.RealtimePieceSplitFacts, 0, len(splits))
+	for _, split := range splits {
+		facts = append(facts, fleet.RealtimePieceSplitFacts{QueryGroup: string(split.QueryGroup), From: split.From, To: split.To,
+			Reason: split.Reason, At: at.UTC()})
+	}
+	return facts
 }
 
 // sourceFleetFacts is what the fleet publishes about the source: the last

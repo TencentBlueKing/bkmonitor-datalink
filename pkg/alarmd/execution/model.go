@@ -232,10 +232,17 @@ type SlotExecutionRequest struct {
 	// memory holds.
 	QueryCooldownProbe bool
 	Operation          Operation
-	AttemptNo          uint32
-	OwnerFence         OwnerFence
-	ExpectedNextSlot   EvaluationTime
-	ExpiredRange       *ExpiredRangeProjectionV1
+	// ReplayDistance and ReplayAgeMillis are a replay's distance and its age
+	// past its deadline as the scheduler judged them (SlotRecoveryFacts),
+	// non-identity facts like ReplayExpired, zero for any other operation. A
+	// replay at distance one and age zero is not behind, only short of the
+	// time a normal round's read takes (ReplayShortOfTime).
+	ReplayDistance   uint32
+	ReplayAgeMillis  int64
+	AttemptNo        uint32
+	OwnerFence       OwnerFence
+	ExpectedNextSlot EvaluationTime
+	ExpiredRange     *ExpiredRangeProjectionV1
 	// ContentScope names the execution content this Slot runs under: the
 	// ObjectDigest of the Schedule Segment it was frozen from (decision-016).
 	// Every fenced write the Slot makes -- State, Progress, the expired range
@@ -244,9 +251,24 @@ type SlotExecutionRequest struct {
 	// for a Segment written before Segments named their content, in which
 	// case the fence compares what it always compared and nothing more.
 	ContentScope string
+	// SegmentSkip is the Assignment's segment skip word the Slot was
+	// dispatched with: the control epoch of the Leader that let it leave its
+	// stable members' writes out (design 014 B3 stage 3), zero for none. The
+	// worker follows it only while it equals the epoch of the view it has
+	// installed (SegmentSkipAdmitted).
+	SegmentSkip uint64
+	// SegmentSkipNoData is the Assignment's word for the no-data family's
+	// synthetic series (design 014 next9 ⑥), followed as SegmentSkip is and
+	// only beside it.
+	SegmentSkipNoData uint64
 	// Supplement is set exactly when Operation is OperationSupplement: the
 	// series this execution may evaluate. See SupplementScope.
 	Supplement *SupplementScope
+	// SourcesConsumed is which of the group's Plans consumed their pieces'
+	// sources, as the Progress the Slot was navigated from said them (016 B9
+	// 6.1); nil where the request was built without it, and then the Slot
+	// reads them itself. Never validated, digested or sent.
+	SourcesConsumed *PlansConsumed `json:"-"`
 }
 
 func (request SlotExecutionRequest) Validate() error {
@@ -271,6 +293,10 @@ func (request SlotExecutionRequest) Validate() error {
 	}
 	if err := request.Operation.Validate(); err != nil {
 		return err
+	}
+	if request.Operation != OperationReplay && (request.ReplayDistance != 0 || request.ReplayAgeMillis != 0) ||
+		request.ReplayAgeMillis < 0 {
+		return errors.New("alarmd execution: a replay's distance and age go with the replay operation, the age never negative")
 	}
 	if (request.Operation == OperationSupplement) != (request.Supplement != nil) {
 		return errors.New("alarmd execution: a supplement scope goes with the supplement operation and only with it")
@@ -304,6 +330,23 @@ func (request SlotExecutionRequest) Validate() error {
 	return nil
 }
 
+// ReplayShortOfTime is whether the request is a replay that is not behind -
+// distance one, age zero - sent to replay only because a normal round's read
+// would not fit the time left it (014 next9 2): its round leaves its stable
+// members' State writes out as a normal round's does. Any other replay, a
+// retry and a takeover replay of a Slot past its deadline among them, writes
+// its members whole.
+func (request SlotExecutionRequest) ReplayShortOfTime() bool {
+	return request.Operation == OperationReplay && request.ReplayDistance == 1 && request.ReplayAgeMillis == 0
+}
+
+// ReplayShortOfTime is SlotExecutionRequest.ReplayShortOfTime of the Slot the
+// read is of: its first read is timed as its group's, as the normal round's
+// in its place would be (014 next9a, the boundary of B' and E).
+func (request QueryExecutionRequest) ReplayShortOfTime() bool {
+	return request.Operation == OperationReplay && request.ReplayDistance == 1 && request.ReplayAgeMillis == 0
+}
+
 func (request SlotExecutionRequest) UnfinishedProjection() UnfinishedSlotProjection {
 	return UnfinishedSlotProjection{
 		Contract: request.Contract, DuePlanTargets: request.DuePlanTargets.Clone(),
@@ -317,9 +360,20 @@ type QueryExecutionRequest struct {
 	Contract  FrozenExecutionContractRef
 	Operation Operation
 	AttemptNo uint32
+	// ReplayDistance and ReplayAgeMillis are the Slot's, a replay's distance
+	// and age past its deadline (SlotExecutionRequest): the read of a replay
+	// short of time is timed as its group's first read (ReplayShortOfTime).
+	ReplayDistance  uint32
+	ReplayAgeMillis int64
 	// Slice is the slice of the Query Group's series this read is of; the
 	// zero slice is all of them (InputSlice).
 	Slice InputSlice
+	// FollowingRead is a read of the Slot after its first: a slice past the
+	// first, read in turn or ahead, or the children of one let go. The Slot
+	// arrived at its first read; what this one arrives with is the reads
+	// before it, not the schedule (the readiness of a Slot is its first
+	// read's).
+	FollowingRead bool
 }
 
 type followingSlotKey struct{}
@@ -379,7 +433,17 @@ type InputRole string
 const (
 	InputRolePrimary             InputRole = "PRIMARY"
 	InputRoleAlgorithmDependency InputRole = "ALGORITHM_DEPENDENCY"
+	// InputRoleMultiDetectInput is an input after the first of an item
+	// detected over several (MultiDetectContract): a query of its own, read
+	// over the PRIMARY's own window, step and alignment, and judged beside
+	// it - a peer of the PRIMARY, not a dependency of it.
+	InputRoleMultiDetectInput InputRole = "MULTI_DETECT_INPUT"
 )
+
+// validInputRole is whether a role is one a requirement may have.
+func validInputRole(role InputRole) bool {
+	return role == InputRolePrimary || role == InputRoleAlgorithmDependency || role == InputRoleMultiDetectInput
+}
 
 // ShardRef is a Plan's second coordinate: which piece of a strategy that
 // compilation split across Query Groups this Plan is. The zero ShardRef is a
@@ -520,9 +584,16 @@ type DuePlan struct {
 	StateCarry *StateCarry
 	// NoDataCarry is where the Plan's activation carries its no-data state
 	// from (ActivatedPlan.NoDataCarry), nil when nothing.
-	NoDataCarry                 *NoDataCarry
+	NoDataCarry *NoDataCarry
+	// ShardSources is the pieces the Plan's activation names its piece's
+	// history in (ActivatedPlan.ShardSources), nil when it names none.
+	ShardSources                *ShardSourceLevels
 	CompletionDeadlineUnixMilli int64
 	PartialCapabilities         []LevelPartialCapability
+	// RealtimeItem is the realtime item a realtime Plan judges
+	// (contract.RealtimeItemV2.Item), nil for every other Plan: what its
+	// physical query is its own by (PhysicalQuerySpec.RealtimeItem).
+	RealtimeItem *contract.RealtimeItemKey
 	// LevelContractRefs are the Level contract references the Control
 	// Leader published with the Plan, derived from the same compilation
 	// that produced its StateGeneration: what the Plan's records were and
@@ -707,6 +778,11 @@ type StatePreflightItem struct {
 	// Sharded says the Plan is a piece of a split strategy. The State key
 	// carries no shard, so the store reads such a series back every round.
 	Sharded bool
+	// VerifyCached is the Plan's piece in its sampled round of the day: a
+	// value the State cache would serve is read from the store all the same,
+	// compared with what the cache holds and let go of where they differ, and
+	// the round goes on with what was read (014 next7 3.6).
+	VerifyCached bool
 }
 
 type PlanGapLoadItem struct {
@@ -722,6 +798,12 @@ type PlanGapLoadItem struct {
 	// floor is the safe direction: a key that lives too long is a byte of waste,
 	// and one that expires too early restarts a clock that was still running.
 	Retention []StateRetentionRequirement
+	// WithoutRenewal reads the marker without renewing it: a source's marker
+	// read for a piece that inherits its history (016 B9 6.1). The source
+	// stopped writing at its cutover, and its marker lives out the life its
+	// last write gave it; renewed by every read of the piece, it would live
+	// as long as the piece reads it.
+	WithoutRenewal bool `json:",omitempty"`
 }
 
 type PlanNoDataLoadItem struct {
@@ -729,6 +811,10 @@ type PlanNoDataLoadItem struct {
 	ApplyVersion     ApplyVersion
 	ScheduleRevision PlanScheduleRevision
 	Retention        []StateRetentionRequirement
+	// WithoutRenewal reads the memory without renewing it: a source's memory, read for a piece that inherits from it
+	// (016 B9 6.1, item 3), stopped being written at its cutover and lives out the life its last write gave it, not
+	// as long as the piece reads it.
+	WithoutRenewal bool `json:",omitempty"`
 }
 
 // InternalExecution is retained as an execution-package validation aggregate.
@@ -960,6 +1046,31 @@ type StatePreflightResult struct {
 	// them. Found is handed to the Worker on the view (Carried); the other
 	// two start from nothing, as a series with no history does.
 	CarryFound, CarryMissing, CarryUnreadable int
+	// CacheVerify is what the sampled round's check of the State cache found
+	// (StatePreflightItem.VerifyCached).
+	CacheVerify StateCacheVerifyFacts
+	// CacheDiverged is the first defect of the State cache's compact form
+	// the process found - a compact member that parted from the bytes it was
+	// taken in from (014 next9 1) - on every preflight after it, nil before:
+	// the Worker reports it once.
+	CacheDiverged *StateCacheMismatch
+}
+
+// StateCacheVerifyFacts is what a preflight's check of the State cache
+// against the store found: the values that matched and that did not, and the
+// first that did not - its Plan, the kind of value the cache held
+// (written, readback or compact) and the first field the two differ in.
+type StateCacheVerifyFacts struct {
+	Matched, Mismatched int
+	First               *StateCacheMismatch
+}
+
+// StateCacheMismatch is one value the State cache held that the store did
+// not: no value of either is carried, only where they part.
+type StateCacheMismatch struct {
+	Plan  PlanIdentity
+	Kind  string
+	Field string
 }
 
 func (result StatePreflightResult) Find(identity StateKeyIdentity) (RuntimeStateView, bool) {
@@ -1039,7 +1150,8 @@ func ClassifyStatePreflight(request StatePreflightRequest, result StatePreflight
 		// The carry pass's split travels too: dropped here, the round's
 		// reading of how much history crossed a moved generation would be
 		// zero on every round that carried any.
-		CarryFound: result.CarryFound, CarryMissing: result.CarryMissing, CarryUnreadable: result.CarryUnreadable}
+		CarryFound: result.CarryFound, CarryMissing: result.CarryMissing, CarryUnreadable: result.CarryUnreadable,
+		CacheVerify: result.CacheVerify, CacheDiverged: result.CacheDiverged}
 	seen := make(map[StateKeyIdentity]struct{}, len(result.Items))
 	for index, view := range result.Items {
 		candidate, ok := wanted[view.Identity]
@@ -1208,6 +1320,11 @@ type GapGuardSnapshot struct {
 	LastScheduleRevision    PlanScheduleRevision
 	Scopes                  []GapScopeState
 	ReasonCode              ReasonCode
+	// PieceSources is, for a piece's Plan whose sources this round was to
+	// consult, what it took up from them (016 B9 6.1); nil for every other
+	// Plan, and for one that consumed its sources already. Never stored or
+	// sent: the marker it stands beside is the Plan's own.
+	PieceSources *PieceSourcesTaken `json:"-"`
 }
 
 type GapLoadStatus string
@@ -1552,12 +1669,14 @@ const (
 	StateWriteReuseUnobserved StateWriteReuse = "unobserved"
 	// StateWriteReuseIdentical means the whole blob reproduces what is stored.
 	StateWriteReuseIdentical StateWriteReuse = "identical"
-	// StateWriteReuseDecisionStable means every Level state and the series
-	// guard are unchanged while the rest of the blob moved. Both steady states
-	// a deployment spends its rounds in land here -- a series that keeps
-	// recovering and one that never leaves history warming -- rather than in
-	// identical, because the history window carries a RecordID and SourceTime
-	// that advance every round.
+	// StateWriteReuseDecisionStable means the series decided stable_normal
+	// this round (SeriesClass) and its stored Level metadata and series guard
+	// are unchanged but for the processed event time, which advances every
+	// round. It is the upper bound of the writes a path that leaves steady
+	// series alone could skip, judged by the decision: always a subset of
+	// stable_normal. Until this read the decision it compared the processed
+	// event time too, and so never held - every reading of it before then is
+	// zero for that reason, not for want of steady series.
 	StateWriteReuseDecisionStable StateWriteReuse = "decision_stable"
 	// StateWriteReuseChanged means a Level state or the series guard moved.
 	StateWriteReuseChanged StateWriteReuse = "changed"
@@ -1567,23 +1686,31 @@ const (
 // witnessed for the same key. It reports only what the comparison supports and
 // never that a write may be skipped: the two are not the same claim while the
 // stored window is the only source of the retention history.
-func ClassifyStateWriteReuse(view RuntimeStateView, mutation StateMutation) StateWriteReuse {
+//
+// class is what the series decided this round (StateEvaluation.Class): the
+// Level metadata a view holds cannot tell a steady series from one counting
+// towards a trigger or with an alert open, so decision_stable asks the
+// decision and the metadata both.
+func ClassifyStateWriteReuse(view RuntimeStateView, mutation StateMutation, class SeriesClass) StateWriteReuse {
 	if view.PersistedMutationDigest == "" {
 		return StateWriteReuseUnobserved
 	}
 	if view.PersistedMutationDigest == mutation.MutationDigest {
 		return StateWriteReuseIdentical
 	}
-	if decisionStateChanged(view, mutation) {
+	if class != SeriesClassStableNormal || decisionStateChanged(view, mutation) {
 		return StateWriteReuseChanged
 	}
 	return StateWriteReuseDecisionStable
 }
 
 // decisionStateChanged is whether the persisted Level state and the series
-// guard differ from the ones about to be written. It compares fields rather
-// than a digest because there is no digest over this subset: adding one would
-// be a second construction of the same fact, and the two could disagree.
+// guard differ from the ones about to be written, the processed event time
+// aside: it advances every round a Level is processed, whatever it decided,
+// and compared it made every series that was written before read as changed.
+// It compares fields rather than a digest because there is no digest over
+// this subset: adding one would be a second construction of the same fact,
+// and the two could disagree.
 func decisionStateChanged(view RuntimeStateView, mutation StateMutation) bool {
 	if len(view.Levels) != len(mutation.Levels) {
 		return true
@@ -1592,8 +1719,7 @@ func decisionStateChanged(view RuntimeStateView, mutation StateMutation) bool {
 		stored, found := findPersistedLevel(view.Levels, level.LevelID)
 		if !found || stored.LevelStateCompatibility != level.LevelStateCompatibility ||
 			stored.HistoryCompleteness != level.HistoryCompleteness || stored.GapReasonCode != level.GapReasonCode ||
-			stored.WarmupRequirementRef != level.WarmupRequirementRef ||
-			stored.LastProcessedEventTime != level.LastProcessedEventTime {
+			stored.WarmupRequirementRef != level.WarmupRequirementRef {
 			// The guard's reason origin is not compared: it describes the
 			// guard and changes nothing a later round decides on, as the
 			// digest leaves it out (digestLevelState).
@@ -1830,6 +1956,12 @@ func (mutation PlanNoDataMutation) ReplacesWholeRecord() bool {
 	return mutation.DerivedFrom != NoDataRepresentationPerGroup
 }
 
+// ExpectsRecord reports whether this statement was derived over a record it names the revision of - a delta, or a
+// piece's statement from its sources over its own older record - rather than over none.
+func (mutation PlanNoDataMutation) ExpectsRecord() bool {
+	return mutation.DerivedFrom != NoDataRepresentationNone
+}
+
 type StateEvaluation struct {
 	Mutation StateMutation
 	Events   []contract.TriggerEventV1
@@ -1842,6 +1974,13 @@ type StateEvaluation struct {
 	// the write adds these back as events the protocol had no message for,
 	// which is what they are.
 	WithoutMessage []EventWithoutMessage
+	// Class is what the series decided this Slot, the highest of its records
+	// (SeriesClass), and NoData whether it is a synthetic no-data series,
+	// judged by its no-data Level alone. Neither is stored or digested: they
+	// are the write's reading, counted where it is admitted. Two bytes in one
+	// word, as every series in flight carries them.
+	Class  SeriesClass
+	NoData bool
 }
 
 // EventWithoutMessage is one decided event kept as its identity only: the
@@ -2641,7 +2780,7 @@ func (result EvaluationResult) Validate(request EvaluationRequest) error {
 		default:
 			return errors.New("alarmd execution: invalid plan disposition")
 		}
-		if err := validateDegradedGuardCoverage(input, planResult, request.State, request.Gaps); err != nil {
+		if err := validateDegradedGuardCoverage(input, plan, planResult, request.State, request.Gaps); err != nil {
 			return err
 		}
 		for _, stateResult := range planResult.StateResults {
@@ -2792,7 +2931,10 @@ func (result EvaluationResult) Validate(request EvaluationRequest) error {
 }
 
 func primaryDatasetContainsEventRecord(input InternalExecution, plan PlanIdentity, event *contract.TriggerEventV1) bool {
-	return selectedPrimaryContainsAnchor(input, plan, SeriesIdentityDigest(event.RecordRef.DimensionIdentityDigest), RecordAnchor{
+	// The PRIMARY's records only: a round another input of an item detected
+	// over several anchors is undecided - its PRIMARY lacks the point - and
+	// sends no event, so an event on such a record is one this check refuses.
+	return selectedPrimaryContainsAnchor(input, plan, false, SeriesIdentityDigest(event.RecordRef.DimensionIdentityDigest), RecordAnchor{
 		RecordID: event.RecordRef.RecordID, SourceTime: event.RecordRef.SourceTime,
 	})
 }
@@ -2800,11 +2942,16 @@ func primaryDatasetContainsEventRecord(input InternalExecution, plan PlanIdentit
 func selectedPrimaryContainsAnchor(
 	input InternalExecution,
 	plan PlanIdentity,
+	peers bool,
 	series SeriesIdentityDigest,
 	anchor RecordAnchor,
 ) bool {
 	for _, binding := range input.Inputs {
-		if binding.Consumer.Plan != plan || binding.Role != InputRolePrimary || binding.View == nil {
+		// With peers, the other inputs of an item detected over several
+		// select their records as the PRIMARY does
+		// (expectedLevelOutcomeIdentities): a round one of them anchors is
+		// the Plan's, its State written there.
+		if binding.Consumer.Plan != plan || binding.Role != InputRolePrimary && (!peers || binding.Role != InputRoleMultiDetectInput) || binding.View == nil {
 			continue
 		}
 		for index := 0; index < binding.View.Len(); index++ {
@@ -2824,7 +2971,7 @@ func primaryStateAnchorExists(
 	series SeriesIdentityDigest,
 	anchor RecordAnchor,
 ) bool {
-	if selectedPrimaryContainsAnchor(input, plan, series, anchor) {
+	if selectedPrimaryContainsAnchor(input, plan, true, series, anchor) {
 		return true
 	}
 	for _, binding := range input.Inputs {
@@ -3306,6 +3453,18 @@ type EncodedStateFrame struct {
 	Revision        uint64
 	Bytes           []byte
 	LegacyRecordIDs int
+	// Parts is what the store framed Bytes from, kept for its own use when
+	// it writes them; nil when it kept none. Opaque here: a holder of the
+	// frame charges what they hold beside Bytes (RetainedBytes).
+	Parts EncodedStateParts
+}
+
+// EncodedStateParts is a store's own account of what it framed a frame
+// from.
+type EncodedStateParts interface {
+	// RetainedBytes is what the parts hold of the heap beside the frame's
+	// bytes.
+	RetainedBytes() uint64
 }
 
 type StateAdmissionStatus string
@@ -3549,7 +3708,19 @@ func derivePrimaryInputFact(input InternalExecution, plan *PlanIdentity) (Primar
 	found := false
 	anyData := false
 	for _, binding := range input.Inputs {
-		if binding.Role != InputRolePrimary || (plan != nil && binding.Consumer.Plan != *plan) {
+		if plan != nil && binding.Consumer.Plan != *plan {
+			continue
+		}
+		// The other inputs of an item detected over several are its
+		// PRIMARY's peers: a series one of them holds is the Plan's to judge
+		// with the PRIMARY holding none of it (an undecided round, written to
+		// its State), so the Plan carries data where any of them does. Their
+		// completeness stays theirs, each guarded where it is short.
+		if binding.Role == InputRoleMultiDetectInput {
+			anyData = anyData || binding.DataState == DataStateData
+			continue
+		}
+		if binding.Role != InputRolePrimary {
 			continue
 		}
 		found = true
@@ -3671,11 +3842,29 @@ const (
 	// A capacity defect of the strategy - it has to be sharded - and every
 	// later Slot of the group meets it until it is.
 	CauseResourceShareExceeded CompletionCause = "RESOURCE_SHARE_EXCEEDED"
+	// CauseQueryCooldown is a Slot given up - for its distance, its wait or
+	// its age, alone or in a range - while the degraded pool had its Query
+	// Group (SlotExecutionRequest.QueryCooldownHeld or QueryCooldownProbe):
+	// its queries did not run because the pool held them, and the gap is the
+	// pool's. CauseExpiredReplay is then left to Query Groups that fell
+	// behind. The completion's kind and reason are what they were; the cause
+	// alone tells the two apart.
+	CauseQueryCooldown CompletionCause = "QUERY_COOLDOWN"
 )
 
 // QueryFreeCauses are the causes a query-free finalization may name.
 var QueryFreeCauses = []CompletionCause{CauseExpiredReplay, CauseSnapshotCorrupt, CauseSnapshotUnavailablePastBound,
-	CauseResolveFailedPastBound, CauseResourceShareExceeded}
+	CauseResolveFailedPastBound, CauseResourceShareExceeded, CauseQueryCooldown}
+
+// ExpiredReplayCause is the cause a Slot given up as an expired replay is
+// finalized under: the pool's (CauseQueryCooldown) while the degraded pool
+// has its Query Group, CauseExpiredReplay otherwise.
+func ExpiredReplayCause(request SlotExecutionRequest) CompletionCause {
+	if request.QueryCooldownHeld || request.QueryCooldownProbe {
+		return CauseQueryCooldown
+	}
+	return CauseExpiredReplay
+}
 
 // CompletionAttribution is why a Slot completed the way it did: the condition
 // that folded into the kind, and that condition's own reason.
@@ -4085,6 +4274,10 @@ type SlotCompletion struct {
 	// reads it, can say whether the Plan's records were filtered against a
 	// complete target and why absence was or was not judged.
 	TargetResolutions []TargetResolutionSummary
+	// Sources is what a Slot that applied its Plans says of their pieces'
+	// sources, for Progress to keep which consumed them; nil from a Slot
+	// that says nothing of them, which leaves Progress' as they were.
+	Sources *SlotSourcesFact `json:",omitempty"`
 }
 
 // TargetResolutionSummary is one Plan's target plan resolution in one round,
@@ -4163,7 +4356,15 @@ func (request ProgressCommitRequest) Validate() error {
 				return err
 			}
 		}
+		if request.Completion.Sources != nil {
+			return errors.New("alarmd execution: query-free completion applied no Plan to say sources of")
+		}
 		return nil
+	}
+	if sources := request.Completion.Sources; sources != nil {
+		if err := sources.Validate(); err != nil {
+			return err
+		}
 	}
 	if request.Completion.Evidence != nil {
 		// A completion that came from the query path is its own evidence: it
@@ -4305,6 +4506,17 @@ type ScheduleProgress struct {
 	// and the reader that treats it as "never" is taking a lower bound.
 	LastDataSlot      EvaluationTime `json:",omitempty"`
 	EmptyRunSinceSlot EvaluationTime `json:",omitempty"`
+	// SourcesConsumed is the group's Plans that took up what their pieces'
+	// sources gave them, each by the cutover the sources were named at
+	// (ShardSourceLevels.From), by PlanKey: one listed is not read from its
+	// sources again under that cutover, whatever its own records say. Kept
+	// across commits but for a Plan whose activation no longer names those
+	// sources (SlotSourcesFact). Omitted when none, so a record without
+	// pieces is the bytes it was. A build without the field writes it back
+	// without it, and a range record leaves it out (the range decoder before
+	// it rejects it): after either, a Plan reads its sources again where its
+	// own records are gone or older than them, as before it consumed them.
+	SourcesConsumed []PlanSourcesFrom `json:",omitempty"`
 }
 
 // LastCompletionSummary is one committed round, as the commit already knew it.
@@ -4426,10 +4638,15 @@ type ProgressBeginRequest struct {
 type ProgressBeginResult struct {
 	Status     ProgressCommitStatus
 	ReasonCode ReasonCode
+	// Conflict, RecordNext and StoredNext are a refused BeginSlot's, as a
+	// refused commit's are (ProgressCommitResult): what refused it and, for
+	// a cursor not at the requested Slot, the two cursors.
+	Conflict               ProgressSkipRefusal
+	RecordNext, StoredNext EvaluationTime
 }
 
 func (result ProgressBeginResult) Validate() error {
-	return (ProgressCommitResult(result)).Validate()
+	return ProgressCommitResult{Status: result.Status, ReasonCode: result.ReasonCode, Conflict: result.Conflict}.Validate()
 }
 
 type ProgressLoadStatus string
@@ -4511,6 +4728,9 @@ type ProgressGapSummary struct {
 }
 
 func (progress ScheduleProgress) Validate() error {
+	if err := validatePlansSourcedFrom("consumed", progress.SourcesConsumed); err != nil {
+		return err
+	}
 	if progress.UnfinishedRange != nil {
 		if progress.UnfinishedSlot != nil || progress.UnfinishedRange.First.Contract.Slot.QueryGroup != progress.Identity.QueryGroup ||
 			progress.UnfinishedRange.First.Contract.Slot.EvaluationTime != progress.NextSlot {
@@ -4581,9 +4801,57 @@ func validCompletionKind(kind CompletionKind) bool {
 type ProgressCommitResult struct {
 	Status     ProgressCommitStatus
 	ReasonCode ReasonCode
+	// Conflict is which fact refused a commit, set only when Status is
+	// ProgressConflict: an expired range in flight, the record's cursor not
+	// at the commit's Slot, no record for a Slot that began, or the record
+	// changed under the write. The words are the pruned skip's refusals, so
+	// the store, the line and the counter say the same one.
+	Conflict ProgressSkipRefusal
+	// RecordNext and StoredNext are, for a cursor that is not at the
+	// commit's Slot (SkipRefusalCursorMoved), the Slot the record's
+	// completed facts derive as next and the cursor it stores. They differ
+	// only once the record's grid moved under it; equal, another attempt
+	// moved the cursor on.
+	RecordNext, StoredNext EvaluationTime
 }
 
+// The facts only a BeginSlot or an expired range is refused by, beside the
+// pruned skip's four: the record names another Query Group; the same Slot
+// is asked through an older Segment than the one its unfinished projection
+// was frozen on; an unfinished Slot stands where a range would begin; a
+// range is committed that was never begun; the timeline's successor of the
+// range's last Slot is no longer the one its proof sealed.
+const (
+	ConflictIdentityMismatch ProgressSkipRefusal = "IDENTITY_MISMATCH"
+	ConflictSegmentOlder     ProgressSkipRefusal = "SEGMENT_OLDER"
+	ConflictSlotInFlight     ProgressSkipRefusal = "SLOT_IN_FLIGHT"
+	ConflictRangeMissing     ProgressSkipRefusal = "RANGE_MISSING"
+	ConflictGridMoved        ProgressSkipRefusal = "GRID_MOVED"
+	// ConflictUnnamed is a conflict its path returned without a word: counted
+	// and read as one, so a path that forgets its word is seen rather than
+	// dropped, and never refused as an invalid result for it.
+	ConflictUnnamed ProgressSkipRefusal = "UNNAMED"
+)
+
+// ConflictWord is refusal's word, ConflictUnnamed for none.
+func ConflictWord(refusal ProgressSkipRefusal) string {
+	if refusal == "" {
+		return string(ConflictUnnamed)
+	}
+	return string(refusal)
+}
+
+// ProgressConflicts are the words a refused BeginSlot, commit or expired
+// range is named and counted under.
+var ProgressConflicts = []string{string(SkipRefusalRangeInFlight), string(SkipRefusalCursorMoved),
+	string(SkipRefusalProgressMissing), string(SkipRefusalCASConflict), string(ConflictIdentityMismatch),
+	string(ConflictSegmentOlder), string(ConflictSlotInFlight), string(ConflictRangeMissing), string(ConflictGridMoved),
+	string(ConflictUnnamed)}
+
 func (result ProgressCommitResult) Validate() error {
+	if result.Conflict != "" && result.Status != ProgressConflict {
+		return errors.New("alarmd execution: only a Progress conflict names what refused it")
+	}
 	switch result.Status {
 	case ProgressCommitted:
 		return ValidateResultReason(observability.ResultSuccess, result.ReasonCode)
@@ -4624,6 +4892,11 @@ const (
 )
 
 type SlotExecutionResult struct {
+	// ProgressRefusal is, for an attempt whose BeginSlot the record refused
+	// as a conflict, the fact that refused it (ProgressConflicts): the
+	// attempt returns a retry, no error, and its slot_completed line carries
+	// the word as a refused commit's error does. Empty otherwise.
+	ProgressRefusal string
 	// Set only after successful Progress commit for the unchanged configuration.
 	QueryAvailability QueryAvailability
 	// QueryUnavailableReason is, with QueryAvailabilityUnavailable, why the
@@ -4631,6 +4904,10 @@ type SlotExecutionResult struct {
 	// (AttributedReason): what the query cooldown that this result feeds
 	// reports its entries and exits under.
 	QueryUnavailableReason ReasonCode
+	// QueryUnavailableTargets is, with QueryAvailabilityUnavailable, what
+	// that primary query had asked for (ProviderRouteFacts.RequestTargets):
+	// the cooldown record keeps it beside the reason. Nil otherwise.
+	QueryUnavailableTargets *observability.RequestTargetsFacts
 	// QueryUnknownReason is, with QueryAvailabilityUnknown, QUERY_TIMEOUT
 	// when a primary query timed out after being sent late, which the worker
 	// does not count against the backend; empty otherwise. The query
@@ -4767,16 +5044,37 @@ func applyVersionFacts(version ApplyVersion) observability.ApplyVersionFacts {
 // calls. Preflight is the State reads, the first-seen pre-pass's included;
 // Evaluate the evaluator; RecordIDs the record ids the windows derive; Series
 // one series' work around its evaluation; Merge folding its result into the
-// Slot's; Cut a window's head while the Slot is evaluated; Apply the writes -
-// the windows' events, State and gaps and the tail, the waits for their
-// Sequences included; NoDataRead a no-data round's reading of its memory and
-// its judgement; NoDataWrite the memory and its ends written.
+// Slot's; Cut a window's head while the Slot is evaluated; NoDataRead a
+// no-data round's reading of its memory and its judgement; NoDataWrite the
+// memory and its ends written on the Slot's own goroutine.
+//
+// Apply is the writes - the windows' events, State and gaps and the tail,
+// the waits for their Sequences included - and is not in the partition for a
+// Slot cut into windows (014 next9 4, the window pipeline): there they run on
+// the Slot's apply goroutine beside the Slot's own phases, and Apply is how
+// long that goroutine was busy, the tail's no-data memory writes among them.
+// The Slot's goroutine's share of it is ApplyWait, its time waiting on the
+// apply goroutine - to take a window, to drain, for the last window and the
+// tail - and Land, its time taking landed windows back (what they held given
+// back, their inputs let go). Both are phases of the partition: the phases
+// with ApplyWait and Land add up to Slot with Unattributed. ApplyOverlap is
+// Apply less ApplyWait, the writes the Slot's goroutine did not wait for:
+// what the pipeline took off the Slot's time. A Slot applied whole writes on
+// its own goroutine: Apply is in the partition there, and ApplyWait, Land and
+// ApplyOverlap are zero.
+//
+// Readings from before the pipeline: their Apply is today's Apply plus Land
+// for what the writes cost, and today's ApplyWait plus Land for the time they
+// took on the Slot's path.
 type SlotTiming struct {
 	Slot         uint64
 	Input        uint64
 	Preflight    uint64
 	Evaluate     uint64
 	Apply        uint64
+	ApplyWait    uint64
+	Land         uint64
+	ApplyOverlap uint64
 	RecordIDs    uint64
 	Cut          uint64
 	Merge        uint64
@@ -4805,15 +5103,26 @@ type SlotBudgetUsage struct {
 	// that no PRIMARY input of the same Plan named, let go at the
 	// completion: nothing evaluates a dependency without its series.
 	DependencySeriesDiscarded uint64
+	// PointsDropped is the points the Slot's answers' normalization let go
+	// rather than evaluate, by reason (observability.PointDropReasons).
+	PointsDropped observability.PointDrops
+	// QueryWaitMillis and QueryBodyMillis are the Slot's physical queries'
+	// time before their answers' first byte (the provider running them) and
+	// after it (read and decoded), summed; the Max fields the longest one's.
+	QueryWaitMillis, QueryBodyMillis       uint64
+	QueryWaitMillisMax, QueryBodyMillisMax uint64
+	// QueryBodyMicros and QueryBodyMicrosMax are the bodies in microseconds.
+	QueryBodyMicros, QueryBodyMicrosMax uint64
 	// InputSlices is the slices the Slot's input was read in (one for a Slot
-	// read whole), InputSlicesDiscarded the ones let go and split while they
-	// streamed, and FirstSeenUnseenSlices and FirstSeenUnseenSeries the
-	// slices, and their series, a Plan judged first-seen wrote before a later
-	// slice found it had run.
-	InputSlices           uint64
-	InputSlicesDiscarded  uint64
-	FirstSeenUnseenSlices uint64
-	FirstSeenUnseenSeries uint64
+	// read whole), and InputSlicesDiscarded the ones let go and split while
+	// they streamed.
+	InputSlices          uint64
+	InputSlicesDiscarded uint64
+	// FirstSeenJudged, FirstSeenRanBefore and FirstSeenSlicedRead are the
+	// Plans that could be first-seen - new to their activation, without a
+	// marker - the Slot judged first-seen, found to have run, and warmed up
+	// unjudged because it was read in slices.
+	FirstSeenJudged, FirstSeenRanBefore, FirstSeenSlicedRead uint64
 	// InputSlicesReadAhead is the slices read while the slice before
 	// completed and handed to the Slot (replayed); the other three are the
 	// reads ahead let go - the next slice was another, the read yielded to a
@@ -4822,11 +5131,65 @@ type SlotBudgetUsage struct {
 	InputSlicesReadAheadOtherLeaf uint64
 	InputSlicesReadAheadYielded   uint64
 	InputSlicesReadAheadFailed    uint64
+	// InputSlicesReadAheadContextEnded is the reads ahead refused for their
+	// read having ended with its context ended.
+	InputSlicesReadAheadContextEnded uint64
+	// SeriesNotEvaluated is the series the Slot bound to a Plan, PRIMARY,
+	// that never reached its evaluation, its resume or its skip, by the
+	// Plan's algorithm family in the order of
+	// observability.SeriesNotEvaluatedFamilies: zero is the reading.
+	SeriesNotEvaluated [observability.SeriesNotEvaluatedFamilyCount]uint64
+	// ReadAheadYields<Phase> is the reads ahead yielded, by the phase of the
+	// Slot's reservation they yielded to (observability.SliceReadAheadYieldPhases),
+	// together InputSlicesReadAheadYielded; ReadAheadYieldedBytes what they
+	// held when they did, ReadAheadYieldDistanceMax the farthest of them from
+	// the slice being read, in slices, and ReadAheadWaitMillisMax the longest
+	// any read ahead of the Slot waited for room.
+	ReadAheadYieldsNormalInput  uint64
+	ReadAheadYieldsNormalOutput uint64
+	ReadAheadYieldsNormalGap    uint64
+	ReadAheadYieldsNormalNoData uint64
+	ReadAheadYieldsSlotOutput   uint64
+	ReadAheadYieldsFrames       uint64
+	ReadAheadYieldsWindowBound  uint64
+	ReadAheadYieldsQueryFree    uint64
+	ReadAheadYieldsOther        uint64
+	ReadAheadYieldedBytes       uint64
+	ReadAheadYieldDistanceMax   uint64
+	ReadAheadWaitMillisMax      uint64
+	// InputSliceTailMillis and InputSliceChangeMillis time the seams of the
+	// Slot's reads, summed, and the longest of each (Max): a read's tail,
+	// from its last series reaching the Slot to the read ending - its
+	// answer's footer checked and its read finished, or its read ahead
+	// replayed - and a change, from a read ending to the next read's first
+	// series reaching the Slot: the read before completing, the next one
+	// asked or waited for. A read let go and split did not end, and the
+	// change runs on to the first series of the read that did; a read of no
+	// series has no tail, nor the change into it.
+	InputSliceTailMillis, InputSliceTailMillisMax     uint64
+	InputSliceChangeMillis, InputSliceChangeMillisMax uint64
+	// InputSliceHandoffMillis and Max time each kept read's end from the
+	// one before's, a read of no series too (015 O1).
+	InputSliceHandoffMillis, InputSliceHandoffMillisMax uint64
+	// InputSliceReadsInFlight is the Slot's slice reads by how many were in
+	// flight as each began, itself included: 1, 2, 3, 4, 5, more
+	// (SliceReadsInFlightBounds).
+	InputSliceReadsInFlight [6]uint64
+	// SharedFrameWaitConsumerMillis and SharedFrameWaitReaderMillis are the
+	// Slot's shared-schema answers' frame waits, summed: their frame readers
+	// waiting for the Slot to take a parsed frame, and the Slot waiting for
+	// the next (ProviderStats).
+	SharedFrameWaitConsumerMillis, SharedFrameWaitReaderMillis uint64
 	// InputSliceTimeouts is the slices of a completed Slot that ran out of
 	// time and were split and read again (split_succeeded): at most one.
 	InputSliceTimeouts uint64
-	// InputSliceShape* is what this Slot did with its Query Group's shape,
-	// one each at most (observability.InputSliceShapeOutcomes).
+	// InputSliceTimeoutDeepening is the Slots in a row, this one included,
+	// that split the Query Group's tree cut by prefix deeper for a slice the
+	// provider timed out (observability's field of the same name).
+	InputSliceTimeoutDeepening uint64
+	// InputSliceShape* is what this Slot did with its Query Group's shape
+	// (observability.InputSliceShapeOutcomes): one each at most, but for
+	// merged and the six of the round's judgement, which count.
 	InputSliceShapeStarted              uint64
 	InputSliceShapeKept                 uint64
 	InputSliceShapeMerged               uint64
@@ -4837,6 +5200,22 @@ type SlotBudgetUsage struct {
 	InputSliceShapeRefusedNotAPartition uint64
 	InputSliceShapeRefusedMaxLeaves     uint64
 	InputSliceShapeEvictedIdle          uint64
+	InputSliceShapeRefusedCondition     uint64
+	InputSliceShapeRefusedSingleValue   uint64
+	InputSliceShapeRefusedSplitError    uint64
+	InputSliceShapeMergeRefused         uint64
+	InputSliceShapeSizedKept            uint64
+	InputSliceShapeSplitTime            uint64
+	InputSliceShapeSplitHeldUniform     uint64
+	InputSliceShapeSplitUnhelpful       uint64
+	InputSliceShapeSplitHeldMark        uint64
+	InputSliceShapeFolded               uint64
+	InputSliceShapeLeafCapReached       uint64
+	InputSliceShapeSwitchedToSuffix     uint64
+	InputSliceShapeKeptAfterRefusal     uint64
+	InputSliceShapeRoomMadeForSize      uint64
+	InputSliceShapeDeferredForSize      uint64
+	InputSliceShapePresplitForSize      uint64
 	// InputSliceCutOn is where the dimension this Slot's starting slices
 	// were cut on came from (observability.InputSliceCutOnSources), empty
 	// for a Slot not started in slices counted.
@@ -4850,6 +5229,19 @@ type SlotBudgetUsage struct {
 	// InputSliceStartDiscarded is 1 when a slice this Slot started in from
 	// its memory was let go for its size.
 	InputSliceStartDiscarded uint64
+	// InputSliceConsumers is k, the streams that consumed this Slot's slices
+	// side by side: one for a Slot read in slices on its own stream, zero
+	// for one read whole.
+	InputSliceConsumers uint64
+	// InputSliceConsumersFrom is where k came from
+	// (observability.InputSliceConsumersFromSources), empty for a Slot whose k
+	// was never more than one; for a k the room took down,
+	// InputSliceRoomLimitBytes the slice limit the room left the cores' k and
+	// InputSliceFloorBytes the bar it fell short of: the floor, or a quarter
+	// more to rise past the k the Query Group last consumed with.
+	InputSliceConsumersFrom  string
+	InputSliceRoomLimitBytes uint64
+	InputSliceFloorBytes     uint64
 	// NoDataStagesAhead* is how this Slot's no-data first writes staged
 	// ahead of their statements ended, a Plan each
 	// (observability.NoDataStageAheadOutcomes), NoDataStageAheadDiffers* the
@@ -4880,6 +5272,13 @@ type SlotBudgetUsage struct {
 	// and dwarfs what the Slot writes. It was counted under the output bytes,
 	// where it was read as output.
 	RetainedStateBytes uint64
+	// RetainedInputPeakBytes and RetainedStatePeakBytes are the most the
+	// Slot's input and its State each held at once, each at its own highest.
+	// The phases above are their shares at the Slot's peak, which a Slot
+	// applied window by window reaches after its first windows gave input
+	// back: what it needed per series is read from these (016 B9 3).
+	RetainedInputPeakBytes uint64
+	RetainedStatePeakBytes uint64
 
 	// The limits each was measured against, carried with the usage rather than
 	// looked up by the reporter. A usage without its limit is not a reading,
@@ -4908,6 +5307,22 @@ type SlotBudgetUsage struct {
 	Windows                    uint64
 	WindowCeilingWindows       uint64
 	WindowCeilingRaisedWindows uint64
+	// WindowZeroBoundCuts* are the windows cut while the window bound was
+	// zero, by the retained phase holding the most of what the Slot held
+	// outside the window (observability.WindowZeroBoundReasons): each series
+	// merged then was a window of its own.
+	WindowZeroBoundCutsInput  uint64
+	WindowZeroBoundCutsGap    uint64
+	WindowZeroBoundCutsOutput uint64
+	WindowZeroBoundCutsState  uint64
+	// WindowOutsideClamped and SliceOthersClamped are one when what the
+	// window bound or the slice limit takes off what the Slot holds - the
+	// window being filled or the slice read, what the windows in flight give
+	// back, what the apply side holds - ever came to more than the Slot held,
+	// zero otherwise: zero unless a window's give-back is counted twice, the
+	// bound or the limit then larger than it should be.
+	WindowOutsideClamped uint64
+	SliceOthersClamped   uint64
 }
 
 // PrimaryBindingAttribution is the reason and the scope a completion names

@@ -54,6 +54,17 @@ type PhaseTwoControlConfig struct {
 	RefreshInterval   Duration `yaml:"-"`
 	ReconcileInterval Duration `yaml:"-"`
 	CatalogTTL        Duration `yaml:"-"`
+	// SegmentSkip asks the Control Leader to let Slots leave their Plans'
+	// stable members' writes out (design 014 B3 stage 3). On by default:
+	// Default sets it, so a configuration that does not state the key - the
+	// chart renders none - asks for the skip, and segment_skip: false is the
+	// stop, an emergency's. The struct's zero value is off; a configuration
+	// is made by Default or Load. The Leader sets the Assignments' segment
+	// skip word only while every ready worker declares
+	// ownership.CapabilitySegmentSkip; asked for and held, the round's
+	// rebalance facts carry SEGMENT_SKIP_HELD and the workers that do not.
+	// A build without the key keeps it among the unknown keys and starts.
+	SegmentSkip bool `yaml:"segment_skip"`
 }
 
 // PhaseTwoPlatformSettingsConfig is alarmd's deployment layer of the
@@ -147,9 +158,10 @@ type PhaseTwoSchedulerConfig struct {
 	// duration - any group whose reads this process has not timed yet - and
 	// its read-hold record keeps none from its previous owner either: a group
 	// just taken over is judged by the previous owner's reading first. A
-	// group that never completes a first read in time never gets a reading,
-	// and stays on the fallback, as does a group whose record keeps no reading
-	// (a group never measured keeps no record). Below it the round goes to replay at
+	// group none of whose first reads completes whole within a normal round's
+	// budget - a replay short of time is timed as one when it does - never
+	// gets a reading, and stays on the fallback, as does a group whose record
+	// keeps no reading (a group never measured keeps no record). Below it the round goes to replay at
 	// once (scheduler.RecoveryLimits.TakeoverDivertFloor): one taken over late
 	// in its period, or one whose readiness landed at the edge of its deadline
 	// (execution.StartsTooLate). The default is
@@ -245,6 +257,7 @@ type PhaseTwoRuntimeConfig struct {
 	PlatformSettings PhaseTwoPlatformSettingsConfig `yaml:"platform_settings"`
 	NoData           PhaseTwoNoDataConfig           `yaml:"no_data"`
 	Tracing          PhaseTwoTracingConfig          `yaml:"tracing"`
+	RealtimeInput    RealtimeInputConfig            `yaml:"realtime_input"`
 }
 
 // PhaseTwoNoDataConfig is the deployment's say over how long one absent group
@@ -346,6 +359,8 @@ func defaultPhaseTwoRuntime() PhaseTwoRuntimeConfig {
 			Timezone:        DefaultTimezone,
 			RefreshInterval: Duration(30 * time.Second), ReconcileInterval: Duration(5 * time.Second),
 			CatalogTTL: Duration(24 * time.Hour),
+			// The skip is on once proved; the values key is left to stop it.
+			SegmentSkip: true,
 		},
 		Ownership: PhaseTwoOwnershipConfig{
 			ControlLeaderTTL: Duration(30 * time.Second), ControlLeaderRenewInterval: Duration(10 * time.Second),
@@ -423,6 +438,9 @@ func (c PhaseTwoRuntimeConfig) validateRoles(selected roles.Set) error {
 		return err
 	}
 	if err := c.Tracing.validate(); err != nil {
+		return err
+	}
+	if err := c.RealtimeInput.validate(selected.Has(roles.Worker), c.Control.StrategyCachePrefix); err != nil {
 		return err
 	}
 	for name, list := range map[string]*[]string{

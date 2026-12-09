@@ -3236,17 +3236,19 @@ func readPersistedTimelineSegments(t *testing.T, ctx context.Context, client *re
 // activation must treat it exactly as one still tracked as Draining: append
 // to the persisted timeline, because the retired Segments are what a Slot
 // replayed from before the retirement boundary reads and a fresh timeline
-// cannot be written over an existing key, and restart its Plans through
-// WARMING. The second scenario keeps the strategy continuously active under
-// other Query Groups in between, which is the case where the forced WARMING
-// cannot come from the Plan having left the activation.
+// cannot be written over an existing key. A Plan absent with it restarts
+// through WARMING across the hole. The second scenario keeps the strategy
+// continuously active under other Query Groups in between: its State, keyed
+// by the Plan and its generation and not the group, ran on there, and it is
+// not warmed up for coming back (016 B7 section 4.2).
 func TestScheduleActivationReconcilerReactivatesRetiredQueryGroupAfterDrainingForgotIt(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		intermediate string
+		warms        bool
 	}{
-		{name: "strategy removed and re-enabled", intermediate: "1002"},
-		{name: "strategy retargeted and back", intermediate: "1001"},
+		{name: "strategy removed and re-enabled", intermediate: "1002", warms: true},
+		{name: "strategy retargeted and back", intermediate: "1001", warms: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -3331,9 +3333,9 @@ func TestScheduleActivationReconcilerReactivatesRetiredQueryGroupAfterDrainingFo
 			if draining := drainingOf(state); !reflect.DeepEqual(draining, map[execution.QueryGroupIdentity]execution.EvaluationTime{mem: 180, disk: 300}) {
 				t.Fatalf("reactivation draining=%v", draining)
 			}
-			if !state.Plans[0].Fact.Selected.ForceWarming ||
+			if state.Plans[0].Fact.Selected.ForceWarming != test.warms ||
 				state.Plans[0].Fact.Selected.StateApplyEpoch != execution.StateApplyEpoch(returnedPublication.PublicationEpoch) {
-				t.Fatalf("reactivated Plan activation=%#v, want ForceWarming at the new epoch", state.Plans[0])
+				t.Fatalf("reactivated Plan activation=%#v, want ForceWarming %t at the new epoch", state.Plans[0], test.warms)
 			}
 
 			// The retired Segments must survive one for one and byte for

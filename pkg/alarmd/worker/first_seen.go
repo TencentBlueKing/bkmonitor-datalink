@@ -29,6 +29,56 @@ import (
 // warm up on their own windows as any new series does, and a satisfied
 // marker records the judgement so the next Slot - which finds this Slot's
 // state - does not take the Plan for one that ran before.
+//
+// A Slot read in slices judges none of its Plans first-seen: that nothing of
+// a Plan is from before is known only once every series of it is read, and
+// a Slot read in slices writes its first window long before its last slice
+// is read. A Plan judged by the slices read so far, its State from before in
+// a later one, would write the series before it without warming. Its new
+// Plans warm up as they did before first-seen, a period late.
+
+// firstSeenVerdict is what a Slot made of a Plan that could be first-seen -
+// new to its activation, without a marker (firstSeenCandidates): judged
+// first-seen, found to have run, or warmed up unjudged because the Slot was
+// read in slices.
+type firstSeenVerdict int
+
+const (
+	firstSeenJudged firstSeenVerdict = iota
+	firstSeenRanBefore
+	firstSeenSlicedRead
+	firstSeenVerdicts
+)
+
+// firstSeenJudging is a Slot's first-seen judgement: whether it judges at
+// all (not when read in slices), and how many Plans it gave each verdict,
+// for the completion row.
+type firstSeenJudging struct {
+	sliced   bool
+	verdicts [firstSeenVerdicts]uint64
+}
+
+type firstSeenJudgingKey struct{}
+
+// withFirstSeenJudging hands the Slot's judging to its finalization, which
+// judges a Slot applied whole.
+func withFirstSeenJudging(ctx context.Context, judging *firstSeenJudging) context.Context {
+	return context.WithValue(ctx, firstSeenJudgingKey{}, judging)
+}
+
+// firstSeenJudgingFrom is the Slot's judging, nil for a finalization no
+// Slot read for (its unseen Plans are nil, and it judges none first-seen).
+func firstSeenJudgingFrom(ctx context.Context) *firstSeenJudging {
+	judging, _ := ctx.Value(firstSeenJudgingKey{}).(*firstSeenJudging)
+	return judging
+}
+
+// judgingFirstSeen is the stream's Slot's judging, as it stands at its first
+// judgement: read in slices or not.
+func (stream *streamedExecution) judgingFirstSeen() *firstSeenJudging {
+	stream.firstSeen.sliced = stream.readInSlices()
+	return &stream.firstSeen
+}
 
 type unseenPlansKey struct{}
 
@@ -49,13 +99,18 @@ func unseenPlansFrom(ctx context.Context) map[execution.PlanKey]struct{} {
 // no no-data memory. A record the store could not read is something: the
 // judgement errs toward warming up.
 func (stream *streamedExecution) unseenPlans() map[execution.PlanKey]struct{} {
+	return stream.unseenPlansBy(stream.seenSnapshot())
+}
+
+// unseenPlansBy is unseenPlans with seen the Plans the Slot's windows found.
+func (stream *streamedExecution) unseenPlansBy(seen map[execution.PlanIdentity]struct{}) map[execution.PlanKey]struct{} {
 	unseen := make(map[execution.PlanKey]struct{}, len(stream.header.DuePlans))
 	for _, due := range stream.header.DuePlans {
 		version, err := execution.BuildApplyVersion(stream.header.Contract, due.StateApplyEpoch)
 		if err != nil {
 			continue
 		}
-		if !stream.seenSoFar(due, version) {
+		if !stream.seenSoFarBy(seen, due, version) {
 			unseen[due.Key()] = struct{}{}
 		}
 	}
@@ -67,9 +122,17 @@ func (stream *streamedExecution) unseenPlans() map[execution.PlanKey]struct{} {
 // and the first-seen pre-pass said (windows.seen), the views it holds, and
 // its no-data memory.
 func (stream *streamedExecution) seenSoFar(due execution.DuePlan, version execution.ApplyVersion) bool {
+	stream.seenMu.Lock()
+	defer stream.seenMu.Unlock()
+	return stream.seenSoFarBy(stream.windows.seen, due, version)
+}
+
+// seenSoFarBy is seenSoFar with seen the Plans the Slot's windows found.
+func (stream *streamedExecution) seenSoFarBy(seen map[execution.PlanIdentity]struct{}, due execution.DuePlan,
+	version execution.ApplyVersion) bool {
 	// The views of a Slot's landed windows are gone; what they said of the
 	// Plan was kept as they went (noteSeenViews).
-	if _, seen := stream.windows.seen[due.Identity]; seen {
+	if _, found := seen[due.Identity]; found {
 		return true
 	}
 	if viewsSeenBefore(due, version, stream.state.Items) {
@@ -132,9 +195,10 @@ func firstSeenActivations(
 // the two facts firstSeenActivations reads that the Slot has before its State
 // is read. The third - nothing of the Plan read from before the Slot - is
 // known only once every series of the Plan has been read. A Slot applied
-// whole has read them all by its one Sequence; a Slot applied window by
-// window writes its first window long before, and the judgement decides
-// whether the Plan writes at all, so it reads them first (firstSeenPrepass).
+// whole has read them all by its one Sequence; a Slot read whole and applied
+// window by window writes its first window before their State is read, and
+// the judgement decides whether the Plan writes at all, so it reads them
+// first (firstSeenPrepass). A Slot read in slices does not judge them.
 func firstSeenCandidates(forced execution.PlanActivationResult, loadedGaps execution.GapLoadResult) []execution.PlanActivationFact {
 	var candidates []execution.PlanActivationFact
 	for _, fact := range forced.Facts {
@@ -193,13 +257,13 @@ func (stream *streamedExecution) firstSeenPrepass(ctx context.Context, candidate
 		if err != nil {
 			return err
 		}
-		if stream.seenSoFar(due, version) {
+		if stream.seenSoFarBy(stream.seenSnapshot(), due, version) {
 			continue
 		}
 		seen := false
 		items := make([]execution.StatePreflightItem, 0, batchLimit)
-		for index := 0; index < len(stream.windows.prepared) && !seen; index++ {
-			prepared := stream.windows.prepared[index]
+		for index := 0; index < len(stream.fill.prepared) && !seen; index++ {
+			prepared := stream.fill.prepared[index]
 			if prepared.due == nil || prepared.due.Key() != due.Key() || len(primaryIncompleteIn(stream.preparedBindings(prepared))) != 0 {
 				continue
 			}
@@ -220,10 +284,9 @@ func (stream *streamedExecution) firstSeenPrepass(ctx context.Context, candidate
 			}
 		}
 		if seen {
-			if stream.windows.seen == nil {
-				stream.windows.seen = make(map[execution.PlanIdentity]struct{})
-			}
-			stream.windows.seen[due.Identity] = struct{}{}
+			stream.seenMu.Lock()
+			stream.noteSeenLocked(due.Identity)
+			stream.seenMu.Unlock()
 		}
 	}
 	return nil

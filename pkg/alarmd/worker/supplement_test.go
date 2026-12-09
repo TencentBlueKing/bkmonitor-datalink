@@ -44,6 +44,13 @@ func supplementHeader(t *testing.T) execution.InternalExecutionHeader {
 // as given.
 func supplementHeaderWith(t *testing.T, noData *contract.NoDataConfigV1) execution.InternalExecutionHeader {
 	t.Helper()
+	return supplementHeaderShaped(t, noData, nil)
+}
+
+// supplementHeaderShaped is supplementHeaderWith, its Plan shaped by shape
+// before it is compiled.
+func supplementHeaderShaped(t *testing.T, noData *contract.NoDataConfigV1, shape func(*contract.EvaluationPlanV2)) execution.InternalExecutionHeader {
+	t.Helper()
 	compiler, err := strategy.NewCompiler(strategy.NewDefaultAlgorithmCompilerRegistry(), strategy.Limits{
 		MaxPlanBytes: 64 << 10, MaxLevelsPerPlan: 16, MaxAlgorithmsPerLevel: 8, MaxGroupsPerAlgorithm: 16,
 		MaxConditionsPerAlgorithm: 64, MaxASTNodesPerLevel: 256, MaxTriggerWindowSize: 4096,
@@ -72,6 +79,9 @@ func supplementHeaderWith(t *testing.T, noData *contract.NoDataConfigV1) executi
 				RecoveryPlan: contract.TypedPlanV1{Type: "CONTINUOUS_TRIGGER_MISS", Version: 1,
 					Config: json.RawMessage(`{"enabled":false,"consecutive_windows":0}`)},
 			}}}}
+	if shape != nil {
+		shape(&plan)
+	}
 	compiled, err := compiler.Compile(context.Background(), strategy.CompileRequest{Plan: plan,
 		DatasetContract: contract.DatasetContractV2{SchemaDigest: strings.Repeat("1", 64),
 			NormalizationDigest: strings.Repeat("2", 64), IdentityFields: []string{"host"},
@@ -345,7 +355,7 @@ func TestTheSameBucketIsEvaluatedOnceAcrossTheSlotAndItsSupplements(t *testing.T
 	// A later read of the Slot has both.
 	late := map[execution.SeriesIdentityDigest]string{hotSeries: "80", calmSeries: "90"}
 	for round, want := range []execution.SupplementFacts{
-		{Candidates: 2, Admitted: 1, Points: 1, CrossedT: 1},
+		{Candidates: 2, Admitted: 1, Points: 1, CrossedT: 1, Unreached: 1},
 		{Candidates: 2, CrossedT: 2},
 	} {
 		batches, completion = supplementRead(t, header, late)
@@ -539,7 +549,7 @@ func TestASupplementWhoseEvaluationDecidesNothingWithholdsTheSeries(t *testing.T
 	header := supplementHeader(t)
 	ports, evaluator, facts := runSupplement(t, header, map[execution.SeriesIdentityDigest]string{hotSeries: "80"},
 		func(ports *recordingPorts) { ports.gapLoadStatus = execution.GapUnavailable }, hotSeries)
-	if len(evaluator.requests) != 1 || facts != (execution.SupplementFacts{Candidates: 1, Withheld: 1}) ||
+	if len(evaluator.requests) != 1 || facts != (execution.SupplementFacts{Candidates: 1, Withheld: 1, Unreached: 1}) ||
 		ports.eventCount != 0 || ports.stateApplyCalls != 0 {
 		t.Fatalf("evaluations %d facts %+v events %d state %d", len(evaluator.requests), facts, ports.eventCount, ports.stateApplyCalls)
 	}
@@ -554,7 +564,7 @@ func TestASupplementOfAPlanDetectingNoDataReadsItsMemory(t *testing.T) {
 	}
 	ports, _, facts := runSupplement(t, header, map[execution.SeriesIdentityDigest]string{hotSeries: "80"},
 		func(ports *recordingPorts) { ports.gapMissing = true }, hotSeries)
-	if facts != (execution.SupplementFacts{Candidates: 1, Admitted: 1, Points: 1}) || ports.eventCount != 1 {
+	if facts != (execution.SupplementFacts{Candidates: 1, Admitted: 1, Points: 1, Unreached: 1}) || ports.eventCount != 1 {
 		t.Fatalf("facts %+v events %d, want the series supplemented", facts, ports.eventCount)
 	}
 }

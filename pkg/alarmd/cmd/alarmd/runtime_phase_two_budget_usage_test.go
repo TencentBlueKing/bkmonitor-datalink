@@ -31,9 +31,31 @@ func TestEveryBudgetUsageNumberReachesTheRowItIsReportedOn(t *testing.T) {
 			field.SetUint(uint64(index) + 1)
 		case reflect.String:
 			field.SetString(strconv.Itoa(index + 1))
+		case reflect.Array:
+			// A count by a closed set (SeriesNotEvaluated, by family): each
+			// element a value of its own, so one copied to another's place
+			// fails as a field copied from another field does.
+			if field.Type().Elem().Kind() != reflect.Uint64 {
+				t.Fatalf("%s is an array of %s; this case only knows arrays of uint64",
+					source.Type().Field(index).Name, field.Type().Elem().Kind())
+			}
+			for element := range field.Len() {
+				field.Index(element).SetUint(uint64(index+1)*1000 + uint64(element) + 1)
+			}
+		case reflect.Struct:
+			// Counts by a closed set held as named fields (PointsDropped, by
+			// reason): each inner field a value of its own, so a reason
+			// copied to another's place fails here too.
+			for inner := range field.NumField() {
+				if field.Field(inner).Kind() != reflect.Uint64 {
+					t.Fatalf("%s.%s is a %s; this case only knows structs of uint64",
+						source.Type().Field(index).Name, field.Type().Field(inner).Name, field.Field(inner).Kind())
+				}
+				field.Field(inner).SetUint(uint64(index+1)*1000 + uint64(inner) + 1)
+			}
 		default:
 			t.Fatalf("%s is a %s; this case gives every field a distinct value and only knows how to do that "+
-				"for uint64 and string", source.Type().Field(index).Name, field.Kind())
+				"for uint64, string, arrays of uint64 and structs of uint64", source.Type().Field(index).Name, field.Kind())
 		}
 	}
 

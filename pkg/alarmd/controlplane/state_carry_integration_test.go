@@ -323,6 +323,22 @@ func TestAPlanCarryOutlivesAnEditOfAnotherPlanOfItsGroup(t *testing.T) {
 		if err != nil || len(reading.Plans) != 2 {
 			t.Fatalf("plan carries = (%+v, %v), want two Plans", reading, err)
 		}
+		// The open Segment's Plans, each under the generation it runs now -
+		// the one its segments are keyed by - in the same order, bounded by
+		// the limit with the Segment's count beside.
+		open, total, err := repository.OpenPlans(ctx, groups[0], 0)
+		if err != nil || total != 2 || len(open) != 2 {
+			t.Fatalf("open plans = (%+v, %d, %v), want the two", open, total, err)
+		}
+		for index, fact := range reading.Plans {
+			if open[index].Plan != fact.Plan || open[index].StateGeneration != fact.StateGeneration ||
+				(fact.CarriedFrom != nil && open[index].StateGeneration == fact.CarriedFrom.StateGeneration) {
+				t.Fatalf("open plan %d = %+v, want %+v under the generation it runs now", index, open[index], fact)
+			}
+		}
+		if first, total, err := repository.OpenPlans(ctx, groups[0], 1); err != nil || total != 2 || len(first) != 1 || first[0] != open[0] {
+			t.Fatalf("open plans by one = (%+v, %d, %v), want the first and a count of two", first, total, err)
+		}
 		for _, fact := range reading.Plans {
 			if fact.Plan.StrategyID == "1001" {
 				return fact
@@ -358,9 +374,14 @@ func TestAPlanCarryOutlivesAnEditOfAnotherPlanOfItsGroup(t *testing.T) {
 }
 
 // A Plan that carried history, left its Query Group and came back reads as activated
-// when it came back, with no carry: the return keeps the generation, warms
-// up whole and carries nothing across the hole, so the carry recorded before
-// the hold is no longer the Plan's history.
+// when it came back, the activation older, with no carry: as on any move to
+// another Query Group, its State ran on from the group it left. The return
+// keeps the generation, and the Plan ran all along under the other group,
+// its State keyed by the Plan and its generation and not the group: it is
+// not warmed up, there being no hole across which its State stopped (016 B7
+// section 4.2). The carry recorded before the hold is not read as its
+// history across the hole: what the Plan's State went through under the
+// other group is not in this timeline.
 func TestAPlanBackFromAHoldReadsAsActivatedOnItsReturnWithoutACarry(t *testing.T) {
 	ctx := context.Background()
 	client := newControlplaneRedis(t)
@@ -465,13 +486,14 @@ func TestAPlanBackFromAHoldReadsAsActivatedOnItsReturnWithoutACarry(t *testing.T
 		LastCompletionKind: execution.CompletionFull,
 	}}
 
-	// It comes back unchanged at 240s: same generation, warming up whole.
+	// It comes back unchanged at 240s: same generation, its State as the
+	// other group left it.
 	now = time.Unix(240, 0)
 	set(t, "bkmonitor.cache.strategy_1001", string(edited))
 	reopened, err := cutover.Ensure(ctx, publish(t))
-	if err != nil || len(reopened.Plans) != 1 || !reopened.Plans[0].Fact.Selected.ForceWarming || reopened.Plans[0].Fact.Selected.Carry != nil ||
+	if err != nil || len(reopened.Plans) != 1 || reopened.Plans[0].Fact.Selected.ForceWarming || reopened.Plans[0].Fact.Selected.Carry != nil ||
 		reopened.Plans[0].Fact.Selected.Arrived {
-		t.Fatalf("return = (%+v, %v), want the Plan back, warming, carrying nothing, and not new", reopened.Plans, err)
+		t.Fatalf("return = (%+v, %v), want the Plan back, not warmed up, carrying nothing, and not new", reopened.Plans, err)
 	}
 	for _, draining := range reopened.Draining {
 		if draining.QueryGroup == group {
@@ -479,15 +501,144 @@ func TestAPlanBackFromAHoldReadsAsActivatedOnItsReturnWithoutACarry(t *testing.T
 		}
 	}
 	back := read(t)
-	if back.ActivatedAt != 240 || !back.ActivationFound || back.CarriedFrom != nil {
-		t.Fatalf("after the return = %+v (from %+v), want activated at 240s with no carry", back, back.CarriedFrom)
+	if back.ActivatedAt != 240 || back.ActivationFound || back.CarriedFrom != nil {
+		t.Fatalf("after the return = %+v (from %+v), want activated at 240s, its activation older, with no carry", back, back.CarriedFrom)
+	}
+}
+
+// A Plan moved, its generation the same, into a Query Group that ran before
+// it came runs on the State it had under the group it left: it is not warmed
+// up, and nothing is carried. Its activation is not in the timeline of the
+// group it moved into, and its line there says so - activated where its run
+// in that timeline starts, the activation older - rather than reading the
+// move as its activation.
+func TestAPlanMovedIntoAnotherGroupReadsItsActivationAsOlderThanThatTimeline(t *testing.T) {
+	ctx := context.Background()
+	client := newControlplaneRedis(t)
+	original := realThresholdDocuments(t)[0]
+	idle := func(t *testing.T, id int) []byte {
+		t.Helper()
+		var decoded map[string]any
+		if err := json.Unmarshal(original, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		decoded["id"] = id
+		decoded["items"].([]any)[0].(map[string]any)["query_configs"].([]any)[0].(map[string]any)["metric_field"] = "idle"
+		document, err := json.Marshal(decoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return document
+	}
+	set := func(t *testing.T, key, value string) {
+		t.Helper()
+		if err := client.Set(ctx, key, value, 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(t, "bkmonitor.cache.strategy_ids", `[1001,1002]`)
+	set(t, "bkmonitor.cache.strategy_1001", string(original))
+	set(t, "bkmonitor.cache.strategy_1002", string(idle(t, 1002)))
+	source := newRedisStrategySource(t, client)
+	planner, err := controlplane.NewLegacyPrimaryQueryCompiler("uq-primary-v1", "UTC", testLegacyQueryRuntimeFacts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := controlplane.NewRedisCatalogRepository(client, "alarmd:control:state-carry-moved-in", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler, semantics := runtimePlanCompiler(t)
+	reconciler, err := controlplane.NewSourceReconciler(repository, compiler, semantics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(t *testing.T) controlplane.SnapshotPublicationRef {
+		t.Helper()
+		result, err := reconciler.Refresh(ctx, source, planner)
+		if err != nil || result.Status != controlplane.SourceRefreshPublished {
+			t.Fatalf("publish = (%+v, %v)", result, err)
+		}
+		return result.Publication
+	}
+	initialActivator, err := controlplane.NewInitialScheduleActivator(repository, compiler, semantics, func() time.Time { return time.Unix(60, 0) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := initialActivator.Ensure(ctx, publish(t)); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := repository.LoadActivation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := repository.LoadActiveQueryGroupSet(ctx, initial.ActiveQGSetRef)
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("active groups = (%v, %v), want two", groups, err)
+	}
+	lineOf := func(t *testing.T, group execution.QueryGroupIdentity, strategyID string) (controlplane.PlanCarryFact, bool) {
+		t.Helper()
+		reading, err := repository.PlanCarries(ctx, group, controlplane.MaxPlanCarries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range reading.Plans {
+			if line.Plan.StrategyID == strategyID {
+				return line, true
+			}
+		}
+		return controlplane.PlanCarryFact{}, false
+	}
+	var left, joined execution.QueryGroupIdentity
+	var before controlplane.PlanCarryFact
+	for _, group := range groups {
+		if line, held := lineOf(t, group, "1001"); held {
+			left, before = group, line
+		} else {
+			joined = group
+		}
+	}
+	if left == "" || joined == "" {
+		t.Fatalf("no Query Group of %v holds 1001 alone", groups)
+	}
+	progress := &activationProgressReader{byGroup: map[execution.QueryGroupIdentity]execution.ProgressLoadResult{
+		left: {Status: execution.ProgressMissing}, joined: {Status: execution.ProgressMissing},
+	}}
+	cutover, err := controlplane.NewScheduleActivationReconcilerWithProgress(repository, compiler, semantics, progress,
+		func() time.Time { return time.Unix(120, 0) })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1001 moves to 1002's metric at 120s, into the Query Group 1002 ran in
+	// alone since 60s.
+	set(t, "bkmonitor.cache.strategy_1001", string(idle(t, 1001)))
+	moved, err := cutover.Ensure(ctx, publish(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range moved.Plans {
+		if record.Fact.Plan.StrategyID == "1001" && (record.Fact.Selected.ForceWarming || record.Fact.Selected.Carry != nil ||
+			record.Fact.Selected.StateGeneration != before.StateGeneration) {
+			t.Fatalf("fixture: 1001 moved as %+v, want it neither warmed up nor carried, under generation %s",
+				record.Fact.Selected, before.StateGeneration)
+		}
+	}
+	after, held := lineOf(t, joined, "1001")
+	if !held {
+		t.Fatalf("1001 is not in %s after the move", joined)
+	}
+	if after.ActivatedAt != 120 || after.ActivationFound || after.CarriedFrom != nil {
+		t.Fatalf("1001 in the group it moved into = %+v (from %+v), want activated at 120s, its activation older, with no carry",
+			after, after.CarriedFrom)
 	}
 }
 
 // A Plan deleted and put back while its Query Group's retired timeline is
-// still kept reopens that timeline. It is forced to warm up as every Plan of
-// a reopened Query Group is, and is not one the Worker may take for new: the
-// state it left is under the same identity and generation, across the hole.
+// still kept reopens that timeline. It is forced to warm up as every Plan
+// absent with its reopened Query Group is, and is not one the Worker may take
+// for new: the state it left is under the same identity and generation,
+// across the hole.
 func TestAPlanPutBackIntoItsRetiredGroupWarmsUpAndIsNotNew(t *testing.T) {
 	ctx := context.Background()
 	client := newControlplaneRedis(t)

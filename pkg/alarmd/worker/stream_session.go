@@ -5,16 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/inputslice"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
@@ -22,12 +26,12 @@ import (
 // ConsumeSeries only validate and retain immutable query facts. State/Gap
 // reads and evaluation start after the authoritative completion is validated.
 type streamedExecution struct {
-	queryEvidence queryAvailabilityEvidence
-	coordinator   *SlotExecutionCoordinator
-	request       execution.SlotExecutionRequest
-	header        execution.InternalExecutionHeader
-	prepared      preparedNamedInputIndex
-	streamed      map[streamedInputKey]streamedInput
+	// slotStream is the Slot's own: what every substream of the Slot reads
+	// and writes alike. The fields below it are this stream's, the slice it
+	// consumes (015 C1: one Slot, several slices consumed side by side).
+	*slotStream
+
+	streamed map[streamedInputKey]streamedInput
 	// shared is what the streamed bindings share with every series of their
 	// query, each kept once (streamedInput).
 	shared sharedBindings
@@ -35,40 +39,172 @@ type streamedExecution struct {
 	// (preparedInputs), and primaryRecords the most PRIMARY records one series
 	// holds.
 	completionInputs completionInputs
-	primaryRecords   uint64
-	// dependencyDiscarded is the dependency series no PRIMARY of their Plan
-	// named, let go at the completion (discardDependenciesWithoutPrimary).
-	dependencyDiscarded uint64
 	// inputHolds is, by series, what the batches of that series were charged
 	// to the input phase and how many streamed bindings still point at them,
 	// so a window that lets its series' bindings go gives their bytes back
-	// once nothing of the Slot reads them (dropWindowInputs).
+	// once nothing of the Slot reads them (letGoWindowInputs).
 	inputHolds map[execution.SeriesIdentityDigest]*seriesInputHold
+	// heldInput is what inputHolds hold, all told: the input of the series
+	// not yet cut into a window - in a Slot read in slices, the slice being
+	// read's (sliceOthers). It follows the holds as they are made, let go of
+	// and cleared, wherever inputHolds is. Read and written on its stream's
+	// own goroutine only: a consumer's as it reads and completes its slices;
+	// the dispatch's as it reads the first slice and sizes the slices it
+	// reads ahead by its own limit (readAheadSideBySide) - the read that
+	// found its first slice's input, cut and landed, still counted.
+	heldInput uint64
 	// planSeries is, by Plan, the series the stream bound, until the
 	// completion: it is read for the evaluation's order there and only
 	// counted after, so the completion leaves the counts (planSeriesCounts)
 	// and lets the sets go.
 	planSeries map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]struct{}
+	// planSeriesCounts is, by Plan, the series the slices numbered up to
+	// this stream's own bound (sliceLedger.through), filled for every due
+	// Plan when the completion lets planSeries go: what this stream's
+	// evaluation lines and its slice's head read, and, once every slice is
+	// read, the Slot's. Each completion makes a new map, never written after
+	// but by planSeriesMatched on this stream, and the lines of a Plan ride
+	// on one pointer of it.
+	planSeriesCounts map[execution.PlanIdentity]*int
+	// sliceNumber is the number of the slice this stream consumes, the order
+	// it was dispatched in (sliceLedger); 0 for a Slot read whole.
+	sliceNumber int
+	// finishing is set as the Slot's evaluation finishes, every slice
+	// consumed: what it merges from then on - no-data, the Plans without
+	// series, the tail - is after every slice (mergeSlice).
+	finishing bool
+	// yieldTo is where a stream that consumes a slice beside the one that
+	// dispatches them asks for the Slot's reads ahead to yield: they are the
+	// dispatch's to let go, on its own goroutine, which serves the request
+	// while it waits (serveYield). Nil for the stream that dispatches, the
+	// one a Slot read one slice at a time has, which lets them go itself.
+	yieldTo chan<- yieldRequest
+	// yieldDone ends a request on yieldTo the dispatch will not serve: closed
+	// as the Slot ends, a consumer waiting on it judges its reservation as it
+	// stands.
+	yieldDone <-chan struct{}
+	// retainedByPhase is this stream's retained bytes split by what they
+	// were retained for. The total is the sum rather than a counter of its
+	// own: a sixth budget's worth of memory arriving with no phase attached
+	// is the failure this split exists to prevent, and a parallel total can
+	// be incremented by a site that names no phase while every assertion on
+	// the total still passes.
+	retainedByPhase [retainPhaseCount]uint64
+	// ownNow is retainedByPhase again, per phase, for the Slot's other
+	// streams to read (retainedTotal, phasesNow).
+	ownNow [retainPhaseCount]atomic.Uint64
+	// keysHeld is what this stream holds, under the state phase, for every State
+	// key it loaded and that no window gives back with its views
+	// (loadedKeyHeldBytes); summaryHeld is what the summary holds of its
+	// series, under the output phase (slotEvaluationSummary.addedBytes). Both
+	// are charged as each result merges, on either path, and stay to the
+	// Slot's end but for the witnesses a window's writes consumed.
+	keysHeld    uint64
+	summaryHeld uint64
+	// producer is the lane of the Slot's apply pipe this stream hands its
+	// tasks in (pipeLane): 0 with one stream and for the dispatch, one for
+	// each consumer with several.
+	producer uint64
+	// ownEffects is the State, event and gap counts this stream holds of the
+	// Slot's (effects), under effectsMu: what its windows hold, the one it
+	// fills judged by it (ownHeldEffects).
+	ownEffects effectCounts
+	// dispatch is the stream that dispatches the Slot's slices when it is
+	// not this one: what it holds is no consumer's, and each of the k
+	// consumers bears 1/k of it in its bounds (boundTotal). Nil when this
+	// stream dispatches and consumes, as with one stream.
+	dispatch *streamedExecution
+	// firstMerged is the Plans whose first result this stream merged, with
+	// several consumers: what the Slot keeps of them was charged to this
+	// stream, and a window it cuts keeps it (takeWindow).
+	firstMerged map[execution.PlanIdentity]struct{}
+	// fill is the window this stream is filling, its slice's (sliceWindow);
+	// the Slot's windows are slotWindows.
+	fill sliceWindow
+	// slice is the slice this stream is reading and consuming (sliceRead);
+	// the Slot's slices are sliceReading.
+	slice sliceRead
+	// seams times the seams of this stream's reads: each read's tail and the
+	// change into the next (sliceSeams); with k consumers each its own, the
+	// dispatch's their sum and longest as they end (fold).
+	seams sliceSeams
+	// bindings is the Slot's bindings as this stream reads them: those of
+	// the slices numbered up to the one it consumes (sliceLedger.through),
+	// every slice's once the Slot finishes.
+	bindings []execution.NamedInputBinding
+	// spentByPhase is this stream's wall clock split by slot phase, in
+	// nanoseconds, summed over every call of each phase: each stream of a
+	// Slot has its own clock (015 C1, C10), the Slot's row their sum
+	// (timing).
+	spentByPhase [slotPhaseCount]uint64
+	// clockPhase is the phase the clock is charging and clockSince when it
+	// last moved; zero until the completion starts it (enter).
+	clockPhase slotPhase
+	clockSince time.Time
 	// hostOverlays holds, by Plan and series, the dimensions the platform's
 	// fuller writes for a host CMDB placed by id with another address
 	// (SeriesExecutionBatch.HostOverlays). Nil until a series carries one,
 	// which most Slots never do.
 	hostOverlays map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]map[string]json.RawMessage
-	// planSeriesCounts is len(planSeries[plan]) once per Plan, for the
-	// evaluation lines and every reader after the completion, which fills it
-	// for every due Plan when it lets planSeries go: the number is constant
-	// for a Plan within a Slot and the lines are one per series, so the same
-	// pointer rides on all of them.
-	planSeriesCounts map[execution.PlanIdentity]*int
+	stateItems   []execution.StatePreflightItem
+	state        execution.StatePreflightResult
+	delivered    []execution.SeriesDelivery
+	// stageAheadEnds counts how the Slot's no-data first writes staged
+	// ahead ended (observability.NoDataStageAheadOutcomes), and
+	// groupsStagedAhead the groups they staged.
+	// routineEvaluations is, by Plan in the order first met, the routine
+	// evaluations of the batch being evaluated merged into one line each
+	// (observability.MergeRoutineEvaluation), said as the batch ends.
+	routineEvaluations      map[execution.PlanIdentity]*observability.Observation
+	routineEvaluationsOrder []execution.PlanIdentity
+	// namedOutputs is the tables of named outputs the Slot's queries aligned,
+	// by physical query, kept from the completion for the detection
+	// snapshots of their Plans' events. Nil for a Slot whose queries asked
+	// for none.
+	namedOutputs map[execution.PhysicalQueryDigest]*execution.NamedOutputRecords
+	// namedReserved is what this execution's queries reserved beside their
+	// series (ReserveRetainedBytes) and still hold - named outputs'
+	// alignments, and series a carried APM read holds until its response is
+	// whole, which it gives back as it hands them on: part of the input
+	// phase, settled to the aligned tables at the completion.
+	namedReserved uint64
+}
+
+// slotStream is what a Slot's streamedExecution holds for the Slot as a
+// whole - its request, its header and loads, its accounting, its windows,
+// read-aheads and slice reading - as against the slice a stream consumes.
+// One Slot has one, shared by every stream of it (015 C1 appendix B).
+type slotStream struct {
+	// load is the Slot's loads of what it holds whole (loadSlot): run once
+	// for the Slot, by whichever slice's completion reaches them first.
+	load           slotLoad
+	queryEvidence  queryAvailabilityEvidence
+	coordinator    *SlotExecutionCoordinator
+	request        execution.SlotExecutionRequest
+	header         execution.InternalExecutionHeader
+	prepared       preparedNamedInputIndex
+	primaryRecords uint64
+	// dependencyDiscarded is the dependency series no PRIMARY of their Plan
+	// named, let go at the completion (discardDependenciesWithoutPrimary).
+	dependencyDiscarded uint64
+	// pointsDropped is the points the Slot's answers' normalization let go,
+	// by reason, every completion it took together: on its completion line,
+	// the Query Group's own.
+	pointsDropped observability.PointDrops
+	// queryPhases is the Slot's physical queries' time before their answers'
+	// first byte and after it, summed and the longest of each, and their
+	// shared-schema answers' frame waits.
+	queryPhases queryPhaseTotals
+	// ledger is what each slice contributed to what is read of the Slot so
+	// far - its Plans' series, the bindings it kept, the series it wrote - by
+	// the slice's number (sliceLedger).
+	ledger sliceLedger
 	// completionOnly holds, per Plan without streamed PRIMARY series, the exact
 	// set validated by validateCompletionOnlyExactSet: one completion binding
 	// per frozen (consumer, requirement). It decides the no-series result.
 	completionOnly map[execution.PlanIdentity][]execution.NamedInputBinding
-	bindings       []execution.NamedInputBinding
-	stateItems     []execution.StatePreflightItem
 	gapItems       []execution.PlanGapLoadItem
 	noDataItems    []execution.PlanNoDataLoadItem
-	state          execution.StatePreflightResult
 	gaps           execution.GapLoadResult
 	noData         execution.NoDataLoadResult
 	// noDataRefused is the loaded memories that did not fit the share beside
@@ -94,6 +230,11 @@ type streamedExecution struct {
 	// missing groups the query service dropped at its cap. Absence is not
 	// judged for them this Slot, presence is (nodata.OutcomeSkippedAnswerTruncated).
 	answerTruncated map[execution.PlanIdentity]bool
+	// noDataWithheld is the Plans a primary query of which said why they
+	// judge no absence this Slot (execution.ProviderRouteFacts.NoDataWithheld),
+	// by the first reason: nothing of their no-data is judged
+	// (nodata.OutcomeSkippedRealtimeChannelPending).
+	noDataWithheld map[execution.PlanIdentity]string
 	// scopeGroups is what this Slot read the dynamic groups its Plans'
 	// target scopes name to, by tenant and group, read once at Begin for
 	// every record the Slot admits.
@@ -111,10 +252,25 @@ type streamedExecution struct {
 	// counted where they are found rather than where they are judged.
 	noDataPlansSeen int
 	noDataMutations []execution.PlanNoDataMutation
+	// crossPieces is what each piece of a split Plan writes of its round (crossPieceWrite).
+	crossPieces []crossPieceWrite
+	// crossConfirmed is what each piece read of its split's confirmed watermark at the Slot's start
+	// (readCrossPieceConfirmations); a piece absent from it has an unknown one.
+	crossConfirmed map[execution.PlanIdentity]crossPieceConfirmed
 	// noDataCarried is, for each Plan whose round starts from the memory of
 	// the generation its activation carries it from, that memory's header:
 	// the round scans that key in place of its own (carryNoDataMemory).
 	noDataCarried map[execution.PlanNoDataIdentity]execution.NoDataMemorySnapshot
+	// noDataInherited is the Plans whose round starts from their pieces' sources' memories this Slot
+	// (takeUpPieceNoData): the round relists and says every group it sees returned.
+	noDataInherited map[execution.PlanIdentity]bool
+	// noDataMerged is, for each Plan whose round starts from its several sources' merge, the merged record's identity,
+	// cleared once the round is done with it (clearPieceMerge).
+	noDataMerged map[execution.PlanIdentity]execution.PlanNoDataIdentity
+	// piecesConsumed and piecesProgress are what the Slot read of the Plans that consumed their pieces' sources and
+	// of their source groups' Progress, read once for the gap markers and the no-data memories both.
+	piecesConsumed *piecesConsumedRead
+	piecesProgress map[execution.QueryGroupIdentity]progressRead
 	// noDataAbsenceStarts carries each Plan's absent series to the output's
 	// manual-close check (decision-024).
 	noDataAbsenceStarts noDataAbsenceStarts
@@ -124,27 +280,43 @@ type streamedExecution struct {
 	// the generation its activation carries it from.
 	noDataEndCarries map[execution.PlanIdentity]noDataEndCarry
 	effective        map[execution.ConsumerRef]strategy.EffectiveTimeFact
-	evaluated        execution.EvaluationResult
+	// evaluated is the Slot's results: every Plan merged, its disposition,
+	// gap statements and coverage, without what a window holds of it
+	// (sliceWindow.results). It and summary change only under mergeMu.
+	evaluated execution.EvaluationResult
 	// summary is what the Slot-wide readers after evaluation read of the
 	// Slot's results, kept beside evaluated as each batch merges
 	// (slotEvaluationSummary).
-	summary   slotEvaluationSummary
-	delivered []execution.SeriesDelivery
+	summary slotEvaluationSummary
+	mergeMu sync.Mutex
+	// seenMu guards windows.seen (noteSeenLocked).
+	seenMu sync.Mutex
+	// firstSeen is the Slot's first-seen judgement, set where it is made:
+	// the head of a Slot applied window by window, or its finalization
+	// (judgingFirstSeen).
+	firstSeen firstSeenJudging
 	series    uint64
-	// retainedByPhase is this execution's retained bytes split by what they
-	// were retained for. The total is the sum rather than a counter of its
-	// own: a sixth budget's worth of memory arriving with no phase attached
-	// is the failure this split exists to prevent, and a parallel total can
-	// be incremented by a site that names no phase while every assertion on
-	// the total still passes.
-	retainedByPhase [retainPhaseCount]uint64
-	// peakRetained is the most this execution held at once, and
-	// peakByPhase retainedByPhase at that moment, for the completion row: a
-	// Slot applied window by window gives bytes back as it goes, so what it
-	// holds at its end is not what it needed, and capacity is sized from
-	// what it needed.
+	// peakRetained is the most the Slot held at once, and peakByPhase its
+	// phases at that moment, for the completion row: a Slot applied window
+	// by window gives bytes back as it goes, so what it holds at its end is
+	// not what it needed, and capacity is sized from what it needed. With
+	// heldSince and holding they change only under peakMu: every stream of
+	// the Slot charges.
+	peakMu       sync.Mutex
 	peakRetained uint64
 	peakByPhase  [retainPhaseCount]uint64
+	// phasePeak is each phase's own highest, whenever it came: the input a
+	// Slot read whole holds at once before its first window gives any back,
+	// which peakByPhase, taken at the total's highest, can be short of. A
+	// group's series bound is read from it (016 B9 3).
+	phasePeak [retainPhaseCount]uint64
+	// consumers is how many streams consume the Slot's slices side by side
+	// (k, 015 C1); none set is one. accounts is every stream holding bytes of
+	// the Slot when there are several - the dispatch and its consumers - each
+	// its own retainedByPhase, the Slot's total their sum (retainedTotal);
+	// empty with one stream, which holds them all.
+	consumers int
+	accounts  []*streamedExecution
 	// retainedInputNow is retainedByPhase's input share kept again for a
 	// reader on another goroutine: access reads it across an in-place
 	// readiness wait while the series path keeps adding.
@@ -152,24 +324,45 @@ type streamedExecution struct {
 	// ahead is the next slice read while this one completes, and aheadBytes
 	// what it holds (slice_read_ahead.go): counted in retainedTotal, so the
 	// share, the slice limit and the windows see it.
-	aheads     []*sliceReadAhead
+	aheads []*sliceReadAhead
+	// readsInFlight is the Slot's slice reads by how many were in flight as
+	// each began (handRead).
+	readsInFlight [6]uint64
+	// replayedCancels ends the contexts of the reads ahead replayed, as the
+	// Slot ends (letGoReadAhead).
+	replayedCancels []context.CancelFunc
+	// takenUp is the real series each Plan took up, evaluated, resumed or
+	// skipped, against planSeriesCount (seriesNotEvaluated).
+	takenUp    map[execution.PlanIdentity]int
 	aheadBytes atomic.Uint64
 	// aheadAtRefusal is aheadBytes when a reservation of the stream's was
 	// last refused (judgeRetainedLocked), for yieldReadAhead.
 	aheadAtRefusal atomic.Uint64
 	// readAheadEnds counts how the Slot's reads ahead ended (readAheadEnd).
 	readAheadEnds [readAheadEnds]uint64
-	// stageAheadEnds counts how the Slot's no-data first writes staged
-	// ahead ended (observability.NoDataStageAheadOutcomes), and
-	// groupsStagedAhead the groups they staged.
-	// routineEvaluations is, by Plan in the order first met, the routine
-	// evaluations of the batch being evaluated merged into one line each
-	// (observability.MergeRoutineEvaluation), said as the batch ends.
-	routineEvaluations      map[execution.PlanIdentity]*observability.Observation
-	routineEvaluationsOrder []execution.PlanIdentity
-	stageAheadEnds          [4]uint64
-	stageAheadDiffers       [3]uint64
-	groupsStagedAhead       uint64
+	// readAheadYields is the reads ahead yielded by the phase of the
+	// reservation they yielded to (observability.SliceReadAheadYieldPhases);
+	// readAheadYieldedBytes what they held, readAheadYieldDistanceMax the
+	// farthest of them from the slice being read, in slices; readAheadWaitMax
+	// the longest a read ahead waited for room, in milliseconds, written from
+	// the reads' goroutines.
+	readAheadYields           [len(observability.SliceReadAheadYieldPhases)]uint64
+	readAheadYieldedBytes     uint64
+	readAheadYieldDistanceMax uint64
+	readAheadWaitMax          atomic.Int64
+	// readAheadWaiting is the reads ahead waiting for room now, and since
+	// when one of them has: the waits of reads ahead side by side overlap,
+	// and the Slot's time with one waiting is counted once, as the last of
+	// them ends (readAheadWaitEnded).
+	readAheadWaitingMu    sync.Mutex
+	readAheadWaitingNow   int
+	readAheadWaitingSince time.Time
+	// segments is the Slot's Plans' stable segments, read as it begins,
+	// before any of its State (014 B3 3.2); nil for none.
+	segments          *segmentSlot
+	stageAheadEnds    [4]uint64
+	stageAheadDiffers [3]uint64
+	groupsStagedAhead uint64
 	// retainedNow is retainedByPhase again for a reader on another goroutine
 	// (RetainedHolders), and heldSince when this execution first retained;
 	// holding says it has joined the coordinator's holder registry. holding
@@ -180,13 +373,6 @@ type streamedExecution struct {
 	retainedNow [retainPhaseCount]atomic.Uint64
 	heldSince   time.Time
 	holding     bool
-	// spentByPhase is this execution's wall clock split the same way, in
-	// nanoseconds, summed over every call of each phase.
-	spentByPhase [slotPhaseCount]uint64
-	// clockPhase is the phase the clock is charging and clockSince when it
-	// last moved; zero until the completion starts it (enter).
-	clockPhase slotPhase
-	clockSince time.Time
 	// beganAt is when this execution started, for the total the phases are
 	// read against. Zero on an execution that never began, which reports no
 	// duration rather than the time since the epoch.
@@ -194,39 +380,65 @@ type streamedExecution struct {
 	// effects is the State, event and gap counts this execution holds of
 	// the pool and of the per-Slot caps; effectsSpent is what windows
 	// already applied held and gave back, so the two together are the
-	// Slot's.
+	// Slot's. effects changes only under effectsMu - judged against the caps
+	// and added in one step (admitEffects), given back as a window lands
+	// (giveBackEffects) - and is read on the Slot's goroutine.
+	effectsMu    sync.Mutex
 	effects      effectCounts
 	effectsSpent effectCounts
-	// keysHeld is what the Slot holds, under the state phase, for every State
-	// key it loaded and that no window gives back with its views
-	// (loadedKeyHeldBytes); summaryHeld is what the summary holds of its
-	// series, under the output phase (slotEvaluationSummary.addedBytes). Both
-	// are charged as each result merges, on either path, and stay to the
-	// Slot's end but for the witnesses a window's writes consumed.
-	keysHeld    uint64
-	summaryHeld uint64
-	gapFacts    uint64
-	began       bool
+	// pipeMu guards the Slot's apply pipe as it starts (applyPipeline) and
+	// the windows handed to it (windows.handed).
+	pipeMu sync.Mutex
+	// barrier is the Slot's barrier for its consumers (slotBarrier), and
+	// barriers how many were held, under sharedMu.
+	barrier  slotBarrier
+	barriers uint64
+	// beginMu has the Slot's streams begin their reads one at a time
+	// (Begin); poolMu starts its evaluation pool once (evaluatePool);
+	// windowHeadMu starts its windowed apply once (startWindows); presentMu
+	// guards the no-data groups its windows hand and their staging
+	// (collectPresent).
+	beginMu, poolMu, windowHeadMu, presentMu sync.Mutex
+	// sharedMu guards what the Slot's streams add to as they read side by
+	// side: its series (addSeries), its reads in flight (handRead), and
+	// its census, queries' facts and evidence, the series it took up and the
+	// superseded series it found (addShared).
+	sharedMu sync.Mutex
+	gapFacts uint64
+	began    bool
 	// windows is this Slot's windowed apply (windowed_apply.go); its zero
 	// value is a Slot that has not been cut.
 	windows slotWindows
-	// namedOutputs is the tables of named outputs the Slot's queries aligned,
-	// by physical query, kept from the completion for the detection
-	// snapshots of their Plans' events. Nil for a Slot whose queries asked
-	// for none.
-	namedOutputs map[execution.PhysicalQueryDigest]*execution.NamedOutputRecords
-	// namedReserved is what this execution's queries reserved beside their
-	// series (ReserveRetainedBytes) and still hold - named outputs'
-	// alignments, and series a carried APM read holds until its response is
-	// whole, which it gives back as it hands them on: part of the input
-	// phase, settled to the aligned tables at the completion.
-	namedReserved uint64
+	// windowCeiling is the latest the Slot's windows may move its deadline
+	// to, in Unix milliseconds, zero for none (fixWindowCeiling): written on
+	// the Slot's goroutine, read by the apply goroutine as each window lands
+	// (windowBoundary).
+	windowCeiling atomic.Int64
+	// applyCtx is the Slot's completion context, which its apply goroutine
+	// runs on (applyPipeline): set as the completion's context is.
+	applyCtx context.Context
+	// applyHeldBytes is what the Slot's apply side holds of its share - the
+	// frames kept for its writes, no-data first writes, segment joins - under
+	// the state phase, written by the apply goroutine; inflightHeld is what
+	// the windows handed to it and not landed give back as they land
+	// (windowTask.release), written by the Slot's goroutine. Both read from
+	// any goroutine: the reads ahead judge the Slot's side of the share apart
+	// from them (sliceReadAhead.fitsShare).
+	applyHeldBytes atomic.Uint64
+	inflightHeld   atomic.Uint64
+	// evaluating is the goroutines the Slot evaluates its series on
+	// (evaluatePool), nil before its first batch.
+	evaluating *evaluatePool
 	// supplement is set on a supplement execution and nil on every Slot.
 	// See supplement.go.
 	supplement *supplementRun
 	// slices is the Slot read slice by slice (sliceReading); nil for a Slot
 	// read whole.
 	slices *sliceReading
+	// splitSample is what the read of the slice it last let go to split
+	// sampled (splitSliceAs): what the slice, held for the slices out to land
+	// with its read let go, is split by again (awaitedSlice).
+	splitSample inputslice.Sample
 }
 
 // slotPhase says which part of a Slot a stretch of wall clock was spent in.
@@ -272,6 +484,14 @@ const (
 	slotPhaseNoDataRead
 	// slotPhaseNoDataWrite is writing the no-data memory and its ends.
 	slotPhaseNoDataWrite
+	// slotPhaseApplyWait is the Slot's goroutine waiting on its apply
+	// goroutine (windowed_pipeline.go): for it to take a window, to drain, or
+	// for the last window and the tail. The apply goroutine's own time is not
+	// a phase of the Slot's: it runs beside them (applyBusy).
+	slotPhaseApplyWait
+	// slotPhaseLand is taking a landed window back on the Slot's goroutine:
+	// what it held given back, its inputs let go (landWindow).
+	slotPhaseLand
 	// slotPhaseOther is every moment after the completion no phase above
 	// claims: the Slot's unattributed time.
 	slotPhaseOther
@@ -370,23 +590,158 @@ const (
 	retainPhaseCount
 )
 
-// retainBytes records retained bytes against the phase that retained them.
+// retainNone is a reservation that charges no phase of a stream: the
+// worker's own preparation, which belongs to no Slot.
+const retainNone = retainPhaseCount
+
+// retainBytes records retained bytes against the phase that retained them,
+// bytes no reservation judged: the copies every goroutine reads first
+// (chargeRetained), then this execution's own (retainedCharged).
 //
-// The only way to add to this execution's retention. An out-of-range phase
-// panics here rather than being dropped into the total unattributed.
+// With retainedCharged after a reservation that charged them, the only way
+// to add to this execution's retention. An out-of-range phase panics here
+// rather than being dropped into the total unattributed.
 func (stream *streamedExecution) retainBytes(phase retainPhase, retained uint64) {
+	stream.chargeRetained(phase, retained)
+	stream.retainedCharged(phase, retained)
+}
+
+// chargeRetained adds bytes to this execution's total under phase and to
+// the copies of it any goroutine reads (retainedNow), the input's own copy
+// included. A reservation calls it under reservations.mu, in the step that
+// judged the bytes against the share (acquireProvisional, acquireEffects,
+// holdRetained): the share is judged on that total under the same lock, so
+// two goroutines reserving for one Slot never both pass on a total that
+// counts neither.
+func (stream *streamedExecution) chargeRetained(phase retainPhase, retained uint64) {
 	stream.retainedByPhase[phase] += retained
-	if total := stream.retainedTotal(); total > stream.peakRetained {
-		stream.peakRetained, stream.peakByPhase = total, stream.retainedByPhase
-	}
+	stream.ownNow[phase].Add(retained)
 	stream.retainedNow[phase].Add(retained)
 	if phase == retainPhaseInput {
 		stream.retainedInputNow.Add(retained)
 	}
+}
+
+// retainedCharged counts, on this execution's own goroutine, bytes a
+// reservation charged as it judged them (chargeRetained): its peak, and its
+// place among the pool's holders.
+func (stream *streamedExecution) retainedCharged(phase retainPhase, retained uint64) {
+	stream.peakMu.Lock()
+	defer stream.peakMu.Unlock()
+	phases := stream.phasesNow()
+	// Each phase as it holds now, the read ahead's input and the apply
+	// side's State with it, as retainedTotal counts them.
+	held := phases
+	held[retainPhaseInput] += stream.aheadBytes.Load()
+	held[retainPhaseState] += stream.applyHeld()
+	for phase := range held {
+		stream.phasePeak[phase] = max(stream.phasePeak[phase], held[phase])
+	}
+	if total := stream.retainedTotal(); total > stream.peakRetained {
+		stream.peakRetained, stream.peakByPhase = total, phases
+	}
 	if retained > 0 && !stream.holding {
 		stream.holding, stream.heldSince = true, time.Now()
-		stream.coordinator.holders.add(stream)
+		stream.coordinator.holders.add(stream.holder())
 	}
+}
+
+// holder is the stream the coordinator's holder registry names for the
+// Slot: its dispatch, or this stream with one.
+func (stream *streamedExecution) holder() *streamedExecution {
+	if stream.dispatch != nil {
+		return stream.dispatch
+	}
+	return stream
+}
+
+// slotStreams is every stream holding a part of the Slot: the dispatch and
+// its k consumers (accounts), or the one stream.
+func (stream *streamedExecution) slotStreams() []*streamedExecution {
+	if len(stream.accounts) == 0 {
+		return []*streamedExecution{stream}
+	}
+	return stream.accounts
+}
+
+// phasesNow is what the Slot holds by phase: this stream's, and every other
+// stream's of the Slot (ownNow).
+func (stream *streamedExecution) phasesNow() [retainPhaseCount]uint64 {
+	phases := stream.retainedByPhase
+	for _, other := range stream.accounts {
+		if other == stream {
+			continue
+		}
+		for phase := range phases {
+			phases[phase] += other.ownNow[phase].Load()
+		}
+	}
+	return phases
+}
+
+// ownTotalNow is what this stream holds, safe to read from another stream
+// of the Slot.
+func (stream *streamedExecution) ownTotalNow() uint64 {
+	var total uint64
+	for phase := range stream.ownNow {
+		total += stream.ownNow[phase].Load()
+	}
+	return total
+}
+
+// consumerCount is k, the streams consuming the Slot's slices side by side.
+func (stream *streamedExecution) consumerCount() uint64 {
+	return uint64(max(stream.consumers, 1))
+}
+
+// boundTotal is what a consumer's window bound and slice limits count of the
+// Slot. With one stream it is everything the Slot holds (retainedTotal).
+// With k it is this consumer's own, 1/k of what is no consumer's - the reads
+// ahead and what the dispatch holds - and what the apply side holds, which
+// the bounds take back off as they do with one. The other consumers' own
+// are theirs: each consumer's bound is S/(2k) less this, so the Slot side
+// stays within S/2 however the k fill (015 C1 4.1).
+func (stream *streamedExecution) boundTotal() uint64 {
+	k := stream.consumerCount()
+	if k == 1 {
+		return stream.retainedTotal()
+	}
+	slot := stream.aheadBytes.Load()
+	if stream.dispatch != nil && stream.dispatch != stream {
+		for phase := range retainPhaseCount {
+			slot += stream.dispatch.heldForConsumers(phase)
+		}
+	}
+	total := slot/k + stream.applyHeld()
+	for _, retained := range stream.retainedByPhase {
+		total += retained
+	}
+	return total
+}
+
+// heldForConsumers is what the dispatch holds of phase that its consumers'
+// bounds count, safe to read from a consumer's goroutine: all it holds, its
+// windows in flight with it. Counted beside them, the dispatch is never
+// counted at less than it holds: its windows in flight are taken off the
+// lane before what they held is given back (landResult), and a count less
+// what is in flight would, for that while, count less than is held. What it
+// holds beside its windows - the Plans it merged first, its summary, the
+// keys no window consumed - it holds to the Slot's end, as a consumer holds
+// its own. Its windows are counted until they land: the dispatch takes its
+// own landings while its consumers read (consumeSideBySide).
+//
+// What that comes to, measured on a Query Group of 150,000 series at two
+// consumers on a share S of 768 MiB: as its consumers begin, the window of
+// the slice it read before they began is cut and in flight, and counted here
+// until it lands - its input a consumer's slice at most (limitConsumers),
+// 55.8 MiB, beside output and State of 160.9 and 148.4 MiB, the Slot's
+// retained peak at that moment. It lands once written, giving back its
+// input and most of its State; until then each consumer counts 1/k
+// of it, and a first slice judged then had a limit of 3.9 MiB, was let go
+// and split, and the Query Group's shape grew from 17 slices to 33 (015 C1,
+// the k = 2 share).
+func (dispatch *streamedExecution) heldForConsumers(phase retainPhase) uint64 {
+	return dispatch.ownNow[phase].Load()
 }
 
 // RetainedInputBytesNow is the input this execution has retained so far,
@@ -434,10 +789,10 @@ func (stream *streamedExecution) reserveRetained(ctx context.Context, retained r
 	if bytes == 0 {
 		return nil
 	}
-	if err := stream.reserveProvisionalAt(ctx, 0, bytes, stream.reservationPhase(label)); err != nil {
+	if err := stream.reserveProvisionalAt(ctx, 0, bytes, stream.reservationPhase(label), retained); err != nil {
 		return err
 	}
-	stream.retainBytes(retained, bytes)
+	stream.retainedCharged(retained, bytes)
 	return nil
 }
 
@@ -458,6 +813,7 @@ func (stream *streamedExecution) unretain(phase retainPhase, bytes uint64) {
 		return
 	}
 	stream.retainedByPhase[phase] -= bytes
+	stream.ownNow[phase].Add(^(bytes - 1))
 	stream.retainedNow[phase].Add(^(bytes - 1))
 	if phase == retainPhaseInput {
 		stream.retainedInputNow.Add(^(bytes - 1))
@@ -468,36 +824,62 @@ func (stream *streamedExecution) unretain(phase retainPhase, bytes uint64) {
 type retainedOwnerKey struct{}
 
 // withRetainedOwner names the execution whose share the bytes held further
-// down ctx count against: the frames a State write keeps and the segments a
+// down ctx count against - the frames a State write keeps and the segments a
 // no-data first write holds are the Slot's, and judged with the rest of what
-// it holds (judgeRetainedLocked).
+// it holds (judgeRetainedLocked) - and, a stream's, the segments its Slot
+// read, which every State read under ctx is extended by
+// (segment.WithSource): the Slot's preflight, a cache hit, the first-seen
+// and no-data pre-reads, a carried generation, the write path's conflict
+// decode. On the Slot's apply goroutine the owner is its apply pipe
+// (applyPipeline), whose holds are counted apart from the stream's.
 func withRetainedOwner(ctx context.Context, stream *streamedExecution) context.Context {
-	return context.WithValue(ctx, retainedOwnerKey{}, stream)
+	if stream == nil {
+		return context.WithValue(ctx, retainedOwnerKey{}, nil)
+	}
+	ctx = segment.WithSource(ctx, streamSegments{stream: stream})
+	return context.WithValue(ctx, retainedOwnerKey{}, retainedOwner(stream))
 }
 
-func retainedOwnerFrom(ctx context.Context) *streamedExecution {
-	stream, _ := ctx.Value(retainedOwnerKey{}).(*streamedExecution)
-	return stream
+// streamSegments answers the State store from the segments the stream's
+// Slot read: its books once Begin read them, none before or without them.
+type streamSegments struct{ stream *streamedExecution }
+
+func (source streamSegments) Coverage(identity execution.StateKeyIdentity) (segment.Coverage, bool) {
+	return source.stream.segments.Coverage(identity)
+}
+
+func retainedOwnerFrom(ctx context.Context) retainedOwner {
+	owner, _ := ctx.Value(retainedOwnerKey{}).(retainedOwner)
+	return owner
 }
 
 // holdRetained reserves bytes the owner holds outside its phases' own
 // bookkeeping - kept frames, first-write segments - judged against its share
 // and the pool, and counted in its State phase so its total is all it holds.
 // Without an owner that has begun, the pool alone judges them.
-func (coordinator *SlotExecutionCoordinator) holdRetained(owner *streamedExecution, bytes uint64, phase string) error {
+func (coordinator *SlotExecutionCoordinator) holdRetained(owner retainedOwner, bytes uint64, phase string) error {
 	if bytes == 0 {
 		return nil
 	}
 	for {
 		coordinator.reservations.mu.Lock()
-		err := coordinator.judgeRetainedLocked(owner, bytes, phase)
+		var err error
+		if owner != nil {
+			err = owner.judgeHeldLocked(bytes, phase)
+		} else {
+			err = coordinator.judgeRetainedLocked(nil, bytes, phase)
+		}
 		if err == nil {
 			coordinator.reservations.retainedBytes += bytes
+			coordinator.noteRetainedHighLocked()
+			if owner != nil {
+				owner.keepHeldLocked(bytes)
+			}
 		}
 		coordinator.reservations.mu.Unlock()
-		if err == nil || !owner.yieldReadAhead() {
+		if err == nil || owner == nil || !owner.yieldHeld(phase) {
 			if err == nil && owner != nil {
-				owner.retainBytes(retainPhaseState, bytes)
+				owner.keepHeld(bytes)
 			}
 			return err
 		}
@@ -505,27 +887,34 @@ func (coordinator *SlotExecutionCoordinator) holdRetained(owner *streamedExecuti
 }
 
 // letGoRetained gives back what holdRetained reserved.
-func (coordinator *SlotExecutionCoordinator) letGoRetained(owner *streamedExecution, bytes uint64) {
+func (coordinator *SlotExecutionCoordinator) letGoRetained(owner retainedOwner, bytes uint64) {
 	if bytes == 0 {
 		return
 	}
 	if owner != nil {
 		// From the owner's State phase and the pool together; a stream
 		// already released has given the pool its bytes back.
-		owner.unretain(retainPhaseState, bytes)
+		owner.letGoHeld(bytes)
 		return
 	}
 	coordinator.releaseProvisional(0, bytes)
 }
 
-// retainedTotal is what this execution holds across all phases.
+// retainedTotal is what this execution holds across all phases, its apply
+// side's holds included (applyHeld).
 func (stream *streamedExecution) retainedTotal() uint64 {
 	if stream == nil {
 		return 0
 	}
-	total := stream.aheadBytes.Load()
+	total := stream.aheadBytes.Load() + stream.applyHeld()
 	for _, retained := range stream.retainedByPhase {
 		total += retained
+	}
+	// The Slot's other streams', each its own (accounts).
+	for _, other := range stream.accounts {
+		if other != stream {
+			total += other.ownTotalNow()
+		}
 	}
 	return total
 }
@@ -556,6 +945,10 @@ type preparedNamedInputIndex struct {
 }
 
 func (stream *streamedExecution) Begin(ctx context.Context, header execution.InternalExecutionHeader) error {
+	// The first Begin of the Slot sets what it holds from its header; every
+	// stream's reads begin after it, one at a time.
+	stream.beginMu.Lock()
+	defer stream.beginMu.Unlock()
 	if stream.began && stream.slicing() {
 		// Every slice's read begins again; the Slot began with the first.
 		if header.Contract != stream.request.Contract {
@@ -570,30 +963,30 @@ func (stream *streamedExecution) Begin(ctx context.Context, header execution.Int
 	if header.Contract != stream.request.Contract {
 		return errors.New("alarmd worker: execution header changed frozen contract")
 	}
-	if stream.slicing() && stream.slices.dimensionsGone(header) {
+	if stream.slicing() && (stream.slices.dimensionsGone(header) || stream.dispatch != nil && stream.slices.tree == nil) {
 		// Begun before any query is sent (access.Source): the slices go
-		// with nothing read, and the Slot begins again read whole.
+		// with nothing read, and the Slot begins again read whole - on its
+		// own stream: one of k consumers whose read begins once the slices
+		// went with their dimensions reads none of a slice the Slot no
+		// longer has.
 		return errSliceDimensionsGone
 	}
-	inputBuilder, err := execution.PrepareSeriesEvaluationInputBuilder(header)
+	prepared, err := namedInputIndexOf(header)
 	if err != nil {
-		return fmt.Errorf("alarmd worker: invalid execution header: %w", err)
+		return err
 	}
-	prepared, err := prepareNamedInputIndex(header)
-	if err != nil {
-		return fmt.Errorf("alarmd worker: prepare named-input index: %w", err)
-	}
-	prepared.inputBuilder = inputBuilder
 	stream.began = true
 	// Listed as a holder from here, holding nothing yet: a Slot that runs is
 	// named by the retained holders for as long as it runs, so one that
 	// holds its structures while reserving nothing reads as the oldest
 	// holder of no bytes rather than not at all. releaseProvisional removes
 	// it.
+	stream.peakMu.Lock()
 	if !stream.holding {
 		stream.holding, stream.heldSince = true, time.Now()
-		stream.coordinator.holders.add(stream)
+		stream.coordinator.holders.add(stream.holder())
 	}
+	stream.peakMu.Unlock()
 	// Started here rather than at the Slot's evaluation time: this is when
 	// this replica began working on it, and the gap between the two is the
 	// scheduler's to answer for, not the Slot's.
@@ -614,14 +1007,65 @@ func (stream *streamedExecution) Begin(ctx context.Context, header execution.Int
 	// and the absence judgement at completion reads the same resolutions.
 	stream.resolveTargetPlans(ctx)
 	stream.resolveScopeGroups(ctx)
+	// Once a Slot, before the first State preread: a slice's Begin again
+	// returned above.
+	segments, err := stream.readSegments(ctx, header)
+	if err != nil {
+		return err
+	}
+	stream.segments = segments
 	return nil
+}
+
+// readSegments reads the Slot's Plans' segments and reserves the books it
+// decoded from them as the State it holds is reserved (retainPhaseState):
+// held the Slot's whole run, growing with its members as its State grows
+// with its series. Reserved quietly - a refusal is the shadow's to count
+// (book_refused), not a capacity rejection, as the Slot goes on without its
+// shadow and its State written whole - and given back with the rest of the
+// Slot's reservation. A Slot dispatched with a segment skip word whose books
+// are refused fails its first attempt as one whose segments did not read,
+// and its retry runs without them, degraded (014 B3 §9.7).
+func (stream *streamedExecution) readSegments(ctx context.Context, header execution.InternalExecutionHeader) (*segmentSlot, error) {
+	slot, skipped, err := stream.coordinator.loadSegments(ctx, stream.request, header)
+	if err != nil {
+		return nil, err
+	}
+	return stream.holdSegments(ctx, slot, skipped)
+}
+
+// holdSegments reserves the books slot decoded, or counts why the Slot runs
+// without them.
+func (stream *streamedExecution) holdSegments(ctx context.Context, slot *segmentSlot, skipped string) (*segmentSlot, error) {
+	if slot != nil {
+		if bytes := slot.bookBytes(); bytes > 0 {
+			if err := stream.coordinator.acquireProvisional(0, bytes, stream, "segment_book", retainPhaseState); err != nil {
+				keys := slot.planKeys()
+				if stream.coordinator.segmentReadFails(stream.request, keys) {
+					return nil, segmentsUnreadError{why: "the pool did not take the books"}
+				}
+				if stream.request.SegmentSkip != 0 {
+					var facts observability.SegmentShadowFacts
+					stream.coordinator.degradeSegments(stream.request, keys, observability.SegmentDegradedBookRefused, &facts)
+					stream.coordinator.emitSegmentFacts(ctx, stream.request.Operation, &facts)
+				}
+				slot, skipped = nil, observability.SegmentShadowSkippedBookRefused
+			} else {
+				stream.retainedCharged(retainPhaseState, bytes)
+			}
+		}
+	}
+	if skipped != "" {
+		stream.coordinator.skipSegmentShadow(ctx, stream.request.Operation, skipped)
+	}
+	return slot, nil
 }
 
 func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execution.SeriesExecutionBatch) error {
 	if !stream.began {
 		return namedInputError(codeSeriesBeforeBegin, "alarmd worker: QueryExecutionSource delivered series before Begin")
 	}
-	series, err := stream.validateSeriesBatch(batch)
+	series, err := validSeriesBatch(&stream.prepared, stream.header.Contract.Slot.EvaluationTime, batch)
 	if err != nil {
 		return fmt.Errorf("alarmd worker: invalid series batch: %w", err)
 	}
@@ -640,9 +1084,10 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 	if err := stream.reserveProvisional(ctx, batch.Delivery.Series, retained); err != nil {
 		return stream.nameUnsliceableRefusal(err)
 	}
-	stream.series += batch.Delivery.Series
-	stream.retainBytes(retainPhaseInput, retained)
+	stream.addSeries(int64(batch.Delivery.Series))
+	stream.retainedCharged(retainPhaseInput, retained)
 	stream.noteSliceInput(batch, retained)
+	stream.seams.seriesCame(time.Now())
 	hold := stream.holdInput(series, retained)
 	folded := make(map[*execution.Dataset]foldedDataset)
 	for _, binding := range batch.Inputs {
@@ -678,7 +1123,10 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 		if err := stream.keepStreamed(ctx, key, binding); err != nil {
 			return err
 		}
-		if binding.Role == execution.InputRolePrimary {
+		if binding.Role == execution.InputRolePrimary || binding.Role == execution.InputRoleMultiDetectInput {
+			// An input of an item detected over several names the Plan's
+			// series as the PRIMARY does: a series only it holds is a round
+			// undecided for the series, never a dependency let go.
 			if overlay := batch.HostOverlays[binding.Consumer.Plan]; overlay != nil {
 				if stream.hostOverlays == nil {
 					stream.hostOverlays = make(map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]map[string]json.RawMessage)
@@ -737,14 +1185,15 @@ func (stream *streamedExecution) discardDependenciesWithoutPrimary() {
 		if hold.bindings--; hold.bindings == 0 {
 			delete(stream.inputHolds, key.series)
 			released += hold.bytes
+			stream.heldInput -= min(stream.heldInput, hold.bytes)
 		}
 	}
-	stream.dependencyDiscarded += uint64(len(discarded))
+	stream.addShared(func() { stream.dependencyDiscarded += uint64(len(discarded)) })
 	stream.unretainInput(released)
 }
 
 func (stream *streamedExecution) reserveProvisional(ctx context.Context, series, retainedBytes uint64) error {
-	return stream.reserveProvisionalAt(ctx, series, retainedBytes, stream.reservationPhase("normal_input"))
+	return stream.reserveProvisionalAt(ctx, series, retainedBytes, stream.reservationPhase("normal_input"), retainPhaseInput)
 }
 
 // reserveProvisionalAt reserves what this execution will hold: judged first
@@ -753,13 +1202,22 @@ func (stream *streamedExecution) reserveProvisional(ctx context.Context, series,
 // in, its record ids, its gap targets and its no-data memory alike - so a
 // Slot over its share is refused by name for its share and never runs the
 // pool, shared with the other Query Groups, out.
-func (stream *streamedExecution) reserveProvisionalAt(ctx context.Context, series, retainedBytes uint64, phase string) error {
-	err := stream.coordinator.acquireProvisional(series, retainedBytes, stream, phase)
+func (stream *streamedExecution) reserveProvisionalAt(ctx context.Context, series, retainedBytes uint64, phase string,
+	charge retainPhase) error {
+	err := stream.coordinator.acquireProvisional(series, retainedBytes, stream, phase, charge)
 	if err == nil {
 		return nil
 	}
 	var exceeded *provisionalBudgetExceededError
 	if errors.As(err, &exceeded) {
+		if exceeded.share && charge == retainPhaseInput {
+			// The input the share refused: what it held per series × Plan is
+			// at least what each needs. With none held it says only that one
+			// reservation - a frame, a slice - was more than the share, and
+			// nothing of a series' need: none is taken (observeRefused).
+			stream.coordinator.seriesPlans.observeRefused(stream.request.Contract.Slot.QueryGroup,
+				stream.phasesNow()[retainPhaseInput]+stream.aheadBytes.Load(), stream.series)
+		}
 		stream.coordinator.observeCapacityRejection(ctx, stream.request.Operation, exceeded.budget, err)
 	}
 	return err
@@ -769,10 +1227,11 @@ func (stream *streamedExecution) releaseProvisional() {
 	// QueryExecutionSource has joined all deliveries before Execute returns.
 	// Drop the owning references before advertising reusable capacity.
 	stream.header = execution.InternalExecutionHeader{}
+	stream.segments = nil
 	stream.prepared = preparedNamedInputIndex{}
 	stream.streamed, stream.planSeries, stream.completionOnly, stream.effective = nil, nil, nil, nil
-	stream.inputHolds, stream.keysHeld, stream.summaryHeld = nil, 0, 0
-	stream.planSeriesCounts = nil
+	stream.inputHolds, stream.heldInput, stream.keysHeld, stream.summaryHeld = nil, 0, 0, 0
+	stream.planSeriesCounts, stream.takenUp = nil, nil
 	stream.bindings, stream.stateItems, stream.gapItems, stream.delivered = nil, nil, nil, nil
 	stream.state, stream.gaps = execution.StatePreflightResult{}, execution.GapLoadResult{}
 	stream.shared, stream.completionInputs, stream.primaryRecords = sharedBindings{}, completionInputs{}, 0
@@ -782,20 +1241,24 @@ func (stream *streamedExecution) releaseProvisional() {
 	stream.summary = slotEvaluationSummary{}
 	stream.seriesCensus = seriesCensus{}
 	stream.coordinator.reservations.mu.Lock()
-	stream.coordinator.reservations.gapFacts -= stream.gapFacts
+	over := releaseLocked(nil, &stream.coordinator.reservations.gapFacts, stream.gapFacts, observability.PoolOverReleaseGapFacts)
 	stream.coordinator.reservations.mu.Unlock()
+	stream.coordinator.observePoolOverReleases(over)
 	stream.gapFacts = 0
-	stream.coordinator.releaseEffects(stream.effects)
-	stream.effects, stream.effectsSpent = effectCounts{}, effectCounts{}
+	stream.coordinator.releaseEffects(stream.takeEffects())
+	stream.effectsSpent = effectCounts{}
 	stream.dropAllRecordIDs()
-	stream.windows = slotWindows{}
+	stream.evaluating.end()
+	stream.windows, stream.fill = slotWindows{}, sliceWindow{}
 	stream.coordinator.releaseProvisional(stream.series, stream.retainedTotal())
 	stream.namedOutputs = nil
 	stream.series, stream.retainedByPhase, stream.namedReserved = 0, [retainPhaseCount]uint64{}, 0
 	stream.retainedInputNow.Store(0)
 	for phase := range stream.retainedNow {
 		stream.retainedNow[phase].Store(0)
+		stream.ownNow[phase].Store(0)
 	}
+	stream.firstMerged = nil
 	if stream.holding {
 		stream.coordinator.holders.remove(stream)
 	}
@@ -827,14 +1290,15 @@ func (stream *streamedExecution) retainNamedOutputs(ctx context.Context, complet
 // primaryNamedOutputs is the table of named outputs the series' primary
 // query aligned, which its events' detection snapshots read; nil when that
 // query asked for none.
-func (stream *streamedExecution) primaryNamedOutputs(inputs []execution.SeriesEvaluationInputRequest) *execution.NamedOutputRecords {
-	if stream.namedOutputs == nil {
+func primaryNamedOutputs(namedOutputs map[execution.PhysicalQueryDigest]*execution.NamedOutputRecords,
+	inputs []execution.SeriesEvaluationInputRequest) *execution.NamedOutputRecords {
+	if namedOutputs == nil {
 		return nil
 	}
 	for _, input := range inputs {
 		for _, binding := range input.Inputs {
 			if binding.Role == execution.InputRolePrimary {
-				if table := stream.namedOutputs[binding.Provenance.PhysicalQuery]; table != nil {
+				if table := namedOutputs[binding.Provenance.PhysicalQuery]; table != nil {
 					return table
 				}
 			}
@@ -865,6 +1329,23 @@ func hostOverlaysRetainedBytes(overlays map[execution.PlanIdentity]map[string]js
 		}
 	}
 	return total
+}
+
+// namedInputIndexOf is header's named-input index with the builder of its
+// series' inputs: what a Slot's stream begins with. It reads and writes no
+// Slot: an early judgement of a realtime point builds a series' inputs by
+// the same index (016 B5 4b).
+func namedInputIndexOf(header execution.InternalExecutionHeader) (preparedNamedInputIndex, error) {
+	inputBuilder, err := execution.PrepareSeriesEvaluationInputBuilder(header)
+	if err != nil {
+		return preparedNamedInputIndex{}, fmt.Errorf("alarmd worker: invalid execution header: %w", err)
+	}
+	prepared, err := prepareNamedInputIndex(header)
+	if err != nil {
+		return preparedNamedInputIndex{}, fmt.Errorf("alarmd worker: prepare named-input index: %w", err)
+	}
+	prepared.inputBuilder = inputBuilder
+	return prepared, nil
 }
 
 func prepareNamedInputIndex(header execution.InternalExecutionHeader) (preparedNamedInputIndex, error) {
@@ -946,8 +1427,13 @@ func prepareNamedInputIndex(header execution.InternalExecutionHeader) (preparedN
 	return prepared, nil
 }
 
-func (stream *streamedExecution) validateSeriesBatch(batch execution.SeriesExecutionBatch) (execution.SeriesIdentityDigest, error) {
-	query, found := stream.prepared.queries[batch.PhysicalQuery]
+// validSeriesBatch checks a series batch against the frozen requirements
+// and queries prepared indexes, its window at evaluation, and says its one
+// series. It reads and writes no Slot: the Slot's stream and an early
+// judgement of a realtime point check a batch alike (016 B5 4b).
+func validSeriesBatch(prepared *preparedNamedInputIndex, evaluation execution.EvaluationTime,
+	batch execution.SeriesExecutionBatch) (execution.SeriesIdentityDigest, error) {
+	query, found := prepared.queries[batch.PhysicalQuery]
 	if !found || query.QueryRevision != batch.QueryRevision || batch.CompletionRef == "" || batch.Dataset == nil ||
 		batch.Dataset.Len() == 0 || len(batch.Inputs) == 0 || batch.Delivery.PhysicalQuery != batch.PhysicalQuery ||
 		batch.Delivery.QueryRevision != batch.QueryRevision || batch.Delivery.Series != 1 ||
@@ -972,7 +1458,7 @@ func (stream *streamedExecution) validateSeriesBatch(batch execution.SeriesExecu
 			consumer    execution.ConsumerRef
 			requirement execution.RequirementID
 		}{consumer: binding.Consumer, requirement: binding.RequirementID}
-		requirement, known := stream.prepared.requirementByKey[key]
+		requirement, known := prepared.requirementByKey[key]
 		if !known {
 			return "", namedInputError(codeSeriesBindingOutsideRequirements, "binding is outside the frozen consumer requirement set")
 		}
@@ -982,7 +1468,7 @@ func (stream *streamedExecution) validateSeriesBatch(batch execution.SeriesExecu
 		seen[key] = struct{}{}
 		if binding.Dataset != batch.Dataset || binding.View == nil || !binding.View.Uses(batch.Dataset) ||
 			binding.Consumer != key.consumer || binding.DatasetName != requirement.DatasetName ||
-			binding.Role != requirement.Role || binding.QueryWindow != requirement.AbsoluteWindow(stream.header.Contract.Slot.EvaluationTime) ||
+			binding.Role != requirement.Role || binding.QueryWindow != requirement.AbsoluteWindow(evaluation) ||
 			binding.ProviderResult != batch.CompletionRef || binding.Provenance.PhysicalQuery != batch.PhysicalQuery ||
 			binding.Provenance.AttemptNo == 0 || execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef ||
 			binding.Completeness != execution.CompletenessFull || binding.DataState != execution.DataStateData ||
@@ -1065,18 +1551,62 @@ func mergeProvisional(target *execution.EvaluationResult, next execution.Evaluat
 	return appendProvisional(target, next)
 }
 
-// appendProvisional is called only after contract and capacity checks succeed.
+// appendProvisional merges next into target batch after batch, in the order
+// they come (appendProvisionalAt).
+func appendProvisional(target *execution.EvaluationResult, next execution.EvaluationResult) error {
+	return appendProvisionalAt(target, next, execution.MergeOrder{}, nil)
+}
+
+// evaluatedOrders is where in merge order (execution.MergeOrder) what a
+// Slot's merged results keep came from: its result's reason, and each Plan's
+// first batch and the batch whose disposition it holds.
+type evaluatedOrders struct {
+	result execution.MergeOrder
+	plans  map[execution.PlanIdentity]*planOrders
+}
+
+type planOrders struct{ first, disposed execution.MergeOrder }
+
+// of is the Plan's orders, recorded the first time they are asked for: a
+// Plan the results hold from before the Slot merged in order stands first.
+func (orders *evaluatedOrders) of(plan execution.PlanIdentity) *planOrders {
+	if orders.plans == nil {
+		orders.plans = make(map[execution.PlanIdentity]*planOrders)
+	}
+	if orders.plans[plan] == nil {
+		orders.plans[plan] = &planOrders{}
+	}
+	return orders.plans[plan]
+}
+
+// appendProvisionalAt is called only after contract and capacity checks succeed.
 //
 // It can still refuse, for the one thing those checks cannot see: they run on
 // each batch's own result, and two batches disagreeing about a Plan's gap
 // marker is a shape no single batch has.
-func appendProvisional(target *execution.EvaluationResult, next execution.EvaluationResult) error {
+//
+// With orders, next is merged at its place order among the Slot's batches:
+// a reason of the same rank as the one held, a disposition no worse than the
+// one held, is taken when next stands before the batch it came from, and a
+// Plan new to the results takes its place in order of the Plans' first
+// batches - so batches merged in any order merge to what they do in merge
+// order, which is the order a Slot read one slice at a time merges them in.
+// Without orders, batches are merged as they come.
+func appendProvisionalAt(target *execution.EvaluationResult, next execution.EvaluationResult, order execution.MergeOrder,
+	orders *evaluatedOrders) error {
 	if target.Contract == (execution.FrozenExecutionContractRef{}) {
 		target.Contract, target.Result, target.ReasonCode = next.Contract, next.Result, next.ReasonCode
 		target.ReasonCarried, target.ReasonOrigin = next.ReasonCarried, next.ReasonOrigin
-	} else if resultRank(next.Result) > resultRank(target.Result) {
+		if orders != nil {
+			orders.result = order
+		}
+	} else if resultRank(next.Result) > resultRank(target.Result) ||
+		orders != nil && resultRank(next.Result) == resultRank(target.Result) && order.Before(orders.result) {
 		target.Result, target.ReasonCode = next.Result, next.ReasonCode
 		target.ReasonCarried, target.ReasonOrigin = next.ReasonCarried, next.ReasonOrigin
+		if orders != nil {
+			orders.result = order
+		}
 	}
 	for _, nextPlan := range next.Plans {
 		index := -1
@@ -1087,12 +1617,37 @@ func appendProvisional(target *execution.EvaluationResult, next execution.Evalua
 			}
 		}
 		if index < 0 {
-			target.Plans = append(target.Plans, nextPlan)
+			at := len(target.Plans)
+			if orders != nil {
+				for at > 0 && order.Before(orders.of(target.Plans[at-1].Plan).first) {
+					at--
+				}
+				*orders.of(nextPlan.Plan) = planOrders{first: order, disposed: order}
+			}
+			target.Plans = slices.Insert(target.Plans, at, nextPlan)
 			continue
+		}
+		if orders != nil && order.Before(orders.of(nextPlan.Plan).first) {
+			// Met first in this batch, in merge order: the Plan moves to
+			// its place among the Plans' first batches.
+			orders.of(nextPlan.Plan).first = order
+			moved := target.Plans[index]
+			target.Plans = slices.Delete(target.Plans, index, index+1)
+			for index > 0 && order.Before(orders.of(target.Plans[index-1].Plan).first) {
+				index--
+			}
+			target.Plans = slices.Insert(target.Plans, index, moved)
 		}
 		plan := &target.Plans[index]
 		if execution.PlanDispositionOutranks(nextPlan.Disposition, plan.Disposition) {
 			plan.Disposition, plan.ReasonCode = nextPlan.Disposition, nextPlan.ReasonCode
+			if orders != nil {
+				orders.of(nextPlan.Plan).disposed = order
+			}
+		} else if orders != nil && !execution.PlanDispositionOutranks(plan.Disposition, nextPlan.Disposition) &&
+			order.Before(orders.of(nextPlan.Plan).disposed) {
+			plan.Disposition, plan.ReasonCode = nextPlan.Disposition, nextPlan.ReasonCode
+			orders.of(nextPlan.Plan).disposed = order
 		}
 		plan.LevelOutcomes = append(plan.LevelOutcomes, nextPlan.LevelOutcomes...)
 		plan.StateResults = append(plan.StateResults, nextPlan.StateResults...)
@@ -1170,6 +1725,12 @@ func resultRank(result observability.Result) int {
 }
 
 func (stream *streamedExecution) complete(ctx context.Context, completion execution.QueryExecutionCompletion) error {
+	// A safe point with k consumers: a barrier another holds is waited out
+	// here, and this one counts as stopped once out (slotBarrier).
+	if err := stream.enterCompletion(ctx); err != nil {
+		return err
+	}
+	defer stream.leaveCompletion()
 	if !stream.began {
 		return completionContractError(codeCompletionBeforeBegin, "alarmd worker: QueryExecutionSource returned completion before Begin")
 	}
@@ -1177,18 +1738,31 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	// call goes on to decide about it: a completion this Slot refuses still
 	// waited for its records, and charging that wait to nothing would make a
 	// refused Slot look instantaneous.
-	// A Slot read in slices completes once a slice: the first starts its
-	// clock and loads what the Slot holds whole (its gaps, its no-data memory
-	// and ends), the last judges what needs every series (completion-only
-	// Plans, the no-data round); the slices between evaluate their own series.
-	first := !stream.slicing() || stream.slices.index == 0
-	last := !stream.slicing() || stream.slices.last
+	// A Slot read in slices completes once a slice, each slice evaluating
+	// its own series: the first completed starts the Slot's clock; loading
+	// what the Slot holds whole - its gaps, its no-data memory and ends - is
+	// the Slot's own step, run once whichever slice reaches it (loadSlot);
+	// and what needs every series - the Plans without series, the no-data
+	// round - is the Slot's step once every slice is read (finishSlices).
+	// Not read by one of several consumers: the dispatch counts the slices
+	// landed (landSliceRead) as the consumers complete theirs.
+	first := !stream.slicing() || (stream.dispatch == nil && stream.slices.index == 0)
+	if stream.dispatch != nil {
+		// One of several consumers: its clock starts at its first
+		// completion, and which slice is the Slot's first is said by number
+		// once the slices below it are done (waitBelow, below).
+		first = false
+		if stream.clockSince.IsZero() {
+			stream.clockPhase, stream.clockSince = slotPhaseOther, time.Now()
+		}
+	}
+	last := !stream.slicing() || stream.slice.last
 	if first {
 		stream.spend(slotPhaseInput, stream.beganAt)
 		stream.clockPhase, stream.clockSince = slotPhaseOther, time.Now()
-	} else if stream.slices.leaveInput != nil {
-		stream.slices.leaveInput()
-		stream.slices.leaveInput = nil
+	} else if stream.slice.leaveInput != nil {
+		stream.slice.leaveInput()
+		stream.slice.leaveInput = nil
 	}
 	if err := completion.Validate(stream.header, stream.delivered); err != nil {
 		return wrapCompletionContractError(codeCompletionInvalid, err)
@@ -1197,6 +1771,10 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		return err
 	}
 	for _, query := range completion.PhysicalQueries {
+		stream.addShared(func() {
+			stream.pointsDropped = stream.pointsDropped.Add(query.Stats.PointsDropped)
+			stream.queryPhases.add(query.Stats)
+		})
 		if query.NamedOutputs != nil {
 			if stream.namedOutputs == nil {
 				stream.namedOutputs = make(map[execution.PhysicalQueryDigest]*execution.NamedOutputRecords)
@@ -1204,40 +1782,18 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 			stream.namedOutputs[query.PhysicalQuery] = query.NamedOutputs
 		}
 	}
-	physical := make(map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion, len(completion.PhysicalQueries))
-	for _, item := range completion.PhysicalQueries {
-		sourceBackend := physicalFailureCategory(item.RouteFacts) == observability.QueryFailureCategorySourceBackend || backendDidNotAnswer(item.RouteFacts)
-		physical[item.PhysicalQuery] = classifiedPhysicalCompletion{PhysicalQueryCompletion: item, sourceBackend: sourceBackend,
-			sentLate: !sourceBackend && timedOutSentLate(item.RouteFacts)}
-	}
-	completionBindings := make(map[struct {
-		consumer    execution.ConsumerRef
-		requirement execution.RequirementID
-	}]execution.NamedInputBinding, len(completion.CompletionBindings))
-	for _, binding := range completion.CompletionBindings {
-		key := struct {
-			consumer    execution.ConsumerRef
-			requirement execution.RequirementID
-		}{consumer: binding.Consumer, requirement: binding.RequirementID}
-		requirement, known := stream.prepared.requirementByKey[key]
-		item, ok := physical[binding.Provenance.PhysicalQuery]
-		query, queryOK := stream.prepared.queries[binding.Provenance.PhysicalQuery]
-		if !known || !ok || !queryOK || execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef ||
-			binding.DatasetName != requirement.DatasetName || binding.Role != requirement.Role ||
-			binding.QueryWindow != requirement.AbsoluteWindow(stream.header.Contract.Slot.EvaluationTime) ||
-			binding.Provenance.AttemptNo == 0 {
-			return completionContractError(codeCompletionBindingMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
-		}
-		if err := execution.ValidateNamedInputCompletion(binding, item.PhysicalQueryCompletion); err != nil {
-			return completionContractError(codeCompletionBindingPhysicalMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
-		}
-		if _, duplicate := completionBindings[key]; duplicate {
-			return completionContractError(codeDuplicateCompletionBinding, "alarmd worker: duplicate completion binding")
-		}
-		stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
-		stream.queryEvidence.observeSentLate(binding, item.sentLate)
-		stream.noteAnswerTruncation(binding, item.RouteFacts)
-		completionBindings[key] = binding
+	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
+	completionBindings, bindingsErr := checkedCompletionBindings(&stream.prepared, stream.header.Contract.Slot.EvaluationTime, physical,
+		completion.CompletionBindings, func(binding execution.NamedInputBinding, item classifiedPhysicalCompletion) {
+			stream.addShared(func() {
+				stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
+				stream.queryEvidence.observeSentLate(binding, item.sentLate)
+			})
+			stream.noteAnswerTruncation(binding, item.RouteFacts)
+			stream.noteNoDataWithheld(binding, item.RouteFacts)
+		})
+	if bindingsErr != nil {
+		return bindingsErr
 	}
 	// Each series' binding is settled by its query's completion. What that
 	// changes is the same for every series of the query, so the settled
@@ -1249,8 +1805,9 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		if !ok || item.Ref != binding.ProviderResult {
 			return completionContractError(codeStreamedBindingMismatch, "alarmd worker: streamed binding differs from physical completion")
 		}
-		stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend)
+		stream.addShared(func() { stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend) })
 		stream.noteAnswerTruncation(binding, item.RouteFacts)
+		stream.noteNoDataWithheld(binding, item.RouteFacts)
 		switch item.Completeness {
 		case execution.CompletenessFull:
 			if binding.Completeness != execution.CompletenessFull {
@@ -1310,21 +1867,22 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		}
 		sort.Slice(series, func(i, j int) bool { return series[i] < series[j] })
 		for _, identity := range series {
-			inputs, err := stream.seriesInputs(*due, identity, physical, completionBindings, completion.PhysicalQueries)
+			inputs, err := stream.inputReader().seriesInputs(*due, identity, physical, completionBindings, completion.PhysicalQueries)
 			if err != nil {
 				return err
 			}
 			for _, input := range inputs {
 				for _, binding := range input.Inputs {
 					if binding.Role == execution.InputRolePrimary && binding.View != nil {
-						stream.primaryRecords = max(stream.primaryRecords, uint64(binding.View.Len()))
+						records := uint64(binding.View.Len())
+						stream.addShared(func() { stream.primaryRecords = max(stream.primaryRecords, records) })
 					}
 				}
 			}
 			preparedSeriesEvaluations = append(preparedSeriesEvaluations, preparedSeries{due: due, identity: identity})
 		}
 	}
-	// The prepared series stay to the Slot's end (windows.prepared), each
+	// The prepared series stay to the Slot's end (stream.fill.prepared), each
 	// its Plan and its series.
 	if err := stream.reserveRetainedInput(ctx, uint64(cap(preparedSeriesEvaluations))*preparedSeriesBytes); err != nil {
 		return err
@@ -1335,110 +1893,191 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	// input fact), and a series' copy without its Dataset is its shared
 	// binding exactly.
 	listed := make(map[*execution.NamedInputBinding]struct{})
+	var streamed []execution.NamedInputBinding
 	for _, entry := range stream.streamed {
 		if _, seen := listed[entry.shared]; seen {
 			continue
 		}
 		listed[entry.shared] = struct{}{}
-		stream.bindings = append(stream.bindings, *entry.shared)
+		streamed = append(streamed, *entry.shared)
 	}
 	// Listed with its query's: what the completion said of the query stays
 	// with the Plan whatever series it answered.
 	stream.discardDependenciesWithoutPrimary()
-	// A completion's bindings name the same queries every slice, and the
-	// Slot keeps the first slice's. A later slice's that did not complete
-	// are kept beside them: its query left out series of that slice, which
-	// no other slice reads, so the Plan's round is as short as its shortest
-	// slice for the no-data judgement and the completion row, whether or
-	// not the slice held any series of the Plan.
+	kept := make([]execution.NamedInputBinding, 0, len(completion.CompletionBindings))
 	for _, binding := range completion.CompletionBindings {
-		if first || binding.Completeness != execution.CompletenessFull {
-			stream.bindings = append(stream.bindings, compactNamedInputBinding(binding))
-		}
+		kept = append(kept, compactNamedInputBinding(binding))
 	}
-	sort.SliceStable(stream.bindings, func(i, j int) bool {
-		left, right := stream.bindings[i], stream.bindings[j]
-		if left.Consumer.Plan != right.Consumer.Plan {
-			return planIdentityLess(left.Consumer.Plan, right.Consumer.Plan)
-		}
-		if left.Consumer.LevelID != right.Consumer.LevelID {
-			return left.Consumer.LevelID < right.Consumer.LevelID
-		}
-		return left.RequirementID < right.RequirementID
-	})
-	// The order is taken; from here on a Plan's series are only counted,
-	// every slice's into its Plan's. A Plan none of them answered is
-	// completion-only, which only the last slice can say.
-	counts := stream.planSeriesCounts
-	if counts == nil {
-		counts = make(map[execution.PlanIdentity]*int, len(stream.header.DuePlans))
-	}
+	// The order is taken; from here on a Plan's series are only counted.
+	// What this slice bound and kept is the ledger's, and what the stream
+	// reads so far is the slices numbered up to its own: those this slice's
+	// head and evaluation lines read, whatever order the slices completed
+	// in. A Plan none of them answered is completion-only, which only the
+	// Slot's end can say (finishSlices).
+	own := make(map[execution.PlanIdentity]int, len(stream.header.DuePlans))
 	for _, due := range stream.header.DuePlans {
-		matched := len(stream.planSeries[due.Identity])
-		if counted := counts[due.Identity]; counted != nil {
-			matched += *counted
+		own[due.Identity] = len(stream.planSeries[due.Identity])
+	}
+	stream.ledger.complete(stream.sliceNumber, own, streamed, kept)
+	if stream.dispatch != nil {
+		// What is read so far is the slices numbered below this one, every
+		// one of them done, and the Slot's first slice is the one none of
+		// them completed below (015 C1 step 3.2).
+		var byNumber bool
+		if err := stream.stopped(ctx, func() (err error) {
+			byNumber, err = stream.ledger.waitBelow(ctx, stream.sliceNumber)
+			return err
+		}); err != nil {
+			return err
 		}
+		first = byNumber
+	}
+	series, bindings := stream.ledger.through(stream.sliceNumber)
+	counts := make(map[execution.PlanIdentity]*int, len(stream.header.DuePlans))
+	for _, due := range stream.header.DuePlans {
+		matched := series[due.Identity]
 		counts[due.Identity] = &matched
 	}
-	if last {
-		for _, due := range stream.header.DuePlans {
-			// A supplement decides nothing for a Plan without series: that
-			// judgement was the Slot's, on the Slot's own read.
-			if *counts[due.Identity] == 0 && stream.supplement == nil {
-				if err := stream.validateCompletionOnlyExactSet(due, completionBindings, completion.PhysicalQueries); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	stream.planSeries, stream.planSeriesCounts = nil, counts
-	if first {
-		if err := stream.loadGaps(ctx); err != nil {
-			return err
-		}
-		if err := stream.loadNoDataMemory(ctx); err != nil {
-			return err
-		}
-		if err := stream.readSupplementNoDataGroups(ctx, preparedSeriesEvaluations); err != nil {
-			return err
-		}
-		if err := stream.loadNoDataEnds(ctx); err != nil {
+	stream.planSeries, stream.planSeriesCounts, stream.bindings = nil, counts, bindings
+	// A Slot read whole knows its Plans without series here, and refuses
+	// an invalid exact set of theirs before it loads or evaluates anything;
+	// one read in slices knows them once every slice is read.
+	if !stream.readInSlices() {
+		if err := stream.validateCompletionOnlyPlans(completionBindings, completion.PhysicalQueries); err != nil {
 			return err
 		}
 	}
-	stream.windows.prepared, stream.windows.reached, stream.windows.dropped = preparedSeriesEvaluations, 0, 0
-	if stream.slicing() {
-		stream.slices.notePrepared(preparedSeriesEvaluations)
+	stream.load.once.Do(func() { stream.load.err = stream.loadSlot(ctx, preparedSeriesEvaluations) })
+	if stream.load.err != nil {
+		return stream.load.err
 	}
+	stream.fill.prepared, stream.fill.reached, stream.fill.dropped = preparedSeriesEvaluations, 0, 0
 	if first {
 		stream.fixWindowCeiling(ctx, len(preparedSeriesEvaluations))
 	} else {
 		stream.raiseSliceCeiling(ctx)
+		if stream.dispatch != nil {
+			// Heads are written in slice order (015 C1 section 5): this one
+			// is handed once every slice below it handed its own.
+			if err := stream.stopped(ctx, func() error { return stream.ledger.waitHeadsBelow(ctx, stream.sliceNumber) }); err != nil {
+				return err
+			}
+		}
 		if err := stream.coordinator.applySliceHead(ctx, stream); err != nil {
 			return err
 		}
 	}
-	if err := stream.evaluateSeries(ctx, completion, preparedSeriesEvaluations, last); err != nil {
-		var exceeded *provisionalBudgetExceededError
-		// A supplement over its budget fails as it is: the replacement opens
-		// a gap on every Plan, and a supplement moves no marker.
-		if !errors.As(err, &exceeded) || !exceeded.slot || stream.supplement != nil {
-			return err
+	if stream.dispatch != nil {
+		stream.ledger.noteHeaded(stream.sliceNumber)
+	}
+	err := stream.evaluateSeries(ctx, preparedSeriesEvaluations)
+	if err == nil && !stream.slicing() {
+		err = stream.finishEvaluation(ctx, completion, preparedSeriesEvaluations)
+	}
+	replaced, err := stream.replaceBeyondSlotBudget(ctx, err)
+	if err != nil {
+		return err
+	}
+	if stream.slicing() {
+		if !last {
+			// A consumer finishes no slice: the dispatch finishes on the one
+			// numbered last, as it was completed (finishSideBySide).
+			stream.slice.replaced = replaced
+			return stream.landSlice(ctx)
 		}
-		if err := stream.completeBeyondSlotBudget(ctx); err != nil {
+		// The slice read last: the Slot finishes after it, on what it
+		// completed with (finishSlices) - and evaluates nothing more when
+		// this slice's own series took it past its budget, the replacement
+		// having answered every Plan not yet passed.
+		stream.slices.finish = sliceFinish{set: true, completion: completion, bindings: completionBindings,
+			prepared: preparedSeriesEvaluations, replaced: replaced}
+		return nil
+	}
+	stream.observeFinished(ctx)
+	return nil
+}
+
+// slotLoad is the Slot's loads of what it holds whole and how they went:
+// done once for the Slot (loadSlot).
+type slotLoad struct {
+	once sync.Once
+	err  error
+}
+
+// loadSlot loads what the Slot holds whole: its gaps, its no-data memory -
+// and a supplement's own groups of it, by its series, a supplement being
+// read whole - and its no-data ends. Every slice's series are evaluated
+// against them, so they are loaded once for the Slot, before any series is.
+func (stream *streamedExecution) loadSlot(ctx context.Context, prepared []preparedSeries) error {
+	if err := stream.loadGaps(ctx); err != nil {
+		return err
+	}
+	if err := stream.loadNoDataMemory(ctx); err != nil {
+		return err
+	}
+	if err := stream.readSupplementNoDataGroups(ctx, prepared); err != nil {
+		return err
+	}
+	return stream.loadNoDataEnds(ctx)
+}
+
+// validateCompletionOnlyPlans validates the exact set of every due Plan the
+// Slot holds no series of, on the completion bindings and completions that
+// decide it. A supplement decides nothing for a Plan without series: that
+// judgement was the Slot's, on the Slot's own read.
+func (stream *streamedExecution) validateCompletionOnlyPlans(
+	bindings map[struct {
+		consumer    execution.ConsumerRef
+		requirement execution.RequirementID
+	}]execution.NamedInputBinding,
+	completions []execution.PhysicalQueryCompletion,
+) error {
+	if stream.supplement != nil {
+		return nil
+	}
+	for _, due := range stream.header.DuePlans {
+		if stream.planSeriesCount(due.Identity) != 0 {
+			continue
+		}
+		if err := stream.validateCompletionOnlyExactSet(due, bindings, completions); err != nil {
 			return err
 		}
 	}
-	// The no-data partition is reported once, when the Slot's results are
-	// final, on the replaced path as on the ordinary one: absence and the
-	// Plans without series were the Slot's to decide, never a supplement's.
-	if !last {
-		return stream.landSlice(ctx)
+	return nil
+}
+
+// replaceBeyondSlotBudget answers an evaluation that took the Slot past a
+// per-Slot cap with the replacement (completeBeyondSlotBudget) and reports
+// that it did; any other error is returned as it is. A supplement over its
+// budget fails as it is: the replacement opens a gap on every Plan, and a
+// supplement moves no marker.
+func (stream *streamedExecution) replaceBeyondSlotBudget(ctx context.Context, err error) (bool, error) {
+	if err == nil {
+		return false, nil
 	}
+	var exceeded *provisionalBudgetExceededError
+	if !errors.As(err, &exceeded) || !exceeded.slot || stream.supplement != nil {
+		return false, err
+	}
+	// Replacing the Slot's results takes every stream of it at once: with k
+	// consumers it is done behind the Slot's barrier, every other consumer
+	// stopped and every window landed (015 C1 section 6, C3).
+	release, err := stream.holdBarrier(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return true, stream.completeBeyondSlotBudget(ctx)
+}
+
+// observeFinished reports the no-data partition once, when the Slot's
+// results are final, on the replaced path as on the ordinary one: absence
+// and the Plans without series were the Slot's to decide, never a
+// supplement's.
+func (stream *streamedExecution) observeFinished(ctx context.Context) {
 	if stream.supplement == nil {
 		stream.observeNoDataOutcomes(ctx)
 	}
-	return nil
 }
 
 // preparedSeries is one PRIMARY series of a due Plan, ready for the Runtime
@@ -1476,7 +2115,7 @@ func (stream *streamedExecution) preparedInputs(prepared preparedSeries) ([]exec
 		return prepared.inputs, nil
 	}
 	inputs := stream.completionInputs
-	return stream.seriesInputs(*prepared.due, prepared.identity, inputs.physical, inputs.bindings, inputs.completions)
+	return stream.inputReader().seriesInputs(*prepared.due, prepared.identity, inputs.physical, inputs.bindings, inputs.completions)
 }
 
 // preparedBindings is every binding of a prepared series' inputs, as
@@ -1499,7 +2138,7 @@ func (stream *streamedExecution) preparedBindings(prepared preparedSeries) []exe
 	var bindings []execution.NamedInputBinding
 	for _, consumer := range stream.prepared.consumersByPlan[prepared.due.Identity] {
 		for _, requirement := range stream.prepared.requirementsByConsumer[consumer] {
-			binding, err := stream.completedBinding(consumer, prepared.identity, requirement, inputs.physical, inputs.bindings)
+			binding, err := stream.inputReader().completedBinding(consumer, prepared.identity, requirement, inputs.physical, inputs.bindings)
 			if err == nil {
 				bindings = append(bindings, binding)
 			}
@@ -1509,12 +2148,11 @@ func (stream *streamedExecution) preparedBindings(prepared preparedSeries) []exe
 }
 
 // evaluateSeries reads Runtime State and evaluates every prepared series in
-// Plan-then-series order, then completes the Plans without series.
+// Plan-then-series order. What needs every series of the Slot is
+// finishEvaluation's.
 func (stream *streamedExecution) evaluateSeries(
 	ctx context.Context,
-	completion execution.QueryExecutionCompletion,
 	preparedSeriesEvaluations []preparedSeries,
-	last bool,
 ) error {
 	// Runtime State is read in bounded batches ahead of evaluation while
 	// evaluation itself keeps the exact Plan-then-series order. A series whose
@@ -1573,7 +2211,7 @@ func (stream *streamedExecution) evaluateSeries(
 	}
 	// Counted here, before the first branch that can drop a series: this is
 	// the Slot's intent, and every later count is measured against it.
-	stream.seriesCensus.Due += len(preparedSeriesEvaluations)
+	stream.addShared(func() { stream.seriesCensus.Due += len(preparedSeriesEvaluations) })
 	if stream.readInSlices() {
 		// A slice that held none of a Plan's series and whose PRIMARY did
 		// not complete may have left out series of the Plan that no other
@@ -1611,6 +2249,9 @@ func (stream *streamedExecution) evaluateSeries(
 	}
 	for position, prepared := range preparedSeriesEvaluations {
 		if stream.supplement != nil && !stream.supplementTakes(prepared) {
+			// Not the supplement's to decide: taken up, by design, as
+			// nothing lost (seriesNotEvaluated).
+			stream.noteTakenUp(prepared.due.Identity)
 			continue
 		}
 		// Built as its batch takes it, and gone with the batch.
@@ -1619,48 +2260,53 @@ func (stream *streamedExecution) evaluateSeries(
 			return err
 		}
 		due := *prepared.due
-		if incomplete := primaryIncompleteBindings(inputs); len(incomplete) != 0 {
+		if incomplete := primaryIncompleteBindings(inputs); len(incomplete) != 0 && !partialRoundProvable(due, inputs, stream.gaps) {
 			if err := flush(); err != nil {
 				return err
 			}
 			stream.beginEvaluating(due.Identity)
+			// Decided as an incomplete input rather than evaluated: taken
+			// up, not lost (seriesNotEvaluated).
+			stream.noteTakenUp(due.Identity)
 			if err := stream.mergePrimaryIncompleteSeries(ctx, due, incomplete); err != nil {
 				return err
 			}
 			continue
 		}
-		version, err := execution.BuildApplyVersion(stream.header.Contract, due.StateApplyEpoch)
+		item, err := seriesStateItem(stream.header.Contract, due, prepared.identity,
+			stream.segments.sampled(due, due.StateGeneration, segment.FamilyReal))
 		if err != nil {
 			return err
 		}
-		stream.seriesCensus.Read++
+		stream.addShared(func() { stream.seriesCensus.Read++ })
 		pending = append(pending, completedSeries{due: due, series: prepared.identity, inputs: inputs,
-			position: position,
-			item: execution.StatePreflightItem{Identity: execution.StateKeyIdentity{
-				Plan: due.Identity, StateGeneration: due.StateGeneration, SeriesIdentityDigest: prepared.identity,
-			}, ApplyVersion: version, CarryFrom: carryFrom(due), Sharded: !due.Shard.IsZero()}})
+			position: position, item: item})
 		if len(pending) >= batchLimit {
 			if err := next(); err != nil {
 				return err
 			}
 		}
 	}
-	if err := flush(); err != nil {
-		return err
-	}
+	return flush()
+}
+
+// finishEvaluation is what the Slot evaluates once every series of it was:
+// absence, then the Plans without series, on the completion it finishes
+// with and after the series last prepared. A supplement decides neither:
+// they were the Slot's to decide.
+func (stream *streamedExecution) finishEvaluation(
+	ctx context.Context,
+	completion execution.QueryExecutionCompletion,
+	preparedSeriesEvaluations []preparedSeries,
+) error {
 	if stream.supplement != nil {
-		// Absence and the Plans without series were the Slot's to decide.
 		return nil
 	}
-	if !last {
-		// A slice before the last: absence and the Plans without series
-		// are decided once every slice has been read.
-		return nil
-	}
+	stream.finishing = true
 	// Absence is decided after the Slot's own series, because which groups
 	// reported is the evidence it is decided from. The synthetic series it
 	// produces then go through the same batch as everything above.
-	if err := stream.evaluateNoData(ctx, preparedSeriesEvaluations, batchLimit); err != nil {
+	if err := stream.evaluateNoData(ctx, preparedSeriesEvaluations, stream.statePreflightBatchLimit()); err != nil {
 		return err
 	}
 	if stream.summary.planCount() == 0 {
@@ -1752,6 +2398,12 @@ func (stream *streamedExecution) loadGaps(ctx context.Context) error {
 			stream.request.Operation, started, "", "", err)
 		return fmt.Errorf("alarmd worker: gap preflight: %w", err)
 	}
+	// A piece stands under what its sources give it, until it has consumed
+	// them (016 B9 6.1).
+	if stream.gaps, err = takeUpPieceGaps(ctx, stream.header.Contract, stream.header.DuePlans, items, stream.gaps,
+		stream.pieceSourceReads()); err != nil {
+		return fmt.Errorf("alarmd worker: piece sources: %w", err)
+	}
 	result, reason := summarizeGapLoad(stream.gaps)
 	stream.coordinator.observeWithCounts(ctx, observability.ComponentState, observability.StageGapLoaded,
 		stream.request.Operation, started, result, reason, observability.Counts{Keys: int64(len(stream.gaps.Items))}, nil)
@@ -1822,6 +2474,11 @@ func (stream *streamedExecution) loadNoDataMemory(ctx context.Context) error {
 		// read as absent.
 		return nil
 	}
+	// A piece starts from what its sources remember, until it has consumed them (016 B9 6.1, item 3).
+	if err := stream.takeUpPieceNoData(ctx, request); err != nil {
+		return fmt.Errorf("alarmd worker: piece sources' no-data memories: %w", err)
+	}
+	stream.readCrossPieceConfirmations(ctx)
 	return stream.resolveNoDataRosterHosts()
 }
 
@@ -1943,7 +2600,7 @@ func (stream *streamedExecution) completeWithoutSeries(
 			if binding.Completeness != execution.CompletenessFull {
 				stream.evaluated = execution.EvaluationResult{Contract: stream.header.Contract,
 					Result: observability.ResultDegraded, ReasonCode: binding.ReasonCode}
-				stream.summary = slotEvaluationSummary{}
+				stream.summary, stream.fill.results, stream.firstMerged = slotEvaluationSummary{}, nil, nil
 				stream.observeCompletionOnlyProbe(ctx)
 				return nil
 			}
@@ -1951,7 +2608,7 @@ func (stream *streamedExecution) completeWithoutSeries(
 	}
 	stream.evaluated = execution.EvaluationResult{Contract: stream.header.Contract, Result: observability.ResultSuccess,
 		ReasonCode: observability.ReasonNone}
-	stream.summary = slotEvaluationSummary{}
+	stream.summary, stream.fill.results, stream.firstMerged = slotEvaluationSummary{}, nil, nil
 	for _, due := range stream.header.DuePlans {
 		started := time.Now()
 		planResult, err := stream.noSeriesPlanResult(due)
@@ -2078,7 +2735,25 @@ func planIdentityLess(left, right execution.PlanIdentity) bool {
 	return left.StrategyID < right.StrategyID
 }
 
-func (stream *streamedExecution) seriesInputs(
+// seriesInputReader is what a series' named inputs are built from: the
+// frozen named-input index, the bindings streamed for the Slot's series,
+// the Slot's evaluation time and its attempt. It reads and writes no Slot:
+// the Slot's stream and an early judgement of a realtime point build a
+// series' inputs by the same code (016 B5 4b).
+type seriesInputReader struct {
+	prepared   *preparedNamedInputIndex
+	streamed   map[streamedInputKey]streamedInput
+	evaluation execution.EvaluationTime
+	attemptNo  uint32
+}
+
+// inputReader is the stream's series inputs as they stand.
+func (stream *streamedExecution) inputReader() seriesInputReader {
+	return seriesInputReader{prepared: &stream.prepared, streamed: stream.streamed,
+		evaluation: stream.header.Contract.Slot.EvaluationTime, attemptNo: stream.request.AttemptNo}
+}
+
+func (reader seriesInputReader) seriesInputs(
 	due execution.DuePlan,
 	series execution.SeriesIdentityDigest,
 	physical map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion,
@@ -2088,19 +2763,19 @@ func (stream *streamedExecution) seriesInputs(
 	}]execution.NamedInputBinding,
 	completions []execution.PhysicalQueryCompletion,
 ) ([]execution.SeriesEvaluationInputRequest, error) {
-	consumers := stream.prepared.consumersByPlan[due.Identity]
+	consumers := reader.prepared.consumersByPlan[due.Identity]
 	inputs := make([]execution.SeriesEvaluationInputRequest, 0, len(consumers))
 	for _, consumer := range consumers {
-		bindings := make([]execution.NamedInputBinding, 0, len(stream.prepared.requirementsByConsumer[consumer]))
-		for _, requirement := range stream.prepared.requirementsByConsumer[consumer] {
-			binding, err := stream.completedBinding(consumer, series, requirement, physical, completionBindings)
+		bindings := make([]execution.NamedInputBinding, 0, len(reader.prepared.requirementsByConsumer[consumer]))
+		for _, requirement := range reader.prepared.requirementsByConsumer[consumer] {
+			binding, err := reader.completedBinding(consumer, series, requirement, physical, completionBindings)
 			if err != nil {
 				return nil, fmt.Errorf("alarmd worker: Plan %s Level %d named input: %w",
 					due.Identity.StrategyID, consumer.LevelID, err)
 			}
 			bindings = append(bindings, binding)
 		}
-		input, err := stream.prepared.inputBuilder.Build(consumer, series, bindings, completions)
+		input, err := reader.prepared.inputBuilder.Build(consumer, series, bindings, completions)
 		if err != nil {
 			return nil, wrapNamedInputError(codeNamedInputExactSetInvalid,
 				fmt.Errorf("alarmd worker: Plan %s Level %d named-input exact set: %w",
@@ -2111,7 +2786,7 @@ func (stream *streamedExecution) seriesInputs(
 	return inputs, nil
 }
 
-func (stream *streamedExecution) completedBinding(
+func (reader seriesInputReader) completedBinding(
 	consumer execution.ConsumerRef,
 	series execution.SeriesIdentityDigest,
 	requirement execution.DataRequirement,
@@ -2122,7 +2797,7 @@ func (stream *streamedExecution) completedBinding(
 	}]execution.NamedInputBinding,
 ) (execution.NamedInputBinding, error) {
 	key := streamedInputKey{consumer: consumer, series: series, requirement: requirement.RequirementID}
-	if entry, found := stream.streamed[key]; found {
+	if entry, found := reader.streamed[key]; found {
 		return entry.binding(), nil
 	}
 	templateKey := struct {
@@ -2132,7 +2807,7 @@ func (stream *streamedExecution) completedBinding(
 	if binding, found := completionBindings[templateKey]; found {
 		return binding, nil
 	}
-	query, err := stream.queryForRequirement(consumer, requirement, completionBindings)
+	query, err := reader.queryForRequirement(consumer, requirement, completionBindings)
 	if err != nil {
 		return execution.NamedInputBinding{}, err
 	}
@@ -2143,10 +2818,10 @@ func (stream *streamedExecution) completedBinding(
 	binding := execution.NamedInputBinding{
 		Consumer: consumer, RequirementID: requirement.RequirementID, DatasetName: requirement.DatasetName,
 		Role: requirement.Role, ProviderResult: completed.Ref,
-		QueryWindow:  requirement.AbsoluteWindow(stream.header.Contract.Slot.EvaluationTime),
+		QueryWindow:  requirement.AbsoluteWindow(reader.evaluation),
 		Completeness: completed.Completeness, Disposition: execution.AccessAvailable, ImpactScope: execution.ImpactLevel,
 		PartialEvidence: completed.PartialEvidence,
-		Provenance:      execution.InputProvenance{PhysicalQuery: query.Digest, AttemptNo: stream.request.AttemptNo},
+		Provenance:      execution.InputProvenance{PhysicalQuery: query.Digest, AttemptNo: reader.attemptNo},
 	}
 	switch completed.Completeness {
 	case execution.CompletenessFull:
@@ -2169,7 +2844,12 @@ func (stream *streamedExecution) completedBinding(
 	return binding, nil
 }
 
-func (stream *streamedExecution) queryForRequirement(
+// queryForRequirement is the frozen physical query consumer reads
+// requirement by: the one a streamed binding of theirs names, the first met
+// in the map, since every binding streamed for one (consumer, requirement)
+// is of one physical query; else the one the completion's template binding
+// names; else the one query frozen for the requirement's logical query.
+func (reader seriesInputReader) queryForRequirement(
 	consumer execution.ConsumerRef,
 	requirement execution.DataRequirement,
 	completionBindings map[struct {
@@ -2177,9 +2857,9 @@ func (stream *streamedExecution) queryForRequirement(
 		requirement execution.RequirementID
 	}]execution.NamedInputBinding,
 ) (execution.PlannedPhysicalQueryRef, error) {
-	for key, entry := range stream.streamed {
+	for key, entry := range reader.streamed {
 		if key.consumer == consumer && key.requirement == requirement.RequirementID {
-			return stream.prepared.queries[entry.shared.Provenance.PhysicalQuery], nil
+			return reader.prepared.queries[entry.shared.Provenance.PhysicalQuery], nil
 		}
 	}
 	templateKey := struct {
@@ -2187,11 +2867,11 @@ func (stream *streamedExecution) queryForRequirement(
 		requirement execution.RequirementID
 	}{consumer: consumer, requirement: requirement.RequirementID}
 	if binding, found := completionBindings[templateKey]; found {
-		return stream.prepared.queries[binding.Provenance.PhysicalQuery], nil
+		return reader.prepared.queries[binding.Provenance.PhysicalQuery], nil
 	}
 	var selected execution.PlannedPhysicalQueryRef
 	found := false
-	for _, query := range stream.prepared.queries {
+	for _, query := range reader.prepared.queries {
 		if execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef {
 			continue
 		}
@@ -2204,6 +2884,23 @@ func (stream *streamedExecution) queryForRequirement(
 		return execution.PlannedPhysicalQueryRef{}, namedInputError(codeRequirementQueryMissing, "frozen requirement physical query is missing")
 	}
 	return selected, nil
+}
+
+// seriesStateItem is how a series of due is read from its Runtime State
+// for the Slot of contractRef: its key, the version the Slot writes it at,
+// the State it carries from, and whether a cached view of it is verified.
+// It reads and writes no Slot: an early judgement of a realtime point reads
+// the series' State by the same item as the Slot does (016 B5 4b).
+func seriesStateItem(contractRef execution.FrozenExecutionContractRef, due execution.DuePlan, series execution.SeriesIdentityDigest,
+	verifyCached bool) (execution.StatePreflightItem, error) {
+	version, err := execution.BuildApplyVersion(contractRef, due.StateApplyEpoch)
+	if err != nil {
+		return execution.StatePreflightItem{}, err
+	}
+	return execution.StatePreflightItem{Identity: execution.StateKeyIdentity{
+		Plan: due.Identity, StateGeneration: due.StateGeneration, SeriesIdentityDigest: series,
+	}, ApplyVersion: version, CarryFrom: carryFrom(due), Sharded: !due.Shard.IsZero(),
+		VerifyCached: verifyCached}, nil
 }
 
 // completedSeries is one series whose inputs are complete and whose Runtime
@@ -2261,13 +2958,19 @@ func (stream *streamedExecution) completeBeyondSlotBudget(ctx context.Context) e
 	// The discarded results give back their State, Event and Gap shares so
 	// the replacement gaps are counted against an empty Slot; the retained
 	// bytes stay reserved until the stream releases everything.
-	stream.coordinator.releaseEffects(stream.effects)
-	stream.effects = effectCounts{}
+	stream.coordinator.releaseEffects(stream.takeEffects())
 	// The summary goes with the results it summarised: the replacement
 	// Plans are the Slot's results now, and nothing read after evaluation
-	// may still count a series that will not be written.
-	stream.evaluated = execution.EvaluationResult{}
-	stream.summary = slotEvaluationSummary{}
+	// may still count a series that will not be written. With k consumers,
+	// behind the barrier: every consumer's window in hand goes too.
+	stream.mergeMu.Lock()
+	stream.evaluated, stream.summary = execution.EvaluationResult{}, slotEvaluationSummary{}
+	stream.mergeMu.Unlock()
+	for _, each := range stream.slotStreams() {
+		if each.fill.results != nil || each.firstMerged != nil {
+			each.fill.results, each.firstMerged = nil, nil
+		}
+	}
 	stream.closeNoDataBeyondSlotBudget(ctx, nil)
 	reason := execution.ReasonCode(contract.ReasonExecutionBudgetExhausted)
 	for _, due := range stream.header.DuePlans {
@@ -2283,6 +2986,19 @@ func (stream *streamedExecution) completeBeyondSlotBudget(ctx context.Context) e
 			return err
 		}
 	}
+	// A Slot read in slices reads the slices left after it, and writes them
+	// in windows: every Plan, answered for the Slot, is replaced in those as
+	// the windows' own replacement replaces the Plans it answers - none of
+	// its series written, its no-data withheld (completeWindowsBeyondSlotBudget).
+	if stream.readInSlices() {
+		windows := &stream.windows
+		if windows.replaced == nil {
+			windows.replaced = make(map[execution.PlanIdentity]struct{}, len(stream.header.DuePlans))
+		}
+		for _, due := range stream.header.DuePlans {
+			windows.replaced[due.Identity] = struct{}{}
+		}
+	}
 	return nil
 }
 
@@ -2292,6 +3008,19 @@ func primaryIncompleteBindings(inputs []execution.SeriesEvaluationInputRequest) 
 		primaryIncomplete = append(primaryIncomplete, primaryIncompleteIn(input.Inputs)...)
 	}
 	return primaryIncomplete
+}
+
+// partialRoundProvable is whether a series of due whose PRIMARY came back
+// PARTIAL is evaluated rather than set aside as incomplete (016 B3b): by the
+// predicates the evaluation reads too, so the two never disagree - every
+// Level registered for the input's evidence, under a guard of the Slot's
+// loaded markers its proofs stand on.
+func partialRoundProvable(due execution.DuePlan, inputs []execution.SeriesEvaluationInputRequest, gaps execution.GapLoadResult) bool {
+	var bindings []execution.NamedInputBinding
+	for _, input := range inputs {
+		bindings = append(bindings, input.Inputs...)
+	}
+	return execution.PartialPrimaryProvable(due, bindings) && execution.PartialGuardCompatible(due, gaps)
 }
 
 // primaryIncompleteIn is the PRIMARY bindings of a series that are not FULL.
@@ -2327,14 +3056,6 @@ func (stream *streamedExecution) mergePrimaryIncompleteSeries(
 		Result: observability.ResultDegraded, ReasonCode: reason,
 		Plans: []execution.PlanEvaluationResult{{Plan: due.Identity, Disposition: disposition,
 			ReasonCode: reason, GuardBeforeEvents: []execution.PlanGapMutation{mutation}}}}, 0)
-}
-
-// evaluateCompletedSeriesBatch reads the Runtime State of every series in the
-// batch with one preflight call, then evaluates each series against exactly its
-// own view. Per-item read outcomes stay isolated: a corrupt blob degrades only
-// its series, as it did when every series was read alone.
-func (stream *streamedExecution) evaluateCompletedSeriesBatch(ctx context.Context, batch []completedSeries) error {
-	return stream.evaluateReadBatch(ctx, batch, stream.startPreflightRead(ctx, batch, false))
 }
 
 // preflightRead is one preflight batch's State read, started on its own
@@ -2416,6 +3137,30 @@ func (stream *streamedExecution) evaluateReadBatch(ctx context.Context, batch []
 		stream.request.Operation, started, stateResult, stateReason,
 		observability.Counts{Keys: int64(len(loaded.Items)), StateBytes: loaded.LoadedBytes,
 			StateFetchMillis: timing.Fetch.Milliseconds(), StateDecodeMillis: timing.Decode.Milliseconds()}, nil)
+	if verify := loaded.CacheVerify; verify.Mismatched > 0 && verify.First != nil {
+		// The State cache held what the store did not: let go, and the
+		// round went on with what was read (014 next7 3.6).
+		stream.coordinator.emitObservation(ctx, observability.Observation{
+			Component: observability.ComponentState, Stage: observability.StageStateCacheVerified,
+			Operation: observability.Operation(stream.request.Operation), Result: observability.ResultFailed,
+			ReasonCode: observability.ReasonCode(contract.ReasonStateStaleVersion),
+			StateCacheMismatch: &observability.StateCacheMismatchFacts{Count: verify.Mismatched,
+				StrategyID: verify.First.Plan.StrategyID, Kind: verify.First.Kind, Field: verify.First.Field},
+		})
+	}
+	diverged := loaded.CacheDiverged
+	if diverged != nil && stream.coordinator.cacheDivergedSaid.CompareAndSwap(false, true) {
+		// The State cache found a defect of its compact form: it checks
+		// every value it keeps compact from now on, and let every compact
+		// member go (014 next9 1). Said once a process.
+		stream.coordinator.emitObservation(ctx, observability.Observation{
+			Component: observability.ComponentState, Stage: observability.StageStateCacheDiverged,
+			Operation: observability.Operation(stream.request.Operation), Result: observability.ResultFailed,
+			ReasonCode: observability.ReasonCode(contract.ReasonStateStaleVersion),
+			StateCacheMismatch: &observability.StateCacheMismatchFacts{Count: 1,
+				StrategyID: diverged.Plan.StrategyID, Kind: diverged.Kind, Field: diverged.Field},
+		})
+	}
 	outcomes := make(map[string]int)
 	defer stream.observeCarries(ctx, outcomes)
 	// The series are evaluated side by side and merged one after another in
@@ -2432,6 +3177,14 @@ func (stream *streamedExecution) evaluateReadBatch(ctx context.Context, batch []
 		return err
 	}
 	for index, entry := range batch {
+		// Every real series is taken up here, whatever comes of it - the
+		// evaluation, its resume, its skip - and counted against those the
+		// Plan was bound (seriesNotEvaluated); a series decided incomplete
+		// or left to the Slot by its supplement is taken up where it is
+		// set aside, before it would reach here.
+		if entry.kind() == execution.SeriesKindReal {
+			stream.noteTakenUp(entry.due.Identity)
+		}
 		// The batch stops pointing at the series' inputs as it is taken: a
 		// window applied part way through the batch lets the inputs of the
 		// series before go, and the batch is not to keep them alive past it.
@@ -2496,8 +3249,13 @@ func (stream *streamedExecution) mergeEvaluatedSeries(
 	items []execution.StatePreflightItem,
 ) error {
 	defer stream.enter(slotPhaseMerge)()
+	// A safe point: windows landed since give their bytes back before the
+	// window check reads what the Slot holds (windowed_pipeline.go).
+	if err := stream.takeLandings(ctx); err != nil {
+		return err
+	}
 	measured := stream.measureMerge(evaluated, retained, uint64(len(views))*loadedKeyHeldBytes)
-	stream.windows.reached = position
+	stream.fill.reached = position
 	if err := stream.windowBeforeMerge(ctx, evaluated, measured); err != nil {
 		return err
 	}
@@ -2556,9 +3314,32 @@ func (stream *streamedExecution) observeEvaluationCompleted(
 	inputs []execution.SeriesEvaluationInputRequest,
 	evaluated execution.EvaluationResult,
 ) {
-	defer func() { _ = recover() }()
+	if observation, made := stream.evaluationObservation(started, due, series, inputs, evaluated); made {
+		stream.sayEvaluation(ctx, due, observation)
+	}
+}
+
+// evaluationObservation is a series' evaluation line, and false when making
+// it panicked, which says no line: it reads the series' own facts, its Plan
+// and what the stream froze for the Slot - planSeriesMatched once a Plan's
+// count is cached - so the side-by-side evaluation makes it beside the
+// evaluation (evaluateSideBySide).
+func (stream *streamedExecution) evaluationObservation(
+	started time.Time,
+	due execution.DuePlan,
+	series execution.SeriesIdentityDigest,
+	inputs []execution.SeriesEvaluationInputRequest,
+	evaluated execution.EvaluationResult,
+) (observation observability.Observation, made bool) {
+	// A line that panicked half made is not said: made false is all its
+	// callers read (no empty line is built for them to drop).
+	defer func() {
+		if recover() != nil {
+			made = false
+		}
+	}()
 	evaluations, namedInputs := stream.algorithmObservationFacts(due, inputs, evaluated)
-	observation := observability.Observation{
+	observation = observability.Observation{
 		Component: observability.ComponentEvaluation, Stage: observability.StageEvaluationCompleted,
 		Result: evaluated.Result, Operation: observability.Operation(stream.request.Operation),
 		ReasonCode: evaluated.ReasonCode,
@@ -2574,11 +3355,14 @@ func (stream *streamedExecution) observeEvaluationCompleted(
 		CarriedReason: execution.CarriedReasonFacts(evaluated.ReasonCarried && evaluated.Result != observability.ResultSuccess,
 			evaluated.ReasonOrigin),
 	}
-	stream.sayEvaluation(ctx, due, observation)
+	return observation, true
 }
 
-// sayEvaluation says one series' evaluation line, or merges it.
+// sayEvaluation says one series' evaluation line, or merges it. An observer
+// that panics loses the line and fails nothing, as when the line was made
+// and said in one step.
 func (stream *streamedExecution) sayEvaluation(ctx context.Context, due execution.DuePlan, observation observability.Observation) {
+	defer func() { _ = recover() }()
 	// A routine evaluation - one the line counts and does not write, with no
 	// reason and no gate of its own - is merged with its Plan's others of
 	// the batch into one line: every count read from the lines is the same,
@@ -2626,11 +3410,81 @@ func (stream *streamedExecution) planSeriesCount(plan execution.PlanIdentity) in
 	return len(stream.planSeries[plan])
 }
 
+// noteTakenUp counts one real series of the Plan taken up.
+func (stream *streamedExecution) noteTakenUp(plan execution.PlanIdentity) {
+	stream.sharedMu.Lock()
+	defer stream.sharedMu.Unlock()
+	if stream.takenUp == nil {
+		stream.takenUp = make(map[execution.PlanIdentity]int)
+	}
+	stream.takenUp[plan]++
+}
+
+// seriesNotEvaluated is, by algorithm family, the PRIMARY series the Slot
+// bound to each due Plan (planSeriesCount) beyond those it took up: series
+// a query answered that reached no evaluation, no resume and no skip. A
+// Plan of several families counts its series under each; one of none that
+// AlgorithmFamily names under none; in the order of
+// observability.SeriesNotEvaluatedFamilies, all zero when every series was
+// taken up. It is seriesNotEvaluatedPlans summed by family.
+func (stream *streamedExecution) seriesNotEvaluated() [observability.SeriesNotEvaluatedFamilyCount]uint64 {
+	var lost [observability.SeriesNotEvaluatedFamilyCount]uint64
+	for _, plan := range stream.seriesNotEvaluatedPlans() {
+		index := slices.Index(observability.SeriesNotEvaluatedFamilies[:], plan.Family)
+		if index < 0 {
+			index = slices.Index(observability.SeriesNotEvaluatedFamilies[:], observability.SeriesNotEvaluatedNoFamily)
+		}
+		lost[index] += plan.Missing
+	}
+	return lost
+}
+
+// seriesNotEvaluatedPlans is the same loss Plan by Plan, for the
+// series_not_evaluated line: each due Plan that lost series, once under each
+// of its families, in the order the header lists them. Empty when every
+// series was taken up.
+func (stream *streamedExecution) seriesNotEvaluatedPlans() []observability.SeriesNotEvaluatedPlan {
+	var plans []observability.SeriesNotEvaluatedPlan
+	for _, due := range stream.header.DuePlans {
+		missing := stream.planSeriesCount(due.Identity) - stream.takenUp[due.Identity]
+		if missing <= 0 {
+			continue
+		}
+		for _, family := range planAlgorithmFamilies(due) {
+			plans = append(plans, observability.SeriesNotEvaluatedPlan{TenantID: due.Identity.TenantID,
+				BusinessID: due.Identity.BusinessID, StrategyID: due.Identity.StrategyID, Family: family, Missing: uint64(missing)})
+		}
+	}
+	return plans
+}
+
+// planAlgorithmFamilies is the distinct algorithm families of the Plan's
+// Levels, as the algorithm counters name them, or none.
+func planAlgorithmFamilies(due execution.DuePlan) []string {
+	var families []string
+	if due.CompiledPlan != nil {
+		for _, level := range due.CompiledPlan.Levels().All() {
+			for _, algorithm := range level.Algorithms().All() {
+				if observed, ok := observeAlgorithm(algorithm); ok && !slices.Contains(families, string(observed.family)) {
+					families = append(families, string(observed.family))
+				}
+			}
+		}
+	}
+	if len(families) == 0 {
+		families = append(families, observability.SeriesNotEvaluatedNoFamily)
+	}
+	return families
+}
+
 // planSeriesMatched is how many PRIMARY series the Slot bound to the Plan,
 // for the line: the number that separates a guard warming from a guard on a
 // Plan with nothing to warm on. Counted from what the stream bound, which is
-// what the evaluation ran on -- and final by the first line, because
-// evaluation starts at complete, after every delivery has been joined.
+// what the evaluation ran on: a Slot read whole, every series of it, final
+// by the first line because evaluation starts at complete, after every
+// delivery has been joined; a Slot read in slices, the series of the slices
+// numbered up to the one the line's series is in (sliceLedger.through) -
+// the Slot's own once its last is read - whatever order they completed in.
 func (stream *streamedExecution) planSeriesMatched(due execution.DuePlan) *int {
 	if cached := stream.planSeriesCounts[due.Identity]; cached != nil {
 		return cached
@@ -3351,6 +4205,66 @@ func provisionalResult(result execution.EvaluationResult) (observability.Result,
 	return result.Result, result.ReasonCode
 }
 
+// checkedCompletionBindings is a completion's bindings by (consumer,
+// requirement), each checked against the frozen requirement and query
+// prepared indexes, its window at evaluation, and its physical completion,
+// none repeated. observe, when given, is told each binding as it is
+// checked, with its completion: the Slot's evidence of it, in the order it
+// always took. It reads and writes no Slot: the Slot's completion and an
+// early judgement of a realtime point check a completion alike (016 B5 4b).
+func checkedCompletionBindings(prepared *preparedNamedInputIndex, evaluation execution.EvaluationTime,
+	physical map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion, bindings []execution.NamedInputBinding,
+	observe func(execution.NamedInputBinding, classifiedPhysicalCompletion),
+) (map[struct {
+	consumer    execution.ConsumerRef
+	requirement execution.RequirementID
+}]execution.NamedInputBinding, error) {
+	completionBindings := make(map[struct {
+		consumer    execution.ConsumerRef
+		requirement execution.RequirementID
+	}]execution.NamedInputBinding, len(bindings))
+	for _, binding := range bindings {
+		key := struct {
+			consumer    execution.ConsumerRef
+			requirement execution.RequirementID
+		}{consumer: binding.Consumer, requirement: binding.RequirementID}
+		requirement, known := prepared.requirementByKey[key]
+		item, ok := physical[binding.Provenance.PhysicalQuery]
+		query, queryOK := prepared.queries[binding.Provenance.PhysicalQuery]
+		if !known || !ok || !queryOK || execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef ||
+			binding.DatasetName != requirement.DatasetName || binding.Role != requirement.Role ||
+			binding.QueryWindow != requirement.AbsoluteWindow(evaluation) ||
+			binding.Provenance.AttemptNo == 0 {
+			return nil, completionContractError(codeCompletionBindingMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
+		}
+		if err := execution.ValidateNamedInputCompletion(binding, item.PhysicalQueryCompletion); err != nil {
+			return nil, completionContractError(codeCompletionBindingPhysicalMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
+		}
+		if _, duplicate := completionBindings[key]; duplicate {
+			return nil, completionContractError(codeDuplicateCompletionBinding, "alarmd worker: duplicate completion binding")
+		}
+		if observe != nil {
+			observe(binding, item)
+		}
+		completionBindings[key] = binding
+	}
+	return completionBindings, nil
+}
+
+// classifiedPhysicalCompletions is a completion's physical queries by
+// digest, each classified: whether it failed on the source backend, and
+// whether a timeout of it was sent late. It reads and writes no Slot: the
+// Slot's completion and an early judgement classify alike (016 B5 4b).
+func classifiedPhysicalCompletions(completions []execution.PhysicalQueryCompletion) map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion {
+	physical := make(map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion, len(completions))
+	for _, item := range completions {
+		sourceBackend := physicalFailureCategory(item.RouteFacts) == observability.QueryFailureCategorySourceBackend || backendDidNotAnswer(item.RouteFacts)
+		physical[item.PhysicalQuery] = classifiedPhysicalCompletion{PhysicalQueryCompletion: item, sourceBackend: sourceBackend,
+			sentLate: !sourceBackend && timedOutSentLate(item.RouteFacts)}
+	}
+	return physical
+}
+
 type classifiedPhysicalCompletion struct {
 	execution.PhysicalQueryCompletion
 	sourceBackend bool
@@ -3374,3 +4288,26 @@ type oneTimeClose struct{}
 func (oneTimeClose) Contains(string, string, string) bool { return true }
 
 func (oneTimeClose) OneTimeClose() bool { return true }
+
+// queryPhaseTotals is a Slot's physical queries' wait (before the answer's
+// first byte, the provider's) and body (after it, read and decoded), each
+// summed over the queries and the longest one's.
+type queryPhaseTotals struct {
+	wait, body, waitMax, bodyMax uint64
+	// bodyMicros and bodyMicrosMax are body and bodyMax in microseconds.
+	bodyMicros, bodyMicrosMax uint64
+	// frameConsumer and frameReader are the shared-schema answers' frame
+	// waits, in microseconds.
+	frameConsumer, frameReader uint64
+}
+
+func (totals *queryPhaseTotals) add(stats execution.ProviderStats) {
+	totals.wait += stats.WaitMillis
+	totals.body += stats.BodyMillis
+	totals.waitMax = max(totals.waitMax, stats.WaitMillis)
+	totals.bodyMax = max(totals.bodyMax, stats.BodyMillis)
+	totals.bodyMicros += stats.BodyMicros
+	totals.bodyMicrosMax = max(totals.bodyMicrosMax, stats.BodyMicros)
+	totals.frameConsumer += stats.SharedFrameWaitConsumerMicros
+	totals.frameReader += stats.SharedFrameWaitReaderMicros
+}

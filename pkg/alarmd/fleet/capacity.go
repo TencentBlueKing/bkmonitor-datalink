@@ -138,7 +138,9 @@ type SchedulerShape struct {
 	ExecutionMillis        int64     `json:"execution_ms"`
 	OwnedQueryGroups       int       `json:"owned_query_groups"`
 	// PostQueryTailMillis is the measured post-query tail the replica's query
-	// deadlines are sized from (its live reserve); zero before any.
+	// deadlines are sized from (its live reserve) - from a Slot's query
+	// returning, for a Slot read in slices its last slice returning, to the
+	// Slot returning; zero before any.
 	PostQueryTailMillis int64 `json:"post_query_tail_ms"`
 	// LiveReserveFallbacks counts queries that ran under the frozen reserve
 	// because the live one left them no time; TightQueryGroups and

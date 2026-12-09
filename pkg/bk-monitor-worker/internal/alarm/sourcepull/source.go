@@ -25,8 +25,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/ingester/define"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/ingester/poller"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -46,7 +44,7 @@ func sources(db *gorm.DB) *gorm.DB {
 
 var parameter = regexp.MustCompile(`{{\s*([A-Za-z_]\w*)\s*}}`)
 
-func (i instance) plugin() (*define.HttpPullPlugin, error) {
+func (i instance) plugin() (*pullConfig, error) {
 	var params []struct {
 		Field, Value string
 		Default      string `json:"default_value"`
@@ -78,11 +76,15 @@ func (i instance) plugin() (*define.HttpPullPlugin, error) {
 			option[key] = n
 		}
 	}
-	cfg, err := define.NewHttpPullPlugin(option)
+	raw, err := json.Marshal(option)
 	if err != nil {
 		return nil, err
 	}
-	cfg.PluginID = i.PluginID
+	cfg := &pullConfig{Interval: 60, Overlap: 10, Timeout: 60, TimeFormat: "epoch_second"}
+	err = json.Unmarshal(raw, cfg)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.Interval <= 0 {
 		return nil, fmt.Errorf("invalid pull interval")
 	}
@@ -113,20 +115,12 @@ func render(value any, params map[string]string) any {
 	return value
 }
 
-func pull(ctx context.Context, i instance, cfg *define.HttpPullPlugin, last, end time.Time) (define.Payload, error) {
-	p := poller.HttpPoller{DataSource: &define.DataSource{DataID: i.DataID}, Plugin: cfg}
-	if err := p.Init(); err != nil {
-		return define.Payload{}, err
-	}
-	layout, ok := define.GetTimeLayout(cfg.TimeFormat)
-	if !ok {
-		layout = "epoch_second"
-	}
+func pull(ctx context.Context, i instance, cfg *pullConfig, last, end time.Time) (eventBatch, error) {
 	begin := end.Add(-time.Duration(cfg.Interval) * time.Second)
 	overlap := time.Duration(cfg.Overlap) * time.Second
 	if !last.IsZero() && last.Before(begin) {
 		begin = last.Add(-overlap)
-		if floor := end.Add(-poller.MaxIntervalMinutes * time.Minute); begin.Before(floor) {
+		if floor := end.Add(-30 * time.Minute); begin.Before(floor) {
 			// If only the overlap was clipped, report that part separately from a cursor gap.
 			skippedFrom := last
 			if !last.Before(floor) {
@@ -138,13 +132,13 @@ func pull(ctx context.Context, i instance, cfg *define.HttpPullPlugin, last, end
 	} else {
 		begin = begin.Add(-overlap)
 	}
-	payload, err := p.PullRange(ctx, poller.Context{"begin_time": define.FormatTimeByLayout(layout, begin), "end_time": define.FormatTimeByLayout(layout, end)})
-	payload.DataID = i.DataID
-	payload.PluginID = i.PluginID
-	return payload, err
+	return cfg.fetch(ctx, i, requestVars{
+		"begin_time": formatTime(cfg.TimeFormat, begin),
+		"end_time":   formatTime(cfg.TimeFormat, end),
+	})
 }
 
-func (out *clusterWriter) publish(ctx context.Context, db *gorm.DB, payload *define.Payload) error {
+func (out *clusterWriter) publish(ctx context.Context, db *gorm.DB, payload *eventBatch) error {
 	events, err := payload.CleanEachEvent()
 	if err != nil || len(events) == 0 {
 		return err

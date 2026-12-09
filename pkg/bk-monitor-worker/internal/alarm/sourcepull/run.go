@@ -18,7 +18,6 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/ingester/logging"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -42,7 +41,6 @@ func (Operator) Start(ctx context.Context, errors chan<- error, _ []byte) {
 
 // run discovers enabled HTTP pull instances and owns their polling loops until shutdown.
 func run(ctx context.Context, db *gorm.DB, selected []int) {
-	logging.GetLogger() // Initialize the shared HTTP poller logger before starting goroutines.
 	active := map[int]context.CancelFunc{}
 	producers := &producerPool{entries: make(map[kafkaEndpoint]*pooledProducer)}
 	var workers sync.WaitGroup

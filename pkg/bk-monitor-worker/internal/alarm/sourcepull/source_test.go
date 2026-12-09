@@ -241,3 +241,45 @@ func TestProducerSharedUntilLastInstanceReleases(t *testing.T) {
 	a.release()
 	require.Empty(t, pool.entries)
 }
+
+func TestOffsetPullFormAndEventFormats(t *testing.T) {
+	for _, tc := range []struct{ format, body, path string }{
+		{"json", `{"items":{"name":"alarm"}}`, "items"},
+		{"yaml", "items:\n  name: alarm", "items"},
+		{"xml", "<items><name>alarm</name></items>", "items"},
+		{"text", "alarm", ""},
+	} {
+		t.Run(tc.format, func(t *testing.T) {
+			var offsets []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				u, p, ok := r.BasicAuth()
+				if !ok || u != "user" || p != "pass" || r.FormValue("limit") != "2" {
+					http.Error(w, "unexpected request", 400)
+					return
+				}
+				offsets = append(offsets, r.FormValue("offset"))
+				fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			i := instance{DataID: 42, PluginID: "sample", IngestConfig: fmt.Sprintf(`{
+				"url":%q,"method":"POST","source_format":%q,"events_path":%q,
+				"authorize":{"auth_type":"basic_auth","auth_config":{"username":"user","password":"pass"}},
+				"body":{"data_type":"x_www_form_urlencoded","params":[
+					{"key":"limit","value":"{{limit}}","is_enabled":true},
+					{"key":"offset","value":"{{offset}}","is_enabled":true}]},
+				"pagination":{"type":"limit_offset","option":{"page_size":2,"max_size":4}}
+			}`, server.URL, tc.format, tc.path)}
+			cfg, err := i.plugin()
+			require.NoError(t, err)
+			payload, err := pull(context.Background(), i, cfg, time.Time{}, time.Now())
+			require.NoError(t, err)
+			require.Equal(t, []string{"0", "2"}, offsets)
+			require.Len(t, payload.events, 2)
+			key := "name"
+			if tc.format == "text" {
+				key = "text"
+			}
+			require.Equal(t, "alarm", payload.events[0][key])
+		})
+	}
+}

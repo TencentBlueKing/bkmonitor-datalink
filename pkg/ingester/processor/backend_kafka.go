@@ -82,7 +82,7 @@ func NewKafkaBackend(d *define.DataSource) (IBackend, error) {
 func (k *KafkaBackend) newProducerConfig() (sarama.Config, error) {
 	producerConfig := sarama.NewConfig()
 
-	producerConfig.ClientID = define.KafkaProcessID()
+	producerConfig.ClientID = define.ProcessID
 
 	if k.DataSource.MQConfig.AuthInfo.Username != "" || k.DataSource.MQConfig.AuthInfo.Password != "" {
 		producerConfig.Net.SASL.User = k.DataSource.MQConfig.AuthInfo.Username

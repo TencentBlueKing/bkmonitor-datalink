@@ -101,6 +101,10 @@ func CreateTask(c *gin.Context) {
 			return
 		}
 	} else if strings.HasPrefix(kind, DaemonTask) {
+		if kind == daemon.AlertSourcePullTaskKind {
+			BadReqResponse(c, "alert source pull is registered by the fta-pull worker")
+			return
+		}
 		if kind == ftaclean.Kind {
 			BadReqResponse(c, "FTA cleaning shards are registered by the worker")
 			return

@@ -19,6 +19,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/cmdbcache"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/ftaclean"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/sourcepull"
 	apmTasks "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/apm/pre_calculate"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
@@ -79,7 +80,8 @@ var taskDefine = map[string]OperatorDefine{
 		logger.Info("cmdb_cache_refresh daemon task is initialized")
 		return &cmdbcache.CacheRefreshDaemon{}, nil
 	}},
-	ftaclean.Kind: {initialFunc: func(context.Context) (Operator, error) { return ftaclean.Operator{}, nil }},
+	AlertSourcePullTaskKind: {initialFunc: func(context.Context) (Operator, error) { return sourcepull.Operator{}, nil }},
+	ftaclean.Kind:           {initialFunc: func(context.Context) (Operator, error) { return ftaclean.Operator{}, nil }},
 	ActiveProfilingTaskKind: {initialFunc: func(ctx context.Context) (Operator, error) {
 		return newActiveProfilingOperator(ctx), nil
 	}},
@@ -90,6 +92,9 @@ var daemonTaskDimensionOperatorMapping map[string]func(payload []byte) string
 // getDimensionOperator because we need to get the dimension of the daemonTask to compute the taskUniId.
 // And the taskUniId must be not change when daemonTask update
 func getDimensionOperator(kind string) func(payload []byte) string {
+	if kind == AlertSourcePullTaskKind {
+		return sourcepull.Operator{}.GetTaskDimension
+	}
 	if kind == ftaclean.Kind {
 		return ftaclean.Operator{}.GetTaskDimension
 	}

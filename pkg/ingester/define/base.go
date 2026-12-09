@@ -15,6 +15,7 @@ import (
 	"hash/fnv"
 	"net"
 	"os"
+	"sync"
 )
 
 var (
@@ -22,11 +23,10 @@ var (
 	BuildHash string
 )
 
-var ProcessID string
-
 var ServiceID string
 
-func initProcessID() {
+// KafkaProcessID identifies the legacy producer when it is first opened.
+var KafkaProcessID = sync.OnceValue(func() string {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		panic(fmt.Errorf("get mac address error: %v", err))
@@ -47,9 +47,5 @@ func initProcessID() {
 	if err != nil {
 		panic(fmt.Errorf("calc client id failed: %v", err))
 	}
-	ProcessID = fmt.Sprintf("ingester-%d", hash.Sum32())
-}
-
-func init() {
-	initProcessID()
-}
+	return fmt.Sprintf("ingester-%d", hash.Sum32())
+})

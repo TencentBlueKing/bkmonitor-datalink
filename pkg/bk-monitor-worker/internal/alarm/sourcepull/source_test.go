@@ -1,0 +1,171 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+package sourcepull
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Shopify/sarama"
+	"github.com/jinzhu/gorm"
+	_ "github.com/jinzhu/gorm/dialects/mysql"
+	"github.com/stretchr/testify/require"
+)
+
+func TestInstancePull(t *testing.T) {
+	var pages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages = append(pages, r.URL.Query().Get("page"))
+		if r.URL.Query().Get("begin") != "820" || r.Header.Get("Authorization") != "Bearer secret" {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		fmt.Fprint(w, `{"count":2,"items":[{"name":"alert"}]}`)
+	}))
+	defer server.Close()
+	inst := instance{
+		DataID:   42,
+		PluginID: "sample",
+		IngestConfig: `{
+			"url":"{{ endpoint }}","interval":"60","events_path":"items","multiple_events":true,
+			"pagination":{"type":"page_number","option":{"page_size":1,"total_path":"count"}},
+			"query_params":[{"key":"page","value":"{{page}}","is_enabled":true},{"key":"begin","value":"{{begin_time}}","is_enabled":true}],
+			"authorize":{"auth_type":"bearer_token","auth_config":{"token":"{{token}}"}}
+		}`,
+		ConfigParams: fmt.Sprintf(`[{"field":"endpoint","value":%q},{"field":"token","value":"","default_value":"secret"}]`, server.URL),
+	}
+	cfg, err := inst.plugin()
+	require.NoError(t, err)
+	payload, err := pull(context.Background(), inst, cfg, time.Unix(820, 0), time.Unix(960, 0))
+	require.NoError(t, err)
+	require.Equal(t, []string{"1", "2"}, pages)
+	messages, err := payload.CleanEachEvent()
+	require.NoError(t, err)
+	require.Len(t, messages, 2)
+	var record struct {
+		DataID int    `json:"bk_data_id"`
+		Plugin string `json:"bk_plugin_id"`
+		Data   []map[string]string
+	}
+	require.NoError(t, json.Unmarshal(messages[0], &record))
+	require.Equal(t, 42, record.DataID)
+	require.Equal(t, "sample", record.Plugin)
+	require.Equal(t, "alert", record.Data[0]["name"])
+	require.NotEmpty(t, record.Data[0]["__bk_event_id__"])
+	cfg.EventsPath = "["
+	_, err = pull(context.Background(), inst, cfg, time.Time{}, time.Now())
+	require.Error(t, err)
+}
+
+func TestPullCancelsHTTPRequest(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	i := instance{DataID: 42, PluginID: "sample", ConfigParams: "[]", IngestConfig: fmt.Sprintf(`{"url":%q}`, server.URL)}
+	cfg, err := i.plugin()
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := pull(ctx, i, cfg, time.Time{}, time.Now())
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HTTP request did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("pull did not stop")
+	}
+}
+
+func TestRunFromMySQLToKafka(t *testing.T) {
+	dsn := os.Getenv("BMW_FTA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set BMW_FTA_TEST_DSN to run with MySQL temporary tables")
+	}
+	db, err := gorm.Open("mysql", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	db.DB().SetMaxOpenConns(1)
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), 1).SetLeader("events", 0, 1),
+		"ProduceRequest":  sarama.NewMockProduceResponse(t).SetError("events", 0, sarama.ErrNoError),
+	})
+	host, port, err := net.SplitHostPort(broker.Addr())
+	require.NoError(t, err)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"name":"event"}`)
+	}))
+	defer server.Close()
+	for _, sql := range []string{
+		"CREATE TEMPORARY TABLE event_plugin_instance (id INT, plugin_id VARCHAR(64), version VARCHAR(8), is_enabled BOOL, is_deleted BOOL, data_id INT, ingest_config JSON, config_params JSON)",
+		"CREATE TEMPORARY TABLE event_plugin (plugin_id VARCHAR(64), version VARCHAR(8), plugin_type VARCHAR(32), is_deleted BOOL)",
+		"CREATE TEMPORARY TABLE metadata_datasource (bk_data_id INT PRIMARY KEY, bk_tenant_id VARCHAR(32), mq_cluster_id INT, is_enable BOOL)",
+		"CREATE TEMPORARY TABLE metadata_kafkatopicinfo (id INT PRIMARY KEY,bk_data_id INT,topic VARCHAR(128))",
+		"CREATE TEMPORARY TABLE metadata_clusterinfo (cluster_id INT PRIMARY KEY,bk_tenant_id VARCHAR(32),domain_name VARCHAR(128),port INT,cluster_type VARCHAR(32))",
+		"INSERT INTO event_plugin VALUES ('alerts','1','http_pull',0),('alerts','2','http_push',0)",
+		"INSERT INTO metadata_datasource VALUES (42,'tenant',7,1)",
+		"INSERT INTO metadata_kafkatopicinfo VALUES (1,42,'events')",
+	} {
+		require.NoError(t, db.Exec(sql).Error)
+	}
+	require.NoError(t, db.Exec("INSERT INTO metadata_clusterinfo VALUES (7,'tenant',?,?,'kafka')", host, port).Error)
+	for id, version := range []string{"1", "2", "1"} {
+		require.NoError(t, db.Exec("INSERT INTO event_plugin_instance VALUES (?,'alerts',?,?,0,42,JSON_OBJECT('url',?,'interval',1),JSON_ARRAY())", id+1, version, id != 2, server.URL).Error)
+	}
+	var ids []int
+	require.NoError(t, sources(db).Pluck("i.id", &ids).Error)
+	require.Equal(t, []int{1}, ids)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); run(ctx, db, nil) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("poll process did not stop")
+		}
+	}()
+	require.Eventually(t, func() bool {
+		for _, r := range broker.History() {
+			if req, ok := r.Request.(*sarama.ProduceRequest); ok {
+				return req.RequiredAcks == sarama.WaitForAll
+			}
+		}
+		return false
+	}, 10*time.Second, 20*time.Millisecond)
+	require.GreaterOrEqual(t, requests.Load(), int32(2))
+}

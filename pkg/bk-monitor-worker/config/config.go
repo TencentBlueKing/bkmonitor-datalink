@@ -156,7 +156,8 @@ var (
 	StorageBboltDefaultSync bool
 
 	// WorkerQueues worker listen queue(only valid in worker process)
-	WorkerQueues []string
+	WorkerQueues               []string
+	AlertSourcePullInstanceIDs []int
 	// WorkerConcurrency concurrency of worker task
 	WorkerConcurrency int
 	// WorkerHealthCheckInterval interval of worker report health status
@@ -332,6 +333,7 @@ func initVariables() {
 		Worker配置 ----- START
 	*/
 	// WorkerQueues worker进行监听的队列名称列表 在worker启动时可以通过--queues="x1,x2"指定 不指定默认使用default队列
+	AlertSourcePullInstanceIDs = GetValue("alert_source_pull.instance_ids", []int{}, viper.GetIntSlice)
 	WorkerQueues = GetValue("worker.queues", []string{"default"})
 	// WorkerConcurrency worker并发数量 0为使用CPU核数
 	WorkerConcurrency = GetValue("worker.concurrency", 0)

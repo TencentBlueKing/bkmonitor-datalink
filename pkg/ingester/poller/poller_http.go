@@ -11,6 +11,7 @@ package poller
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -43,13 +44,18 @@ type HttpPoller struct {
 }
 
 func (p *HttpPoller) Pull() (define.Payload, error) {
+	payload, err := p.PullRange(context.Background(), p.timeMaker.GetTimeRange())
+	if err == nil {
+		p.timeMaker.CommitLastCheckTime()
+	}
+	return payload, err
+}
+
+// PullRange pulls all pages for the caller's window without loading or storing a checkpoint.
+func (p *HttpPoller) PullRange(ctx context.Context, timeContext Context) (define.Payload, error) {
 	logger := logging.GetLogger()
-
-	payload := define.Payload{IgnoreResult: false}
-
+	payload := define.Payload{}
 	p.paginator.Reset()
-
-	timeContext := p.timeMaker.GetTimeRange()
 
 	logger.Infof("Poller(%s) start pull, time: %v", p.Plugin.PluginID, timeContext)
 
@@ -64,7 +70,7 @@ func (p *HttpPoller) Pull() (define.Payload, error) {
 			return payload, fmt.Errorf("make request error: %+v", err)
 		}
 
-		logger.Debugf("request data: %+v", request)
+		request = request.WithContext(ctx)
 
 		// 进行请求，获取原始数据
 		rawData, err := p.PerformRequest(request)
@@ -112,9 +118,6 @@ func (p *HttpPoller) Pull() (define.Payload, error) {
 		}
 	}
 
-	// 同步最后一次拉取时间
-	p.timeMaker.CommitLastCheckTime()
-
 	logger.Infof("Poller(%s) finish pull, event count: %d", p.Plugin.PluginID, payload.GetEventCount())
 	return payload, nil
 }
@@ -124,7 +127,8 @@ func (p *HttpPoller) GetInterval() int {
 	return p.Plugin.Interval
 }
 
-func (p *HttpPoller) Init() {
+func (p *HttpPoller) Init() error {
+	var err error
 	// 初始化请求客户端
 	if p.client == nil {
 		p.client = &http.Client{
@@ -163,12 +167,16 @@ func (p *HttpPoller) Init() {
 	p.unmarshalFn = utils.GetUnmarshalFn(p.Plugin.SourceFormat)
 
 	if p.Plugin.EventsPath != "" {
-		p.compiledEventsPath = jmespath.MustCompile(p.Plugin.EventsPath)
+		p.compiledEventsPath, err = jmespath.Compile(p.Plugin.EventsPath)
+		if err != nil {
+			return err
+		}
 	}
 
 	if p.Plugin.Pagination.Option.TotalPath != "" {
-		p.compiledTotalPath = jmespath.MustCompile(p.Plugin.Pagination.Option.TotalPath)
+		p.compiledTotalPath, err = jmespath.Compile(p.Plugin.Pagination.Option.TotalPath)
 	}
+	return err
 }
 
 func (p *HttpPoller) NewRequest(context Context) (*http.Request, error) {
@@ -285,6 +293,9 @@ func (p *HttpPoller) PerformRequest(request *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP status %d", response.StatusCode)
+	}
 
 	return ioutil.ReadAll(response.Body)
 }
@@ -350,7 +361,9 @@ func NewHttpPoller(d *define.DataSource) (Poller, error) {
 		DataSource: d,
 		Plugin:     plugin,
 	}
-	poller.Init()
+	if err := poller.Init(); err != nil {
+		return nil, err
+	}
 	return poller, nil
 }
 

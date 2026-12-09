@@ -153,7 +153,7 @@ func TestEventAggregateQueryPlanScope(t *testing.T) {
 		{"日志总数", BkLog, true, count, 2},
 		{"日志平台来源别名", "bk_log_search", true, count, 2},
 		{"其他数据源", BkMonitor, true, count, 3},
-		{"普通时序查询", BkLog, false, count, 3},
+		{"非 reference 且未下推", BkLog, false, count, 3},
 		{"按维度计数", BkLog, true, AggregateMethodList{{Method: "count", Dimensions: Dimensions{"service"}}}, 2},
 		{"按时间窗口计数", BkLog, true, AggregateMethodList{{Method: "count", Window: "1m"}}, 2},
 		{"趋势图", BkLog, true, AggregateMethodList{{Method: "count"}, {Method: "date_histogram", Window: "1m"}}, 2},
@@ -202,6 +202,22 @@ func TestWindowedEventAggregateQueryPlan(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestWindowedEventAggregateWithoutStorageSwitch(t *testing.T) {
+	ctx, q, first := rawPlanFixture()
+	first.StorageClusterRecords = nil
+	second := *first
+	second.TableID = "other.events"
+	second.DB = "other-events"
+	q.TsDBMap["A"] = append(q.TsDBMap["A"], &second)
+	item := q.QueryList[0]
+	item.AggregateMethodList = AggregateMethodList{{Method: "avg"}}
+	item.TimeAggregation = TimeAggregation{Function: "avg_over_time", Window: "1m"}
+	plan, err := q.ToQueryReference(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, plan.Count())
+	plan.Range("", func(target *metadata.Query) { assert.Empty(t, target.Aggregates.TargetMethod()) })
 }
 
 func TestEventHistogramGroupDimensions(t *testing.T) {

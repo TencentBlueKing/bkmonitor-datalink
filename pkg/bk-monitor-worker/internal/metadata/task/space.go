@@ -230,6 +230,7 @@ func preFetchGlobalTableIdValues(db *gorm.DB, pusher *service.SpacePusher, space
 				resulttable.ResultTableDBSchema.BkTenantId,
 				resulttable.ResultTableDBSchema.TableId,
 				resulttable.ResultTableDBSchema.BkBizId,
+				resulttable.ResultTableDBSchema.DefaultStorage,
 				resulttable.ResultTableDBSchema.IsDeleted,
 				resulttable.ResultTableDBSchema.IsEnable,
 			).

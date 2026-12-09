@@ -20,6 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/space"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/testutil/routefixture"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/mocker"
 )
@@ -174,6 +175,28 @@ func TestPreFetchGlobalTableIdValues(t *testing.T) {
 	assert.Equal(t, map[string]any{"filters": []map[string]any{{"bk_biz_id": "-101"}}}, bkciValues["prefetch_log_global_es.log"])
 	assert.Equal(t, map[string]any{"filters": []map[string]any{{"project_id": "project_a"}}}, bkciValues["prefetch_log_global_doris.log"])
 	assert.Equal(t, map[string]any{"filters": []map[string]any{{"bk_biz_id": "-101"}}}, bkciValues["prefetch_log_global_vm.log"])
+}
+
+func TestPreFetchUnfilteredGlobalESRoute(t *testing.T) {
+	db := routefixture.New(t).DB
+	const tableID = "prefetch_shared_events.__default__"
+	assert.NoError(t, db.Create(&resulttable.ResultTable{
+		TableId: tableID, BkTenantId: "system", DefaultStorage: models.StorageTypeES, IsEnable: true,
+	}).Error)
+	assert.NoError(t, db.Create(&resulttable.ResultTableOption{
+		TableID: tableID, BkTenantId: "system", Name: models.OptionQueryRouterConfig,
+		OptionBase: models.OptionBase{ValueType: "dict", Value: `{"space_type":"bkcc","filter_value":"none"}`},
+	}).Error)
+	spaces := []space.Space{
+		{BkTenantId: "system", SpaceTypeId: models.SpaceTypeBKCC, SpaceId: "31"},
+		{BkTenantId: "system", SpaceTypeId: models.SpaceTypeBKCI, SpaceId: "project"},
+	}
+
+	data, err := preFetchGlobalTableIdValues(db, service.NewSpacePusher(), spaces)
+
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]any{"filters": []map[string]any{}}, data["bkcc__31|system"][tableID])
+	assert.NotContains(t, data["bkci__project|system"], tableID)
 }
 
 func TestPreFetchRecordRuleV4TableIdValues(t *testing.T) {

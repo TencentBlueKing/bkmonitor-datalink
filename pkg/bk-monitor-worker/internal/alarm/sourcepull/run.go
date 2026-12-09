@@ -44,6 +44,7 @@ func (Operator) Start(ctx context.Context, errors chan<- error, _ []byte) {
 func run(ctx context.Context, db *gorm.DB, selected []int) {
 	logging.GetLogger() // Initialize the shared HTTP poller logger before starting goroutines.
 	active := map[int]context.CancelFunc{}
+	producers := &producerPool{entries: make(map[kafkaEndpoint]*pooledProducer)}
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	ticker := time.NewTicker(refreshInterval)
@@ -68,7 +69,7 @@ func run(ctx context.Context, db *gorm.DB, selected []int) {
 				workers.Add(1)
 				go func() {
 					defer workers.Done()
-					runInstance(child, db, id)
+					runInstance(child, db, id, producers)
 				}()
 			}
 			for id, stop := range active {
@@ -86,8 +87,9 @@ func run(ctx context.Context, db *gorm.DB, selected []int) {
 	}
 }
 
-func runInstance(ctx context.Context, db *gorm.DB, id int) {
-	var cursor pullCursor
+func runInstance(ctx context.Context, db *gorm.DB, id int, producers *producerPool) {
+	cursor := pullCursor{out: clusterWriter{pool: producers}}
+	defer cursor.out.release()
 	for ctx.Err() == nil {
 		start := time.Now()
 		delay, err := cursor.once(ctx, db, id, start)
@@ -105,6 +107,7 @@ func runInstance(ctx context.Context, db *gorm.DB, id int) {
 }
 
 type pullCursor struct {
+	out    clusterWriter
 	dataID int
 	last   time.Time
 }
@@ -126,14 +129,14 @@ func (c *pullCursor) once(ctx context.Context, db *gorm.DB, id int, start time.T
 	delay := time.Duration(cfg.Interval) * time.Second
 	end := start.Truncate(delay)
 	if c.dataID != i.DataID {
-		c.last = end.Add(-time.Duration(cfg.Interval+cfg.Overlap) * time.Second)
+		c.last = end.Add(-delay)
 		c.dataID = i.DataID
 	}
 	payload, err := pull(ctx, i, cfg, c.last, end)
 	if err != nil {
 		return delay, err
 	}
-	if err := publish(ctx, db, &payload); err != nil {
+	if err := c.out.publish(ctx, db, &payload); err != nil {
 		return delay, err
 	}
 	c.last = end

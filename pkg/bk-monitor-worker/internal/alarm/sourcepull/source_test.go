@@ -25,13 +25,15 @@ import (
 	"github.com/jinzhu/gorm"
 	_ "github.com/jinzhu/gorm/dialects/mysql"
 	"github.com/stretchr/testify/require"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 )
 
 func TestInstancePull(t *testing.T) {
 	var pages []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pages = append(pages, r.URL.Query().Get("page"))
-		if r.URL.Query().Get("begin") != "820" || r.Header.Get("Authorization") != "Bearer secret" {
+		if r.URL.Query().Get("begin") != "810" || r.Header.Get("Authorization") != "Bearer secret" {
 			http.Error(w, "bad request", 400)
 			return
 		}
@@ -143,7 +145,7 @@ func TestRunFromMySQLToKafka(t *testing.T) {
 	}
 	require.NoError(t, db.Exec("INSERT INTO metadata_clusterinfo VALUES (7,'tenant',?,?,'kafka')", host, port).Error)
 	for id, version := range []string{"1", "2", "1"} {
-		require.NoError(t, db.Exec("INSERT INTO event_plugin_instance VALUES (?,'alerts',?,?,0,42,JSON_OBJECT('url',?,'interval',1),JSON_ARRAY())", id+1, version, id != 2, server.URL).Error)
+		require.NoError(t, db.Exec("INSERT INTO event_plugin_instance VALUES (?,'alerts',?,?,0,42,JSON_OBJECT('url',?,'interval',1),NULL)", id+1, version, id != 2, server.URL).Error)
 	}
 	var ids []int
 	require.NoError(t, sources(db).Pluck("i.id", &ids).Error)
@@ -168,4 +170,74 @@ func TestRunFromMySQLToKafka(t *testing.T) {
 		return false
 	}, 10*time.Second, 20*time.Millisecond)
 	require.GreaterOrEqual(t, requests.Load(), int32(2))
+}
+
+func TestPluginDefaults(t *testing.T) {
+	for _, raw := range []string{"", " ", "null", "[]"} {
+		i := instance{ConfigParams: raw, IngestConfig: "{}"}
+		cfg, err := i.plugin()
+		require.NoError(t, err)
+		require.Equal(t, 10, cfg.Overlap)
+		i.IngestConfig = `{"overlap":0}`
+		cfg, err = i.plugin()
+		require.NoError(t, err)
+		require.Zero(t, cfg.Overlap)
+	}
+}
+
+func TestPullWindowsShareConnection(t *testing.T) {
+	type request struct{ begin, addr string }
+	requests := make(chan request, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- request{r.URL.Query().Get("begin"), r.RemoteAddr}
+		fmt.Fprint(w, "{}")
+	}))
+	defer server.Close()
+	i := instance{IngestConfig: fmt.Sprintf(`{"url":%q,"query_params":[{"key":"begin","value":"{{begin_time}}","is_enabled":true}]}`, server.URL)}
+	cfg, err := i.plugin()
+	require.NoError(t, err)
+	var addr string
+	for _, tc := range []struct {
+		last time.Time
+		want string
+	}{
+		{time.Time{}, "3530"}, {time.Unix(3540, 0), "3530"}, {time.Unix(3480, 0), "3470"}, {time.Unix(1200, 0), "1800"},
+	} {
+		_, err := pull(context.Background(), i, cfg, tc.last, time.Unix(3600, 0))
+		require.NoError(t, err)
+		r := <-requests
+		require.Equal(t, tc.want, r.begin)
+		if addr != "" {
+			require.Equal(t, addr, r.addr)
+		}
+		addr = r.addr
+	}
+}
+
+func TestProducerSharedUntilLastInstanceReleases(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), 1)})
+	pool := &producerPool{entries: make(map[kafkaEndpoint]*pooledProducer)}
+	a, b := clusterWriter{pool: pool}, clusterWriter{pool: pool}
+	defer a.release()
+	defer b.release()
+	endpoint := kafkaEndpoint{tenant: "one", clusterID: 7, address: broker.Addr()}
+	meta := service.ClusterInfoConsulConfig{}
+	p, err := a.producer(endpoint, meta)
+	require.NoError(t, err)
+	for _, writer := range []*clusterWriter{&a, &b} {
+		other, err := writer.producer(endpoint, meta)
+		require.NoError(t, err)
+		require.Same(t, p, other)
+	}
+	endpoint.tenant = "two"
+	other, err := a.producer(endpoint, meta)
+	require.NoError(t, err)
+	require.NotSame(t, p, other)
+	require.Len(t, pool.entries, 2)
+	b.release()
+	require.Len(t, pool.entries, 1)
+	a.release()
+	require.Empty(t, pool.entries)
 }

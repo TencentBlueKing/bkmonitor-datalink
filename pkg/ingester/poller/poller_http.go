@@ -133,6 +133,8 @@ func (p *HttpPoller) Init() error {
 	if p.client == nil {
 		p.client = &http.Client{
 			Timeout: time.Duration(p.Plugin.Timeout) * time.Second,
+			// Short-lived pollers share the process-wide keep-alive connection pool.
+			Transport: http.DefaultTransport,
 		}
 	}
 	// 初始化分页器

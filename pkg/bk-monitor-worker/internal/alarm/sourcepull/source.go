@@ -16,6 +16,7 @@ import (
 	"net"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Shopify/sarama"
@@ -26,6 +27,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/ingester/define"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/ingester/poller"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
 type instance struct {
@@ -49,8 +51,10 @@ func (i instance) plugin() (*define.HttpPullPlugin, error) {
 		Field, Value string
 		Default      string `json:"default_value"`
 	}
-	if err := json.Unmarshal([]byte(i.ConfigParams), &params); err != nil {
-		return nil, err
+	if raw := strings.TrimSpace(i.ConfigParams); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &params); err != nil {
+			return nil, err
+		}
 	}
 	values := make(map[string]string, len(params))
 	for _, p := range params {
@@ -73,9 +77,6 @@ func (i instance) plugin() (*define.HttpPullPlugin, error) {
 			}
 			option[key] = n
 		}
-	}
-	if _, ok := option["overlap"]; !ok {
-		option["overlap"] = 0
 	}
 	cfg, err := define.NewHttpPullPlugin(option)
 	if err != nil {
@@ -121,12 +122,21 @@ func pull(ctx context.Context, i instance, cfg *define.HttpPullPlugin, last, end
 	if !ok {
 		layout = "epoch_second"
 	}
-	begin := end.Add(-time.Duration(cfg.Interval+cfg.Overlap) * time.Second)
+	begin := end.Add(-time.Duration(cfg.Interval) * time.Second)
+	overlap := time.Duration(cfg.Overlap) * time.Second
 	if !last.IsZero() && last.Before(begin) {
-		begin = last
-		if floor := end.Add(-30 * time.Minute); begin.Before(floor) {
+		begin = last.Add(-overlap)
+		if floor := end.Add(-poller.MaxIntervalMinutes * time.Minute); begin.Before(floor) {
+			// If only the overlap was clipped, report that part separately from a cursor gap.
+			skippedFrom := last
+			if !last.Before(floor) {
+				skippedFrom = begin
+			}
+			logger.Warnf("alert source %s DataID %d pull window truncated: last=%s skipped=[%s, %s)", i.PluginID, i.DataID, last.UTC(), skippedFrom.UTC(), floor.UTC())
 			begin = floor
 		}
+	} else {
+		begin = begin.Add(-overlap)
 	}
 	payload, err := p.PullRange(ctx, poller.Context{"begin_time": define.FormatTimeByLayout(layout, begin), "end_time": define.FormatTimeByLayout(layout, end)})
 	payload.DataID = i.DataID
@@ -134,7 +144,7 @@ func pull(ctx context.Context, i instance, cfg *define.HttpPullPlugin, last, end
 	return payload, err
 }
 
-func publish(ctx context.Context, db *gorm.DB, payload *define.Payload) error {
+func (out *clusterWriter) publish(ctx context.Context, db *gorm.DB, payload *define.Payload) error {
 	events, err := payload.CleanEachEvent()
 	if err != nil || len(events) == 0 {
 		return err
@@ -159,15 +169,15 @@ func publish(ctx context.Context, db *gorm.DB, payload *define.Payload) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := service.KafkaProducerConfig(meta.ClusterConfig, meta.AuthInfo)
+	producer, err := out.producer(kafkaEndpoint{
+		tenant: ds.BkTenantId, clusterID: cluster.ClusterID,
+		address: net.JoinHostPort(cluster.DomainName, strconv.Itoa(int(cluster.Port))), auth: meta.AuthInfo,
+		tls: cluster.IsSslVerify, insecure: cluster.SslInsecureSkipVerify,
+		ca: cluster.SslCertificateAuthorities, cert: cluster.SslCertificate, key: cluster.SslCertificateKey,
+	}, meta)
 	if err != nil {
 		return err
 	}
-	producer, err := sarama.NewSyncProducer([]string{net.JoinHostPort(cluster.DomainName, strconv.Itoa(int(cluster.Port)))}, cfg)
-	if err != nil {
-		return err
-	}
-	defer producer.Close()
 	messages := make([]*sarama.ProducerMessage, 0, len(events))
 	for _, event := range events {
 		messages = append(messages, &sarama.ProducerMessage{Topic: topic.Topic, Value: sarama.ByteEncoder(event)})

@@ -1033,8 +1033,8 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		}
 		batches = append(batches, batch)
 	}
-	// reference 的事件聚合复用明细选出的物理目标；其他时序后端仍按路由分段。
-	if mode == timeSeriesQuery && qp.IsReference && q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
+	// 事件聚合和已下推到存储的时序聚合，都按明细使用的物理目标合并。
+	if mode == timeSeriesQuery && (qp.IsReference || q.IsDomSampled) && q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
 		canMergeEventAggregate(aggregates, pendingQueries) {
 		mode = eventAggregateQuery
 		for _, query := range pendingQueries {

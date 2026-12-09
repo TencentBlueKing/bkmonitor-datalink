@@ -177,6 +177,33 @@ func TestEventAggregateQueryPlanScope(t *testing.T) {
 	}
 }
 
+func TestWindowedEventAggregateQueryPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, window string
+		wantTargets          int
+		wantMethod           string
+	}{
+		{"日志计数", BkLog, "1m", 2, "count"},
+		{"APM计数", BkApm, "1m", 2, "count"},
+		{"保留监控指标的时序路由", BkMonitor, "1m", 3, ""},
+		{"窗口大于步长时不下推", BkLog, "2m", 3, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, q, _ := rawPlanFixture()
+			item := q.QueryList[0]
+			item.DataSource = tc.source
+			item.AggregateMethodList = AggregateMethodList{{Method: "sum"}}
+			item.TimeAggregation = TimeAggregation{Function: "count_over_time", Window: Window(tc.window)}
+			plan, err := q.ToQueryReference(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantTargets, plan.Count())
+			plan.Range("", func(target *metadata.Query) {
+				assert.Equal(t, tc.wantMethod, target.Aggregates.TargetMethod())
+			})
+		})
+	}
+}
+
 func TestEventHistogramGroupDimensions(t *testing.T) {
 	for _, tc := range []struct {
 		name                       string

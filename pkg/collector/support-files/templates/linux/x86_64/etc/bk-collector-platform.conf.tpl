@@ -117,6 +117,9 @@ processor:
         metrics: {{ traffic_limiter_config.weights.get('metrics', 1) }}
         logs: {{ traffic_limiter_config.weights.get('logs', 1) }}
       {%- endif %}
+      {%- if traffic_limiter_config.exempt_signals is defined %}
+      exempt_signals: {{ traffic_limiter_config.exempt_signals | tojson }}
+      {%- endif %}
       {%- if traffic_limiter_config.redis is defined and traffic_limiter_config.redis.get('addrs') %}
       redis:
         mode: {{ traffic_limiter_config.redis.get('mode', 'standalone') | tojson }}

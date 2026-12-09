@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/confengine"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/define"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/processor"
 )
@@ -320,6 +321,38 @@ func TestTrafficLimiterMetrics(t *testing.T) {
 	assert.Equal(t, "checkout", service.AsString())
 }
 
+// TestRejectionErrorOmitsToken 覆盖评审 P1：拒绝时的错误原文会经 Receiver 回写给客户端并打进日志，
+// 不能带 Token；超过 burst 与额度用完两种拒绝都只说明信号类型与服务。
+func TestRejectionErrorOmitsToken(t *testing.T) {
+	const token = "secret-token-value"
+	for _, tt := range []struct {
+		name  string
+		burst int64
+		want  string
+	}{
+		{"exceeds burst", 1, "request exceeds burst_bytes for services [checkout]"},
+		{"quota", 1 << 20, "record_type [traces], services [checkout]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			factory, err := newFactoryWithLeaser(
+				mainConfigMap(1, tt.burst), nil, time.Now, func(RedisConfig) quotaLeaser { return &fakeLeaser{limit: 1} }, 0,
+			)
+			require.NoError(t, err)
+			defer factory.Clean()
+			data := ptrace.NewTraces()
+			appendTraceResource(data, "checkout", true, 128)
+			_, err = factory.Process(&define.Record{
+				Token:      define.Token{Original: token},
+				RecordType: define.RecordTraces,
+				Data:       data,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+			assert.NotContains(t, err.Error(), token)
+		})
+	}
+}
+
 func TestTrafficLimiterUnlimitedAndSharedSignals(t *testing.T) {
 	t.Run("unlimited short circuits", func(t *testing.T) {
 		const token = "unlimited-token"
@@ -450,6 +483,137 @@ func TestTrafficLimiterUnsupportedRecord(t *testing.T) {
 
 	_, err = factory.Process(&define.Record{RecordType: define.RecordProfiles})
 	assert.NoError(t, err)
+}
+
+// TestExemptSignals 覆盖信号豁免：列出的信号不受额度限制。额度都配成 burst_bytes = 1，
+// 任何一个非空请求只要进入判断就会因超过 burst 被拒，放行即说明豁免生效。
+func TestExemptSignals(t *testing.T) {
+	metricsRecord := func(token string, services ...string) *define.Record {
+		data := pmetric.NewMetrics()
+		for _, service := range services {
+			appendMetricResource(data, service, true, 64)
+		}
+		return &define.Record{Token: define.Token{Original: token}, RecordType: define.RecordMetrics, Data: data}
+	}
+	tracesRecord := func(token string) *define.Record {
+		data := ptrace.NewTraces()
+		appendTraceResource(data, "checkout", true, 64)
+		return &define.Record{Token: define.Token{Original: token}, RecordType: define.RecordTraces, Data: data}
+	}
+	withExempt := func(conf map[string]any, signals ...any) map[string]any {
+		conf["exempt_signals"] = append([]any{}, signals...) // 不传参数时是空列表，而不是没写
+		return conf
+	}
+
+	t.Run("主配置豁免 metrics：入口短路，traces 照常限流", func(t *testing.T) {
+		factory, err := newTestFactory(withExempt(mainConfigMap(1, 1), "metrics"), nil, time.Now)
+		require.NoError(t, err)
+		defer factory.Clean()
+
+		before := testutil.ToFloat64(exemptMetrics)
+		_, err = factory.Process(metricsRecord("main-exempt", "checkout"))
+		assert.NoError(t, err)
+		assert.Equal(t, before+1, testutil.ToFloat64(exemptMetrics), "在入口按豁免放行")
+		assert.Zero(t, testutil.ToFloat64(
+			trafficLimiterBytesTotal.WithLabelValues("main-exempt", "checkout", "metrics", resultAccepted),
+		), "豁免的信号不计算逻辑字节")
+
+		_, err = factory.Process(tracesRecord("main-exempt"))
+		assert.ErrorContains(t, err, "request exceeds burst_bytes", "traces 不在豁免列表里")
+	})
+
+	t.Run("服务覆盖没写时继承，写 none 时为这个服务开启限流", func(t *testing.T) {
+		const token = "token-exempt"
+		customized := []processor.SubConfigProcessor{
+			{Token: token, Type: define.SubConfigFieldDefault, Config: processor.Config{
+				Config: withExempt(policyMap(1, 1), "metrics"),
+			}},
+			{Token: token, Type: define.SubConfigFieldService, ID: "payment", Config: processor.Config{
+				Config: policyMap(1, 1), // 只调了额度，没写 exempt_signals：沿用 Token 默认的豁免
+			}},
+			{Token: token, Type: define.SubConfigFieldService, ID: "checkout", Config: processor.Config{
+				Config: withExempt(policyMap(1, 1), "none"), // 明确不豁免
+			}},
+			{Token: "token-other", Type: define.SubConfigFieldDefault, Config: processor.Config{
+				Config: withExempt(policyMap(1, 1), "metrics"),
+			}},
+		}
+		factory, err := newTestFactory(mainConfigMap(0, 0), customized, time.Now)
+		require.NoError(t, err)
+		defer factory.Clean()
+
+		before := testutil.ToFloat64(exemptMetrics)
+		record := metricsRecord(token, "checkout", "payment", "orders")
+		_, err = factory.Process(record)
+		require.NoError(t, err, "部分服务被拒时只移除对应的数据")
+		assert.Equal(t, before, testutil.ToFloat64(exemptMetrics), "有服务开启了限流，入口不能整体短路")
+		data := record.Data.(pmetric.Metrics)
+		var kept []string
+		for i := 0; i < data.ResourceMetrics().Len(); i++ {
+			service, _ := data.ResourceMetrics().At(i).Resource().Attributes().Get(serviceNameKey)
+			kept = append(kept, service.AsString())
+		}
+		assert.ElementsMatch(t, []string{"payment", "orders"}, kept, "checkout 被限，payment 继承豁免，orders 用 Token 默认")
+
+		_, err = factory.Process(metricsRecord("token-other", "checkout"))
+		assert.NoError(t, err)
+		assert.Equal(t, before+1, testutil.ToFloat64(exemptMetrics), "没有服务覆盖的 Token 在入口短路")
+	})
+
+	t.Run("不认识的信号名被忽略，其余照常生效", func(t *testing.T) {
+		factory, err := newTestFactory(withExempt(mainConfigMap(1, 1), "metric", "logs"), nil, time.Now)
+		require.NoError(t, err)
+		defer factory.Clean()
+
+		_, err = factory.Process(metricsRecord("typo", "checkout"))
+		assert.ErrorContains(t, err, "request exceeds burst_bytes", "拼错的 metric 不生效")
+		logs := plog.NewLogs()
+		appendLogResource(logs, "checkout", true, 64)
+		_, err = factory.Process(&define.Record{Token: define.Token{Original: "typo"}, RecordType: define.RecordLogs, Data: logs})
+		assert.NoError(t, err, "logs 照常豁免")
+	})
+
+	// 配置引擎（go-ucfg）解析 YAML 时会丢掉空列表，所以「明确不豁免」只能写 ["none"]；
+	// 写成空列表等于没写、沿用上一层；格式不对时只忽略这个字段，额度照常生效。
+	t.Run("从 YAML 装载", func(t *testing.T) {
+		const token = "yaml-token"
+		load := func(body string) map[string]any {
+			t.Helper()
+			conf, err := confengine.LoadConfigContent("processor:\n  - name: traffic_limiter/gcra\n    config:\n" + body)
+			require.NoError(t, err)
+			var configs processor.Configs
+			require.NoError(t, conf.UnpackChild(define.ConfigFieldProcessor, &configs))
+			return configs[0].Config
+		}
+		main := load("      bytes_per_second: 1\n      burst_bytes: 1\n      exempt_signals: [\"metrics\"]\n" +
+			"      redis:\n        mode: standalone\n        key: yaml.traffic_limiter\n        addrs: [\"127.0.0.1:6379\"]\n")
+		service := func(id, exempt string) processor.SubConfigProcessor {
+			return processor.SubConfigProcessor{Token: token, Type: define.SubConfigFieldService, ID: id, Config: processor.Config{
+				Config: load("      bytes_per_second: 1\n      burst_bytes: 1\n      exempt_signals: " + exempt + "\n"),
+			}}
+		}
+		factory, err := newTestFactory(main, []processor.SubConfigProcessor{
+			service("none", `["none"]`), service("empty", `[]`), service("invalid", `"metrics"`),
+		}, time.Now)
+		require.NoError(t, err)
+		defer factory.Clean()
+
+		record := metricsRecord(token, "none", "empty", "invalid")
+		_, err = factory.Process(record)
+		require.NoError(t, err)
+		data := record.Data.(pmetric.Metrics)
+		var kept []string
+		for i := 0; i < data.ResourceMetrics().Len(); i++ {
+			service, _ := data.ResourceMetrics().At(i).Resource().Attributes().Get(serviceNameKey)
+			kept = append(kept, service.AsString())
+		}
+		assert.ElementsMatch(t, []string{"empty", "invalid"}, kept, "none 开启限流；空列表与格式错误都沿用主配置的豁免")
+
+		traces := ptrace.NewTraces()
+		appendTraceResource(traces, "invalid", true, 64)
+		_, err = factory.Process(&define.Record{Token: define.Token{Original: token}, RecordType: define.RecordTraces, Data: traces})
+		assert.ErrorContains(t, err, "request exceeds burst_bytes", "豁免写错不连累这条子配置的额度")
+	})
 }
 
 func TestQuotaBucketLocalOnly(t *testing.T) {
@@ -848,6 +1012,50 @@ func TestQuotaBucketFallback(t *testing.T) {
 	assert.Equal(t, admitRejected, admit("warm", 1, quotaFallback))
 
 	assert.Equal(t, admitInsufficient, admit("warm", 1, quotaShared), "回到共享模式时清零本地补充的余额")
+}
+
+// TestQuotaBucketModeFlapSeedsOnce 是评审 A5b 的回归：Redis 慢到在共享与本地降级之间来回切换时，
+// 满桶只在第一次降级时送一次；回到共享模式丢掉本地补充的正余额、保留欠账；退避不因切换而清空。
+// 旧实现每次切回共享都把服务当成「没领到过额度」，下一次降级再送一整个本地桶，限流随之失效。
+func TestQuotaBucketModeFlapSeedsOnce(t *testing.T) {
+	clock := newFakeClock()
+	manager := newQuotaManager(clock.Now)
+	config := limiterConfig(100, 100) // 本地容量 100
+	key := testKey("checkout")
+	admit := func(cost int64, mode quotaMode) admitResult {
+		result, _ := manager.Admit(key, cost, config, clock.Now(), mode, false)
+		return result
+	}
+	limitedUntil := func() time.Time {
+		shard := manager.shard(key)
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		return shard.buckets[key].limitedUntil
+	}
+
+	assert.Equal(t, admitInsufficient, admit(1, quotaShared))
+	assert.Equal(t, admitAccepted, admit(100, quotaFallback), "第一次降级按满桶起步")
+	for i := 0; i < 3; i++ {
+		assert.Equal(t, admitInsufficient, admit(1, quotaShared), "第 %d 次回到共享", i)
+		assert.Equal(t, admitRejected, admit(1, quotaFallback), "第 %d 次降级不再白送满桶", i)
+	}
+
+	// Redis 变慢时先欠着；降级期间欠账由本地补充抵扣，回到共享模式时剩下的欠账保留，从租约中扣回。
+	assert.Equal(t, admitAccepted, admit(50, quotaStalled))
+	assert.Equal(t, admitRejected, admit(1, quotaFallback), "降级时保留欠账 -50，本地补充从此刻开始")
+	clock.Advance(300 * time.Millisecond)
+	assert.Equal(t, admitRejected, admit(1, quotaFallback), "-50 + 100 × 0.3s = -20")
+	admit(0, quotaShared)
+	assert.Equal(t, int64(-20), quotaBucketBalance(manager, key), "回到共享模式保留欠账")
+
+	// 连真实需要都没领到：退避 200ms。来回切换不清空它。
+	manager.apply(clock.Now(), []leaseRequest{{key: key, config: config, want: 40, need: 20}},
+		[]leaseResult{{grant: 0, peers: 1, share: 100}})
+	until := limitedUntil()
+	require.True(t, until.After(clock.Now()))
+	admit(0, quotaFallback)
+	admit(0, quotaShared)
+	assert.Equal(t, until, limitedUntil(), "退避说的是共享桶的状态，不随判断方式切换而清空")
 }
 
 func TestQuotaBucketSweep(t *testing.T) {

@@ -25,12 +25,20 @@ const (
 	defaultSyncInterval = 500 * time.Millisecond
 	defaultSyncJitter   = 0.25
 
-	// 单轮租约的 ctx 上限。等待补货的请求另有 defaultLeaseWaitBudget，不受它约束；
-	// 放宽它是为了让「Lua 已在 Redis 执行但客户端超时」导致的授予丢失只在真正断网时发生。
-	defaultSyncTimeout = time.Second
+	// 单轮租约的 ctx 上限（同时是 Redis 客户端的读写与连接池等待超时）。等待补货的请求另有 defaultLeaseWaitBudget，
+	// 不受它约束，请求路径从不因它变慢。
+	//
+	// 它至少要容得下两个往返：go-redis 新建连接时先发 SELECT（db 不为 0）再发 EVALSHA，脚本没缓存时还要再发一次 EVAL。
+	// 超时的连接会被 go-redis 当成坏连接关掉，下一轮又要新建连接、再付一次 SELECT：上限若小于两个往返，
+	// 一次超时之后每一轮都会超时，限流器永远停在本地降级（实测往返 700ms、上限 1s 时即如此）。
+	// 放宽它也让「Lua 已在 Redis 执行但客户端超时」导致的授予丢失只在真正断网时发生。
+	defaultSyncTimeout = 2 * time.Second
 
-	// 距最近一次同步成功超过这么久，就不再信任共享额度，切到本地降级。
-	defaultSyncStaleAfter = time.Second
+	// 距最近一次同步成功（按租约写回的时刻计）超过这么久，就不再信任共享额度，切到本地降级。
+	// 要大于「最长同步间隔 + 单轮租约上限」（500ms × 1.25 + 2s ≈ 2.6s）：Redis 慢但每轮都在超时之前成功时，
+	// 相邻两次成功之间最长就隔这么久，必须稳定留在变慢（按共享额度记账），不能被误判成故障、
+	// 在共享与本地降级之间来回切换。真正的故障由租约出错（含超时）立即判定，不依赖这个阈值。
+	defaultSyncStaleAfter = 3 * time.Second
 
 	// 单次 EVAL 携带的服务数上限，服务很多时分批提交，避免一次脚本执行太久占住 Redis。
 	defaultLeaseBatchSize = 256
@@ -368,11 +376,16 @@ func (s *quotaSyncer) runRound(scheduled bool, keys map[serviceKey]struct{}) boo
 			warnRedisFailure(err)
 			return false
 		}
+		// 桶的可用量按这一轮开始的时刻记：Redis 慢的时候，这一轮在路上的时间里桶也在补回（见 quotaBucket.observedAt）。
+		for i := range results {
+			results[i].observedAt = now
+		}
 		s.quota.apply(s.now(), batch, results)
 	}
 
 	latency := time.Since(start)
-	s.lastSynced.Store(now.UnixNano())
+	// 按写回的时刻记成功：按开始时刻记的话，一轮慢租约刚成功就已经「很久没同步」，会被误判成故障。
+	s.lastSynced.Store(s.now().UnixNano())
 	syncSucceeded.Inc()
 	switch {
 	case latency <= s.healthyLatency:

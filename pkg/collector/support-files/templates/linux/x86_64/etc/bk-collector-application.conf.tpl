@@ -269,6 +269,9 @@ default:
             metrics: {{ traffic_limiter_config.weights.metrics | default(1, true) }}
             logs: {{ traffic_limiter_config.weights.logs | default(1, true) }}
 {%- endif %}
+{%- if traffic_limiter_config.exempt_signals is defined %}
+          exempt_signals: {{ traffic_limiter_config.exempt_signals | tojson }}
+{%- endif %}
 {%- endif %}
 
 {% if resource_filter_config is defined %}
@@ -482,6 +485,9 @@ service:
             traces: {{ service_config.traffic_limiter_config.weights.traces | default(1, true) }}
             metrics: {{ service_config.traffic_limiter_config.weights.metrics | default(1, true) }}
             logs: {{ service_config.traffic_limiter_config.weights.logs | default(1, true) }}
+{%- endif %}
+{%- if service_config.traffic_limiter_config.exempt_signals is defined %}
+          exempt_signals: {{ service_config.traffic_limiter_config.exempt_signals | tojson }}
 {%- endif %}
 {%- endif %}
 {%- endfor %}

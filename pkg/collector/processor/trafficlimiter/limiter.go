@@ -133,6 +133,8 @@ type quotaBucket struct {
 	mode    quotaMode
 	// refilledAt 是本地模式按速率补充的起点。
 	refilledAt time.Time
+	// createdAt 是这个服务的状态建立的时刻，还没拿到过共享桶可用量时用来估计可欠额度（见 stallAllowance）。
+	createdAt time.Time
 
 	// arrived 是 measuredAt 以来到达的计费字节，放行和被拒的都算（超过 burst 的不算，它永远不可能被放行）。
 	// 被拒的必须计入：只统计放行量时，被限住的实例上报的需求永远等于它当前拿到的量，份额再也涨不上去。
@@ -158,21 +160,29 @@ type quotaBucket struct {
 	// limitedUntil 之前，余额不够的请求不再等待，只能使用透支空间，也不按需补货：
 	// 最近一次租约连等待中请求的真实需要都没满足，或额度真正紧张，立即再去 Redis 也拿不到更多。
 	limitedUntil time.Time
+	// scarceUntil 之前额度真正紧张（Lua 判定 scarce）。Redis 变慢时只有它会让请求退回透支空间、不再按可用量先欠：
+	// 那时记账整体滞后，「授予少于欠账」几乎每轮都会出现，并不说明共享桶真的没有额度。
+	scarceUntil time.Time
 	// prefetchUntil 之前不做异步预取：最近一次只是投机性的预取没领满，真实需要不受影响，仍可以等待补货。
 	// 与 limitedUntil 分开，否则预取领不满会连带挡住真实请求的等待。退避时长见 limitBackoff。
 	prefetchUntil time.Time
 	// queued 表示已经提交了一次异步补货、还没有结果，避免同一服务重复提交。
 	queued bool
-	// leased 表示进入共享模式以来领到过额度。没领到过就切到本地降级（典型是冷启动时 Redis 恰好卡住），
-	// 按新出现的服务处理、从满桶开始，否则第一批请求会因为余额为 0 被拒。
-	leased bool
+	// seeded 表示这个服务已经有过额度来源：领到过租约，或者在本地降级时已经按满桶起步过一次。
+	// 还没有时切到本地降级（典型是冷启动时 Redis 恰好卡住），按新出现的服务处理、从满桶开始，
+	// 否则第一批请求会因为余额为 0 被拒。满桶只送这一次：模式来回切换时不能每次都当成冷启动，
+	// 否则 Redis 慢到在共享与降级之间反复横跳时，每一跳都白送一整个本地桶，限流随之失效。
+	seeded bool
 
 	// share、peers 是 Redis 最近一次返回的本实例公平份额与该服务的存活实例数，本地降级时使用。
 	share float64
 	peers int64
-	// observed 是最近一次租约之后共享桶中的可用量，observedAt 是写回时间，Redis 变慢时用来估计还能先欠多少。
-	observed   int64
-	observedAt time.Time
+	// observed 是最近一次租约之后共享桶中的可用量，observedAt 是对应的时刻，Redis 变慢时用来估计还能先欠多少。
+	// observedAt 取那一轮租约开始的时刻：这一轮在路上的时间里桶也在按速率补回，期间放行的欠账要到下一轮才记账。
+	// observedLag 是那一轮从开始到写回的耗时，可欠额度的上限按它放宽，见 stallAllowance。
+	observed    int64
+	observedAt  time.Time
+	observedLag time.Duration
 
 	lastSeen time.Time
 }
@@ -181,7 +191,7 @@ func newQuotaBucket(config Config, now time.Time, mode quotaMode) *quotaBucket {
 	if mode.shared() {
 		mode = quotaShared
 	}
-	bucket := &quotaBucket{config: config, mode: mode, refilledAt: now, measuredAt: now}
+	bucket := &quotaBucket{config: config, mode: mode, refilledAt: now, measuredAt: now, createdAt: now}
 	if mode != quotaShared {
 		// 本地模式下新出现的服务从满桶开始，与单机限流一致；共享模式从 0 开始，第一个请求等一次租约。
 		bucket.balance = bucket.localCapacity()
@@ -252,8 +262,10 @@ func (b *quotaBucket) localCapacity() int64 {
 	return int64(float64(b.config.leaseCapacity()) * b.localRate() / float64(b.config.BytesPerSecond))
 }
 
-// switchMode 处理额度来源的切换。进入本地模式时保留手上的余额（它们在 Redis 中已经扣减过）；
-// 回到共享模式时清零：本地补充出来的令牌在 Redis 中没有对应的扣减，不能带进共享模式。
+// switchMode 处理额度来源的切换。进入本地模式时保留手上的余额（它们在 Redis 中已经扣减过，欠账则先由本地补充抵扣）；
+// 从没有过额度来源的服务按满桶起步，且只有这一次（见 seeded）。
+// 回到共享模式时丢掉正余额：本地补充出来的令牌在 Redis 中没有对应的扣减，不能带进共享模式；
+// 欠账保留，从之后的租约中扣回。退避时间也保留：它说的是共享桶的状态，与本实例用哪种模式判断无关。
 func (b *quotaBucket) switchMode(now time.Time, mode quotaMode) {
 	if mode.shared() {
 		mode = quotaShared
@@ -263,11 +275,9 @@ func (b *quotaBucket) switchMode(now time.Time, mode quotaMode) {
 	}
 	switch {
 	case mode == quotaShared:
-		b.balance = 0
-		b.limitedUntil = time.Time{}
-		b.prefetchUntil = time.Time{}
-		b.leased = false
-	case b.mode == quotaShared && !b.leased:
+		b.balance = min(b.balance, 0)
+	case b.mode == quotaShared && !b.seeded:
+		b.seeded = true
 		b.mode = mode
 		b.balance = max(b.balance, b.localCapacity())
 	}
@@ -312,17 +322,29 @@ func (b *quotaBucket) overdraft() int64 {
 	return min(byWindow, b.config.leaseCapacity()/max(b.peers, 1))
 }
 
-// stallAllowance 是 Redis 变慢时可以先欠着的额度：最近一次租约之后共享桶的可用量，加上之后按速率补回的量，
-// 不超过桶容量。它估计的是「共享桶此刻很可能还有多少」：限额之内的流量对应的额度，补货一回来就把欠账还上，
-// 不会多放行；只有共享桶确实已经空了（真的超限）才会多放行，至多这么多，并从之后的租约中扣回。
-// 还没拿到过余量（冷启动恰逢 Redis 变慢）时按满桶计，与本地降级「从没领到过额度的服务从满桶开始」一致。
+// stallAllowance 是 Redis 变慢时可以先欠着（还没在 Redis 记账）的额度，估计的是「这些欠账真正记账时共享桶还有多少」：
+// 最近一次租约看到的可用量，加上从那一轮开始、到欠账在下一轮记账为止按速率补回的量。
+// 限额之内的流量对应的额度本来就在桶里，补货一回来就把欠账还上，不会多放行；只有共享桶确实已经空了（真的超限）
+// 才会多放行，至多这么多，并从之后的租约中扣回，长期速率仍是 bytes_per_second。
+//
+// Redis 每次都慢几百毫秒时记账整体滞后：新放行的欠账要等当前这一轮跑完、再跑一轮才记账，最长滞后约两轮，
+// 期间桶一直在补回。只按容量估计会让限额之内的突发被拒（700ms 慢 Redis 下每秒一次满桶脉冲会整波被拒）。
+// 上限因此是桶容量加上两轮耗时内补回的量；Redis 正常时一轮只有几毫秒，上限就是桶容量。
+//
+// 还没拿到过可用量（冷启动恰逢 Redis 变慢，第一轮可能就要一两秒）时按建立时满桶、之后按速率补回计，
+// 与本地降级「从没领到过额度的服务从满桶开始」一致。
 func (b *quotaBucket) stallAllowance(now time.Time) int64 {
-	capacity := b.config.leaseCapacity()
+	capacity := float64(b.config.leaseCapacity())
+	rate := float64(b.config.BytesPerSecond)
 	if b.observedAt.IsZero() {
-		return capacity
+		// 第一轮可能还没回来，最长要等一个单轮上限：上限按最长的两轮放宽，估计本身不提前计入补回。
+		limit := capacity + 2*defaultSyncTimeout.Seconds()*rate
+		return int64(min(limit, capacity+now.Sub(b.createdAt).Seconds()*rate))
 	}
-	refill := now.Sub(b.observedAt).Seconds() * float64(b.config.BytesPerSecond)
-	return min(capacity, b.observed+int64(min(refill, float64(capacity))))
+	lag := min(b.observedLag, defaultSyncTimeout)
+	limit := capacity + 2*lag.Seconds()*rate
+	projected := float64(b.observed) + (now.Sub(b.observedAt)+lag).Seconds()*rate
+	return int64(min(limit, projected))
 }
 
 // admit 在本地余额上判断一次请求。retry 为真表示这是等待补货之后、没被兑现的第二次判断（见 Settle）：
@@ -356,7 +378,7 @@ func (b *quotaBucket) admit(now time.Time, cost int64, mode quotaMode, retry boo
 		return admitInsufficient, false
 	}
 	limit := b.overdraft()
-	if mode == quotaStalled && !limited {
+	if mode == quotaStalled && !now.Before(b.scarceUntil) {
 		limit = max(limit, b.stallAllowance(now))
 	}
 	if b.balance-cost >= -limit {
@@ -555,6 +577,8 @@ type leaseResult struct {
 	scarce bool
 	// available 是这次租约之后共享桶中的可用量，Redis 变慢时用来估计还能先欠多少（见 quotaBucket.stallAllowance）。
 	available int64
+	// observedAt 是这一轮租约开始的时刻，由补货泵填写；为零时按写回时刻（见 quotaBucket.observedAt）。
+	observedAt time.Time
 }
 
 // prepare 生成一轮租约申请。scheduled 为真时是定时同步：结算全部服务的需求、补齐预取、
@@ -652,7 +676,10 @@ func (m *quotaManager) apply(now time.Time, requests []leaseRequest, results []l
 			result := results[i]
 			if request.want > 0 {
 				bucket.balance = saturatingAdd(bucket.balance, result.grant)
-				bucket.leased = bucket.leased || result.grant > 0
+				bucket.seeded = bucket.seeded || result.grant > 0
+			}
+			if !result.scarce {
+				bucket.scarceUntil = time.Time{}
 			}
 			switch shortfall := request.want - result.grant; {
 			case request.want <= 0 || shortfall <= 0:
@@ -660,6 +687,7 @@ func (m *quotaManager) apply(now time.Time, requests []leaseRequest, results []l
 			case result.scarce:
 				// 额度真正紧张：之后的请求不再等待，避免对 Redis 形成频繁调用，也让分配由公平额度决定。
 				bucket.limitedUntil = now.Add(limitBackoff(bucket.config, request, result, shortfall))
+				bucket.scarceUntil = bucket.limitedUntil
 			case result.grant < request.required():
 				// 连必须满足的部分都没领到：按这部分的缺口退避，之后的请求不再等待。
 				bucket.limitedUntil = now.Add(limitBackoff(bucket.config, request, result, request.required()-result.grant))
@@ -672,7 +700,10 @@ func (m *quotaManager) apply(now time.Time, requests []leaseRequest, results []l
 			bucket.queued = false
 			bucket.share = float64(result.share)
 			bucket.peers = result.peers
-			bucket.observed, bucket.observedAt = result.available, now
+			bucket.observed, bucket.observedAt, bucket.observedLag = result.available, now, 0
+			if !result.observedAt.IsZero() && result.observedAt.Before(now) {
+				bucket.observedAt, bucket.observedLag = result.observedAt, now.Sub(result.observedAt)
+			}
 		}
 		shard.mu.Unlock()
 	}

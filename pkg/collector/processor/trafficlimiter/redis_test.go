@@ -827,6 +827,205 @@ func TestRedisStallDuringBurstWithinCapacity(t *testing.T) {
 	}
 }
 
+// slowRedisRun 让单实例在每次租约都慢 700ms（但都成功）的 Redis 上，以 rate 字节/秒匀速发 8KB 请求 duration，
+// 返回每秒放行的字节、被拒的请求数，以及期间是否出现过 redisFailed。
+func slowRedisRun(t *testing.T, rate int64, duration time.Duration) (perSecond []int64, rejected int64, failed bool) {
+	t.Helper()
+	const (
+		limit = int64(1 << 20)
+		size  = 8192
+	)
+	server := miniredis.RunT(t)
+	conf := policyMap(limit, limit)
+	conf["redis"] = map[string]any{
+		"mode": redisModeStandalone, "db": 0, "key": "slow.traffic_limiter", "addrs": []string{server.Addr()},
+	}
+	factory, err := newFactoryWithLeaser(conf, nil, time.Now, func(config RedisConfig) quotaLeaser {
+		return slowLeaser{quotaLeaser: newRedisLeaserWithID(config, "slow"), rtt: 700 * time.Millisecond}
+	}, defaultSyncInterval)
+	require.NoError(t, err)
+	defer factory.Clean()
+
+	var sawFailed atomic.Bool
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+				if factory.snapshot().redis.state(time.Now()) == redisFailed {
+					sawFailed.Store(true)
+				}
+			}
+		}
+	}()
+
+	seconds := int(duration / time.Second)
+	admitted := make([]atomic.Int64, seconds)
+	var rejects atomic.Int64
+	var wg sync.WaitGroup
+	interval := time.Second * size / time.Duration(rate)
+	start := time.Now()
+	for next := start; ; next = next.Add(interval) {
+		time.Sleep(time.Until(next))
+		second := int(time.Since(start) / time.Second)
+		if second >= seconds {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			decision, err := factory.limitSnapshot("token", map[string]int{"checkout": size})
+			if err == nil && decision.accepted {
+				admitted[second].Add(size)
+				return
+			}
+			rejects.Add(1)
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	<-sampled
+	for i := range admitted {
+		perSecond = append(perSecond, admitted[i].Load())
+	}
+	return perSecond, rejects.Load(), sawFailed.Load()
+}
+
+// TestSlowRedisKeepsLimiting 是评审 A5b 的回归：Redis 每次租约都慢 700ms 但都成功时，
+// 必须一直按共享额度记账（redisSlow），不能被误判成故障、在共享与本地降级之间横跳；3 倍额度超限时总量有界，
+// 之后回到额度附近。旧实现按轮次开始时刻记同步成功，慢租约一回来就「超过 1s 没同步」，
+// 每次横跳都白送一个本地满桶，3 倍额度全部放行。
+func TestSlowRedisKeepsLimiting(t *testing.T) {
+	t.Parallel()
+	const limit = int64(1 << 20)
+	perSecond, rejected, failed := slowRedisRun(t, 3*limit, 4*time.Second)
+	t.Logf("每秒放行 %v 字节，拒绝 %d 个请求", perSecond, rejected)
+	assert.False(t, failed, "慢但成功的租约不应切到本地降级")
+	var total int64
+	for _, bytes := range perSecond {
+		total += bytes
+	}
+	// 共享桶一份容量、可欠额度对记账滞后的放宽（两轮 700ms 内补回的量）、透支，加上 4 秒的速率。
+	assert.LessOrEqual(t, total, limit+limit*14/10+limit/5+limit*4, "总放行量超出共享额度的上界")
+	assert.LessOrEqual(t, perSecond[len(perSecond)-1], limit*13/10, "最后一秒应回到额度附近")
+}
+
+// delayProxy 把客户端发往 Redis 的数据延迟 delay 再转发（保序），模拟每条命令都慢 delay、但都成功的 Redis。
+// 与在租约外层加延迟不同，它让 go-redis 建连后的 SELECT、脚本没缓存时的 EVAL 同样付出往返。
+func delayProxy(t *testing.T, target string, delay time.Duration) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				server, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = client.Close()
+					return
+				}
+				type chunk struct {
+					at   time.Time
+					data []byte
+				}
+				chunks := make(chan chunk, 1024)
+				go func() {
+					defer close(chunks)
+					buf := make([]byte, 64<<10)
+					for {
+						n, err := client.Read(buf)
+						if n > 0 {
+							chunks <- chunk{at: time.Now().Add(delay), data: append([]byte(nil), buf[:n]...)}
+						}
+						if err != nil {
+							return
+						}
+					}
+				}()
+				go func() {
+					for c := range chunks {
+						time.Sleep(time.Until(c.at))
+						if _, err := server.Write(c.data); err != nil {
+							break
+						}
+					}
+					_ = server.Close()
+				}()
+				buf := make([]byte, 64<<10)
+				for {
+					n, err := server.Read(buf)
+					if n > 0 {
+						if _, werr := client.Write(buf[:n]); werr != nil {
+							break
+						}
+					}
+					if err != nil {
+						break
+					}
+				}
+				_ = client.Close()
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// TestSlowRedisConnectionRecovers 是端到端复测发现的回归：Redis 每条命令都慢 700ms、db 不为 0 时，
+// go-redis 新建连接要先 SELECT 再 EVALSHA，两个往返 1.4s。单轮租约上限若只有 1s，这一轮超时，连接被当成坏连接关掉，
+// 下一轮又要新建连接、再 SELECT，从此每一轮都超时，限流器永远停在本地降级。上限放宽到能容下两个往返后，
+// 第一轮之后就能稳定拿到租约。
+func TestSlowRedisConnectionRecovers(t *testing.T) {
+	t.Parallel()
+	server := miniredis.RunT(t)
+	conf := policyMap(1<<20, 1<<20)
+	conf["redis"] = map[string]any{
+		"mode": redisModeStandalone, "db": 15, "key": "select.traffic_limiter",
+		"addrs": []string{delayProxy(t, server.Addr(), 700*time.Millisecond)},
+	}
+	factory, err := newFactoryWithLeaser(conf, nil, time.Now, newRedisLeaser, defaultSyncInterval)
+	require.NoError(t, err)
+	defer factory.Clean()
+
+	syncer := factory.snapshot().redis
+	created := syncer.lastSynced.Load()
+	decision, err := factory.limitSnapshot("token", map[string]int{"checkout": 8192})
+	require.NoError(t, err)
+	assert.True(t, decision.accepted)
+
+	// 有需求的服务每轮都要访问 Redis：成功的租约会让 lastSynced 不断前进。
+	var successes int
+	last := created
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline) && successes < 3; {
+		time.Sleep(50 * time.Millisecond)
+		if current := syncer.lastSynced.Load(); current != last {
+			last = current
+			successes++
+		}
+	}
+	assert.GreaterOrEqual(t, successes, 3, "慢但能用的 Redis 上应该能稳定拿到租约")
+	assert.NotEqual(t, redisFailed, syncer.state(time.Now()), "不应停在本地降级")
+}
+
+// TestSlowRedisWithinLimitNotRejected 覆盖同样慢的 Redis 下限额之内的匀速流量：已经放行、还没在 Redis 记账的欠账
+// 可以超过一个桶容量（它们要等下一轮才记账），可欠额度按一轮耗时放宽，不在限额之内拒绝。
+func TestSlowRedisWithinLimitNotRejected(t *testing.T) {
+	t.Parallel()
+	const limit = int64(1 << 20)
+	perSecond, rejected, failed := slowRedisRun(t, limit*4/5, 4*time.Second)
+	t.Logf("每秒放行 %v 字节，拒绝 %d 个请求", perSecond, rejected)
+	assert.False(t, failed, "慢但成功的租约不应切到本地降级")
+	assert.Zero(t, rejected, "限额之内不应被拒")
+}
+
 func redisTestConfig(address string) RedisConfig {
 	return RedisConfig{
 		Mode:  redisModeStandalone,

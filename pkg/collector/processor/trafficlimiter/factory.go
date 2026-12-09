@@ -119,6 +119,17 @@ var trafficLimiterLeaseWaitTotal = promauto.NewCounterVec(
 	[]string{"result"},
 )
 
+// trafficLimiterExemptTotal 统计因信号豁免（exempt_signals）在入口直接放行的请求数，用来确认豁免生效。
+// 豁免的请求不计算逻辑字节，因此不出现在 traffic_limiter_bytes_total 里。
+var trafficLimiterExemptTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: define.MonitoringNamespace,
+		Name:      "traffic_limiter_exempt_total",
+		Help:      "Traffic limiter requests passed at the entrance because the signal is exempt",
+	},
+	[]string{"record_type"},
+)
+
 // trafficLimiterMode 是配置态而非运行态，只在 Reload 时变化，不会抖动。
 // mode="shared" 只表示配置合法，不保证运行时 Redis 健康——运行时的事由上面那个 Counter 回答。
 var trafficLimiterMode = promauto.NewGaugeVec(
@@ -149,7 +160,22 @@ var (
 	leaseWaitGranted  = trafficLimiterLeaseWaitTotal.WithLabelValues(waitGranted)
 	leaseWaitRejected = trafficLimiterLeaseWaitTotal.WithLabelValues(waitRejected)
 	leaseWaitTimeout  = trafficLimiterLeaseWaitTotal.WithLabelValues(waitTimeout)
+
+	exemptTraces  = trafficLimiterExemptTotal.WithLabelValues(define.RecordTraces.S())
+	exemptMetrics = trafficLimiterExemptTotal.WithLabelValues(define.RecordMetrics.S())
+	exemptLogs    = trafficLimiterExemptTotal.WithLabelValues(define.RecordLogs.S())
 )
+
+func observeExempt(recordType define.RecordType) {
+	switch recordType {
+	case define.RecordTraces:
+		exemptTraces.Inc()
+	case define.RecordMetrics:
+		exemptMetrics.Inc()
+	case define.RecordLogs:
+		exemptLogs.Inc()
+	}
+}
 
 // setLimiterMode 让三个 mode 中恰好一个为 1，其余为 0，便于直接用 == 1 做告警。
 func setLimiterMode(enabled, redisReady bool) {
@@ -197,7 +223,7 @@ func (w Weights) of(recordType define.RecordType) float64 {
 //
 // 解码之后无法区分「没填」和「填了 0」，因此 0 一律按未设置处理而不是「免费」：
 // 服务级覆盖不做字段级合并，一份没写 weights 的覆盖配置若被当成免费，
-// 会让该服务的限流直接失效。要豁免某个信号应当使用 bytes_per_second: 0。
+// 会让该服务的限流直接失效。要豁免某个信号应当使用 exempt_signals（见 signalSet）。
 func (w Weights) normalized() Weights {
 	if w.Traces <= 0 {
 		w.Traces = 1
@@ -222,10 +248,97 @@ func (w Weights) Validate() error {
 	return nil
 }
 
+// signalSet 是一组信号类型，用于 exempt_signals：列出的信号不受额度限制，在入口直接放行。
+//
+// 典型用法是大流量下全量保留 metrics：traces 照常限流，metrics 不扣同一个服务的额度。
+// 用位集合而不是切片：Config 必须是可比较类型（见 Weights）。
+type signalSet uint8
+
+const (
+	signalTraces signalSet = 1 << iota
+	signalMetrics
+	signalLogs
+
+	allSignals = signalTraces | signalMetrics | signalLogs
+)
+
+var signalNames = map[string]signalSet{
+	define.RecordTraces.S():  signalTraces,
+	define.RecordMetrics.S(): signalMetrics,
+	define.RecordLogs.S():    signalLogs,
+}
+
+func signalOf(recordType define.RecordType) signalSet {
+	switch recordType {
+	case define.RecordTraces:
+		return signalTraces
+	case define.RecordMetrics:
+		return signalMetrics
+	case define.RecordLogs:
+		return signalLogs
+	}
+	return 0
+}
+
+// has 判断这个信号类型是否在集合里。
+func (s signalSet) has(recordType define.RecordType) bool {
+	bit := signalOf(recordType)
+	return bit != 0 && s&bit != 0
+}
+
+// exemptNone 写在 exempt_signals 里表示明确不豁免任何信号。不能用空列表表达：
+// 配置引擎（go-ucfg）解析 YAML 时会把空列表整个丢掉，与「没写」无法区分。
+const exemptNone = "none"
+
+// parseSignals 解析 exempt_signals。不认识的名字记一条错误并忽略：配置问题只降级、不中断，
+// 拼错一个名字不能让整份额度配置失效。
+func parseSignals(names []string) signalSet {
+	var set signalSet
+	for _, name := range names {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == exemptNone {
+			continue
+		}
+		bit, ok := signalNames[name]
+		if !ok {
+			logger.Errorf("unknown traffic limiter exempt signal %q, it is ignored (supported: traces, metrics, logs, none)", name)
+			continue
+		}
+		set |= bit
+	}
+	return set
+}
+
 type Config struct {
 	BytesPerSecond int64   `config:"bytes_per_second" mapstructure:"bytes_per_second"`
 	BurstBytes     int64   `config:"burst_bytes" mapstructure:"burst_bytes"`
 	Weights        Weights `config:"weights" mapstructure:"weights"`
+
+	// exempt 是解析并按层级继承之后的豁免信号（见 newTierConfigs），不直接从配置解码。
+	exempt signalSet
+}
+
+// exemptConfig 单独解出 exempt_signals。用指针区分「没写」与「写了」：
+// 没写时沿用上一层（服务覆盖 → Token 默认 → 主配置），["none"] 表示明确不豁免。
+// 服务级覆盖不做字段级合并，这个字段若不继承，平台给某个服务调一次额度，就会让该服务的
+// metrics 悄悄开始被限；反过来，也可以用 ["none"] 为个别异常的服务临时开启 metrics 限流。
+type exemptConfig struct {
+	ExemptSignals *[]string `config:"exempt_signals" mapstructure:"exempt_signals"`
+}
+
+// decodeExempt 解出 exempt_signals，没写时返回 nil。格式不对（例如不是列表）时记一条错误并按没写处理：
+// 豁免写错了不能让这条子配置连同额度一起被丢弃。
+func decodeExempt(conf map[string]any) *signalSet {
+	var raw exemptConfig
+	if err := mapstructure.Decode(conf, &raw); err != nil {
+		logger.Errorf("invalid traffic limiter exempt_signals, it is ignored: %v", err)
+		return nil
+	}
+	if raw.ExemptSignals == nil {
+		return nil
+	}
+	set := parseSignals(*raw.ExemptSignals)
+	return &set
 }
 
 func (c Config) Validate() error {
@@ -272,12 +385,16 @@ func (c Config) leaseCapacity() int64 {
 	return max(c.BurstBytes, int64(float64(c.BytesPerSecond)*leaseCapacityWindow.Seconds()))
 }
 
-// limitIndex 回答「某个 Token 下是否存在任何启用了额度的服务」。
-// 未启用额度的 Token 在 Process 入口直接返回，因此灰度期间既不计算逻辑字节也不访问 Redis，
-// 开销只落在已经开启限流的应用上。
+// limitIndex 回答「某个 Token 下是否存在任何启用了额度的服务」，以及「某个 Token 的某种信号是否对所有服务都豁免」。
+// 两种情况都在 Process 入口直接返回，因此既不计算逻辑字节也不访问 Redis：
+// 灰度期间开销只落在已经开启限流的应用上；大流量的 metrics 豁免后也不付 Sizer 的遍历开销。
 type limitIndex struct {
 	global bool
 	tokens map[string]bool
+
+	globalExempt signalSet
+	// exempt 记录有子配置的 Token 对所有服务都豁免的信号：Token 默认（或主配置）的豁免与各服务、实例覆盖的交集。
+	exempt map[string]signalSet
 }
 
 func (i *limitIndex) limited(token string) bool {
@@ -285,6 +402,16 @@ func (i *limitIndex) limited(token string) bool {
 		return limited
 	}
 	return i.global
+}
+
+// exemptAll 判断这个 Token 的这种信号是否对所有服务都豁免，可以在入口直接放行。
+// 有服务覆盖改变了豁免时返回假，由 limit 逐个服务判断。
+func (i *limitIndex) exemptAll(token string, recordType define.RecordType) bool {
+	set, ok := i.exempt[token]
+	if !ok {
+		set = i.globalExempt
+	}
+	return set.has(recordType)
 }
 
 func (i *limitIndex) anyLimited() bool {
@@ -307,25 +434,34 @@ func newLimitIndex(global Config, decoded []tokenConfig) *limitIndex {
 		hasDefault     bool
 		defaultLimited bool
 		scopedLimited  bool
+		defaultExempt  signalSet
+		scopedExempt   signalSet
 	}
 
 	states := make(map[string]*tokenState, len(decoded))
 	for _, item := range decoded {
 		state, ok := states[item.token]
 		if !ok {
-			state = &tokenState{}
+			state = &tokenState{defaultExempt: global.exempt, scopedExempt: allSignals}
 			states[item.token] = state
 		}
 		if item.typ == define.SubConfigFieldDefault {
 			state.hasDefault = true
 			state.defaultLimited = item.config.limited()
+			state.defaultExempt = item.config.exempt
 			continue
 		}
 		state.scopedLimited = state.scopedLimited || item.config.limited()
+		state.scopedExempt &= item.config.exempt
 	}
 
 	// 只记录能确定答案的 Token，其余的由 limited 回落到主配置。
-	index := &limitIndex{global: global.limited(), tokens: make(map[string]bool, len(states))}
+	index := &limitIndex{
+		global:       global.limited(),
+		tokens:       make(map[string]bool, len(states)),
+		globalExempt: global.exempt,
+		exempt:       make(map[string]signalSet, len(states)),
+	}
 	for token, state := range states {
 		switch {
 		case state.scopedLimited:
@@ -333,6 +469,7 @@ func newLimitIndex(global Config, decoded []tokenConfig) *limitIndex {
 		case state.hasDefault:
 			index.tokens[token] = state.defaultLimited
 		}
+		index.exempt[token] = state.defaultExempt & state.scopedExempt
 	}
 	return index
 }
@@ -439,15 +576,42 @@ func newTierConfigs(
 	configs := confengine.NewTierConfig()
 	configs.SetGlobal(global)
 
-	decoded := make([]tokenConfig, 0, len(customized))
+	type pendingConfig struct {
+		custom processor.SubConfigProcessor
+		config Config
+		exempt *signalSet
+	}
+	pendings := make([]pendingConfig, 0, len(customized))
+	// 各 Token 默认配置的豁免，没写时沿用主配置；服务、实例覆盖没写时沿用它，见 exemptConfig。
+	defaultExempt := make(map[string]signalSet)
 	for _, custom := range customized {
-		config, err := decodeConfig(custom.Config.Config)
+		config, exempt, err := decodeConfig(custom.Config.Config)
 		if err != nil {
 			logger.Errorf(
 				"failed to decode traffic limiter config, token=%s, type=%s, id=%s, error=%v",
 				custom.Token, custom.Type, custom.ID, err,
 			)
 			continue
+		}
+		if custom.Type == define.SubConfigFieldDefault {
+			defaultExempt[custom.Token] = global.exempt
+			if exempt != nil {
+				defaultExempt[custom.Token] = *exempt
+			}
+		}
+		pendings = append(pendings, pendingConfig{custom: custom, config: config, exempt: exempt})
+	}
+
+	decoded := make([]tokenConfig, 0, len(pendings))
+	for _, pending := range pendings {
+		custom, config := pending.custom, pending.config
+		switch inherited, ok := defaultExempt[custom.Token]; {
+		case pending.exempt != nil:
+			config.exempt = *pending.exempt
+		case ok:
+			config.exempt = inherited
+		default:
+			config.exempt = global.exempt
 		}
 		configs.Set(custom.Token, custom.Type, custom.ID, config)
 		decoded = append(decoded, tokenConfig{token: custom.Token, typ: custom.Type, config: config})
@@ -501,19 +665,23 @@ func decodeMainConfig(conf map[string]any) (Config, RedisConfig, error) {
 		config = Config{}
 	}
 	config.Weights = config.Weights.normalized()
+	if exempt := decodeExempt(conf); exempt != nil {
+		config.exempt = *exempt
+	}
 	return config, main.Redis.normalized(), nil
 }
 
-func decodeConfig(conf map[string]any) (Config, error) {
+// decodeConfig 解出一条子配置。第二个返回值是 exempt_signals，没写时为 nil，由调用方按层级继承。
+func decodeConfig(conf map[string]any) (Config, *signalSet, error) {
 	var config Config
 	if err := mapstructure.Decode(conf, &config); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 	if err := config.Validate(); err != nil {
-		return Config{}, err
+		return Config{}, nil, err
 	}
 	config.Weights = config.Weights.normalized()
-	return config, nil
+	return config, decodeExempt(conf), nil
 }
 
 type trafficLimiter struct {
@@ -671,6 +839,10 @@ func (p *trafficLimiter) Process(record *define.Record) (*define.Record, error) 
 	if !view.index.limited(token) {
 		return nil, nil
 	} // 未开限流的 Token 直接短路：不算逻辑字节、不碰 Redis
+	if view.index.exemptAll(token, record.RecordType) {
+		observeExempt(record.RecordType)
+		return nil, nil
+	} // 豁免的信号同样在入口短路：大流量的 metrics 全量保留，也不付 Sizer 的遍历开销
 
 	sizes, err := p.sizer.Sizes(record)
 	if err != nil {
@@ -708,16 +880,17 @@ func (p *trafficLimiter) Process(record *define.Record) (*define.Record, error) 
 		}
 	}
 
+	// 错误原文会经 Receiver 回写给客户端并打进日志，不能带 Token：它是数据上报的凭证。
 	if len(decision.oversized) > 0 {
 		return nil, errors.Errorf(
-			"traffic limiter rejected the request, token [%s], record_type [%s], services [%s], "+
+			"traffic limiter rejected the request, record_type [%s], services [%s], "+
 				"request exceeds burst_bytes for services [%s]",
-			token, record.RecordType.S(), strings.Join(decision.rejected, ","), strings.Join(decision.oversized, ","),
+			record.RecordType.S(), strings.Join(decision.rejected, ","), strings.Join(decision.oversized, ","),
 		)
 	}
 	return nil, errors.Errorf(
-		"traffic limiter rejected the request, token [%s], record_type [%s], services [%s]",
-		token, record.RecordType.S(), strings.Join(decision.rejected, ","),
+		"traffic limiter rejected the request, record_type [%s], services [%s]",
+		record.RecordType.S(), strings.Join(decision.rejected, ","),
 	)
 }
 
@@ -761,20 +934,21 @@ func (p *trafficLimiter) limit(
 	)
 	result.rejected = make([]string, 0)
 	for service, size := range sizes {
-		config := configs.Get(token, service, "")
-		if config == nil {
-			return limitDecision{}, errors.Errorf(
-				"traffic limiter config not found, token [%s], service [%s]", token, service,
-			)
+		serviceConfig, ok := configs.Get(token, service, "").(Config)
+		if !ok {
+			// 装载时总会设置全局配置，这里只是兜底。配置问题只降级、不中断：放行，而不是返回错误被当成 429。
+			errorMissingConfig(service)
+			result.accepted = true
+			continue
 		}
 		p.activity.Touch(token, service, now)
 		key := serviceKey{token: token, service: service}
-		if size <= 0 {
+		if size <= 0 || serviceConfig.exempt.has(recordType) {
+			// 同一 Token 下有的服务豁免、有的不豁免（服务覆盖改变了 exempt_signals）时入口没法整体短路，在这里逐个判断。
 			result.accepted = true
 			continue
 		}
 
-		serviceConfig := config.(Config)
 		if !serviceConfig.limited() {
 			p.quota.Delete(key)
 			result.accepted = true
@@ -855,6 +1029,19 @@ func (p *trafficLimiter) admitAfterLease(syncer *quotaSyncer, pendings []pending
 	if len(refills) > 0 {
 		syncer.request(refills, false)
 	}
+}
+
+var lastMissingConfigLog atomic.Int64
+
+// errorMissingConfig 记录找不到服务额度配置的兜底分支，全进程限频，不带 Token。
+func errorMissingConfig(service string) {
+	now := time.Now().UnixNano()
+	previous := lastMissingConfigLog.Load()
+	if now-previous < redisFailureLogInterval.Nanoseconds() ||
+		!lastMissingConfigLog.CompareAndSwap(previous, now) {
+		return
+	}
+	logger.Errorf("traffic limiter config not found for service [%s], the request is accepted", service)
 }
 
 func observeTrafficBytes(

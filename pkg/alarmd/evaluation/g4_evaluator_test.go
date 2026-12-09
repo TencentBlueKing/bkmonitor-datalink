@@ -296,6 +296,33 @@ func compiledG4Plan(t *testing.T, kind string, config map[string]any, projection
 func compiledG4PlanWithTrigger(t *testing.T, kind string, config map[string]any, projection strategy.AlgorithmInputProjection, windowSize, requiredAnomalies uint32) *strategy.CompiledPlan {
 	t.Helper()
 	requirements := []strategy.AlgorithmInputRequirement{g4Requirement(t, "primary", strategy.AlgorithmInputPrimary, -60, 0, nil, projection)}
+	if kind != strategy.DetectorKindSimpleRingRatio && strategy.IsTraditionalComparison(kind) {
+		// Its history as the traditional comparisons read it: one dependency
+		// a group of offsets, named by them, over the primary's query
+		// (TraditionalHistoryGroups), as the compiler requires it.
+		payload, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parameters strategy.TraditionalComparisonParameters
+		if err := json.Unmarshal(payload, &parameters); err != nil {
+			t.Fatal(err)
+		}
+		offsets, err := strategy.TraditionalHistoryOffsets(kind, parameters, strategy.RingHistoryInterval(60, 60))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, group := range strategy.TraditionalHistoryGroups(kind, offsets) {
+			points := make([]strategy.AlgorithmNamedInputPoint, len(group))
+			for index, offset := range group {
+				points[index] = strategy.AlgorithmNamedInputPoint{Name: strategy.TraditionalHistoryName(offset), OffsetSeconds: offset}
+			}
+			requirement := g4Requirement(t, strategy.TraditionalHistoryDataset(kind, group), strategy.AlgorithmInputDependency,
+				-(group[len(group)-1] + 60), -group[0], points, projection)
+			requirement.LogicalQueryRef = requirements[0].LogicalQueryRef
+			requirements = append(requirements, requirement)
+		}
+	}
 	if kind == strategy.DetectorKindSimpleRingRatio {
 		requirements = append(requirements, g4Requirement(t, "previous", strategy.AlgorithmInputDependency, -120, -60,
 			[]strategy.AlgorithmNamedInputPoint{{Name: "previous", OffsetSeconds: 60}}, projection))

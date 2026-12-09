@@ -41,15 +41,19 @@ type PlanCarryFact struct {
 	// ActivatedAt is the start of the earliest Segment of the unbroken run of
 	// Segments that ran the Plan under this generation since it last warmed
 	// up (ForceWarming: it was new, its generation moved, or it came back
-	// from a hold), and CarriedFrom the carry that activation recorded. An
+	// from a hold with its Query Group), and CarriedFrom the carry that
+	// activation recorded. An
 	// edit of another Plan of the group opens a new Segment and records this
 	// Plan again without a carry, since its generation did not move, and
 	// neither changes the Plan's own history; a return from a hold keeps the
 	// generation, carries nothing, and is the activation. ActivationFound is
-	// whether that activation is in the timeline; when it is not (the walk
-	// reaches the oldest Segment held, which pruning may have cut),
-	// ActivatedAt is the earliest start still held and the activation may be
-	// older.
+	// whether that activation is in the timeline. When it is not, ActivatedAt
+	// is where the Plan's run in this timeline starts and the activation is
+	// older: the walk reached the oldest Segment held, which pruning may have
+	// cut, or the run began with a record that neither warmed up nor carried -
+	// the Plan moved in from another Query Group under the same generation,
+	// its State run on from there, or back in this one, reopened after a
+	// retirement, from the group it ran in through the hole.
 	StateGeneration  execution.StateGeneration `json:"state_generation"`
 	ActivatedAt      execution.EvaluationTime  `json:"activated_at"`
 	ActivationFound  bool                      `json:"activation_found"`
@@ -131,14 +135,18 @@ func (repository *RedisCatalogRepository) PlanCarries(ctx context.Context, query
 		}
 		// Walk back to the record that activated the Plan: the one that
 		// forced it to warm up - a new Plan, a moved generation nothing was
-		// carried into, a return from a hold - or the one that carried its
-		// state into a moved generation, which does not warm up. A return
-		// from a hold keeps the generation and carries nothing across the
-		// hole, so the generation alone would walk past it. A Segment that
-		// does not run the Plan under this generation also ends the walk.
+		// carried into, a return from a hold with its Query Group - or the
+		// one that carried its state into a moved generation, which does not
+		// warm up. A return from a hold keeps the generation and carries
+		// nothing across the hole, so the generation alone would walk past
+		// it. A Segment that does not run the Plan under this generation also
+		// ends the walk, and so does one that reopened the timeline after a
+		// retirement: a record there that did not warm up is a Plan that ran
+		// through the hole under another Query Group, and what its State went
+		// through there is not in this timeline.
 		activated, activation := open, record
 		for !activation.Fact.Selected.ForceWarming && activation.Fact.Selected.Carry == nil {
-			if activated == 0 {
+			if activated == 0 || timeline.Segments[activated].ReactivatedAfter != nil {
 				break
 			}
 			earlier, ran := planRecordIn(timeline.Segments[activated-1], key)
@@ -147,7 +155,7 @@ func (repository *RedisCatalogRepository) PlanCarries(ctx context.Context, query
 			}
 			activated, activation = activated-1, earlier
 		}
-		fact.ActivationFound = activation.Fact.Selected.ForceWarming || activation.Fact.Selected.Carry != nil || activated > 0
+		fact.ActivationFound = activation.Fact.Selected.ForceWarming || activation.Fact.Selected.Carry != nil
 		fact.ActivatedAt = timeline.Segments[activated].Schedule.Segment.Start
 		if carry := activation.Fact.Selected.Carry; carry != nil {
 			source := &PlanCarrySource{StateGeneration: carry.From, Levels: append([]uint32{}, carry.Levels...)}

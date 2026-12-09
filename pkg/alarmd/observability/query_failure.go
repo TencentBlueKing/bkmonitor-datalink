@@ -37,6 +37,9 @@ type QueryFailureFacts struct {
 	// slice ran out of time, how that slice ended: split_failed or not_split
 	// (InputSliceTimeoutOutcomes); empty otherwise.
 	SliceTimeout string
+	// SliceTimeoutCause is who timed that slice's read out
+	// (InputSliceTimeoutCauses); empty with SliceTimeout.
+	SliceTimeoutCause string
 }
 
 // QueryRequestFacts is execution.RequestFacts as a line renders it.
@@ -371,6 +374,17 @@ type PhysicalQueryAnswer struct {
 	Outcome                string
 	Elapsed                time.Duration
 	Bytes, Series, Records uint64
+	// Wait and Body split Elapsed of a query whose response's headers came
+	// back (Answered), whatever its outcome: the time before them, the
+	// provider computing the query, and after them, the answer carried, read
+	// and decoded.
+	Answered   bool
+	Wait, Body time.Duration
+	// FrameWaitConsumer and FrameWaitReader are what a shared-schema answer
+	// decoded to its end waited, each side of its frames for the other: its
+	// frame reader, a frame parsed, for the Slot to take it, and the Slot for
+	// the next frame. Zero for any other answer.
+	FrameWaitConsumer, FrameWaitReader time.Duration
 }
 
 // How a physical query ended, closed. A timeout is split by whose deadline

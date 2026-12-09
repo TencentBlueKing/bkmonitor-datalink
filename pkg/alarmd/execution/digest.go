@@ -35,6 +35,9 @@ type duePlanDigestEntry struct {
 	ScheduleRevision            PlanScheduleRevision      `json:"schedule_revision"`
 	CompletionDeadlineUnixMilli int64                     `json:"completion_deadline_unix_milli"`
 	Levels                      []duePlanDigestLevel      `json:"levels"`
+	// RealtimeItem is a realtime Plan's item, omitted for every other Plan,
+	// whose entry is the bytes it always was.
+	RealtimeItem *contract.RealtimeItemKey `json:"realtime_item,omitempty"`
 }
 
 // DeriveSnapshotUnavailableDuePlanSetDigest identifies the due Plan set of a
@@ -113,6 +116,7 @@ func DeriveDuePlanSetDigest(plans []DuePlan, requirements []DataRequirement) (Du
 			TriggerFingerprint: fingerprints.Trigger, StateGeneration: plan.StateGeneration,
 			StateApplyEpoch: plan.StateApplyEpoch, ScheduleRevision: plan.ScheduleRevision,
 			CompletionDeadlineUnixMilli: plan.CompletionDeadlineUnixMilli, Levels: levelEntries,
+			RealtimeItem: plan.RealtimeItem,
 		}
 	}
 	sort.Slice(entries, func(left, right int) bool {

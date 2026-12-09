@@ -38,7 +38,7 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 		p := request.ExpiredRange
 		observability.EmitTargetFlow(ctx, "expired_range_returned", observability.TraceFields{}, observability.TargetFlowFacts{Decision: outcome, RangeFirst: int64(p.First.Contract.Slot.EvaluationTime), RangeLast: int64(p.Last.Contract.Slot.EvaluationTime), RangeCount: p.Count, RangeDigest: p.Digest, NextSlot: int64(p.Next), Completed: result.Completed})
 	}()
-	owner := &streamedExecution{coordinator: coordinator, request: request}
+	owner := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request}}
 	defer owner.releaseProvisional()
 	if err := owner.retainTargets(ctx, len(request.DuePlanTargets.Plans), request.ExpiredRange); err != nil {
 		return execution.SlotExecutionResult{}, err
@@ -73,7 +73,7 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 	}
 	finalization := execution.QueryFreeFinalization{Contract: request.Contract,
 		Mode: mode, ReasonCode: request.ExpiredRange.CompletionReason(),
-		Targets: request.DuePlanTargets.Clone(), Cause: execution.CauseExpiredReplay}
+		Targets: request.DuePlanTargets.Clone(), Cause: execution.ExpiredReplayCause(request)}
 	if err := finalization.Validate(request); err != nil {
 		return execution.SlotExecutionResult{}, err
 	}
@@ -109,7 +109,12 @@ func (coordinator *SlotExecutionCoordinator) commitExpiredRange(ctx context.Cont
 		return execution.SlotExecutionResult{}, err
 	}
 	if result.Status != execution.ProgressCommitted {
-		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: range %w", progressNotCommitted(result.Status))
+		// A conflict names the fact that refused the range, as a commit's does.
+		refused := progressNotCommitted(result.Status)
+		if result.Conflict != "" {
+			refused = fmt.Errorf("%w: %s", refused, result.Conflict)
+		}
+		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: range %w", refused)
 	}
 	completed := expiredRangeCompletedFor(request)
 	if !result.AlreadyCommitted {

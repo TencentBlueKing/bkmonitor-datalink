@@ -11,6 +11,7 @@ package fleet
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -66,5 +67,30 @@ func TestAnObjectKeepsTheRangesItsLatestRoundAsked(t *testing.T) {
 	}
 	if got.Total != 6 || !reflect.DeepEqual(digests, []string{"query-a", "query-b", "query-c", "query-d"}) {
 		t.Fatalf("six primaries kept %v of %d, want the first four in digest order of six", digests, got.Total)
+	}
+}
+
+// A realtime Query Group's round asks a physical query of each Plan, all of
+// one period: a thousand of them are kept as four, in digest order, with the
+// count of the thousand (016 B3) - what an object keeps does
+// not grow with its Plans.
+func TestARealtimeRoundOfAThousandPlansKeepsFourRangesAndTheirCount(t *testing.T) {
+	d := newDefectTracker(t, "qg-realtime")
+	ranges := make([]observability.QueryRangeFacts, 1000)
+	for index := range ranges {
+		ranges[index] = observability.QueryRangeFacts{Digest: fmt.Sprintf("query-%04d", 999-index), AskedSeconds: 60, AcceptedSeconds: 60}
+	}
+	d.tick()
+	d.tracker.Observe(context.Background(), observability.Observation{Component: observability.ComponentAccess,
+		Stage: observability.StageQueryCompleted, Result: observability.ResultSuccess, QueryRanges: ranges,
+		Trace: observability.TraceFields{QueryGroupKey: d.group, StrategyID: "410", BusinessID: "2", EvaluationTime: 60}})
+	got, known := d.tracker.QueryRanges(d.group)
+	if !known || got.Total != 1000 || len(got.Ranges) != MaxQueryRanges {
+		t.Fatalf("a thousand primaries kept %d of %d (%v), want %d of 1000", len(got.Ranges), got.Total, known, MaxQueryRanges)
+	}
+	for index, item := range got.Ranges {
+		if item.Digest != fmt.Sprintf("query-%04d", index) || item.AskedSeconds != 60 || item.AcceptedSeconds != 60 {
+			t.Fatalf("range %d: %+v, want query-%04d of one period", index, item, index)
+		}
 	}
 }

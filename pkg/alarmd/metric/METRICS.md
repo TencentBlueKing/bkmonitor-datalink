@@ -41,6 +41,12 @@ Labels: `outcome`
 
 Bytes of each physical query's answer as read. By outcome: ok, timeout_alarmd_deadline (alarmd's own deadline: the round's, its transport, its body read or its delivery), upstream_504 (the provider answered that its backend ran out of time, 504 or 408), unavailable (no usable answer for another reason) and rejected (the provider refused the query). Counted where access_query_duration_seconds is.
 
+## alarmd_access_query_answer_phase_seconds
+
+Labels: `outcome`, `phase`
+
+Seconds of each physical query whose response's headers came back, by its outcome (as answer_seconds) and phase: wait, until the headers - the query service writes them once the query is computed; body, after them - the answer carried, read and decoded (a shared-schema answer's encoding past its first frame among it). Within one outcome a query's two phases add up to its answer_seconds; a query no response came back to is in neither.
+
 ## alarmd_access_query_answer_records
 
 Labels: `outcome`
@@ -69,6 +75,18 @@ Labels: `reason`
 
 Physical queries that did not answer, by what their last failed attempt says: timeout, refused (the backend answered no), not_found (its status names something that does not exist), transport, decode (the answer broke the wire contract), other, sample_limit (the backend refused the query as reading more samples than it serves in one query, VM_SAMPLE_LIMIT; which Query Group it was is on the fleet's page). Closed set.
 
+## alarmd_access_query_points_dropped_total
+
+Labels: `reason`
+
+Points the normalization of a query's answer let go rather than evaluate, by reason: outside_range_before and outside_range_after, a point before the range the query accepts or at or after its end; row_missing_columns, a trends range row without the time or value column. Not zero where the provider looks back further than asked: read its baseline, and each Slot's own on its completion line (points_dropped).
+
+## alarmd_access_query_request_end_total
+
+Labels: `outcome`
+
+Query requests sent, by how their end was asked: trimmed, a second before the window's end - the provider takes its range's end in, and the point there is the next round's, let go as outside_range_after; every grid point being a whole second, no other point is left out. Asked at the window's end: step_not_whole_seconds, a step whose grid need not be whole seconds; not_time_align, a query not aligned to the provider's grid; source_not_eligible, a clause not a metric time series read from VictoriaMetrics (logs, events, APM, bk_data, PromQL - the control process's trends ranges among them), whose last bucket a range ending earlier would cut short. A trimmed request leaves the point at the end out; a provider that rounds a long range's end up to its step may still answer it, let go as outside_range_after as before.
+
 ## alarmd_access_response_codec_total
 
 Labels: `codec`, `negotiation`, `completion`
@@ -80,6 +98,12 @@ Completed physical HTTP responses by bounded wire codec, client negotiation and 
 Labels: `code`, `outcome`
 
 UQ responses carrying a top-level status code, by that code and what this deployment did with the response. An allowed outcome means the series travelled with the code and was kept, which happens when an expression computes an answer without reading any table; nothing else can report that a deployment is running on a fallback answer rather than on data. The code set is closed by UQ's own constants and an unrecognised code counts as OTHER.
+
+## alarmd_access_shared_frame_wait_seconds_total
+
+Labels: `side`
+
+Seconds the two sides of shared-schema answers' frames waited for each other, over the answers decoded to their end, by the side waited on: consumer, the frame reader with a frame read and parsed waiting for the Slot to take it - the Slot handing series on is the slower, and a faster decode leaves its time as it is; reader, the Slot waiting for the reader's next frame - the answer's reading and decoding is on the Slot's path. Read against access_query_answer_phase_seconds{phase="body"}. An answer that failed is in neither.
 
 ## alarmd_activation_blocked_query_groups
 
@@ -160,6 +184,10 @@ What the copy holds: known (fingerprints with a word) and queued (waiting for a 
 Labels: `answer`
 
 The recovery gate's and the no-data end's lookups by how the copy answered: own_sent (this process's acknowledged ABNORMAL), search_hit (an active alert the link's search found within 5 minutes), search_miss (two misses at least 2 minutes apart, within an hour), young_miss (one run of misses shorter than that: held, not judged), unknown (no current word: queued for the next pass, held meanwhile), full (unknown and not queued, the copy at its bound), link_unsupported (unknown while the link answers it cannot search: queued for the retry, held meanwhile).
+
+## alarmd_active_copy_misses_forgotten_total
+
+Misses the copy let go of, judged or young, for the strategies of a Query Group this process let go of (moved away or declined): given back after another owner held it, an alert that owner opened is asked of the link again rather than read as missed for up to an hour.
 
 ## alarmd_active_copy_pass_total
 
@@ -257,11 +285,23 @@ Labels: `version`, `commit`, `schema_version`
 
 alarmd build information.
 
+## alarmd_canonical_encoder_checked_total
+
+Labels: `encoder`
+
+Calls of a direct encoder of the canonical form checked against the canonical encoding, by encoder (as canonical_encoder_divergences_total): what that count is out of.
+
+## alarmd_canonical_encoder_divergences_total
+
+Labels: `encoder`
+
+Calls of a direct encoder of the canonical form whose bytes differed from the canonical encoding's, by encoder: closed_type, a closed type's plan; dimension_fields, a dimension identity's fields; record_parts, a series' shared record parts; scalar, a number or literal a query answered with. One call in 1024 of each is checked (record_parts: one series digest in 4096). Should be 0. Not 0 is an encoder that gave some input other bytes than the canonical encoding does: this process has turned it off and takes the canonical encoding since, and the digests it gave before - State mutation digests, the skip's decisions, event identities - may be wrong. The canonical_encoder line names the encoder, the Go type, what was compared and the field path at the first byte that differs: the encoder is fixed there. A dimension_fields or scalar difference is named, field and all, on that encoder's own line; one in record_parts' own map and string writes is said only on the record_parts line, which compares digests (compared=digest): the series digest differs as a whole, no path.
+
 ## alarmd_canonical_encoding_calls_total
 
 Labels: `outcome`
 
-Canonical encodings by what the single-pass form did with them: served, or declined back to the established path.
+Canonical encodings by what answered them: planned, a closed type's value written from its type's plan; served, the single-pass form; or declined, by it back to the established path.
 
 ## alarmd_canonical_encoding_records_shadow_total
 
@@ -315,6 +355,12 @@ Labels: `source`
 
 Plans in the Catalog the leader last built that detect no-data, by where their expected set comes from: the target's hosts, the groups the item has seen, or the item as a whole. Only accepted Plans are here; one a no-data reason withheld is in catalog_withheld_objects under that reason. Read the two together, because a count of what is working answers nothing on its own: these three plus catalog_withheld_objects summed over NO_DATA_CONFIG_INVALID and NO_DATA_ROSTER_UNSUPPORTED, across every disposition, are the items that asked for no-data detection. Summing that reason over every disposition is not optional - a strategy refused for the first time is CONFIG_REJECTED and the same one is STALE_CONFIG once its last good Plan is retained, so reading one disposition loses it on the round it changes state. Reported by the leader only.
 
+## alarmd_catalog_noted_objects
+
+Labels: `reason`
+
+Source objects the Catalog the leader last built runs with a note on their configuration (CONFIG_NOTED), by reason: a part read otherwise than written, the way the platform's own reader reads it, or one that runs as written and cannot do what it appears to, a REAL_TIME item polled rather than read in process among them. These objects are Plans and detect; they are not in catalog_withheld_objects, which counts what did not run. The reason is the control plane's own word, as there. Most reasons are absent from a scrape that had no objects under them; a few are published at zero regardless, because their zero is a claim somebody acts on. Summed, these equal catalog_objects{disposition="CONFIG_NOTED"}. Reported by the leader only.
+
 ## alarmd_catalog_objects
 
 Labels: `disposition`
@@ -361,7 +407,7 @@ Strategies the source listed again after their Plan had already left the Catalog
 
 Labels: `disposition`, `reason`
 
-Source objects the Catalog the leader last built did not turn into a Plan, by what happened to them and why. The disposition alone cannot be acted on: a CONFIG_REJECTED strategy has stopped detecting, a STALE_CONFIG one is still running its last good Plan, and the reason names the configuration that caused either. The reason is the control plane's own word, carried as written -- a reason added at its site appears here under its name the first scrape it has an object -- while a disposition this build does not name is counted under other, so the partition keeps adding up. Most pairs are absent from a scrape that had no objects under them; a few are published at zero regardless, because their zero is a claim somebody acts on and a claim that reads the same as 'this build does not produce that reason' is not one. Every pair reading zero is the expected state and is also what 'nothing was computed' looks like, so read it against catalog_objects: these pairs partition every object that is not ACCEPTED, the same pass produces both, and a zero that adds up against that sum is a zero that was computed. Reported by the leader only.
+Source objects the Catalog the leader last built did not run, by what happened to them and why: every disposition but ACCEPTED and CONFIG_NOTED, whose objects run and are in catalog_noted_objects. The disposition alone cannot be acted on: a CONFIG_REJECTED strategy has stopped detecting, a STALE_CONFIG one is still running its last good Plan, and the reason names the configuration that caused either. The reason is the control plane's own word, carried as written -- a reason added at its site appears here under its name the first scrape it has an object -- while a disposition this build does not name is counted under other, so the partition keeps adding up. Most pairs are absent from a scrape that had no objects under them; a few are published at zero regardless, because their zero is a claim somebody acts on and a claim that reads the same as 'this build does not produce that reason' is not one. Every pair reading zero is the expected state and is also what 'nothing was computed' looks like, so read it against catalog_objects: these pairs partition every object that is neither ACCEPTED nor CONFIG_NOTED, the same pass produces both, and a zero that adds up against that sum is a zero that was computed. Reported by the leader only.
 
 ## alarmd_cli_auth_total
 
@@ -603,6 +649,10 @@ Labels: `function`
 
 Control rounds this process ran as a fallback Leader without a second-tier function, by function: the functions only the preferred control process runs, which detection never depends on. Non-zero while a Worker holds the control lease for want of a control process; it stops when control is handed back.
 
+## alarmd_control_view_heard_age_seconds
+
+Seconds since anything last came from the Leader on this Worker's view stream - a publication or a heartbeat's reply - NaN before anything did. A Runner admits an attempt from the view without a fence check only while this is within the heartbeat interval plus the lease renewal interval; past it every attempt checks its fence with the store, as before. view_client_connected says nothing of this: a stream the Leader stopped answering stays connected until the idle timeout.
+
 ## alarmd_dataset_record_ids_derived_outside_window_total
 
 Record ids of columnar Dataset points derived outside a window: read from a run that keeps no ids when no window has derived them, each derived for the read. Every reader of a Slot's inputs reads them in the window that evaluates its series, from ids derived once a point, so this stays near zero; a rising count is a reader outside a window paying a SHA-256 per read. A folded series' records are read once a point here, and a diagnostic query derives its own and is not counted.
@@ -633,7 +683,7 @@ Turns a Query Group lost because the dispatcher still held it from a previous ro
 
 Labels: `outcome`, `cohort`
 
-Query Groups a dispatcher queue turned away, by what happened and by the cohort of the Query Group's shortest due interval. normal_queue_full is an arrival the full ready queue held back, the walk resuming from it once a dispatch frees a place; normal_queue_evicted is the entry expiring last that a full ready queue gave up for an arrival expiring earlier; delayed_not_better and delayed_evicted are the same two on the recovery queue, ordered by readiness. Queues order by deadline, so the short cohorts should never be the ones held back or evicted: a 10s or 15s series rising here is the ordering not being applied. This is not dispatch_crowded_out_total, which counts an object still busy from its previous round.
+Query Groups a dispatcher queue turned away, by what happened and by the cohort of the Query Group's shortest due interval. normal_queue_full is an arrival the full ready queue held back, the walk resuming from it once a dispatch frees a place; normal_queue_evicted is the entry expiring last that a full ready queue gave up for an arrival expiring earlier; delayed_not_better and delayed_evicted are the same two on the recovery queue, ordered by readiness, which also holds a first round within two seconds of the instant it is due at. Queues order by deadline, so the short cohorts should never be the ones held back or evicted: a 10s or 15s series rising here is the ordering not being applied. This is not dispatch_crowded_out_total, which counts an object still busy from its previous round.
 
 ## alarmd_dispatch_rotation_total
 
@@ -717,7 +767,7 @@ Named outputs on the detection snapshots of ABNORMAL events, one per output per 
 
 Labels: `result`
 
-Detection snapshots built onto events, by result: whole; truncated (past the snapshot's size bound, the algorithm facts of the least severe levels were dropped; its ref_values and windows never are); dropped (the snapshot was past its size bound with no algorithm facts left to drop, so the event was sent without it - detection is never held for it). Only the ABNORMAL and RECOVERY events of strategies with named outputs carry one. Counted once per event built, where it is built and before the output sends it, so this is snapshots built, not sent; a retried Slot counts again. Every result exists from the start.
+Detection snapshots built onto events, by result: whole; truncated (past the snapshot's size bound, the algorithm facts of the least severe levels were dropped; its ref_values and windows never are); dropped (the snapshot was past its size bound with no algorithm facts left to drop, so the event was sent without it - detection is never held for it); without_inputs (the snapshot of an item detected over several inputs built without them, its detection not handing each over: never expected, and its content names the values by reference). Only the ABNORMAL and RECOVERY events of strategies with named outputs, and of items detected over several inputs, carry one. Counted once per event built, where it is built and before the output sends it, so this is snapshots built, not sent; a retried Slot counts again. Every result exists from the start.
 
 ## alarmd_execute_return_total
 
@@ -835,6 +885,12 @@ Labels: `result`
 
 Reads of where an object's Plans' Runtime State comes from (plan_carries on an object detail), from the Query Group's timeline, by result: read; no_open_segment (the timeline holds no open Segment, so the object runs no Plan here now); failed (the timeline or an output context it names did not read back: the detail answers plan_carries_unavailable read_failed). Made on request only.
 
+## alarmd_fleet_plan_segments_reads_total
+
+Labels: `result`
+
+Reads of an object's Plans' segment marks (plan_segments on an object detail), on request only, by result: read; no_open_segment (no open Segment, no Plan runs); failed (the timeline or a mark's MGET did not answer).
+
 ## alarmd_fleet_query_cooldown_objects
 
 Visible objects isolated by external source_backend query cooldown, including expired permits awaiting a real query; demoted objects are counted, since holding a cooldown is what demotes an object. Lower bound when the anomaly or demoted list is truncated or fleet coverage is incomplete.
@@ -879,7 +935,7 @@ Strategies running on the replicas' objects, by state: each replica folds its ow
 
 ## alarmd_fleet_snapshot_bytes
 
-Bytes of the fleet snapshot this replica last published to the snapshot store. A fleet view on any replica reads every replica's snapshot, so one view costs about the sum of this across the fleet.
+Bytes of the fleet snapshot this replica last published to the snapshot store, as stored: compressed (gzip, about a sixth of its JSON on a replica of a cooldown pool). A fleet view on any replica reads every replica's snapshot, so one view costs about the sum of this across the fleet.
 
 ## alarmd_fleet_stalled_objects
 
@@ -905,7 +961,7 @@ Owned-list reads a summarized fleet view made because the replicas' owned digest
 
 ## alarmd_fleet_view_snapshot_bytes_total
 
-Bytes of fleet snapshots this replica read from the snapshot store to build fleet views. Divided by fleet_view_snapshot_loads_total it is the true per-view read size.
+Bytes of fleet snapshots this replica read from the snapshot store to build fleet views, as stored: compressed, or the JSON of a replica on a build before the snapshots were compressed. Divided by fleet_view_snapshot_loads_total it is the true per-view read size.
 
 ## alarmd_fleet_view_snapshot_loads_total
 
@@ -948,6 +1004,18 @@ How long a planned handover waited for the moved Query Group's running Slot befo
 Labels: `outcome`
 
 Planned handovers - a Query Group this Worker is no longer desired for - by how the wait for its running Slot ended before the lease was released. idle: nothing was running, the release did not wait. finished: the Slot returned and the lease was released after its commit boundary. lease_ended: the lease stopped renewing first (the grace the move gave it ran out, or the store refused it), so the Slot's later writes are refused and the next owner may send its events again. stopped: the process began stopping while it waited, and the Slot was waited for within the shutdown timeout. Every outcome has a series at startup. Read finished against lease_ended for whether handovers complete inside the grace; output_unapplied_total says whether a duplicate followed. Reader: the release acceptance, from /metrics after each deploy.
+
+## alarmd_handover_ledger_open_alerts_total
+
+Labels: `direction`
+
+Open alerts the handover ledgers carried, by direction: exported (written for the next owner) and imported (taken from the previous one into the recovery gate's record; one the record already held from a later ABNORMAL is not counted). Both series exist from startup. Reader: the release acceptance, from /metrics after each deploy.
+
+## alarmd_handover_ledger_total
+
+Labels: `result`
+
+Query Groups' handover ledgers, by result: what a process that lets a Query Group go (moved away, declined, stopping, or opened and never started) writes under the Query Group's fence before it releases the lease, and its next owner reads once it holds it. It carries what the lookback had of the Query Group - its Slots on the reread ladder and its series_late state - written wherever the process runs a lookback, and the recovery gate's record of the open alerts where that gate answers from its own record (recovery_gate_source{source="own"}: without it the next owner holds every RECOVERY of an alert the previous one opened); where the gate answers from the link's copy, that part is empty. On the writer: written; empty (nothing to hand over, nothing written); write_failed (refused by the fence - the handover's grace ran out first - or Redis failed: the next owner does as before the ledger). On the reader, for each Query Group taken over - not one this process rebuilt, which it held the epoch before: loaded; absent; stale (left by an owner before the previous one, which left none: not read); unreadable; read_failed. Every result has a series at startup; loaded is read against the previous owners' written. Reader: the release acceptance, from /metrics after each deploy.
 
 ## alarmd_heap_inuse_live_bytes
 
@@ -1063,7 +1131,7 @@ The strategy closes alarmd runs through the alert link's search and close by fil
 
 ## alarmd_live_query_reserve_seconds
 
-This process's measured post-query tail, pooled across its Query Groups: a read's deadline is its consumer deadline less this (or a group's own longer tail) instead of the frozen reserve, and a round is judged short of time against that deadline. Zero before enough Slots are measured, when the frozen reserve applies.
+This process's measured post-query tail, pooled across its Query Groups - from a Slot's query returning, for a Slot read in slices its last slice returning, to the Slot returning: a read's deadline is its consumer deadline less this (or a group's own longer tail) instead of the frozen reserve, and a round is judged short of time against that deadline. Zero before enough Slots are measured, when the frozen reserve applies.
 
 ## alarmd_local_view_object_bytes
 
@@ -1201,6 +1269,24 @@ Labels: `source`, `kind`, `event`
 
 Shadow probes by source, kind - verify (the candidate a group's trials chose, read before its hold moves), midpoint (halfway between a floor and the hold), floor (the floor itself) - and what happened to them: started, passed (lookback.ProbationRounds rounds in a row clean, more near a floor a probe failed at), failed (a round different), hold_moved (the hold, the floor or the search under them moved before the probe ended), owner_lost (the group left this process). A probe whose process stops first ends with none of them: started rising while passed and failed do not is probes that never live to finish, as under rollouts more frequent than a probe's rounds. Every lowering starts as a verify probe, so verify started tracks the lowerings on their way.
 
+## alarmd_lookback_groups_forgotten_total
+
+Labels: `reason`
+
+Query Groups whose lookback state this process dropped as no longer its own, by why. The reasons: moved (the Assignment gave it to another replica), lease_lost (its lease ended), content_switch (its lease ended at a content switch, as planned), declined_hung (its execution hung past its deadline and was let go), shutdown (the process stopping), not_owned (found no longer its own as the lookback went to read it). Counted only when there was state to drop.
+
+## alarmd_lookback_handover_series_late_total
+
+Labels: `result`
+
+series_late states a Query Group's previous owner handed over, by what became of them: restored (its rung, its start and whether a plan started it taken as they were), kept_local (a sample of it here already decides it). Every cell exists from the start.
+
+## alarmd_lookback_handover_slots_total
+
+Labels: `result`
+
+Slots a Query Group's previous owner handed over still on their reread ladder, by what became of them here: restored (back on the ladder, read again at their rung's delay in the slices this process reads the Query Group in, keeping the series their stable segments do not cover, and every series supplemented that nothing has decided at the Slot or after), expired (past their rung's window when they came), not_series_late (the Query Group read directed neither by the previous owner's word nor by its own samples here), present (a Slot this process already held), no_slice_shape (a restored Slot let go with no slices known to read it in, its deepest rung's window over - it waited for them, the later Slots of its Query Group with it). no_slice_shape counts Slots counted restored already, so the cells do not sum to the Slots handed over. Every cell exists from the start.
+
 ## alarmd_lookback_pending
 
 Labels: `what`
@@ -1271,6 +1357,12 @@ Labels: `source`, `outcome`
 
 Rechecks by source and outcome, over every rung; each rung's are in /api/lookback. Only compared is a window observed; yielded, recheck_failed, partial and owner_lost are windows not observed.
 
+## alarmd_lookback_restored_dedup_series_total
+
+Labels: `source`
+
+Series the supplements of restored Slots read, by how each told whether the Slot was decided for it already: segment (a member its stable segment covered at the Slot, its State not read), persisted_version (its State read and at the Slot or after), read (its State read and short of the Slot: decided by the supplement). read against segment and persisted_version is what a handover's rereads cost in State reads. Every cell exists from the start.
+
 ## alarmd_lookback_sample_classes_total
 
 Labels: `source`, `class`
@@ -1282,6 +1374,12 @@ Completed samples by what their rungs found against the first read, by source: w
 Labels: `source`
 
 The source's Query Groups some of whose series were seen coming later than the first read.
+
+## alarmd_lookback_supplement_generation_moved_series_total
+
+Labels: `source`
+
+Of lookback_supplement_series_total{outcome="admitted"}, the pairs whose Plan's last normal Slot on this process - or replay short of time, the normal round in its place - ran under another State generation than the supplemented Slot's (014 B4 H7), by source: an edit came between the Slot and its supplement, which writes the Slot's generation's key, one the Plan no longer reads for a series its new generation has a record of - that late point is lost. An upper bound: a series the new generation has no record of yet still reads the old key (its carry), and its point is not lost. Zero without edits; growing bounds how often an edit drops a late point.
 
 ## alarmd_lookback_supplement_hold_max_seconds
 
@@ -1317,13 +1415,19 @@ Labels: `source`, `outcome`
 
 Labels: `source`, `reason`
 
-Slots of series_late Query Groups not read again, by source and why: yielded, read_failed, first_read_incomplete, multi_query, memory_refused, named_outputs.
+Slots of series_late Query Groups not read again, by source and why: yielded, read_failed, first_read_incomplete, multi_query, memory_refused, named_outputs, restored_unplanned (a Slot handed over whose queries could not be planned again), no_slice_shape (a Slot handed over let go with no slices known to read it in).
 
 ## alarmd_lookback_supplement_windows_total
 
 Labels: `source`, `outcome`
 
 Slots of series_late Query Groups read again for their late series, by source and what they came to: supplemented (the supplement ran), nothing_late, flight_busy (the group's own Slot was executing), contract_expired, kept_read_absent (the kept read did not hold the Slot's planned query, so nothing ran; SUPPLEMENT_KEPT_READ_ABSENT on the supplement's line), failed, unobserved (not read). Coverage is supplemented over supplemented and unobserved.
+
+## alarmd_lookback_uncovered_groups
+
+Labels: `reason`
+
+The Query Groups this process owns without a fresh measurement, by why. Each is counted under the first reason that holds for it, so the reasons add up to lookback_coverage owned less covered: not_seen (no first read of it has reached the lookback here), never_complete (no first read of it was whole), trial_blocking (an earlier-read trial of a Slot before its latest is still reserved where its next sample would be taken), unmeasured (samples of it were taken here, none completed as a measurement), first_sample_pending (its first sample is not due yet), resting (its rest after its latest sample is not over), awaiting_first_read (its rest is over; its next sample waits for its next formal first read). Which groups, on the replica's snapshot and on lookback.get.
 
 ## alarmd_lookback_unknown_lookback_total
 
@@ -1342,6 +1446,18 @@ Seconds since a long-running loop last finished a turn, successful or not, by lo
 Labels: `loop`
 
 How long one turn of a long-running loop took, by loop, failed turns included. control is the refresh and reconcile loop; dispatch is the scheduler's queue loop, measured up to the wait. The liveness bound on a loop is judged against the longest turn this shows.
+
+## alarmd_multi_detect_recovery_held_total
+
+Labels: `position`
+
+Recovery windows of Levels detected over several inputs that the recovery walk did not count as quiet because of undecided rounds - rounds an input of the item could not be read for - by where the undecided round stood: window_end, a window ending on one, stepped over without breaking the run of quiet windows (it delays the recovery by that round only); window_inside, a window ending on a decided round whose undecided rounds could have been anomalies enough to fire it, counted as possibly anomalous (it holds the recovery until the window holds none, so undecided rounds in every window hold it until the data improves). Counted per window per evaluation, summed over series: an alert of such an item that stays open while this rises is waiting on rounds nobody could judge, and a holes-only wait does not count here. Levels of one query never count. Every position exists from the start.
+
+## alarmd_multi_detect_undecided_total
+
+Labels: `reason`
+
+Rounds of items detected over several inputs that could not be decided, one per series whatever its Levels - the Levels share their inputs, and an input with nothing to judge at the round - not read, or read without the series - leaves every Level undecided alike - by why: input_missing, every input read whole and one holding nothing of the series at the round (a pod with no memory limit beside its CPU, say); input_partial, an input came back PARTIAL; input_error, an input was not read - timed out, unavailable, refused; input_stale and key_ambiguous are kept for inputs of different periods and for series a key does not name alone, and stay at zero while every input reads at one period by exactly the common dimensions. Such a round neither fires nor recovers its alert, and is written as a point the Level could not use. Levels of one query never count. Every reason exists from the start.
 
 ## alarmd_new_opens_total
 
@@ -1365,7 +1481,7 @@ What the no-data end index did, by outcome: sent (series whose end event the sin
 
 Labels: `hop`
 
-Plans that detect no-data, counted at each hop between the leader's Catalog and the Slot that judges them, so the hop where they stop existing is a number rather than an argument. published is what decodes back out of the bytes the leader wrote; assembled is what a worker got back from the object store for its Segment; frozen is what survived compilation into the due set; due is what the no-data round found there. Read them in that order against the leader's sum(catalog_no_data_plans): the first hop that reads zero while the one before it does not is where the section is being lost. published is reported by the leader once per publication and the rest by every worker once per Slot, so compare rates rather than raw sums across hops on different sides. published only advances when a publication is actually written, so a flat zero there means either that every publication carried none or that there was no publication at all -- read it against object_catalog_objects_total{operation="write"}, which is how you tell those apart. assembled and frozen are per Slot and directly comparable with each other and with worker_no_data_plans_seen_total over the same window. Every label is created at startup, because a hop reporting nothing and a hop reporting zero are the whole difference this family exists to show. It exists because three releases were spent proving from the call graph that every hop carries the section while production read zero at the end of it.
+Plans that detect no-data, counted at each hop between the leader's Catalog and the Slot that judges them, so the hop where they stop existing is a number rather than an argument. published is what decodes back out of the bytes the leader wrote; assembled is what a worker got back from the object store for its Segment; frozen is what survived compilation into the due set; due is what the no-data round found there. Read them in that order against the leader's sum(catalog_no_data_plans): the first hop that reads zero while the one before it does not is where the section is being lost. published is reported by the leader once per publication. assembled_bytes, assembled and frozen are reported by a worker once per freeze of a Slot's contract on its catalog, not once per Slot: the scheduler's taking of the Slot or of an expired range, its finalization, each query execution - each slice it reads and each arrival it waits for again, and each re-resolve of a recovery - and a supplement's reread each freeze it, so a Slot executed counts three at the least; a diagnostic read of a Slot (the CLI's) counts none, its catalog heard by no observer. published only advances when a publication is actually written, so a flat zero there means either that every publication carried none or that there was no publication at all -- read it against object_catalog_objects_total{operation="write"}, which is how you tell those apart. Across hops read only whether one reads zero; as a ratio, read only due against worker_no_data_plans_seen_total over the same window. Every label is created at startup, because a hop reporting nothing and a hop reporting zero are the whole difference this family exists to show. It exists because three releases were spent proving from the call graph that every hop carries the section while production read zero at the end of it.
 
 ## alarmd_object_cache_decoded_ratio
 
@@ -1511,6 +1627,22 @@ Labels: `refusal`
 
 Slots whose events the broker acknowledged and whose State write the ownership store then refused, by the refusal: the Slot stops there, Progress does not move, and the next owner redoes it from Progress and sends the same events again (same event identities). Counted where the Slot holds both facts, once per Slot. A planned handover or stop that waits for the Slot keeps this at zero; what is left is a Slot that outlived its lease - a crash, a hung Slot, a drain deadline - and a lease lost to the store. ownership_refusals_total{site="state_apply"} counts every refused State write, with or without events before it; this is the subset that sent something. Every refusal has a series at startup. Reader: the release acceptance, from /metrics after each deploy.
 
+## alarmd_ownership_assignment_sweep_scan_pages_total
+
+SCAN calls the Control Leader's Assignment sweeps made, a page of up to 500 keys each, summed over sweeps (ownership_assignment_sweeps_total): a full sweep walks the whole key space, a recheck of held records by name makes none.
+
+## alarmd_ownership_assignment_sweeps_total
+
+Labels: `trigger`, `result`
+
+Sweeps of the Assignment records by the Control Leader, by why its round swept and how it ended. trigger: term, the first round of its term, a full sweep; retired, a Query Group of the last round's set gone from this one, a full sweep; owed, a sweep the last left owed - a full sweep after a failed one, or a recheck by name of the records a live lease held (no SCAN). result: success or failed. A full sweep walks the key space with SCAN, so its cost follows the store's key count, not the records': read with ownership_assignment_sweep_scan_pages_total - pages over sweeps{trigger=term|retired} is a full sweep's walk, and an owed sweep with no pages beside it is a recheck. Every cell exists from the start.
+
+## alarmd_ownership_local_check_total
+
+Labels: `outcome`, `reason`
+
+Runner attempts' ownership checks, by how each was answered: local_pass, admitted from the lease and the installed view without a fence check; fallback_redis, checked with the store as before, by the first of the local conditions that did not hold (not_in_view, view_fields_missing - a Leader that does not send the record's fields -, not_desired, never_confirmed - the lease's first check -, generation_changed, pending_content, unconfirmed_record - the view names a content scope or timeline the lease was not confirmed with -, view_silent - nothing from the Leader within the heartbeat and renewal intervals -, fence_refused - a write's fence refused the lease since its last check -, own_lease - a lease not held under a worker session); local_refused, the lease refusing itself before any store was asked; other/other, a check under words this build has no cell for. fallback_redis is what the ownership_check_fence script count is made of; a steady Query Group reads local_pass.
+
 ## alarmd_ownership_refusals_total
 
 Labels: `site`, `refusal`
@@ -1581,11 +1713,35 @@ Labels: `completion_kind`, `cause`, `reason`, `origin`
 
 Acknowledged Slots that completed short of whole - COMPLETED_WITH_UNAVAILABLE, COMPLETED_WITH_PARTIAL_GAP - by the cause the completion carried (the most actionable of what the round hit) and that cause's reason: which Plan, Level or query it was and when are on the progress_committed line (completion_strategy, completion_level, completion_query). NONE is a completion that carried no cause. origin says whose the reason is: physical for what the round met itself - a primary input's reason always is - and carried for a stored guard's reason a Level outcome repeated on a later round (LEVEL_OUTCOME_UNKNOWN, GAP_GUARD_WARMING); the guard's origin Slot is on the progress_committed line (evaluation_reason_origin_slot). reason=QUERY_TIMEOUT,origin=physical is a timeout this round. A Slot is filed here by its cause, so one that ended PLAN_NOT_ACTIVE while its primary input was unavailable is under PRIMARY_INPUT_UNAVAILABLE: how many Slots ended PLAN_NOT_ACTIVE is slot_completed_reasons_total{reason="PLAN_NOT_ACTIVE"}, and the two families are not summed.
 
+## alarmd_progress_conflicts_total
+
+Labels: `operation`, `reason`
+
+Progress writes the record refused as a conflict, once a call, by operation - begin (a Slot's BeginSlot), commit, range (an expired range's begin or commit) - and by the fact that refused it: RANGE_IN_FLIGHT (an expired range is being written, or another range than this one), CURSOR_MOVED (the record's cursor is not at the Slot or range - a commit's progress_committed line says the Slot its completed facts derive as next and the cursor it stores), PROGRESS_MISSING (no record for a Slot or range that began), CAS_CONFLICT (the record changed under the write), IDENTITY_MISMATCH (the record names another Query Group), SEGMENT_OLDER (the Slot asked through an older Segment than its unfinished projection's), SLOT_IN_FLIGHT (an unfinished Slot where a range would begin), RANGE_MISSING (a range committed that was never begun), GRID_MOVED (the timeline's successor of a range's last Slot is no longer its proof's); UNNAMED, a conflict its path returned without a word, and OTHER, a word this build does not know - neither should be anything but zero. A conflict met on the owner's record and written again counts once, from the pass the write ended on.
+
+## alarmd_progress_projection_superseded_total
+
+Labels: `field`
+
+Fields of an unfinished Slot's projection that a later attempt's fenced BeginSlot replaced, counted once the write applied, a field each: contract, deadline (the earliest query deadline), keep_until, due_plan_targets. A supersede that changed two fields counts in both. A write refused (stale_owner, content_moved) or of unknown outcome replaced nothing and counts none, though its progress_committed line, degraded CONFIG_DRIFT, naming the fields, is written as every supersede's is. A BeginSlot made again on a conflict counts once, from the pass its write ended on.
+
+## alarmd_progress_query_free_applied_total
+
+Labels: `kind`
+
+Query-free completions (GAP_SKIPPED, SNAPSHOT_UNAVAILABLE) committed for a Slot an earlier attempt had applied whole - every Plan evaluated, its events sent and its State written - and ended before writing its Slot down, by kind, once the commit applied. Such a completion records no gap. It is how often an attempt ends between its apply and its commit.
+
+## alarmd_progress_reads_total
+
+Labels: `caller`, `source`
+
+Reads of a Query Group's Progress record by its owner, by caller - next (the slot source choosing the round's Slot), begin, commit, skip (a pruned cursor's skip), range (an expired range's begin or commit) - and by source: redis (the key was read) or cache (the record as the owner last read or wrote it under the same fence answered). A Slot whose record nothing else wrote reads the key at most once every ten rounds or five minutes; a redis read beside a begin or commit is a cold start, a new fence, or a write that met a record changed behind the owner and read it again. The Leader's, the CLI's and a diagnosis's reads are not counted here.
+
 ## alarmd_query_cooldown_events_total
 
 Labels: `event`
 
-External source_backend query cooldown transitions and failed real probes by bounded event.
+External source_backend query cooldown transitions and failed real probes by bounded event. What a Query Group's failed query had asked for - its tables, fields and space - is on its query_cooldown, query_completed and slot_completed lines and its cooldown record (request_targets), never in a label.
 
 ## alarmd_query_cooldown_loads_total
 
@@ -1737,13 +1893,207 @@ A Query Group's waits on the group a moved Plan left, whose read hold record was
 
 The Query Groups this replica holds that are waiting on a predecessor's read hold record now: their next Slot is not frozen until it closes or the wait ends.
 
+## alarmd_realtime_bad_points_total
+
+Labels: `reason`
+
+Rows of realtime messages that project to no point, by why (016 section 8, realtimeinput.BadPointReasons): the row read lacks what a point needs, or carries it malformed; a flat plugin row without group_info, which the aggregation link does not write either, is group_info_empty.
+
+## alarmd_realtime_catchups_total
+
+Labels: `result`
+
+Catch-ups of realtime Query Groups taken over while their topic's reader read ahead of them, each read from the group's start up to where its partitions stood as it registered (016 B6 section 3), by how each ended: done (every partition read up to there), failed (a partition whose placing failed or that the client closed, or the catch-up not opened: what it did not read is a coverage gap of the group) or released (the group let go of first). A topic runs two at once; more wait their turn.
+
+## alarmd_realtime_channel_phase_reads_total
+
+Labels: `result`
+
+Reads of a realtime table's channel phase as a period closes, by how they went: read, absent (no record for the table) or failed (the record could not be read). A phase not read is not taken for one other than Ok: the channel is then judged by its topic alone. Every cell exists from the start on a worker reading realtime input.
+
+## alarmd_realtime_channel_reads_total
+
+Labels: `result`
+
+The Leader's reads of the realtime channel records, each round with the strategies, by outcome (016 section 8): ok, absent, schema_unsupported or failed once a read, and record_malformed, record_schema_version_unsupported or record_source_kind_unsupported once each record an ok read refused. A read not ok keeps the records the last good read returned.
+
+## alarmd_realtime_consumer_lag_messages
+
+The most messages any partition this worker's realtime readers read is behind its high watermark, as the scrape reads it (016 section 8): 0 when every one is caught up. Which partitions are furthest behind is in fleet.get.
+
+## alarmd_realtime_consumer_lag_seconds
+
+How old what this worker's realtime readers read is, at most over their partitions behind, as the scrape reads it (016 section 8): now less the Kafka timestamp of the last message a partition behind read - until one is, the time it was placed by - and 0 for one caught up, however quiet its topic. Past ClockLag (60 s), every period closes by the clock and is read PARTIAL; what the upstream takes before Kafka is not in it, and reads in period_closes_total{by="clock"}.
+
+## alarmd_realtime_coverage_gaps_total
+
+Coverage gaps realtime Query Groups carried in as they were taken over: what a catch-up could not read of a partition - data the topic no longer held where it was placed, or the span a failed partition did not reach - kept in the group's progress so a period it overlaps reads PARTIAL (coverage_gap). Each is also a line with the group, partition and span.
+
+## alarmd_realtime_crosscheck_reasks_total
+
+Labels: `result`
+
+Questions asked again at a period's closing by the clock, after the first found no point in the period's own minute, by what came back: vm_present (the link had written the minute late: the period is read PARTIAL), vm_absent (still none: judged as usual, the period closing 60 s later), failed, or healthy (the channel healthy by then: judged as usual, the link not asked). Every period deferred is counted here once it is asked again. Every cell exists from the start on a worker reading realtime input.
+
+## alarmd_realtime_crosschecks_total
+
+Labels: `trigger`, `result`
+
+Questions the realtime period source asked the aggregation link, by what made the channel not healthy and what came back: trigger phase_not_ok (the table's channel record says a phase other than Ok) or topic_silent (every partition of the topic, read up to date, quiet past the clock's lag), phase_not_ok when both hold; result vm_present (the group's metrics had points in the period's own minute: the period is read PARTIAL), vm_absent (none: judged as usual, no data among it), failed (no answer: read PARTIAL) or deferred (none on the first question, before the period's closing by the clock: asked again then, as the link may not have written the minute yet). Each question is counted once, the second one too. A healthy channel asks nothing, so every cell stays at zero while the channels are healthy. Every cell exists from the start on a worker reading realtime input.
+
+## alarmd_realtime_decode_failures_total
+
+Labels: `reason`
+
+Realtime messages that could not be decoded, by why (016 section 8): not_latin1_text, not_avro_container, codec_unsupported, block_corrupt or schema_unsupported. No row of such a message is read; its partition reads on.
+
+## alarmd_realtime_early_event_mismatches_total
+
+Labels: `reason`
+
+Records of realtime Plans an event was written for early, as their point first crossed a Level, whose period's Slot wrote another event for them as the period closed, by why (016 B5 section 3): late_point_within_lateness (the record's point is not the one the event was judged on), period_closed_partial (the Plan read the period PARTIAL, its Levels short of a provable trigger UNKNOWN), closing_not_abnormal (the record closed without an ABNORMAL event) or other (ABNORMAL with another event id). Both events reach the consumer, under one dedupe and two event ids. The early judgement waits on every period a Level's result turns on, so every reason but period_closed_partial is meant to stay at zero. A Plan whose output was withheld is not held against its early events. Every reason exists from the start.
+
+## alarmd_realtime_early_events_compared_total
+
+Labels: `result`
+
+Records of realtime Plans an event was written for early, held against the event their period's Slot wrote as the period closed, by how (016 B5 section 3): matched (the same event), mismatched (another, or none: realtime_early_event_mismatches_total says why) or resumed (not held: the Plan resumed series an earlier attempt of the Slot applied, which send no event this attempt). The denominator of the mismatches; a Plan whose output was withheld is not counted. Every result exists from the start.
+
+## alarmd_realtime_early_points_total
+
+Labels: `result`
+
+Realtime points first to cross a Level of their series in their period, handed to the early writer, by how each went (016 B5 section 5): fired (the record's ABNORMAL event was written early), deferred_open_period (a Level's result turns on how a period before it closes, more are open than are judged, or which are open is not known), not_abnormal (every way gives the same results, not ABNORMAL), refused_no_lease (the group's lease is not held here, is past its deadline, or is too near it for the write), state_unread, activation_not_settled (the Plan's activation is not the one its period's Slot is frozen with, or its forced warming is not over), plan_revised (the point crossed the Levels of another revision of the Plan than the Slot is frozen with), dimensions_conflict (two labels of the point are one dimension), judge_failed, write_failed, queue_full (the point found the early queue full and was filed all the same), not_admitted (its period's delivery admits no record of its series: its targets or groups as resolved now leave it out) or slot_applied (its period's Slot applied the series, and wrote its event, before it was judged). Every point not fired is judged by its period's Slot as it closes; fired against deferred_open_period is how much the open periods hold back.
+
+## alarmd_realtime_early_slot_reads_total
+
+Labels: `result`
+
+How the early judge came by the Slot of each early point's period (016 section 8): read, from the store, or kept, from a point of the period before. A group's period is read about once a period, again after a Slot of other revisions, and every few seconds while its Plans are frozen with revisions none of its Slots has come with yet. It does not tell a judge shown its Slots' contracts from one shown none: a group never shown one takes its first read as confirmed and is read once a period all the same.
+
+## alarmd_realtime_holds_total
+
+Labels: `result`
+
+Realtime Query Group holdings by what each came to (016 B6 section 2): held (its buckets held from the period its Progress' next Slot reads, its topic's reader handing it its points), not_realtime (its Slot reads no realtime input), progress_unread or plans_unread (its Progress, or the Plan its next Slot would freeze, could not be read; counted every retry), prime_timed_out (its tenant's CMDB facts were not in hand within the bound; held all the same), hold_refused (the frozen Plan is not one the period source would close, or a Plan of it is not its own), reader_unopened (its topic's reader could not be opened; counted every retry), superseded (let go of before it held), released (let go of as the worker let go of the group) held_again (held again without its holding before let go of - the worker lets go of a group before it holds it again, so this says it did not; the holding before keeps the group's points until the one after is held) or revised (a Slot of the group - or the runtime, a minute after none - froze other Plans than it is held or was refused for: another revision, Plan set, topic or target; it is held again for them, in place on the topic it reads, and what that comes to is counted beside). Where a group long not held waits is the realtime_hold_waiting line.
+
+## alarmd_realtime_latency_clock_skews_total
+
+Labels: `path`
+
+Realtime latencies the clock put before their message's Kafka timestamp, by path (016 section 8), each counted as 0 in realtime_latency_seconds: a producer whose clock runs ahead of the worker's, for a topic whose messages carry their CreateTime. While it grows the latency histogram reads short.
+
+## alarmd_realtime_latency_seconds
+
+Labels: `path`
+
+Seconds from a realtime point's message written to Kafka to what came of it, by path (016 section 8): early, an event written early, from its point's message, once an event; close, a period handed over to its Slot, from the latest message of its points, once a period - mostly the wait for its watermark, its Slot's judging and writing not in it. A point whose message's timestamp is not known is not counted; one the clock puts before its message is counted as 0 and in realtime_latency_clock_skews_total.
+
+## alarmd_realtime_messages_total
+
+Labels: `result`
+
+Messages the realtime input readers read from their topics, by what each came to (016 section 8): decoded, or decode_failed - why is alarmd_realtime_decode_failures_total. Every cell exists from the start on a worker reading realtime input.
+
+## alarmd_realtime_partial_periods_total
+
+Labels: `reason`
+
+Periods of realtime Query Groups handed over read PARTIAL, by each reason one of its Plans read it by (016 section 8): over_quota, plan_changed, plan_added, period_closed_by_clock, coverage_gap, phase_not_ok_vm_present, topic_silent_vm_present or crosscheck_failed. A period of several reasons counts once under each; one its group reads PARTIAL counts under the group's reason for all its Plans.
+
+## alarmd_realtime_partial_unavailable_levels_total
+
+Levels of realtime Plans whose point, in a period read PARTIAL, crossed the Level short of its trigger and was written as a hole rather than an anomaly. A PARTIAL period proves an ABNORMAL from the points that came back but an UNKNOWN Level may write no anomalous fact of an input not whole (016 design B3b, way 2), so such a crossing does not count in the windows after it: an alert of a trigger of several in a window can open a period later than its points crossed. Counted per series per period; it says how often that delay happens, which decides whether the result contract is to take a proven anomalous fact for an UNKNOWN Level.
+
+## alarmd_realtime_partition_refreshes_total
+
+Labels: `result`
+
+Refreshes of realtime topics' shared readers, a third of the freshness apart, by how each went (016 B6 section 7b): ok (the topic's partitions listed, any new one read, and each read partition's end confirmed) or failed (the cluster's metadata or a partition's newest offset could not be read). A partition whose end goes unconfirmed past the freshness reads not caught up and its periods close by the clock, so failed beside periods closed by the clock says why.
+
+## alarmd_realtime_partitions_closed_total
+
+Labels: `reason`
+
+Partitions of realtime topics the Kafka client stopped reading by itself, by why (realtimeinput.PartitionClosedReasons): each is placed again at the next refresh, from the latest event time it read.
+
+## alarmd_realtime_period_closes_total
+
+Labels: `by`
+
+Periods of realtime Query Groups handed over to their Slots, by how each closed (016 section 8): watermark (every partition read past the period's end and L) or clock (its watermark had not come ClockLag after that, the period read PARTIAL). Each period once.
+
+## alarmd_realtime_piece_consumed_reads_total
+
+Labels: `reason`
+
+Slots that read which of their group's Plans consumed their pieces' sources themselves, their request not saying, by why (016 B9 6.1): reason=supplement (a supplement's request), expired_range (an expired range's) or unknown (any other: a Slot navigated from its Progress carries them, so a hop between dropped them). Each is one more Progress read.
+
+## alarmd_realtime_piece_cross_behind_total
+
+Rounds of piece 0 of a split no-data Plan that judged a period two or more periods behind the latest round some piece of its split had written (016 B9 section 6.2): such a piece may have lost a group twice since the period, and keeps the latest gap alone, so a group away in both gaps is read as seen in the period - an absence missed, never one said falsely. Counted where piece 0 read the pieces' memories by name; the rounds are judged as any other.
+
+## alarmd_realtime_piece_cross_confirmations_total
+
+Labels: `result`
+
+Reads of a split's confirmed watermark by a piece of a split no-data Plan at its Slot's start, by what they read (016 B9 section 6.2, item 4): result=known (the watermark, and the returned groups it passed), returned_unread (the watermark, its returned hash not read: nothing dropped from it this round), missing (piece 0 has written none for the split, or it expired), unreadable (one this build cannot read) or read_failed (the read failed). All but known and returned_unread are an unknown watermark: the piece forgets nothing this round.
+
+## alarmd_realtime_piece_inherited_total
+
+Labels: `kind`, `result`
+
+Rounds of a piece's Slot that read its sources for what its Plan stands under, by what it read (016 B9 6.1): kind=gap (the Plan's gap marker) or no_data (its no-data memory); and how it took them up: result=inherited (its sources held a hole, and the Plan stood under it), source_empty (they held nothing to carry: no marker on any level, or one cleared), source_unread (a source could not be read: the Plan stood under its own marker, and starts from nothing where the round writes that; a no-data memory is waited for as an unsettled source is, and counted once the wait ends, or at once where a re-split joined several sources back), source_unsettled (a source group had not settled past the cutover as the wait for it ended, and what it held then was taken), consumed_unread (which of the group's Plans consumed their sources could not be read: the Plan stood under its own marker), source_unreadable (no_data only: a source held a memory this build cannot read, and the Plan started from nothing at once), merged (no_data only: several sources joined back held memories, merged into one record the Plan stood under), truncated_over_limit (no_data only: that merge held more groups than the Plan's bound keeps and dropped the latest-ranked past it, kept and dropped on the realtime_piece_sources_truncated line) or split_uncleared (no_data only: a Plan joined back unsplit could not clear what its split kept of its groups spanning pieces; its sources stay unconsumed and the next round clears again). A Plan reads its sources each round until it has consumed them, and none once its own marker is newer than them; an early judgment's reads are not counted.
+
+## alarmd_realtime_piece_no_data_cross_total
+
+Labels: `result`
+
+Rounds of piece 0 of a split no-data Plan judging its split's groups spanning pieces one period behind its Slot, by how each went (016 B9 section 6.2): result=judged (every piece recorded the period whole and piece 0 judged it), before_cutover (the period was before the split's cutover and no piece of it recorded it: not judged, nothing stuck), or why the watermark stood: record_missing (a piece wrote no record of the period: it has not run it yet, or ran it on a build without the split), record_unreadable (a record this build cannot read, a rolling upgrade's), piece_incomplete (a piece recorded the period incomplete), read_failed (a read of the split failed), groups_unreadable (a piece's hash of groups of a shape this build does not know: refused by name, not read some other way), roster_missing, roster_unreadable, roster_snapshot_skew, roster_digest_mismatch (a target roster's pieces' accounts: one not there, one this build cannot read, accounts of hosts snapshots of different times, of one snapshot and different rosters). The watermark, since when it stood, at which piece and why are on the split's watermark key, for the CLI to read.
+
+## alarmd_realtime_piece_splits_total
+
+Labels: `reason`
+
+Realtime Query Groups a Control Leader's successful publication split into more pieces, by why (016 B9 section 11, 3c): observed, its pieces' (series, Plan) records past 0.8 of the least of their bounds; n_max_zero, a piece's bound of zero, a share that holds not one, which doubles the pieces and waits for the new pieces' readings before another step. A split is not joined back; each is a realtime_piece_split line naming the group, the pieces it had and has, and why. A publication lost to another Leader counts nothing.
+
+## alarmd_realtime_points_total
+
+Labels: `outcome`
+
+Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).
+
+## alarmd_realtime_route_switches_total
+
+Labels: `direction`
+
+REAL_TIME items a Control Leader's successful publication moved between their two reads, by direction (016 B7 section 5): to_realtime, from polled to read from their table's topic in process; to_polled, the other way - the realtime input gate closed, the channel stopped applying the item, or its shape changed. Counted by item (strategy, item, query_md5) against the last publication the Leader made in its term: a new, removed or edited item is no switch, a publication lost to another Leader counts nothing, and a term's first publication is its baseline (the realtime_route_baseline line) and counts nothing either.
+
+## alarmd_realtime_seeks_total
+
+Labels: `result`
+
+Partitions of realtime topics placed by time, by how each was (016 section 8): at_time, past_retention (the topic no longer holds the time: what it does not hold is a coverage gap of the groups reading it), past_end or failed (placed again at the next refresh).
+
+## alarmd_realtime_series_plan_reads_total
+
+Labels: `result`
+
+A Control Leader's source rounds' reads of the realtime Query Groups' (series, Plan) readings, by how each went (016 B9 section 11, 3c): ok, read from the replicas the last ownership round settled as the groups' owners; failed, the fleet store could not be read; owners_unknown, no owners of the Leader's term, older than two reconcile intervals or none recorded yet. A round that is not ok has no group's reading: it splits none further and joins none back, so a group that should be split and is not is either a read here or readings short of the split. Read only while the realtime input is admitted.
+
+## alarmd_realtime_slots_refused_total
+
+Labels: `detail`
+
+Realtime Slots read at once unavailable for their group's holding refused, by why (016 B6 section 7b): realtime=input_unconfigured (the worker is configured to read no realtime input), realtime=cluster_unconfigured (the cluster the group's channel names is not one the worker is configured with; the realtime_hold_refused line names it) or realtime=hold_refused (the group's frozen Plan cannot be held). Such a Slot is not deferred: no wait would hold its group.
+
 ## alarmd_rebalance_byte_most_loaded_share
 
-The largest judged worker's sum of retained-byte peaks over the share of its pool the byte constraint allows, as the latest round on this Control Leader read it; above one is overloaded. A lower bound while rebalance_byte_unread_groups is not zero. Meaningful on the Control Leader only; aggregate replicas with max, not sum.
+The largest judged worker's retained-byte load - concurrent occupancy, or the sum of peaks while a ready worker reports no high-water (a lower bound while rebalance_byte_unread_groups is not zero) - over its share of the pool, in the latest round; above one is overloaded. Control Leader only; aggregate with max.
 
 ## alarmd_rebalance_byte_overloaded_workers
 
-Ready workers whose Query Groups' retained-byte peaks sum past their share of the pool, as the latest round on this Control Leader judged them; each gives one Query Group away per round (assignment_moves_total{reason="bytes"}). Meaningful on the Control Leader only; aggregate replicas with max, not sum.
+Ready workers whose retained-byte load - concurrent occupancy, or the sum of peaks while a ready worker reports no high-water - is past their share of the pool in the latest round; each gives one Query Group away per round (assignment_moves_total{reason="bytes"}). Meaningful on the Control Leader only; aggregate with max.
 
 ## alarmd_rebalance_byte_unread_groups
 
@@ -1762,6 +2112,12 @@ Rebalance rounds that planned moves and published none, by reason. reason=set_un
 ## alarmd_rebalance_planned_moves
 
 Assignments the latest rebalance round on this Control Leader planned to move from the most to the least loaded ready worker. Read beside assignment_moves_total: planned and not published for more than one stabilisation window is a ready set that keeps changing. Meaningful on the Control Leader only; aggregate replicas with max, not sum.
+
+## alarmd_recovery_gate_source
+
+Labels: `source`
+
+1 for what this process's recovery gate and no-data end answer from, 0 for the other, from startup: own (the alerts this process opened and the broker took, where phase_two.linkd is not configured: an alert another process opened is not seen, and its RECOVERY is held) or copy (alarmd's copy of the link's active alerts). The gate acts on the Plans that publish the standard protocol only: a Plan on the compatibility protocol builds no RECOVERY envelope and never asks it, counted as trigger_open_alert_gate_total{outcome="protocol_not_gated"}.
 
 ## alarmd_redis_bytes_total
 
@@ -1857,13 +2213,13 @@ Lua script commands issued, one per command, pipeline members included. script i
 
 Labels: `reason`
 
-Slots the scheduler gave up replaying, by reason. REPLAY_AGE_EXCEEDED and REPLAY_DISTANCE_EXCEEDED are ordinary: the Slot is older than the replay window, or too many grid points have passed since it. REPLAY_RANGE_EXPIRED is a persisted range of such Slots being finalized after a restart or handoff. REPLAY_WAIT_EXCEEDS_DISTANCE is a defect report and must stay at zero: the Slot was still inside its replay window and the readiness rule would have held the read until after that window closed, so the replay would have been dispatched, made to wait, and then abandoned for being late. It means the settling wait and the replay window have been derived from settings that disagree, and every Slot of that period which misses its live deadline will be skipped for as long as they do. Read with short_period_completion_total{completion_kind="GAP_SKIPPED"}: this counter says which of the skipped Slots were skipped by a rule rather than by falling behind.
+Slots the scheduler gave up replaying, by reason, counted when a Slot is given up. REPLAY_AGE_EXCEEDED and REPLAY_DISTANCE_EXCEEDED are ordinary: the Slot is older than the replay window, or too many grid points have passed since it. REPLAY_RANGE_EXPIRED is a persisted range of such Slots being finalized after a restart or handoff. QUERY_COOLDOWN_GAP is any of these while the degraded pool has the Query Group - its queries did not run, and the gap is the pool's: while the pool holds it, a Slot past its distance is held rather than given up and is not counted, and the run the hold kept is given up, and counted, when the hold ends. Builds without the QUERY_COOLDOWN_GAP series counted a held Slot every grid point it was decided, and the pool's gap under REPLAY_DISTANCE_EXCEEDED: the two readings do not compare. REPLAY_WAIT_EXCEEDS_DISTANCE is a defect report and must stay at zero: the Slot was still inside its replay window and the readiness rule would have held the read until after that window closed, so the replay would have been dispatched, made to wait, and then abandoned for being late. It means the settling wait and the replay window have been derived from settings that disagree, and every Slot of that period which misses its live deadline will be skipped for as long as they do. Read with short_period_completion_total{completion_kind="GAP_SKIPPED"}: this counter says which of the skipped Slots were skipped by a rule rather than by falling behind.
 
 ## alarmd_replay_takeover_slots_total
 
 Labels: `outcome`
 
-Slots evaluated before this process took their Query Group over from another owner, by outcome, counted once per Slot and outcome however often it is classified, and not for a Query Group the degraded pool holds, whose Slots are given up on for distance as before: replayed, because nobody here could have run them and they are within the replay age; age_exceeded, given up on like any Slot that old; diverted, not yet at its query deadline but with less budget left than its query takes (the group's own reading, the previous owner's as the group's read-hold record keeps it, or the configured floor), sent to replay before it started instead of a normal attempt that could not finish. The distance rule, which gives up on Slots a Query Group fell behind on while it held them, does not apply to these. A rollout's handover is read here: replayed near the Slots its restart made the new owners miss, age_exceeded at zero while a handover takes less than the replay age. Compared on the Slot's evaluation time, not on when it became ready: one evaluated just before the takeover and ready after it counts too.
+Slots evaluated before this process took their Query Group over from another owner, by outcome, counted once per Slot and outcome however often it is classified, and not for a Query Group the degraded pool holds, whose Slots past their distance the hold keeps and gives up when it ends: replayed, because nobody here could have run them and they are within the replay age; age_exceeded, given up on like any Slot that old; diverted, not yet at its query deadline but with less budget left than its query takes (the group's own reading, the previous owner's as the group's read-hold record keeps it, or the configured floor), sent to replay before it started instead of a normal attempt that could not finish. The distance rule, which gives up on Slots a Query Group fell behind on while it held them, does not apply to these. A rollout's handover is read here: replayed near the Slots its restart made the new owners miss, age_exceeded at zero while a handover takes less than the replay age. Compared on the Slot's evaluation time, not on when it became ready: one evaluated just before the takeover and ready after it counts too.
 
 ## alarmd_retained_peak_census_groups
 
@@ -1884,6 +2240,18 @@ Decided rounds (normal and retry) read at their Query Group's read hold limit wh
 Labels: `outcome`
 
 RunOne exits including panic, classified once by actual control flow.
+
+## alarmd_salt_switchover_reads_total
+
+Labels: `result`
+
+Reads of the strategy cache's record of the tables' salt switchovers (<prefix>.salt_switchovers) a worker holds to skip a polled round that reads across one (016 section 5.7), by what each came to: result=ok, absent (no hash: every deployment without salt, as normal as ok), schema_unsupported (a hash of another schema: the copy held kept), failed (the read failed: the copy held kept), or record_malformed (a table's record, or an entry of it, refused by name: the good entries of one kept, the copy held of one refused whole; the table is named on the worker's warning line).
+
+## alarmd_salt_switchover_rounds_total
+
+Labels: `result`
+
+Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
 
 ## alarmd_schedule_cursor_advance_total
 
@@ -1961,7 +2329,19 @@ Worker task occupancy, including preparation and execution, excluding pending re
 
 ## alarmd_scheduler_delayed_runners
 
-Runners in the outer delayed queue.
+Runners in the outer delayed queue, the recovery queue. Beside the rounds coming back from a deferral or a backoff it holds a first round within two seconds of the instant it is due at, which its timer starts there.
+
+## alarmd_scheduler_execution_slot_wait_seconds_total
+
+Labels: `operation`, `cohort`
+
+The seconds the dispatches in scheduler_execution_slot_waits_total{waited="true"} waited, by operation and cohort: the time they were ready to go while every execution slot was in use. Over the waits it is the mean wait; it is time taken out of those Slots' windows, since a window runs from the moment its data is readable.
+
+## alarmd_scheduler_execution_slot_waits_total
+
+Labels: `operation`, `waited`, `cohort`
+
+Slots a dispatch started, by operation, by whether the dispatch waited for an execution slot, and by the cohort of the Query Group's shortest due interval (the dispatcher's queue cohorts, a one-minute Query Group under 60s). The wait is the time the dispatcher held the Query Group ready to go - queued and past its readiness - while every execution slot was in use, on the dispatcher's clock, the time it slept waiting for a result included; waited=false is a dispatch that found a slot free. Counted where the Slot starts, once a dispatch: a second Slot the same round runs did not wait, and a Slot started without a dispatch (a supplement holding the flight) is not counted. A gauge cannot see this: the slots fill and empty inside one sampling interval, so scheduler_active_executions reads below the ceiling on every sample, as the ready queue's gauge did. Read the normal cells beside slot_readiness_slack_seconds, every delay a normal Slot met after its data became readable: what this leaves of it is the walk held back by a full ready queue (dispatch_queue_turnaways_total), the Query Group still busy with its previous round (dispatch_crowded_out_total), the due index's bound floored to the second, and the moments from a dispatch to its Slot's start. Every cell exists from the start.
 
 ## alarmd_scheduler_ready_runners
 
@@ -1972,6 +2352,18 @@ Runners in the outer ready queue.
 Labels: `state`
 
 Slots frozen against a Segment, by whether that Segment names the execution object the latest publication names for its Query Group. current is what a converged fleet reports. stale means the fleet is executing content the control plane no longer publishes: a Segment is cut when the schedule changes and carries the object digest it was cut with, a publication that changes execution content writes new objects and leaves the old ones in place renewed, and a Segment that is never recut keeps the old ones indefinitely. legacy is a Segment that names no object and is served from the Snapshot. unknown is a comparison that could not be made -- no publication, no manifest, or the Query Group is not in it -- and is reported rather than folded into current, because 'could not check' and 'checked and current' are the two a reader must not confuse. Any non-zero stale is worth acting on and nothing else reports it: the objects load, the digests verify, the Plans compile and the Slots pass, so the only symptom is that a change made in the source never takes effect. This is not about any one field; every execution field stops at the Segment the same way.
+
+## alarmd_segment_skip_asked
+
+1 while the values ask the Control Leader for the segment skip word (014 B3 stage 3), 0 otherwise, as its latest reconcile round read them. Meaningful on the Control Leader only; aggregate replicas with max, not sum.
+
+## alarmd_segment_skip_held
+
+1 while the segment skip word is asked for and held - not set on the records - because a ready replica does not declare the contract (segment-skip.v1), 0 otherwise, as the latest reconcile round on this Control Leader saw it. Read with segment_skip_unaware_ready_replicas: held at one is a replica a rollout left behind, whose name is on the round's rebalance_planned line (segment_skip.unaware). Meaningful on the Control Leader only; aggregate replicas with max, not sum.
+
+## alarmd_segment_skip_unaware_ready_replicas
+
+Ready replicas whose registration does not declare the segment skip contract (segment-skip.v1), as the latest reconcile round on this Control Leader saw them while the word is asked for; zero while it is not, the gate not being read then. The word is set only while this is zero. Meaningful on the Control Leader only; aggregate replicas with max, not sum.
 
 ## alarmd_series_admission_total
 
@@ -2005,21 +2397,57 @@ Labels: `cohort`, `completion_kind`
 
 Duration of the committed executor call, excluding SlotSource preparation and earlier attempts, by the completion kind it committed.
 
+## alarmd_slot_apply_overlap_seconds_total
+
+Seconds of writes completed Slots applied window by window did not wait for: each Slot's apply goroutine's busy time less what its own goroutine waited on it, apply_millis less apply_wait_millis on its completion row (SlotTiming.ApplyOverlap), summed as each Slot completes - what the window pipeline took off the Slots' time. It is no phase of the Slot's own partition: these writes ran beside its phases, so it adds to none of them, and with alarmd_slot_apply_wait_seconds_total it is the apply goroutines' busy time. A Slot applied whole adds nothing here; a Slot that fails, or is retried, adds nothing.
+
+## alarmd_slot_apply_wait_seconds_total
+
+Seconds completed Slots applied window by window spent on their own goroutine waiting on their apply goroutine - to hand it a window, to drain, for the last window and the tail - summed as each Slot completes: its completion row's apply_wait_millis (SlotTiming.ApplyWait), a phase of the Slot's own partition, whose phases, unattributed among them, add up to its slot_millis. A Slot applied whole writes on its own goroutine and adds nothing here, its writes in its apply_millis; a Slot that fails, or is retried, adds nothing. Its rate over the rate of alarmd_slot_operation_duration_seconds_sum{stage="execute"}, which counts every attempt's execute, is a lower bound of the share of Slot time spent so.
+
+## alarmd_slot_begin_total
+
+Labels: `result`
+
+Slot attempts' BeginSlot calls that returned a status, by it: committed (the Slot is begun), conflict (the record is not at this Slot), stale_owner and content_moved (the fence refused the write), retryable_io (the store did not answer); deferred, an attempt that put its BeginSlot off and sent its commit in its place - an empty round - while one that put it off and then wrote, or left without writing its Slot down, is counted by the BeginSlot it made then, and an empty round whose commit the record refused by that status, as a BeginSlot at its start; the results sum to the attempts. A BeginSlot that failed outright is counted by its slot_completed line only.
+
 ## alarmd_slot_completed_reasons_total
 
 Labels: `reason`
 
-Slots that ended, by the reason word their slot_completed line carries: one per Slot, counted once, when it ends - a round that retries it is not an end - whatever the log samples. none is a Slot that ended whole. The answer to how many Slots ended PLAN_NOT_ACTIVE is the PLAN_NOT_ACTIVE cell, whatever cause progress_completion_causes_total files them under. The none, PLAN_NOT_ACTIVE, CONFIG_DRIFT, PLAN_REACTIVATED, reason_not_reported and _other cells exist from the start, so a zero there is a reading; another word of the contract catalogue appears once a Slot ends with it.
+Slots that ended, by the reason word their slot_completed line carries: one per Slot, counted once, when it ends - a round that retries it is not an end - whatever the log samples. none is a Slot that ended whole. The answer to how many Slots ended PLAN_NOT_ACTIVE is the PLAN_NOT_ACTIVE cell, whatever cause progress_completion_causes_total files them under. The none, reason_not_reported and _other cells and one for every word of the contract catalogue exist from the start, so a zero on any of them is a reading.
 
 ## alarmd_slot_decision_lag_seconds
 
-Seconds from a Slot's data being readable (its evaluation time plus the read hold) to its completion being acknowledged, for every period, in normal rounds: a normal Slot and its retry. Replays, probes and supplements are late by what they are and are not in it; skipped and snapshot-unavailable completions are not decisions and are not in it either.
+Seconds from a Slot's data being readable (its evaluation time plus the read hold) to its completion being acknowledged, for every period, in normal rounds: a normal Slot, its retry, and a replay short of time - sent before its deadline for a read that would not fit, the normal round in its place. Other replays, probes and supplements are late by what they are and are not in it; skipped and snapshot-unavailable completions are not decisions and are not in it either.
 
 ## alarmd_slot_diversions_total
 
 Labels: `reason`
 
-Slots of Query Groups this process holds that were sent to replay before their normal read started, by reason, counted once per Slot: readiness_late, the Slot's readiness - its settling wait and read hold - landed so near its query deadline that less time was left than its query takes (the group's own reading, the previous owner's as the group's read-hold record keeps it, or the configured floor), so a normal read would have been cut off at the deadline with no data; replay reads it late but whole under a deadline of its own. A Slot due before a takeover is counted under replay_takeover_slots_total{outcome="diverted"} instead. Read with progress_completion_causes_total{cause="PRIMARY_INPUT_UNAVAILABLE",reason="QUERY_TIMEOUT"}: the rounds counted here are the ones that no longer appear there.
+Slots of Query Groups this process holds that were sent to replay before their normal read started, by reason, counted once per Slot: readiness_late, the Slot's readiness - its settling wait and read hold - landed so near its query deadline that less time was left than its query takes (the group's own reading, the previous owner's as the group's read-hold record keeps it, or the configured floor), so a normal read would have been cut off at the deadline with no data; replay reads it late but whole under a deadline of its own. A Slot due before a takeover is counted under replay_takeover_slots_total{outcome="diverted"} instead. The group's own reading is its last whole first reads, a Slot sent here among them: its replay's whole read is timed as the normal round in its place, when it took no longer than that round's whole budget, readiness to the query deadline its read is cut at, the live one - longer, no normal round could read it, and the degraded pool, which only a normal round decides, judges the group instead of every round being sent here. Read with progress_completion_causes_total{cause="PRIMARY_INPUT_UNAVAILABLE",reason="QUERY_TIMEOUT"}: the rounds counted here are the ones that no longer appear there.
+
+## alarmd_slot_execute_slow_total
+
+Labels: `operation`
+
+Slot attempts whose execution took half their Query Group's period or longer - no less than 5 s, no more than 30 s, and 30 s where the period is not known (a Slot no dispatch started, a Query Group before its first round) - by operation, every one counted, a retry's and a replay's as a normal round's. Each has a slot_execute_slow line, WARN, SLOT_EXECUTE_SLOW, at most one a Query Group an hour (the rest in its suppressed_logs): which Query Group and round, the duration against the threshold, the Slot's phases, its queries' waits, bodies and permit waits, its input slices and their seams, and its dispatch's wait for an execution slot. Its slot_completed line is unchanged. Every cell exists from the start.
+
+## alarmd_slot_gaps_total
+
+Labels: `kind`, `cause`
+
+Slots given up without a query, by the kind their completion committed under (GAP_SKIPPED or SNAPSHOT_UNAVAILABLE) and its cause, counted in Slots once the commit giving them up applied: a range by the Slots it covers, a Slot alone by one. Each commit is one slot_skipped line with its skip_count. EXPIRED_REPLAY is a Query Group that fell behind; QUERY_COOLDOWN is the degraded pool's gap, Slots whose queries did not run because the pool held them, given up at the end of the hold. The two are different populations and are read apart, never added. progress_completion_causes_total counts commits rather than Slots and does not carry these kinds. Every cell exists from the start; a cause outside the list is other.
+
+## alarmd_slot_land_seconds_total
+
+Seconds completed Slots applied window by window spent on their own goroutine taking landed windows back - what each held given back, its inputs let go - summed as each Slot completes: its completion row's land_millis (SlotTiming.Land), a phase of the Slot's own partition beside apply_wait (alarmd_slot_apply_wait_seconds_total). A Slot applied whole adds nothing here; a Slot that fails, or is retried, adds nothing.
+
+## alarmd_slot_not_committed_total
+
+Labels: `reason`
+
+Slot attempts that began or deferred their Slot (slot_begin_total{result="committed"} and {result="deferred"}) and returned without writing it down, once each, by why: QUERY_NOT_READY, SNAPSHOT_RETRY; a result by its reason or kind (activation_read_failed, activation_changed, output_retry_pending, segment_write_failed - a round that left members' State unwritten whose stable segments' write did not land, retried whole - retry_pending, incomplete, no_result: a panic); an error by what it is (finalization_failed, owner_refused - its fence stale, its content moved, or its Query Group no longer desired for it, which a write's own script reports as a stale fence, so its reason reads OWNERSHIP_STALE_FENCE where a check before it read OWNERSHIP_NOT_DESIRED - query_permit_failed, cancelled, deadline_exceeded, declined, capacity_refused, store_conflict, segment_read_failed - a Slot with a segment skip word whose segments did not read, its retry reading them as stored) or else the step it failed in (query_, complete_, apply_, output_, progress_commit_, query_free_failed); other, none of these.
 
 ## alarmd_slot_operation_duration_seconds
 
@@ -2031,17 +2459,35 @@ Nested wall durations of RunOne, SlotSource.Next and Executor.Execute; not addit
 
 Labels: `boundary`
 
-Normal executions by whether their queries agree on one moment the data becomes readable. Only a unified boundary contributes to slot_readiness_slack_seconds, so this is what says how much of the population that histogram covers: a mixed Slot has no one readiness moment and therefore no single answer for how late anything was. Reading the histogram without this reads a sample as the whole.
+Normal Slots' attempts, once each at its first read - a Slot attempted again counted again - by whether their queries agree on one moment the data becomes readable. Only a unified boundary contributes to slot_readiness_slack_seconds, so this is what says how much of the population that histogram covers: a mixed Slot has no one readiness moment and therefore no single answer for how late anything was. Reading the histogram without this reads a sample as the whole.
 
 ## alarmd_slot_readiness_slack_seconds
 
-How long a Slot's data had already been readable when an execution arrived to read it, for normal operations whose queries share one readiness moment. Arriving early is turned away before this point and counted as a deferral, so this measures the other direction only, and the two have to be read together: a scheduler that stops arriving early by arriving late shows no deferrals at all and looks like a success. It does not say why the time was lost -- sleeping too long and waiting for dispatch capacity produce the same figure, and the dispatcher's own queue wait is what tells them apart.
+How long a Slot's data had already been readable when an execution arrived to read it, for normal operations whose queries share one readiness moment: once an attempt, at its first read, however many slices it is read in - a later slice arrives late by the reads before it, not by the schedule; a Slot attempted again arrives again. Arriving early is turned away before this point and counted as a deferral, so this measures the other direction only, and the two have to be read together: a scheduler that stops arriving early by arriving late shows no deferrals at all and looks like a success. It does not say why the time was lost -- sleeping too long and waiting for dispatch capacity produce the same figure; the operation="normal" cells of scheduler_execution_slot_wait_seconds_total are the part of it spent waiting for an execution slot while every one was in use.
 
 ## alarmd_slot_wait_duration_seconds
 
 Labels: `wait`
 
 Blocking waits inside one Slot attempt, by which wait. progress_begin is the fenced Progress write that opens the Slot; finalization is deciding whether the Slot needs a query, which reads the frozen Plan and the Segment's content objects; object_share is waiting on another goroutine's in-flight read of the same catalog object, which has no deadline of its own and reports no error however long it takes. An attempt that sits between slot_started and slot_completed with nothing in between is in one of these.
+
+## alarmd_slot_window_accounting_clamped_slots_total
+
+Labels: `reason`
+
+Slots applied window by window in which what the window accounting takes off what the Slot holds came to more than the Slot held, by where: window_outside (the window bound takes off the window being filled, what the windows in flight give back as they land and what the apply side holds) and slice_others (the slice limit takes off the slice being read and the same in-flight parts). Should be zero. An increase means a window's give-back was counted twice: the take-off was clamped to what the Slot held, and the window bound or the slice limit was larger than its half of the Query Group share - shown otherwise only as a merge or an input the share refused. Counted from completed Slots, once per Slot and reason. Every reason exists from the start.
+
+## alarmd_slot_window_zero_bound_cuts_total
+
+Labels: `reason`
+
+Windows cut while the window bound was zero: what the Slot holds outside the window being filled had reached half its Query Group share (the bound is share/2 less that), so each series merged was cut into a window of its own. reason is the retained phase holding the most of what is outside: input (the series' inputs and the reads ahead), gap (the gap facts), output and state (the results, summary and State outside the window). Any increase means a Query Group ran one series per window: its output is correct but each series pays its own Sequence and fence check, so the Slot is slow; read it beside the group's share and slot_operation_duration_seconds. input points at slices too large or reads ahead holding too much, state or output at a share too small. Counted from completed Slots. Every reason exists from the start.
+
+## alarmd_slot_windowed_total
+
+Labels: `outcome`
+
+Slot attempts this worker applied window by window - one window or more written on the Slot's apply goroutine - by how each ended: completed, the Slot completed; retried, the attempt returned no error and did not complete, asking for another (an activation or output retry); failed, it returned an error. A Slot applied whole is in none of them. The window pipeline's phase seconds (slot_apply_wait_seconds_total, slot_land_seconds_total, slot_apply_overlap_seconds_total) are the completed ones' alone, so completed is their denominator: apply_wait over completed is a windowed Slot's mean wait on its apply goroutine, and a zero apply_wait reads as zero only beside completed above zero (015 O1). Counted from the process's start, every cell from the start.
 
 ## alarmd_source_change_signal_age_seconds
 
@@ -2137,7 +2583,7 @@ Startup attempts on a dependency that did not answer and were retried in place, 
 
 Labels: `result`, `reason`
 
-Runtime State admission calls by how they ended: success when every mutation was admitted; terminal when some were refused (STATE_BUDGET_EXCEEDED: the Plan's state lifetime is past the store's ceiling or a record is past the value limit; STATE_CORRUPT: the record breaks the framed contract); failed when the call did not complete. One per admission call, which is one per Plan per round unless the Plan's mutations take more than one call; the refused Plan, the rule and the store's sentence with its numbers are on the state_admission line and the object row.
+Runtime State admission calls by how they ended: success when every mutation was admitted; terminal when some were refused (STATE_BUDGET_EXCEEDED: the Plan's state lifetime is past the store's ceiling or a record is past the value limit; STATE_CORRUPT: the record breaks the framed contract); failed when the call did not complete. One per admission call: one per Plan per round that has a mutation to write once its stable segments left their members out, more when its mutations take more than one call, none for a Plan whose every member was left; the refused Plan, the rule and the store's sentence with its numbers are on the state_admission line and the object row.
 
 ## alarmd_state_already_applied_total
 
@@ -2147,27 +2593,81 @@ Runtime State mutations found already on disk, by where that was decided and how
 
 ## alarmd_state_cache_budget_bytes
 
-The most the State cache may hold: the container's thirty-second, borrowed from the retained-bytes pool while no Slot has reserved it and given back when one needs it. A Query Group that would go past it or past the pool's room is kept out and read back; the resident ones stay.
+The most the State cache may hold, set once a minute: the State keys the Query Groups this replica holds looked up in their latest rounds, each at a State entry's charge (the mean of the entries held or of the values a group kept out measured, never less than a compact member's estimate), a quarter more, beside the segments' bytes; never less than the container's thirty-second. It counts what the rounds read, not what the cache holds, and a group kept out is counted. Borrowed from the retained-bytes pool while no Slot has reserved it and given back when one needs it, or when the soft memory limit is passed. A Query Group that would go past it or past the pool's room is kept out and read back; the resident ones stay.
 
 ## alarmd_state_cache_bytes
 
-The State cache's charge: each entry's value and key rounded to their size classes plus a fixed overhead, summed. Read against state_cache_budget_bytes.
+Labels: `kind`
 
-## alarmd_state_cache_departures_total
+The State cache's charge: each entry's value and key rounded to their size classes plus a fixed overhead, summed, by kind - state, the Runtime State values; segment, the Plans' stable segment marks and member pages (014 B3). The two share one budget (state_cache_budget_bytes): read their sum against it, and each kind for what it takes of it.
+
+## alarmd_state_cache_compact_declined_total
 
 Labels: `reason`
 
-Entries that left the State cache, by reason: released (the Query Group stopped, was lost, declined or handed over), unknown (a write of its request ended in doubt), conflict (its write did not apply), expired, renewal_missing, untouched (neither read nor written for two of its own intervals), over_budget (its Query Group did not fit the budget: it left whole, or a write of it was not taken in), yielded (the same for what the Slots leave of the retained pool, or its Query Group given back whole for a Slot that needed the room). A group kept out is judged again once a round, by a whole round of it, so one that never fits leaves once rather than every round. Every cell exists from the start.
+Values a preflight read back of a stable member that the State cache kept as their bytes rather than compact, by why: legacy_frame (a record carrying stored record ids), series_guard (a record carrying a series guard), digest_shape (a digest not 64 lowercase hexadecimal characters), rebuilt_bytes (the member rebuilt to other bytes than were read back: a header written another way, by another build), rebuilt_view (it decoded to another view than the bytes did), unreadable (the bytes did not parse). Each kept as its bytes costs some four times a compact one in state_cache_bytes. written_diverged is no value kept as its bytes but a defect of the compact form, never expected: a compact member found to part from the bytes it was taken in from - a value this process wrote, taken in unchecked, that the check found otherwise (the first of each template and one in 1024 of the rest are checked as they are taken in), or one the Plan's sampled round of the day found not to rebuild to the stored bytes its digest names. From the first, the process checks every value it keeps compact and lets every compact member go, and a state_cache_diverged line names the strategy and the field. Every cell exists from the start.
+
+## alarmd_state_cache_compact_slot_digests
+
+Slot digests the State cache's compact tables hold, every Plan's summed: each Plan's table holds the digest of each Slot one of its compact members was last written at, once, and lets it go when no member names it, so this is about the Plans with a compact member, more where some members are left unwritten for a few rounds. It is not charged to state_cache_bytes. Growing with the process's age, round by round, while state_cache_entries{kind="compact"} holds steady is a table keeping digests no member names.
+
+## alarmd_state_cache_departures_total
+
+Labels: `reason`, `kind`
+
+Entries that left the State cache, by reason and kind - state, a Runtime State value; segment, a Plan's stable segment mark or member page (014 B3); the two share the budget - : released (the Query Group stopped, was lost, declined or handed over, or a Plan's compact table let go whole when its owner fence or activation changed), unknown (a write of its request ended in doubt), conflict (its write did not apply), expired, renewal_missing, untouched (neither read nor written for two of its own intervals), over_budget (its Query Group did not fit the budget: it left whole, or a write of it was not taken in), yielded (the same for what the Slots leave of the retained pool, or its Query Group given back whole for a Slot that needed the room), mismatch (a value a Plan's sampled round found the store no longer held as the cache did, or every compact member, let go at a defect of the compact form: state_cache_compact_declined_total{reason="written_diverged"}), reclaimed (a value its Query Group's latest whole round neither read nor wrote, let go for a value of another group that did not fit, before any group is put out whole). A group kept out is judged again once a round, by a whole round of it, so one that never fits leaves once rather than every round. Every cell exists from the start.
+
+## alarmd_state_cache_entries
+
+Labels: `kind`
+
+Runtime State entries the State cache holds, by kind: written (what this process wrote that could not be kept compact, kept as stored), readback (what a preflight read back of a stable member its round leaves unwritten, kept as stored), compact (either kept in its compact form). Every cell exists from the start.
+
+## alarmd_state_cache_entry_cell_bytes
+
+Labels: `kind`, `generation`, `sharded`, `member`, `touched`
+
+The charge, in bytes against the State cache's budget, of state_cache_entry_cells' entries, cell by cell as the same counts found them. Every cell exists from the start.
+
+## alarmd_state_cache_entry_cells
+
+Labels: `kind`, `generation`, `sharded`, `member`, `touched`
+
+State cache entries of the Query Groups it holds by cell, as each group's sweep at its latest Slot's first read found them (014 n8): kind (written, readback, compact); generation, current when the group's lookups since the sweep before read the entry's own of its Plan, other for another or none; sharded, a piece of a split strategy's key, never served, as the entry's latest lookup marked it and kept by the write that replaces it (false while no lookup has); member, an open member of its Plan's stable segment as its latest lookup's coverage or its read back marked it, kept by the write that replaces it (false while no lookup with coverage has; a lookup without coverage leaves it), so a member its round closed and wrote counts as one until the round after. A piece has no coverage and its member is false: read split strategies' entries by sharded. touched, looked up and served, written or read back since that sweep before. A group's cells are counted at a Slot later than its last counted one only: a supplement's earlier Slot sweeps and counts nothing. Read against state_cache_entries and state_cache_entry_cell_bytes; every cell exists from the start.
+
+## alarmd_state_cache_fallback_mget_total
+
+Labels: `reason`
+
+Stable members their round leaves unwritten that a preflight read back from Redis rather than serving from the State cache, by why: absent (nothing kept: the first round after a start or a takeover, or one it left), yielded and over_budget (its Query Group kept out of the cache), expired, activation (its Plan's activation changed). The members' reads the cache exists to spare; hit low against expectation reads here first, then state_cache_readback_inserted_total's declined cells. Every cell exists from the start.
 
 ## alarmd_state_cache_lookups_total
 
 Labels: `result`
 
-Runtime State keys a load asked the write-through State cache for, by result: hit (served from what this process last wrote), or why it was read back - miss_absent (nothing kept), miss_fence (another owner fence), miss_unknown (the last write's outcome unknown), miss_expired (past its key's life less the replay age), miss_replay (a replay, retry or older Slot), miss_activation (the Plan's activation changed: moved, put back, reactivated, edited), miss_sharded (a split strategy's Plan, never served), miss_over_budget (its Query Group kept out: a round of it does not fit the budget), miss_yielded (its Query Group kept out: a round of it fits the budget but not what the Slots leave of the retained pool, or it was given back for a Slot). Every cell exists from the start, so a zero is a reading.
+Runtime State keys a load asked the write-through State cache for, by result: hit (served from what the cache holds: what this process last wrote, a stable member's value read back, or its compact entry - on a Plan's sampled round a hit is read back from the store all the same and checked against it), or why it was read back - miss_absent (nothing kept), miss_fence (another owner fence), miss_unknown (the last write's outcome unknown), miss_expired (past its key's life less the replay age), miss_replay (a replay, retry or older Slot), miss_activation (the Plan's activation changed: moved, put back, reactivated, edited), miss_sharded (a split strategy's Plan, never served), miss_over_budget (its Query Group kept out: a round of it does not fit the budget), miss_yielded (its Query Group kept out: a round of it fits the budget but not what the Slots leave of the retained pool, or it was given back for a Slot). Every cell exists from the start, so a zero is a reading.
+
+## alarmd_state_cache_member_renewed_total
+
+Labels: `result`
+
+State entries of stable members at their page's renewal, by result: renewed (the renewal found every key of its chunk, and the entries live as long as the keys now do) and dropped_missing (it found some gone, and the chunk's entries were let go: which ones is not known). Every cell exists from the start.
 
 ## alarmd_state_cache_query_groups
 
 Query Groups holding entries in the State cache.
+
+## alarmd_state_cache_readback_inserted_total
+
+Labels: `result`
+
+Records a Slot's own preflight found under its fence, by what the State cache did with them: kept (taken in, or judged against the budget as a write is), declined_not_member (not an open member of its Plan's stable segment, or a Plan of a split strategy), declined_operation (a member its round writes whole: neither a normal round nor a replay short of time, the segment skip not followed, the Plan's sampled round, a stopped Plan, a page past half its life unrenewed), declined_no_renewal (a member left out whose page's last renewal leaves its key less than the replay age), declined_refused (a member of a Query Group the cache keeps out for the Slot, state_cache_lookups_total{result=miss_over_budget|miss_yielded}: read back from Redis and not made compact, as before the cache). Read kept against state_cache_lookups_total{result="hit"}: a member kept is served on the rounds after. Every cell exists from the start.
+
+## alarmd_state_cache_readback_verify_total
+
+Labels: `result`
+
+Values the State cache held that a Plan's sampled round of the day read from the store all the same and compared, by result: match, or mismatch (the store held another value, or none: the cache's value was let go and the round went on with the store's). Every kind of value is checked - written, read back, compact. mismatch is to be zero, every one: a state_cache_verified line names the strategy, the kind and the first field of the first; match above zero says the check ran. Both cells exist from the start.
 
 ## alarmd_state_cache_restore_declined_total
 
@@ -2180,6 +2680,16 @@ Conflicts on a key the State cache served that were not written back over, by re
 Labels: `cause`
 
 Values written back over an external change to a key the State cache served, by cause: missing (the key was deleted or evicted) and rolled_back (older bytes than this process last wrote, with the Query Group's Progress still at this Slot). A legitimate writer is never written over: see state_cache_restore_declined_total.
+
+## alarmd_state_cache_sweep_entries_total
+
+Entries and compact members the State cache's sweeps walked (state_cache_sweeps_total{result=walked}), all of a Query Group's at each walk.
+
+## alarmd_state_cache_sweeps_total
+
+Labels: `result`
+
+Runtime State and segment reads that asked the State cache to sweep their Query Group - take out the entries past their life or untouched for two of their intervals - by result: walked (a Slot's first read, which walks every entry and compact member of the group under the cache's lock) or already_swept (a later read of the same Slot: its State is read in calls of at most a batch's keys, and the group is walked once a Slot). walked's rate is about the Slots' of the Query Groups the cache holds; state_cache_sweep_entries_total over it is the entries a walk goes through.
 
 ## alarmd_state_generation_carry_total
 
@@ -2199,6 +2709,18 @@ Labels: `result`, `reason`
 
 Runtime State preflight reads by how they ended: success when every series' state came back; degraded when some did not for a retryable reason (STATE_READ_TIMEOUT is the connection's own read timeout, STATE_READ_DEADLINE a deadline on the call that ran out first, REDIS_UNAVAILABLE the store not answering); terminal when some cannot be read (STATE_CORRUPT, STATE_BUDGET_EXCEEDED); failed when the store refused the request outright. One per preflight call, not per series; the series it covered are in worker_work_total{work_kind="state_load"}.
 
+## alarmd_state_redis_read_keys_total
+
+Labels: `command`, `purpose`
+
+Keys the State store's reads asked Redis for, by command and purpose as state_redis_reads_total counts the reads: runtime (a Slot's State preflight: the keys the State cache did not serve), runtime_verify (a preflight batch carrying keys a Plan's sampled round reads back to check against what the cache served; its keys are those checked, the batch's others counted under runtime), carry (the preflight's second pass: the previous generation's key of each series an edited Plan carries), gap_load (a Slot's read of each due Plan's gap key, one key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for an object page, outside any Slot), cross_piece_records (piece 0's read of each piece's record of a period, one key a piece), cross_piece_confirmations (each piece's read of its split's confirmed watermark, one key a piece of the Slot), cross_piece_rosters (piece 0's read of each piece's roster account of a period, one key a piece), other (a purpose this build does not name, which should never be: non-zero is a defect). Every cell exists from the start.
+
+## alarmd_state_redis_reads_total
+
+Labels: `command`, `purpose`
+
+Reads the State store sent to Redis, by command - mget, every one of them - and purpose, each call that reached the backend, answered or not: runtime (a Slot's State preflight: the keys the State cache did not serve), runtime_verify (a preflight batch carrying keys a Plan's sampled round reads back to check against what the cache served; its keys are those checked, the batch's others counted under runtime), carry (the preflight's second pass: the previous generation's key of each series an edited Plan carries), gap_load (a Slot's read of each due Plan's gap key, one key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for an object page, outside any Slot), cross_piece_records (piece 0's read of each piece's record of a period, one key a piece), cross_piece_confirmations (each piece's read of its split's confirmed watermark, one key a piece of the Slot), cross_piece_rosters (piece 0's read of each piece's roster account of a period, one key a piece), other (a purpose this build does not name, which should never be: non-zero is a defect). A Slot's keys of a purpose are state_redis_read_keys_total of it over the Slots. Not counted: the MGET the State batch write's script sends inside Redis, one each batch it writes, so Redis's own mget count is these reads and the state_fenced_batch_write script's calls together. Every cell exists from the start.
+
 ## alarmd_state_renewal_gate_resets_total
 
 Times this process forgot every generation-scoped key life it had remembered, because the keys it is being asked about no longer fit. Renewal hangs on the load, so without the memory every Plan sends one EVAL per Slot to decide something that changes twice a day; the memory is what turns that into one ask per key per six hours. A reset puts all of that traffic back on Redis until the memory fills again. A steady zero is the expected reading and the only healthy one, and it is a computed zero: a worker reporting it has a store bound to it and is answering from that store. Nothing else reports this -- the Slots keep passing and the keys keep being renewed, and the only other symptom is the EVAL rate climbing back to where it was before the memory existed. Any non-zero means this worker owns more Plans than it can remember the key lives of. The series is absent, rather than zero, on a process whose execution store was never bound to it. That is deliberate: a zero reported by a collector nobody wired up reads exactly like the healthy zero, and the wiring is a single call that nothing else fails without. Absent here means the process is not reporting, not that it has nothing to report.
@@ -2207,9 +2729,125 @@ Times this process forgot every generation-scoped key life it had remembered, be
 
 Slots whose retained bytes reached at least 95 percent of the one-object share of the retained pool they were admitted under: completed Slots at or past the threshold, and Slots given up because the share refused them (RESOURCE_SHARE_EXCEEDED), which are past it. The objects are listed by name under RETAINED_SHARE_APPROACHING on the page and in fleet.get, except a completed Slot applied in more than one window: its windows are bounded by the share, so it reaches the share by construction and is counted here but not listed.
 
+## alarmd_state_segment_cache_drift_total
+
+Segment keys a read from Redis under the fence the State cache kept them under found other than kept - other bytes, or gone with no write or renewal saying so - beyond what a write in doubt tried to leave. The cache's claim that its owner is the keys' only writer, read against the store: zero is the second stage's bar.
+
+## alarmd_state_segment_carry_total
+
+Labels: `result`
+
+Reads of the stable segments of the State generation a Plan carries from - a Plan edited to a new generation reads a series with no record of its own under the old one, and extends it by the old book - a Plan once each load of a Slot's segments, a retry's and a supplement's too, by what they read as: carried (the book read), absent (no book under the old generation), undecodable (it did not decode: a page of it gone, the old generation's pages no longer renewed since the edit, 014 B4 H8 - its Plan is degraded undecodable, its members read as stored, GAPPED or WARMING, never normal), read_failed (the read did not answer). Zero without edits; undecodable after one is how often H8 happens.
+
+## alarmd_state_segment_degraded_total
+
+Labels: `reason`
+
+Plans whose stable segments a Slot could not use as written (014 B3 9.7) - their members read as stored, every one written whole, the book started over - by reason: unread (the segments, or the generation's carried from, did not read in a retry of a Slot dispatched with a segment skip word, its first attempt failed SEGMENT_READ_FAILED), book_refused (the pool did not take the books in such a retry), undecodable (the stored segments did not decode), write_absent (the round's write was not made); a Plan once a Slot. stopped: a Plan degraded a second time in its owner's term, its members no longer left unwritten on this replica until the owner changes - plan_segments.last skip_mode "stopped" names it. Zero is the reading; undecodable or stopped growing is segments being lost.
+
+## alarmd_state_segment_extend_total
+
+Labels: `outcome`
+
+Reads of a Plan's stable segment member's State (014 B3 3.2 rule 3), by what the read's extension did: extended, normal points made from its own last point to the segment's end (min of its close and the Plan's mark), the points a skipped write left out; within, its own points reach the end, as every read does while every State is written; refused_* (not_found, off_grid, fingerprint, record_id, record_clash, bad_coverage, no_levels), read as stored - so as a gap where points are missing, never as normal.
+
+## alarmd_state_segment_match_not_skipped_total
+
+Labels: `gate`, `period_class`
+
+Open members of a Plan's stable segments the shadow compared as a match and wrote all the same, by the first gate that kept them written and the Plan's period class. The gates, in the order the round checks them: slot_skip_off (the Slot follows no segment skip word), write_failed (an earlier attempt's segment write did not land), not_normal_operation (the Slot is neither a normal one nor a replay short of time - one sent before its deadline for a read that would not fit, the normal round in its place), plan_stopped (the Plan degraded twice in its owner's term), sampled (the Plan's sampled round of the day), ttl_zero (the Plan's segments have no lifetime to be written with), fallback_page (the member's page went unrenewed for half its lifetime). other is none of these and a defect: a match is written only for one of them. With state_series_not_written_total{reason="segment_member_skipped"} it adds up to state_segment_shadow_total{outcome="match"} summed over round, a replayed round aside.
+
+## alarmd_state_segment_members_left_total
+
+Labels: `family`
+
+Runtime State mutations the segment skip left unwritten - open members of their Plan's stable segments, steady, normal and quiet on the grid - by the family of the Plan's series they were left in: real, its real series; no_data, the synthetic series of its no-data view in segments of their own. The two sum to state_series_not_written_total{reason="segment_member_skipped"}, counted on the same observation. A family's skip share is members_left{family} over state_series_class_total{series=family}: what the skip saved that family's writes. Both cells exist from the start.
+
+## alarmd_state_segment_read_total
+
+Labels: `source`, `reason`
+
+A Plan's stable segments (014 B3: its mark and member pages) read once a Slot before its State, a Plan a read, by source and reason: cache/hit, served from the State cache under the Slot's owner fence; redis and why - cold (nothing kept: a first read, a restart, a cache off), fence_changed (kept under another fence), evicted (let go for the cache's budget, the pool's room or its life), unknown_result (a write of it did not apply whole: in doubt, refused, or refused by the fence after its first chunk landed), renew_missing (a write or renewal found one of its keys gone), failed (the read failed and the Slot ran without its shadow). Steady, every read is a hit; the cold ones of a Slot cost two round trips a storage target.
+
+## alarmd_state_segment_renew_script_seconds
+
+How long each state_segment_renew script that renewed its keys ran, by the server's clock as the script measures it, from its first TIME to its last: the same reading over_budget counts past 2.5 ms (state_segment_renewal_total), with no Redis call of its own. A script a stale fence refused ran no renewal and is not counted, so the count is the scripts that ran less those refusals. The script's clock misses what the server spends before its first line and after its last: against the server's slow log for the same 11,200 scripts of 1 to 256 keys on Redis 5.0.9, the slow log was longer by 256 us at p99.99 and 262 us at most (delta_max). A script the slow log puts past 2.5 ms ran past 2.5 ms less delta_max, 2.238 ms, by its own clock, so the share of scripts past the 0.0022 bucket bounds from above the share past 2.5 ms the slow log would show. The 0.002 bucket is the conservative reading: it holds for a margin up to 500 us, twice the one measured on an idle host, for a server whose core is slower. Both shares within the bar is the bar met; the 0.0022 share alone within it is met per the calibration, with less than twofold headroom.
+
+## alarmd_state_segment_renewal_total
+
+Labels: `result`
+
+The renewals of a Plan's member pages due - a quarter of the shorter of the lifetime their last renewal gave and this round's since it (014 B3 3.5) - by result: renewed and failed, pages whose scripts all answered or not (a failed page's renewal time stays, and it is renewed whole next round); missing, member State keys a renewal found gone (not made again: they read MISSING_WARMING); over_budget, renewal scripts of at most 256 keys that ran past 2.5 ms by the server's clock; fallback_write, pages unrenewed for half their lifetime, whose members are written whole - in the second stage counted only, every State being written; fallback_unrenewable, the same of a page no earlier round could have renewed - unrenewed for less than its Plan's interval past the quarter lifetime it falls due by - by design: a lifetime of two intervals or less (a Plan keeping one point, or one its horizon cuts short), or a new page, made staggered, of a Plan whose keys live under four intervals; fallback_stalled, the same of a Plan whose rounds stopped - the Slot's evaluation time past its mark's round by more than its interval, or the round a retry or a replay late for its time (a replay short of time is the normal round in its place) - whatever its renewals did. missing and fallback_write zero, and over_budget at most 1e-4 of the state_segment_renew scripts that ran (redis_script_total{script="state_segment_renew",command=~"eval|evalsha",outcome="ok"}, one per script, pipeline members included, over the same window), over every lifetime tier is the third stage's bar: over_budget is the script's own clock and a lower bound, the server's slow log the reading of its tail; fallback_unrenewable and fallback_stalled are not read in it.
+
+## alarmd_state_segment_rounds_total
+
+Labels: `mode`, `period_class`, `family`
+
+Plans' rounds of Slots whose output landed, by the skip mode each ran under and the Plan's period class. The modes: off (the Slot follows no segment skip word), write_failed, operation (neither a normal Slot nor a replay short of time), stopped, retried (an attempt that found the Plan's series applied in part and started its shadow over: it compares nothing), sampled - every member written whole - and skip, members compared a match left unwritten: the rounds state_segment_match_not_skipped_total and the members left are read against. Counted by the attempts that fold, as the matches are; a replay of a round already folded is none. family: real or no_data, as state_segment_shadow_total; off for no_data is also a Slot that follows the skip word and not the no-data family's.
+
+## alarmd_state_segment_sample_total
+
+Labels: `period_class`, `family`
+
+Plans' rounds that were their piece's sampled round of the day (014 B3 9.2), whether the round skips or not, by the Plan's period class: about one a day for each piece of each Plan, every round for a Plan run once a day or less often. In a sampled round no member is left unwritten - every one is written whole and compared, its outcomes under state_segment_shadow_total{round="sampled"}. Flat while Plans run is a sampled round that never comes. family: real or no_data, each family's piece sampled on a day of its own.
+
+## alarmd_state_segment_shadow_members_total
+
+Labels: `event`, `period_class`, `family`
+
+What the shadow of a Plan's stable segments did with its pages' membership, by event and the Plan's period class. joined: a series written and decided steady and normal at the mark. departed: an open member absent from the round, closed at the mark before. expired: a closed member past its window and its key's life. reset: a Plan's shadow started over, its members counted - a retry of a Slot an earlier attempt had written some series of leaves the round's membership unknown. family: real or no_data, as state_segment_shadow_total.
+
+## alarmd_state_segment_shadow_page_bytes_total
+
+Labels: `period_class`
+
+Bytes of the member pages a round of the shadow would have rewritten, each page encoded whole as it would be written, by the Plan's period class.
+
+## alarmd_state_segment_shadow_page_writes_total
+
+Labels: `period_class`
+
+Member pages a round of the shadow would have rewritten - a join, a close, a removal or an expiry on them, or their count changed - by the Plan's period class: the page write the skip adds, read beside state_segment_shadow_page_bytes_total.
+
+## alarmd_state_segment_shadow_skipped_total
+
+Labels: `reason`
+
+Slots run without the shadow of their Plans' stable segments, their State written as ever, by reason: read_failed (the Plans' segments could not be read: state_segment_read_total{reason="failed"} counts the Plans), book_refused (the retained pool did not take the books the Slot read, reserved as its State is, or the members a Plan's round would join, who then join a later round; refused quietly, the Slot itself goes on).
+
+## alarmd_state_segment_shadow_total
+
+Labels: `outcome`, `period_class`, `round`, `family`
+
+Open members of a Plan's stable segments present in a round, as the shadow kept in process compared them - every State still written - by outcome and the Plan's period class (lt_1m, 1m, le_5m, le_1h, le_1d, gt_1d). match: the points the segment makes and the Level state it reads as are what the round wrote. exception_*: a member the skip would have written whole and taken off its page, by the first reason - events (it sent events), unsteady (not decided steady and normal with its stored Levels unchanged), level (a Level not FULL), off_grid (its points off the mark's grid), returned (a closed member back), short_of_mark (its last point short of the round's mark): read exception_events for whether quiet members send events. mismatch_*: a member the skip would have left unwritten, once each field the made read differs in from the write: a skip would read it otherwise than written. mismatch_unmade: the points could not be made. round: sampled, the Plan's piece's sampled round of the day (014 B3 9.2), every member written whole and compared; normal, any other. Zero mismatches over every period class, read as sum without(round) - series from a process before the label carry none and sum the same - is the shadow stage's evidence; with members skipped, mismatch_* in round="sampled" is the third stage's alarm reading. family: real, a Plan's real series, or no_data, the synthetic series of its no-data view in segments of their own (014 next9 6); read round="sampled",family="no_data" for the no-data family's alarm.
+
+## alarmd_state_segment_skip_flag_ignored_total
+
+Labels: `reason`
+
+Slots dispatched with the Assignment's segment skip word (014 B3 stage 3) that did not follow it, their stable members written whole, by reason: epoch_mismatch (the word names a Leader other than the one whose view the worker has installed - set before a Leader change and not yet restated, or left by a Leader a rollback replaced), no_view (the worker has installed no view). Nonzero for a short while after a Leader change is expected; growing without one is a word nobody restates.
+
+## alarmd_state_segment_write_total
+
+Labels: `result`
+
+A Plan's round of its segments written before its Progress - the pages it changed, then the mark, the pages it did not carry renewed - a Plan a write, by result: applied, stale_owner and content_moved (the owner fence refused a chunk of it: the first, nothing written, or a later one, the earlier landed), failed (refused otherwise or not sent), unknown (its outcome not known). In the second stage a write that did not apply is counted and lets the Plan's cache go; the Slot goes on, its State written whole.
+
+## alarmd_state_series_class_total
+
+Labels: `class`, `series`
+
+Runtime State mutations classified for writing, by what their series decided this round, one per mutation per attempt, counted before the round's stable segments leave any out and before admission, where state_write_reuse_total counts them, so the two families sum alike. Both are reported at the attempt's census, so an attempt whose census was never reported - a Slot still running when its process stopped - is in neither. Each Level is classed from its own result and windows, never from the Level metadata the stored record keeps: transition decided ABNORMAL; a RECOVERY is classed as a NORMAL is, since the recovery walk decides one on every quiet series and the round that ends an alert is not told apart from the rounds after it. counting_recovery decided NORMAL while its recovery walk stopped on a window that still meets the trigger, or withheld a due recovery with anomalies still read, so its alert is open by its own windows; counting_trigger holds an anomaly in a position its trigger window or recovery walk read and no window meeting the trigger; gapped and warming decided nothing on an incomplete history; other decided nothing for any other reason, outside its effective time or on an unavailable fact; stable_normal holds no anomaly in any position it read, the line a series whose window need not be written is drawn by. A series takes the highest of its Levels, in the order transition, counting_recovery, counting_trigger, gapped, warming, other, stable_normal, and of its records when one Slot read several, so it is stable_normal only when every Level of every record is. series=no_data is a synthetic no-data series, classed by its no-data Level alone. Per attempt the family sums to worker_frozen_state_census_total{stage=written} plus state_series_not_written_total, all three reported in one observation, an attempt that failed included: a minute's three increments reconcile exactly.
+
 ## alarmd_state_series_held
 
 Series the Query Groups this replica holds now bound in their latest evaluated rounds: each Plan's series_matched, over the Plans evaluated within the last day (the longest interval alarmd evaluates at), summed over the Query Groups this replica runs. Not exact either way: no-data series it synthesizes and series absent from the latest round are not in it, and a Plan that left a Query Group still held here -- edited onto another, or deleted -- stays counted for up to a day after its last round, twice when the Query Group it moved to is held here too. Per replica; read the largest replica against the State cache's budget.
+
+## alarmd_state_series_not_written_total
+
+Labels: `reason`
+
+Runtime State mutations classified for writing (state_series_class_total) that their attempt did not write, by why: the exit they left at, or the skip. output_withheld is a Plan whose output did not start or did not land - a lease too short for a batch, a refusal decided in this process, an acknowledgement unknown - so none of its State was written; output_partial is a series whose events the sink would not represent; state_admission_rejected is a mutation the State admission refused by name; state_apply_failed is a write the store failed or refused; segment_member_skipped is not an exit but the skip (014 B3 stage 3): an open member of its Plan's stable segments, steady, normal and quiet on the grid, its State left as it was and read through the segment - on by default, held while a ready worker does not declare it, stopped by the Control's phase_two.control.segment_skip: false. A member left is left before admission: not encoded, not reserved, not written; its new record meets admission in the round that writes it again, at the latest its Plan's next sampled round, a day at most, when every member is written; slot_failed is the rest the attempt admitted when it ended with an error by any other exit, its own Plan's or a later one's; unaccounted stays zero, each non-zero attempt saying so on a line with reason internal_unknown: admitted mutations no named exit counted on an attempt that completed, after which the classes sum to written plus this family again, or more counted than admitted, by the difference, when they cannot - the census itself counted wrong. Otherwise the classes sum to written plus this family, per attempt.
 
 ## alarmd_state_superseded_total
 
@@ -2225,17 +2863,29 @@ Runtime State mutations refused STATE_VERSION_CONFLICT, by where that was decide
 
 ## alarmd_state_witness_bytes
 
-The runtime witness cache's estimated heap, a fixed 320 B per witness for its map entry plus the digests it alone keeps alive, each rounded to its allocation. No budget charges the cache. It is bounded at 2^18 witnesses, and a Query Group's witnesses leave when this worker releases its lease. Read it against the resident heap term in the sizing table. It is an estimate from the layout, not a measurement, and leaves out the Plan identity every series of a Plan shares.
+The runtime witness cache's estimated heap, a fixed 320 B per witness for its map entry plus the digests it alone keeps alive, each rounded to its allocation. No budget charges the cache. It is bounded at 2^18 witnesses; a Slot's witnesses leave as each window that read their keys lands, the rest as its attempt ends, and a Query Group's when this worker releases its lease, so between rounds it reads zero. Read it against the resident heap term in the sizing table. It is an estimate from the layout, not a measurement, and leaves out the Plan identity every series of a Plan shares.
 
 ## alarmd_state_witness_items
 
-Preflight witnesses held in the runtime witness cache, kept from a Slot's load of Runtime State to its apply so the write compares without reading the value again. No budget charges the cache. It is bounded at 2^18 witnesses and 4096 Query Groups, the least recently filled Query Group evicted first, and a Query Group's witnesses leave when this worker releases its lease. Read with state_witness_bytes against the resident heap term in the sizing table.
+Preflight witnesses held in the runtime witness cache, kept from a Slot's load of Runtime State to its apply so the write compares without reading the value again. No budget charges the cache. It is bounded at 2^18 witnesses and 4096 Query Groups, the least recently filled Query Group evicted first; a Slot's witnesses leave as its writes take them, the rest as the window that read their keys lands or, left after the last, as the attempt ends (state_witness_released_total), and a Query Group's when this worker releases its lease - so between rounds it reads zero, and above zero only while an attempt runs: a window's worth, not a round's. Read with state_witness_bytes against the resident heap term in the sizing table.
+
+## alarmd_state_witness_released_bytes_total
+
+Labels: `outcome`
+
+The estimated heap of the witnesses state_witness_released_total counts, by the same outcome, as state_witness_bytes counts a witness: window_landed counted by window as each lands, attempt_ended apart as each attempt ends.
+
+## alarmd_state_witness_released_total
+
+Labels: `outcome`
+
+Preflight witnesses the runtime witness cache let go of without a write taking them, by outcome. window_landed is counted by window as each window of a Slot written in windows lands: the keys it read that none of its writes took - members its round left unwritten, a Plan held back or replaced, a mutation admission refused, a series found already applied or superseded - let go of then rather than kept to the attempt's end beside the share the Slot's slices are cut by. attempt_ended is counted apart, as an attempt ends: what is left then - its last window's keys, a window the attempt ended before it landed, a Slot not written in windows. A witness a write takes is in neither; one a released lease or the cache's bound drops is in neither. Read with state_witness_released_bytes_total.
 
 ## alarmd_state_write_reuse_total
 
 Labels: `class`, `stored`
 
-Runtime State mutations admitted for writing, by how much of what the write carries was already stored. Nothing is skipped: this measures what a skip could save before the write path changes. identical is the whole blob reproduced; decision_stable is the Level state and series guard unchanged while the history window moved, which is where a steady series is expected because that window carries a record id and source time that advance every round; changed is a moved Level state; unobserved is a key with nothing stored yet, kept apart so a starting worker's warm-up does not depress the others. Read the classes separately: identical and decision_stable are what two different changes could save and do not add up. Their sum is the admitted population, so every class zero with a zero sum means the classifier never ran rather than that nothing was reusable. stored says what was held when the comparison was made, because a series that keeps recovering and one that never leaves history warming are both steady and both pay a write every round, but reach it through different branches; averaged together the rate describes neither. The population is State mutations admitted for writing, one per mutation per round, and not Redis commands: a storage-layer retry reissues a command without a new admission, and a request with repeated keys leaves the pipeline for the sequential path. So a saving estimated by multiplying a rate from here by a Redis command total mixes two populations. The conversion is not assumed to be one: it is this family's sum over a window against the pipelined evalsha count over the same window, and it has to be measured before it is used.
+Runtime State mutations classified for writing, by how much of what the write carries was already stored, reported with state_series_class_total at the attempt's census. Nothing is skipped: this measures what a skip could save before the write path changes. identical is the whole blob reproduced; decision_stable is a series that decided stable_normal this round (state_series_class_total) with its Level state and series guard unchanged but for the processed event time, which advances every round: the upper bound of what a path leaving steady series unwritten could skip, judged by the decision, and always a subset of stable_normal - what such a path does about the processed event time it no longer writes is that path's to settle. Before this read the decision it compared the processed event time too and never held, so every earlier reading of it is zero for that reason. changed is everything else that was compared; unobserved is a key with nothing stored yet, kept apart so a starting worker's warm-up does not depress the others. Read the classes separately: identical and decision_stable are what two different changes could save and do not add up. Their sum is the population classified for writing, so every class zero with a zero sum means the classifier never ran rather than that nothing was reusable. stored says what was held when the comparison was made, because a series that keeps recovering and one that never leaves history warming are both steady and both pay a write every round, but reach it through different branches; averaged together the rate describes neither. The population is State mutations classified for writing, one per mutation per round, and not Redis commands: a storage-layer retry reissues a command without a new admission, and a request with repeated keys leaves the pipeline for the sequential path. So a saving estimated by multiplying a rate from here by a Redis command total mixes two populations. The conversion is not assumed to be one: it is this family's sum over a window against the pipelined evalsha count over the same window, and it has to be measured before it is used.
 
 ## alarmd_store_census_exact
 
@@ -2419,6 +3069,10 @@ Labels: `result`
 
 Leases the executable-view check renewed ahead of their interval because the view named a newer timeline revision than the lease had brought (the record moved, the lease had not caught up), by result: settled (the record agreed with the view and the read went through), unsettled (renewed, and the view was ahead of the record too: refused timeline_stale), failed (the renewal itself returned an error, which says nothing about the view: refused as it stood). A burst of settled renewals per cutover is the interval's worth of Query Groups rechecked in it; unsettled rising is a view ahead of the records; failed rising is the store, not the view.
 
+## alarmd_view_heartbeat_version_ahead_total
+
+Snapshots this Worker asked for because the Leader's heartbeat said it had sent a view version past the one installed and no delta that follows the installed one came within a heartbeat interval: a delta the Leader sent that never arrived, which no later delta would show until the Leader published again. Each is also in view_snapshot_request_total. It should stay zero; a rise is views a stream that stayed connected let fall behind.
+
 ## alarmd_view_install_failure_total
 
 Labels: `reason`
@@ -2503,17 +3157,29 @@ Labels: `stage`
 
 Phase-two worker busy time by coarse workflow stage.
 
-## alarmd_worker_first_seen_unseen_total
+## alarmd_worker_compute_cost
 
-Labels: `unit`
+Labels: `band`
 
-What completed Slots wrote as first-seen before a later slice found the Plan had run, by unit: slices and series. Those series were written without warming up; a rate above zero says the first-seen judgement changed within Slots read in slices.
+The Query Groups this worker owns, their compute cost summed by band: evaluation and State wall per second of schedule, smoothed, as each heartbeat reports a Query Group's cost to the Leader (CostPerSecondMilli; query wall, which is the backend waiting, is not in it). In seconds a second; the bands' sum is the worker's whole, read against its CPU to judge the cost as a placement weight (014 C1). Bands: none (no rate yet: no Slot measured here), lt_10ms, lt_100ms, lt_1s, ge_1s, by the Query Group's own cost. As of the last heartbeat, ten seconds.
+
+## alarmd_worker_compute_cost_query_groups
+
+Labels: `band`
+
+The Query Groups this worker owns, counted by the band of their compute cost (worker_compute_cost): how many carry the whole, and how many have no rate yet.
+
+## alarmd_worker_first_seen_candidates_total
+
+Labels: `verdict`
+
+Plans new to their activation without a gap marker - the ones that could be first-seen - by what the Slot that read them made of them: first_seen, judged never to have run and written that Slot without warming up; ran_before, found to have run, warmed up; sliced_read, warmed up unjudged because the Slot was read in slices, its first window written before every series' State is read. A Plan counts on the attempt that judges it: the one warmed up writes its marker and is no candidate on the retry. sliced_read is the new strategies a Query Group read in slices starts detecting a period late.
 
 ## alarmd_worker_frozen_state_census_total
 
 Labels: `stage`
 
-Where a Slot's series went, counted at the three places the decisions are made, over one population: the series the Slot prepared for evaluation, real and synthetic no-data alike. due is what it meant to evaluate, read is what it issued a Runtime State preflight for, written is what it actually wrote. due-read is the series skipped before the State read -- a PRIMARY input that was incomplete never reaches the preflight, so those keys age with nothing touching them and a renewal that hangs on the read cannot reach them. read-written is the population worker_frozen_state_renewals_total covers. What none of the three can count: a Plan folded out of the Slot before any series was prepared -- a round-level gap, a Plan withheld at compile -- has keys that age too, and they are upstream of due. Both differences are needed and neither derives from the other; sizing that population instead from state_load minus state_apply, which holds several other things, put the estimate two orders of magnitude out and shipped a renewal that renewed almost nothing.
+Where a Slot's series went, counted at the three places the decisions are made, over one population: the series the Slot prepared for evaluation, real and synthetic no-data alike. due is what it meant to evaluate, read is what it issued a Runtime State preflight for, written is what it actually wrote. An attempt that fails reports its census too, at the Slot's end, with written what it wrote before it failed, so a Slot retried is counted once per attempt; read written against state_series_class_total and state_series_not_written_total, reported in the same observation. due-read is the series skipped before the State read -- a PRIMARY input that was incomplete never reaches the preflight, so those keys age with nothing touching them and a renewal that hangs on the read cannot reach them. read-written is the population worker_frozen_state_renewals_total covers. What none of the three can count: a Plan folded out of the Slot before any series was prepared -- a round-level gap, a Plan withheld at compile -- has keys that age too, and they are upstream of due. Both differences are needed and neither derives from the other; sizing that population instead from state_load minus state_apply, which holds several other things, put the estimate two orders of magnitude out and shipped a renewal that renewed almost nothing.
 
 ## alarmd_worker_frozen_state_renewals_total
 
@@ -2527,17 +3193,37 @@ Labels: `status`, `reason`, `progress`
 
 One per held gap scope per round that read it, by status, by why it is held, and by where its count stands against its requirement. The rate is how many scopes are being held; progress=none holding up is a guard that has had no complete round since it was raised, which is the state somebody is looking for and the one a changed-only signal would say nothing about. It is counted per round rather than gauged because whether a guard is moving is a question about a stretch of time, and because a gauge would need a memory of the previous round that survives a Query Group changing owner. progress=ready should stay near zero: a warming scope cannot persist in that state. reason=other is a reason nobody named here. Every combination has a label at startup.
 
+## alarmd_worker_input_slice_consumers_total
+
+Labels: `from`
+
+Completed Slots read in slices side by side, by where their number of consumers (input_slice_consumers) came from. from is cores, the process's cores; room, lowered by the share's room - a Slot whose share could not take as many consumers as its cores, the case its completion line names with the room's limit and floor; or forced, set for a measurement, which a running worker never is. Read beside alarmd_worker_sliced_slots_total for the share of sliced Slots the room held back: the completion lines that name each are written at a bounded rate. A Slot that never chose its consumers, read whole or in slices one at a time, is not counted. Which Query Group is not a label here (015 C1, k = 2 share).
+
 ## alarmd_worker_input_slice_shapes_total
 
 Labels: `outcome`
 
-Slots by what they did with their Query Group's shape, the leaves a slice that ran out of time for its size was split into, which the next Slot starts in: started, read in it; kept, a slice split for its time kept in it; merged, its last kept split taken back after three quick rounds; voided_revision, voided_dimensions, voided_max_leaves, dropped as the query revision or the dimensions changed or it grew past a starting tree's leaves; refused_not_a_leaf, refused_not_a_partition, refused_max_leaves, dropped as its leaves were not a partition of every value. A dropped shape's Slot starts in slices counted anew. evicted_idle counts the Query Groups whose slice memory, shape or none, was dropped for no Slot started on this replica for ten of their periods and ten minutes at least. Which Query Group is not a label here.
+Slots by what they did with their Query Group's shape, the leaves a slice that ran out of time for its size was split into, which the next Slot starts in: started, read in it; kept, a slice split for its time kept in it; merged, a kept split taken back: its last split kept for its time, after three rounds in a row that read each of its leaves whole under half a slice's target, or its last split kept for a slice's size (sized_split, sized_kept), after three rounds in a row whose leaves of it together held at most half a slice's series and half the input a slice may retain; voided_revision, voided_dimensions, voided_max_leaves, dropped as the query revision or the dimensions changed or it grew past a starting tree's leaves; voided_max_leaves also counts, on the next Slot to complete, the shape of a Slot started in it and refused INPUT_SLICE_LEAVES_EXHAUSTED, dropped there so that the next Slot starts in slices counted rather than in the same leaves to be refused again, its data alone leaving no room for the split refused; kept_after_refusal, the shape of such a Slot compacted for the next read and kept instead, room left for that split, counted on the next Slot to complete as well (015 C2 section 4.9); room_made_for_size, a slice let go for its size in a tree cut by prefix, split once the slices its Slot read empty were folded to make room, and read in that Slot; deferred_for_size, one with no room even so, read last in that Slot and split then, refused INPUT_SLICE_LEAVES_EXHAUSTED only if still without room; presplit_for_size, a slice of a cold start cut by its listed values split before it was read, its values taking past half its limit as the slices read before it said (015 C2 section 4.10); refused_not_a_leaf, refused_not_a_partition, refused_max_leaves, dropped as its leaves were not a partition of every value. A dropped shape's Slot starts in slices counted anew. evicted_idle counts the Query Groups whose slice memory, shape or none, was dropped for no Slot started on this replica for ten of their periods and ten minutes at least. A slice read whole past a slice's series is kept split for the next Slot: refused_max_leaves (as above), refused_condition_budget, refused_single_value (its sample told none of its series apart) and refused_split_error count such a split that kept nothing; merge_refused a split taken back whose shape would not rebuild without it, the shape kept as it was rather than dropped. Two count a split kept for a slice's size that did keep: sized_split, a slice the Slot started in let go for its size, its split kept for the next Slot to start in its parts (the completion row's input_slice_start_discarded; a Query Group that keeps paying it every round is what the split exists to end); sized_kept, a slice read whole past a slice's series kept split for the next Slot. Six count the round's judgement of its shape, each a count of the Slot's: split_time, a slice read slower than the target split a level deeper for the next Slot; split_held_uniform, one past the target not split, no slower than twice the round's median, a backend slow as a whole; split_unhelpful, a split for time taken back, its parts no faster; split_held_mark, a slice past the target held by such a split's mark; folded, a part that read as an empty slice does for three rounds folded into the rest of its level; leaf_cap_reached, a slice to split for its time with no leaves left for it, read as it is; refused_single_value and refused_condition_budget count too a slice to split for its time that no split separates or whose parts' conditions would pass the budget, read as it is. merged counts the splits the judgement took back. switched_to_suffix is a tree cut by prefix a slice of which was let go for its size: the Query Group's next Slot is cut from the end of its values, from its root. Which Query Group is not a label here.
+
+## alarmd_worker_input_slice_timeout_deepening
+
+Completed Slots of Query Groups read in a tree cut by prefix that split it a level deeper for a slice the provider timed out, by how many Slots in a row did so, this one included - the ones before it failing so. With no value of the slice ever delivered there is no common prefix to cut at, and values that share a long one are cut a character a Slot (015 C2 section 4.8): a count past 3 or 4 is a Query Group paying that, the case for keeping each slice's least and greatest value from round to round. Which Query Group is not a label here.
 
 ## alarmd_worker_input_slice_timeouts_total
 
-Labels: `outcome`
+Labels: `outcome`, `cause`
 
-Slices of Slots read in slices whose read ran out of time, by how each ended: split_succeeded, split and its children read in its place, the Slot's query completing; split_failed, split and the Slot's query failing after; not_split, failed as before - the query cooldown held, its time could not be put on its size, the window left was too short for its children, or the Slot had split once. A Slot splits so once. Which Query Group is not a label here.
+Slices of Slots read in slices whose read ran out of time, by how each ended: split_succeeded, split and its children read in its place, the Slot's query completing; split_failed, split and the Slot's query failing after; not_split, failed as before - the query cooldown held, its time could not be put on its size, the window left was too short for its children, or the Slot had split once. A Slot splits so once. Which Query Group is not a label here. cause is who timed the read out: provider, the provider answering a timeout before alarmd's deadline (504 or 408, or its status saying so), the only one a slice is split for; deadline, alarmd's own deadline for the read passing first, never split (the window was short, not the slice large); other, neither, which nothing writes today. split_succeeded is provider by construction; not_split by cause tells a slow backend from a Slot out of time. Every cell exists from the start.
+
+## alarmd_worker_input_slice_values_seconds
+
+How long each listing of a Query Group's dimension values took (worker_input_slice_values_total), its budget, 2 s, the last bucket's bound: read beside the timeouts, listings near it are a backend to give a longer one.
+
+## alarmd_worker_input_slice_values_total
+
+Labels: `outcome`, `cut`
+
+Listings of a Query Group's dimension values asked of the provider at its cold start - its read whole timed out by the provider, no value of it ever delivered, nothing to cut its starting slices by - by how each came out: complete, every dimension listed within the limit asked less two; truncated, a dimension listed past it, cut short by the provider without saying so, each dimension's list cut on its own; empty, none listed, a route that found nothing told from a dimension of no value by nothing; failed, the provider's error; timeout, the listing's budget passing first. cut is what the starting slices were cut by (listed_values on the completion row): listed, past the dimensions listed whole of one value, the first listed whole at its values' common prefix or the first cut short at its root by the fixed alphabet; fixed, the fixed alphabet on the first dimension as with no listing - every outcome but complete and truncated, and those where no dimension told two values apart (015 C2 section 4.9). Asked once a cold start: the Slot after it is cut on its root's split. Which Query Group is not a label here. Every cell exists from the start.
 
 ## alarmd_worker_input_slices_total
 
@@ -2603,7 +3289,7 @@ Plans that detect no-data, counted once per Slot where this worker finds them, b
 
 Labels: `outcome`
 
-Plans that detect no-data, counted once per Slot by what happened to that detection. The outcomes partition: every such Plan lands on exactly one every Slot, so their sum is the no-data Plans this worker evaluated. EVALUATED is the only one that judged absence; SKIPPED_QUERY_NOT_FULL and SKIPPED_ANSWER_TRUNCATED still judge the groups that arrived present, and judge no group absent. The others are different kinds of not judging and must be read apart, because once the round is over they look identical. Among them: SKIPPED_QUERY_NOT_FULL is a query that did not cover the period and resolves itself next round; SKIPPED_MEMORY_UNREADABLE is a record written by a newer build, which lasts as long as a rollback does; SKIPPED_SLOT_BUDGET is the Slot being unable to carry the work, which does not resolve on its own - a history roster only grows, so a Plan that did not fit this round does not fit the next one either, and a steady zero on it is the expected reading; and SKIPPED_ANSWER_TRUNCATED is an answer the query service may have cut at its group cap (uq_answer_truncated_total), which lasts as long as the strategy's groups stay at the cap. Any non-zero on those last two is worth acting on. Every outcome's label is created at startup so a zero can be told from a label nothing ever wrote. Read the fleet's sum over every outcome over a minute against the leader's sum(catalog_no_data_plans) times the Slots in that minute: they are the same Plans counted at the two ends of the publication, so the two should agree. Every outcome at zero while the leader reports Plans is what a Plan losing its no-data section between the leader and the worker looks like, and it looks like nothing else: the Plans still execute, nothing fails, and every label here reads as a computed zero.
+Plans that detect no-data, counted once per Slot by what happened to that detection. The outcomes partition: every such Plan lands on exactly one every Slot, so their sum is the no-data Plans this worker evaluated. EVALUATED is the only one that judged absence; SKIPPED_QUERY_NOT_FULL and SKIPPED_ANSWER_TRUNCATED still judge the groups that arrived present, and judge no group absent. The others are different kinds of not judging and must be read apart, because once the round is over they look identical. Among them: SKIPPED_QUERY_NOT_FULL is a query that did not cover the period and resolves itself next round; SKIPPED_MEMORY_UNREADABLE is a record written by a newer build, which lasts as long as a rollback does; SKIPPED_SLOT_BUDGET is the Slot being unable to carry the work, which does not resolve on its own - a history roster only grows, so a Plan that did not fit this round does not fit the next one either, and a steady zero on it is the expected reading; and SKIPPED_ANSWER_TRUNCATED is an answer the query service may have cut at its group cap (uq_answer_truncated_total), which lasts as long as the strategy's groups stay at the cap; and SKIPPED_REALTIME_CHANNEL_PENDING is a Plan read from a realtime input whose channel has not taken effect for its item, or whose channel record could not be read: its points are judged, nothing of its no-data is - no group judged absent or present, its memory left as it was - and it lasts from an item's switch to the realtime path until its channel's applied_at and 90 s, which a filter_rules change moves on. SKIPPED_PIECE_UNSUPPORTED is a piece of a split strategy on a worker that does not judge absence across a split strategy's pieces: its points are judged, nothing of its no-data is, and since the Leader places such a piece only on a worker that does, a non-zero is one placed here all the same - by an older Leader, or in the round before the placement moves a piece whose strategy turned no-data on. Any non-zero on SKIPPED_SLOT_BUDGET or SKIPPED_ANSWER_TRUNCATED is worth acting on; SKIPPED_REALTIME_CHANNEL_PENDING past a few minutes is a channel that is not applying. Every outcome's label is created at startup so a zero can be told from a label nothing ever wrote. Read the fleet's sum over every outcome over a minute against the leader's sum(catalog_no_data_plans) times the Slots in that minute: they are the same Plans counted at the two ends of the publication, so the two should agree. Every outcome at zero while the leader reports Plans is what a Plan losing its no-data section between the leader and the worker looks like, and it looks like nothing else: the Plans still execute, nothing fails, and every label here reads as a computed zero.
 
 ## alarmd_worker_no_data_stage_ahead_differs_total
 
@@ -2622,6 +3308,12 @@ No-data first writes staged as their windows landed, a Plan each, by how the sta
 Labels: `worker_role`
 
 Query groups currently owned by this complete worker role.
+
+## alarmd_worker_pool_over_releases_total
+
+Labels: `kind`
+
+Releases that would have taken one of the process's reservation counts below zero, by kind: series, retained_bytes, states, events, gaps and gap_facts. Each is a release of more than the count held - given back twice, or by a stream holding none - and a fault of this build's own: the count stops at zero instead of wrapping, which would refuse every Slot of the process until it restarts, and the release is said with RESOURCE_POOL_OVER_RELEASE, what it gave back and what the count held. Above zero, the counts the pool judges by are low by as much, until the process restarts.
 
 ## alarmd_worker_query_admission_total
 
@@ -2653,11 +3345,63 @@ Labels: `queue`
 
 Callers queued for a permit at the moment of the scrape, by queue. Non-zero means the budget is the constraint right now; zero does NOT mean it has spare room, because a caller that is admitted immediately never appears here.
 
+## alarmd_worker_segment_shadow_memory
+
+Labels: `kind`
+
+What the State cache holds of the Plans' stable segments on this worker, at the scrape, by kind: plans, the marks; pages, the member pages; bytes, their charge (value and key at their size classes plus the entry overhead), a share of state_cache_bytes under its budget. A Plan's book is decoded from these for the Slot that reads it and not kept past it.
+
+## alarmd_worker_series_not_evaluated_total
+
+Labels: `algorithm_family`, `reason`
+
+PRIMARY series a completed Slot bound to a due Plan from what its queries answered that reached no evaluation, no resume and no skip, by the Plan's algorithm family (none: no family the algorithm counters name; a Plan of several counts under each) and reason. Zero is the reading: a series answered and never decided is lost without any other count. reason is delivered_not_taken_up, the one reason.
+
+## alarmd_worker_slice_memory_entries
+
+Labels: `kind`
+
+What this worker's sliced-input memories hold, at the scrape, summed over them, by kind. leaves is the leaves of each kept shape; leaf_series the entries of each one's series by slice, one a slice the last Slot to complete in the shape landed, kept through the Slots that fail after it: none, its leaves standing, when that Slot read no series or no Slot has completed in the shape since a failed one kept it; deferred the slices each one defers for a timeout. Entries, not bytes: an estimate of what the memories retain, which grows with each entry, to read against the live heap.
+
+## alarmd_worker_slice_memory_groups
+
+Labels: `scope`
+
+Query Groups this worker keeps a sliced-input memory for, at the scrape, by scope. remembered is every one; unswept is those of them the idle sweep cannot drop, because the sweep walks the Query Groups whose Slots started here and skips the ones whose period is not known. unswept rising with remembered while the owned Query Groups stand still is memory only a restart lets go; flat, the sweep keeps up. Read with worker_slice_memory_entries for what the memories hold.
+
 ## alarmd_worker_slice_read_ahead_total
 
 Labels: `outcome`
 
-How the slices read ahead - read while the slice before completed - ended, by outcome: replayed, handed to the Slot; other_leaf, let go because the next slice was another; yielded, let go for a reservation of the Slot's own the share or the pool would otherwise refuse; failed, let go because the read failed before it was handed on. Every slice let go is read again on the Slot's goroutine. Counted from completed Slots.
+How the slices read ahead - read while the slice before completed - ended, by outcome: replayed, handed to the Slot; other_leaf, let go because the next slice was another; yielded, let go for a reservation of the Slot's own the share or the pool would otherwise refuse; failed, let go because the read failed before it was handed on; context_ended, refused because its read ended with its context ended, what it answered then not taken for the slice - read again, or the Slot failed once its series were the Slot's. Every slice let go is read again on the Slot's goroutine. Counted from completed Slots.
+
+## alarmd_worker_slice_read_ahead_wait_seconds_total
+
+Seconds the slices read ahead waited for room, summed over every wait as it ends (worker_slice_read_ahead_waits_total), every attempt's. Reads ahead side by side wait at once, so this is waiting summed over reads, and its rate over the rate of alarmd_slot_operation_duration_seconds_sum{stage="execute"} may pass 1; the share of Slot time with a read ahead waiting is worker_slice_read_ahead_waiting_seconds_total's.
+
+## alarmd_worker_slice_read_ahead_waiting_seconds_total
+
+Seconds of Slot time with at least one slice read ahead waiting for room, the overlap of waits side by side counted once, as the last of them ends, every attempt's. Its rate over the rate of alarmd_slot_operation_duration_seconds_sum{stage="execute"} - every attempt's execute too, failed and retried ones among them - is the share of Slot time with a read ahead waiting, 1 at most but for a wait that outlived its attempt's execute. A wait is on a read's goroutine beside the Slot's: it is on the Slot's path only where the Slot then waits for that read.
+
+## alarmd_worker_slice_read_ahead_waits_total
+
+Labels: `outcome`, `duration`
+
+Waits of the slices read ahead for room - a read that has an answer's bytes and finds its limit, the pool or the share full waits, keeping what it took and reading no more - by how each ended and how long it took. outcome: kept, room came and it took the bytes; passed, the Slot took the read on while it waited; stopped, the read was let go; canceled, its context ended. duration: lt_1ms, 1ms_10ms, 10ms_100ms, 100ms_1s, ge_1s. Every wait is counted as it ends, under a millisecond too, whatever its Slot came to: a read let go as its Slot ends, or as a runner cancels it, counts as stopped. Their time is worker_slice_read_ahead_wait_seconds_total, summed over waits, and worker_slice_read_ahead_waiting_seconds_total the Slot time with at least one waiting.
+
+## alarmd_worker_slice_read_ahead_yields_total
+
+Labels: `phase`
+
+Slices read ahead that yielded - let go while they held bytes, for a reservation of the Slot's own the share would otherwise refuse - by the phase of that reservation: normal_input a slice's input, normal_output its State and events, normal_gap its gap facts, normal_no_data its no-data memory, slot_output and frames what a write keeps, window_bound a window cut to fit beside the reads ahead, query_free a Slot that runs no query, other a phase named nowhere here. Together they are worker_slice_read_ahead_total{outcome=yielded}. Each yielded slice is read again whole; which phase they yield to says which part of the share the reads ahead stand in. Counted from completed Slots, whose rows carry what the yielded reads held (read_ahead_yielded_bytes), the farthest from the slice being read (read_ahead_yield_distance_max) and the longest any read ahead waited for room (read_ahead_wait_millis_max).
+
+## alarmd_worker_slice_reads_in_flight
+
+Slice reads of completed Slots read in slices, by how many of their Slot's reads were in flight as each began, itself included: the Slot's own read and its reads ahead not yet ended (015 O1). A Slot reads at most its read width at once (min(4, query permits / 2)); reads ahead that keep up begin beside one another and read near that width, and reads that each wait on the Slot before the next begins read near 1. The mean is sum over count; read it against the Slots' slice reads' waits (query_wait_millis over input_millis on their rows), which is the reads actually waiting at once. Counted at the Slot's completion.
+
+## alarmd_worker_slice_shape_leaves_max
+
+The leaves of the largest shape this worker's sliced-input memories keep, at the scrape: the slices the next Slot of its Query Group starts in, whichever Query Group it is (none is named). worker_slice_memory_entries{kind=leaves} sums every shape's; this is the one that nears the tree's 128 leaves first, which a Slot started in its shape is refused at (INPUT_SLICE_LEAVES_EXHAUSTED). Rising over rounds is a shape kept split again and again; falling, a split merged back. 0 with no shape remembered.
 
 ## alarmd_worker_sliced_slots_total
 

@@ -181,7 +181,7 @@ func (coordinator *SlotExecutionCoordinator) observeQueryFailure(ctx context.Con
 	}
 	var timedOut *sliceTimeoutError
 	if errors.As(err, &timedOut) {
-		facts.SliceTimeout = timedOut.outcome
+		facts.SliceTimeout, facts.SliceTimeoutCause = timedOut.outcome, timedOut.cause
 	}
 	var planned interface {
 		QueryFailurePlanned() *execution.PlannedQueryFacts
@@ -259,7 +259,8 @@ func (coordinator *SlotExecutionCoordinator) observeQueryCompleted(
 		ReasonCode: reason, Duration: time.Since(started), DurationKnown: true,
 		QueryFailure: facts, QueryStatus: providerStatusFacts(completion), QueryCodec: providerCodecFacts(completion),
 		QueryUnavailable: providerUnavailableFacts(completion), QueryTruncation: providerTruncationFacts(completion),
-		QueryRanges:      providerRangeFacts(completion),
+		QueryRanges: providerRangeFacts(completion), QueryPointsDropped: pointsDroppedFacts(completion),
+		RequestTargets:   providerRequestTargets(completion),
 		EvaluationResult: evaluationResult, EvaluationReason: evaluationReason,
 		CarriedReason: execution.CarriedReasonFacts(evaluated.ReasonCarried && evaluationReason != observability.ReasonNone,
 			evaluated.ReasonOrigin),
@@ -421,6 +422,16 @@ func providerTruncationFacts(completion execution.QueryExecutionCompletion) []ob
 // entry each with its digest: a Query Group's primaries can differ, by an
 // expression's clauses or by Plans of different windows, and each asks its
 // own range.
+// pointsDroppedFacts is the points every physical query of the completion
+// let go in its normalization, by reason; nil when none.
+func pointsDroppedFacts(completion execution.QueryExecutionCompletion) *observability.PointDrops {
+	var dropped observability.PointDrops
+	for _, item := range completion.PhysicalQueries {
+		dropped = dropped.Add(item.Stats.PointsDropped)
+	}
+	return dropped.Facts()
+}
+
 func providerRangeFacts(completion execution.QueryExecutionCompletion) []observability.QueryRangeFacts {
 	var facts []observability.QueryRangeFacts
 	for _, item := range completion.PhysicalQueries {
@@ -457,6 +468,18 @@ func providerUnavailableFacts(completion execution.QueryExecutionCompletion) []o
 		facts = append(facts, observability.QueryUnavailableFacts{Attribution: string(attribution), HTTPClass: observability.QueryHTTPClassOf(status)})
 	}
 	return facts
+}
+
+// providerRequestTargets is what the first UNAVAILABLE physical query had
+// asked for, the query providerFailureFacts reports; nil when every query
+// answered, so a line whose queries all came back carries none.
+func providerRequestTargets(completion execution.QueryExecutionCompletion) *observability.RequestTargetsFacts {
+	for _, item := range completion.PhysicalQueries {
+		if item.Completeness == execution.CompletenessUnavailable {
+			return item.RouteFacts.RequestTargets
+		}
+	}
+	return nil
 }
 
 // providerFailureFacts projects the first UNAVAILABLE physical completion onto

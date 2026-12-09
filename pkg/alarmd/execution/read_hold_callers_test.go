@@ -17,7 +17,10 @@ import (
 func TestEveryFreezeRequestExplicitlyNamesItsReadHold(t *testing.T) {
 	_, file, _, _ := runtime.Caller(0)
 	root := filepath.Dir(filepath.Dir(file))
-	want := []string{"cmd/alarmd/runtime_phase_two_cli_slot.go", "cmd/alarmd/runtime_phase_two_production.go", "scheduler/expired_range.go", "scheduler/slot_source.go", "scheduler/supplement.go"}
+	// slot_source.go twice: the Slot frozen as it comes due (its unfinished projection's hold, else the Query Group's,
+	// slotReadHoldMillis), and the Slot peeked ahead of its Runner, its hold peeked without writing it
+	// (peekSlotReadHoldMillis, PeekSlotContract; 016 B5, B6).
+	want := []string{"cmd/alarmd/runtime_phase_two_cli_slot.go", "cmd/alarmd/runtime_phase_two_production.go", "scheduler/expired_range.go", "scheduler/slot_source.go", "scheduler/slot_source.go", "scheduler/supplement.go"}
 	var got []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {

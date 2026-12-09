@@ -129,6 +129,9 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 	ReasonReadinessBudgetInvalid: {
 		ReasonReadinessBudgetInvalid, ReasonClassCoverage, reasonQueryDomainsV2,
 	},
+	ReasonSaltSwitchover: {
+		ReasonSaltSwitchover, ReasonClassCoverage, reasonQueryDomainsV2,
+	},
 	// Observation only: a deferral never reaches a receipt or a query result,
 	// it just says the Slot will come back when its window is in.
 	ReasonQueryNotReady: {ReasonQueryNotReady, ReasonClassRetryable, ReasonDomainObservation},
@@ -154,17 +157,21 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 	// Coverage for the same reason as the two beside it: Slots passed without
 	// being evaluated. The cause is a timeline that would not decode, which
 	// the fleet files as a defect; the word itself only says the Slots went.
-	ReasonScheduleRepaired:      {ReasonScheduleRepaired, ReasonClassCoverage, ReasonDomainObservation},
-	ReasonScheduleReopened:      {ReasonScheduleReopened, ReasonClassCoverage, ReasonDomainObservation},
-	ReasonEffectiveTimeInactive: {ReasonEffectiveTimeInactive, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
-	ReasonEffectiveTimeUnknown:  {ReasonEffectiveTimeUnknown, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
-	ReasonHistoryWarming:        {ReasonHistoryWarming, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
-	ReasonHistoryGapped:         {ReasonHistoryGapped, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
-	ReasonRecordTooLarge:        {ReasonRecordTooLarge, ReasonClassCoverage, ReasonDomainSummary | ReasonDomainObservation},
-	ReasonAuditDrop:             {ReasonAuditDrop, ReasonClassCoverage, ReasonDomainObservation},
+	ReasonScheduleRepaired:        {ReasonScheduleRepaired, ReasonClassCoverage, ReasonDomainObservation},
+	ReasonScheduleReopened:        {ReasonScheduleReopened, ReasonClassCoverage, ReasonDomainObservation},
+	ReasonEffectiveTimeInactive:   {ReasonEffectiveTimeInactive, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
+	ReasonEffectiveTimeUnknown:    {ReasonEffectiveTimeUnknown, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
+	ReasonHistoryWarming:          {ReasonHistoryWarming, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
+	ReasonHistoryGapped:           {ReasonHistoryGapped, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
+	ReasonMultiDetectInputMissing: {ReasonMultiDetectInputMissing, ReasonClassCoverage, ReasonDomainReceipt | ReasonDomainObservation},
+	ReasonRecordTooLarge:          {ReasonRecordTooLarge, ReasonClassCoverage, ReasonDomainSummary | ReasonDomainObservation},
+	ReasonAuditDrop:               {ReasonAuditDrop, ReasonClassCoverage, ReasonDomainObservation},
 
 	ReasonKafkaUnavailable: {ReasonKafkaUnavailable, ReasonClassRetryable, ReasonDomainSummary | ReasonDomainObservation},
 	ReasonRedisUnavailable: {ReasonRedisUnavailable, ReasonClassRetryable, ReasonDomainObservation},
+	// Retryable: the piece's Slot is retried until its sources settle, or
+	// their deadline passes and it takes them up as they are.
+	ReasonPieceSourceUnsettled: {ReasonPieceSourceUnsettled, ReasonClassRetryable, ReasonDomainObservation},
 	// Retryable: the Slot is retried by the scheduler, and a smaller read or a
 	// quieter link can succeed. Retryable does not make it the dependency's
 	// fault, which is why it has its own word.
@@ -178,7 +185,10 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 	// values split, any other way on a retry.
 	ReasonInputSliceUnsupported:       {ReasonInputSliceUnsupported, ReasonClassDeterministic, ReasonDomainObservation},
 	ReasonInputSliceValueConcentrated: {ReasonInputSliceValueConcentrated, ReasonClassDeterministic, ReasonDomainObservation},
+	ReasonInputSliceLeavesExhausted:   {ReasonInputSliceLeavesExhausted, ReasonClassDeterministic, ReasonDomainObservation},
 	ReasonInputSliceQueryTooLong:      {ReasonInputSliceQueryTooLong, ReasonClassDeterministic, ReasonDomainObservation},
+	// Retryable: the retry reads the slice on its own.
+	ReasonReadAheadContextEnded: {ReasonReadAheadContextEnded, ReasonClassRetryable, ReasonDomainObservation},
 	// Deterministic: the kept read is the one the lookback made, and a retry
 	// of the supplement asks it for the same query it does not hold.
 	ReasonSupplementKeptReadAbsent: {ReasonSupplementKeptReadAbsent, ReasonClassDeterministic, ReasonDomainObservation},
@@ -228,6 +238,9 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 	ReasonCompletionOffsetBelowReserve: {
 		ReasonCompletionOffsetBelowReserve, ReasonClassDeterministic, ReasonDomainObservation},
 	ReasonResourceHardStop: {ReasonResourceHardStop, ReasonClassRetryable, ReasonDomainObservation},
+	// Deterministic: a release past zero is this build's own fault, made the
+	// same way however often it is retried.
+	ReasonResourcePoolOverRelease: {ReasonResourcePoolOverRelease, ReasonClassDeterministic, ReasonDomainObservation},
 	ReasonResourcePoolHeldByOthers: {
 		ReasonResourcePoolHeldByOthers, ReasonClassRetryable, ReasonDomainObservation},
 	// One Slot's own State, Event or Gap output exceeds the per-Slot cap the
@@ -242,6 +255,8 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 	ReasonOutputClientRejected:     {ReasonOutputClientRejected, ReasonClassDeterministic, ReasonDomainReceipt | ReasonDomainObservation},
 	ReasonOutputLeaseExpiring:      {ReasonOutputLeaseExpiring, ReasonClassRetryable, ReasonDomainObservation},
 	ReasonStateWriteRetryable:      {ReasonStateWriteRetryable, ReasonClassRetryable, ReasonDomainObservation},
+	ReasonSegmentWriteFailed:       {ReasonSegmentWriteFailed, ReasonClassRetryable, ReasonDomainObservation},
+	ReasonSegmentReadFailed:        {ReasonSegmentReadFailed, ReasonClassRetryable, ReasonDomainObservation},
 	ReasonStateCorrupt:             {ReasonStateCorrupt, ReasonClassDeterministic, ReasonDomainReceipt | ReasonDomainObservation},
 	ReasonStateSchemaUnsupported:   {ReasonStateSchemaUnsupported, ReasonClassDeterministic, ReasonDomainReceipt | ReasonDomainObservation},
 	ReasonStateBudgetExceeded:      {ReasonStateBudgetExceeded, ReasonClassDeterministic, ReasonDomainReceipt | ReasonDomainObservation},

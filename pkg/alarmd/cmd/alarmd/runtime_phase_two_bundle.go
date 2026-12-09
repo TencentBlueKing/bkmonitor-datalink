@@ -9,10 +9,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
 	"reflect"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -33,14 +36,18 @@ import (
 	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/legacyoutput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/linkdoutput"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/memoryline"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/newopens"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/state"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategycache"
@@ -90,9 +97,11 @@ type phaseTwoProductionExternalDependencies struct {
 	// latency the backend was given.
 	QueryClock func() time.Time
 	// StreamClock is the clock the view stream judges silence by, both ends,
-	// nil for Now. A test whose Now jumps a minute a Slot sets it to the real
-	// clock: silence read off a jumping clock is a jump, and a real stall
-	// between two jumps reads as none.
+	// nil for the real clock whatever Now is. Silence read off a clock that
+	// jumps a minute a Slot is a jump: a Worker's check landing between the
+	// jump and the Leader's next heartbeat drops its session, and a real stall
+	// between two jumps reads as none. A test that wants silence on its own
+	// clock sets it.
 	StreamClock func() time.Time
 	// PrepareEvents validates the output coordinates and returns the opener
 	// that connects; validation errors refuse startup, the opener's errors
@@ -107,6 +116,13 @@ type phaseTwoProductionExternalDependencies struct {
 	// worker. It is set only by a test that has to put two Query Groups on
 	// two named workers; nothing in configuration reaches it.
 	Placement scheduler.WorkerEligibility
+	// OpenRealtimeReader and OpenRealtimeCatchUp open a realtime topic's
+	// reader and a group's catch-up in place of the Kafka clients the
+	// configured clusters are reached by; nil is production's. Set only by a
+	// test that feeds a realtime Query Group's messages itself; nothing in
+	// configuration reaches them.
+	OpenRealtimeReader  realtimeruntime.OpenReader
+	OpenRealtimeCatchUp realtimeruntime.OpenCatchUp
 	// StartupWaitInitial overrides the first retry delay of a startup
 	// dependency that does not answer; zero is the production delay.
 	StartupWaitInitial time.Duration
@@ -203,12 +219,13 @@ var _ interface {
 	DiscardSliceRead(execution.FrozenExecutionContractRef, execution.InputSlice)
 } = (*access.Source)(nil)
 
-// streamClock is the view stream's clock: StreamClock, or Now without one.
+// streamClock is the view stream's clock: StreamClock, or the real clock
+// without one.
 func (external phaseTwoProductionExternalDependencies) streamClock() func() time.Time {
 	if external.StreamClock != nil {
 		return external.StreamClock
 	}
-	return external.Now
+	return time.Now
 }
 
 func openProductionPhaseTwoBundleWithDependencies(
@@ -244,7 +261,7 @@ func openProductionPhaseTwoBundleWithDependencies(
 		if closeResources != nil {
 			err = closeResources(shutdownCtx)
 		}
-		return errors.Join(err, runtime.Close())
+		return errors.Join(err, shutdownStep("close role runtime", runtime.Close()))
 	}
 	return bundle, nil
 }
@@ -318,6 +335,7 @@ func openProductionPhaseTwoBundleAssembly(
 	// A span of Slots given up is attributed to a store outage seen up to one
 	// replay window before it: how long after its round a Slot is given up.
 	fleetTracker.SetSkipDependencyWindow(cfg.PhaseTwo.Scheduler.MaxReplayAge.Duration())
+	listenStoreCalls(recorder, fleetTracker)
 	recorder.SetRoundMemorySource(fleetTracker.RoundMemory)
 	var observer observability.Observer = fleetTracker
 	targetFlow, err := observability.NewTargetFlow(logger)
@@ -561,6 +579,12 @@ func openProductionPhaseTwoBundleAssembly(
 	queryClient.WithAPMObserver(func(response accessuq.APMCarriedResponse) {
 		recorder.ObserveAPMCarriedResponse(response.Table, response.NotUnique, response.Bytes)
 	})
+	// Every point an answer's normalization lets go is counted by reason:
+	// data that arrived and was not evaluated is not left silent.
+	queryClient.WithPointsDroppedObserver(recorder.RecordQueryPointsDropped)
+	// Every request says how its end was asked: a step before the window's
+	// end, or why not (access_query_request_end_total).
+	queryClient.WithRequestEndObserver(recorder.RecordQueryRequestEnd)
 	flights, err := scheduler.NewFlightCoordinatorWithRecovery(recoveryLimits, external.Now, observer)
 	if err != nil {
 		return nil, err
@@ -615,8 +639,22 @@ func openProductionPhaseTwoBundleAssembly(
 	if err != nil {
 		return nil, err
 	}
+	// A Slot a previous owner handed over is planned again by the query
+	// source, built after the lookback and read when a reread is due.
+	var plannedQueries *access.Source
+	respec := lookbackRespec(lookbackOwner, func() func(context.Context, execution.FrozenExecutionContractRef) (
+		execution.InternalExecutionHeader, []execution.PhysicalQuerySpec, error) {
+		if plannedQueries == nil {
+			return nil
+		}
+		return plannedQueries.PlannedExecution
+	})
 	lookbackEngine, lookbackState, err := buildLookback(queryClient.Recheck, flights, lookbackOwner, logger,
-		external.Now, observationAdmit(observationMemory, memoryline.ConsumerLookback), external.lookbackRounds, readHolds)
+		external.Now, observationAdmit(observationMemory, memoryline.ConsumerLookback), func(options *lookback.Options) {
+			external.lookbackRounds(options)
+			options.Respec = respec
+			options.ShapeKnown = lookbackShapeKnown(lookbackOwner)
+		}, readHolds)
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +665,7 @@ func openProductionPhaseTwoBundleAssembly(
 	// One runtime, one measured post-query tail: its shaper publishes it, its
 	// access source sizes query deadlines from it.
 	liveReserve := newRuntimeLiveReserve(flights, recorder)
-	querySource, err := access.NewSource(frozen, queryClient, productionQueryPermitAcquirer{flights: flights}, access.Config{
+	accessConfig := access.Config{
 		MinReadyDelay:             cfg.PhaseTwo.Access.MinReadyDelay.Duration(),
 		Now:                       external.Now,
 		Observer:                  observer,
@@ -641,11 +679,29 @@ func openProductionPhaseTwoBundleAssembly(
 		ObserveSeriesPulled:       seriesPullTally.Add,
 		Lookback:                  lookbackEngine,
 		LiveReserve:               liveReserve,
-	})
+		PlanSkips: &saltswitch.Skips{
+			Reader: saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
+				cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, external.Now,
+				saltSwitchoverReadObserver(recorder, logger, external.Now)),
+			Observe: recorder.ObserveSaltSwitchoverRound,
+			Skipped: saltSwitchoverSkipLogger(logger, external.Now),
+		},
+	}
+	querySource, err := access.NewSource(frozen, queryClient, productionQueryPermitAcquirer{flights: flights}, accessConfig)
 	if err != nil {
 		return nil, err
 	}
+	plannedQueries = querySource
 	detector, err := detect.NewEvaluator(detect.NewDefaultRegistry())
+	if err != nil {
+		return nil, err
+	}
+	// The worker's realtime input (016 B6 section 7b): the query port reads a realtime Slot by its period source, the
+	// polled source reading every other as before; its runtime when the worker is configured with a cluster.
+	realtime, err := newPhaseTwoRealtime(phaseTwoRealtimeInputs{Config: cfg, Polled: querySource, Access: accessConfig,
+		Plans: frozen, Channels: redisForCaller(controlClient, redisfailure.CallerStrategySource), Presence: queryClient,
+		Detect: detector, Admission: seriesAdmission, Recorder: recorder, Observer: observer, Now: external.Now,
+		OpenReader: external.OpenRealtimeReader, OpenCatchUp: external.OpenRealtimeCatchUp})
 	if err != nil {
 		return nil, err
 	}
@@ -661,6 +717,9 @@ func openProductionPhaseTwoBundleAssembly(
 	hostBusiness := tenantHostLookup{cmdbcache.NewHostBusinessLookup(cmdbIndex)}
 	evaluator.WithBusinessAttribution(businessAttributionLookups(hostBusiness.HostBusinessLookup), recorder.ObserveEventBusinessAttribution)
 	evaluator.WithDetectionSnapshots(recorder.ObserveDetectionSnapshot)
+	evaluator.WithMultiDetectRecoveryHeld(recorder.ObserveMultiDetectRecoveryHeld)
+	evaluator.WithRealtimePartialUnavailableLevels(recorder.ObserveRealtimePartialUnavailableLevels)
+	evaluator.WithMultiDetectUndecided(recorder.ObserveMultiDetectUndecided)
 	// Before a Level written to end on no data ends, its source is asked
 	// whether it is alive, by a probe that runs beside the round and is
 	// kept in this process only. The evaluator asks it for a present
@@ -702,8 +761,8 @@ func openProductionPhaseTwoBundleAssembly(
 	stopDiagnosticWriter := func() {}
 	closeLegacyClients := func() error {
 		var errs []error
-		for _, client := range legacyClients {
-			errs = append(errs, client.Close())
+		for index, client := range legacyClients {
+			errs = append(errs, shutdownStep(fmt.Sprintf("close legacy client %d", index), client.Close()))
 		}
 		return errors.Join(errs...)
 	}
@@ -781,8 +840,23 @@ func openProductionPhaseTwoBundleAssembly(
 	// Without the link the gate answers from the alerts this process opened,
 	// as before the link copy existed (activecopy.Own).
 	var ownOpens *activecopy.Own
+	gate := activecopy.GateCopy
 	if openAlertCopy == nil {
-		ownOpens = activecopy.NewOwn(external.Now)
+		ownOpens, gate = activecopy.NewOwn(external.Now), activecopy.GateOwn
+	}
+	// Said at startup, by name: on Own an alert another process opened is not
+	// seen here, and its RECOVERY is held - what a handover leaves, which
+	// a deployment reading this knows to look for.
+	recorder.SetRecoveryGate(gate)
+	logger.InfoEvent(observability.StageStartup, observability.ResultSuccess, 0, slog.String("recovery_gate", gate))
+	// What own holds and what the lookback had go with each Query Group this
+	// process lets go of, to its next owner (014 B4 H5, H1); the link's copy
+	// is the link's.
+	handoverLedger := newProductionHandoverLedger(ownershipStore, ownOpens, lookbackEngine, external.Now, recorder.RecordHandoverLedger)
+	var writeHandoverLedger func(context.Context, execution.QueryGroupIdentity)
+	var holdLookbackHandover func(execution.QueryGroupIdentity, *lookback.Handover)
+	if handoverLedger != nil {
+		writeHandoverLedger, holdLookbackHandover = handoverLedger.handOver, handoverLedger.holdLookback
 	}
 	episodeWriter, err := newEpisodeWriter(cfg, linkdManage, redisForCaller(runtimeClient, redisfailure.CallerLinkd), external.Now, recorder)
 	if err != nil {
@@ -819,33 +893,48 @@ func openProductionPhaseTwoBundleAssembly(
 	// a store that can (execution.PlanNoDataStager), and writes it whole at
 	// the statement otherwise: the store it is handed has to be one.
 	var _ execution.PlanNoDataStager = executionStore
+	// The view client is built after the ports; the Slots read its epoch
+	// through this once it is set.
+	installedEpoch := &installedControlEpoch{}
 	workerPorts := worker.Ports{
-		Now:           time.Now,
+		// The process's clock, the one its State store, its Progress and its
+		// watchdog keep: the Slot's page renewals, effective-time decisions and
+		// window deadlines are read against theirs.
+		Now:           external.Now,
 		EffectiveTime: legacyTime.Provider(),
-		Finalization:  frozen, Activation: repository, Query: querySource, Sequencer: sequencer,
+		Finalization:  frozen, Activation: repository, Query: realtime.router, Sequencer: sequencer,
 		Evaluator: evaluator, Admission: admitter, GapGuard: executionStore, Events: events,
-		NoData: executionStore, NoDataEnds: executionStore, NoDataManualCloses: executionStore, Hosts: hostBusiness, State: executionStore, Progress: progressStore, Observer: observer,
+		NoData: executionStore, CrossPieces: executionStore, NoDataMerges: executionStore, NoDataEnds: executionStore, NoDataManualCloses: executionStore, Hosts: hostBusiness, State: executionStore, Progress: progressStore, Observer: observer,
 		SourceLiveness:    sourceLiveness,
 		ExecutionEvidence: slotAppliedMarks,
+		// How each BeginSlot went, and why a begun Slot was not written down.
+		SlotCounts: recorder,
+		// Every wait of a read ahead for room, as it ends.
+		ReadAheadWaits: recorder,
 		// Linked only with the link's control plane: without it the copy is
 		// never refreshed and can never judge, and the worker keeps no
 		// no-data end index.
-		OpenAlerts: &openAlertCopyPort{copy: openAlertCopy, own: ownOpens, record: episodeWriter, opens: newOpens},
+		OpenAlerts: &openAlertCopyPort{copy: openAlertCopy, own: ownOpens, record: episodeWriter, opens: newOpens, handover: handoverLedger},
 		// The horizon the platform settings copy resolves now, read per Slot:
 		// runtime state lives at most this long past a series' last write.
-		StateHorizon: func() int64 { return platformSettings.Current().NoDataTrackingHorizonSeconds },
-		Targets:      targetResolver,
-		ScopeGroups:  scopeGroups,
+		StateHorizon:          func() int64 { return platformSettings.Current().NoDataTrackingHorizonSeconds },
+		InstalledControlEpoch: installedEpoch.read,
+		// Early events held against their records' closing ones (016 B5).
+		ObserveRealtimeEarlyMismatches: recorder.ObserveRealtimeEarlyMismatches,
+		ObserveRealtimeEarlyCompared:   recorder.ObserveRealtimeEarlyCompared,
+		// How a piece took up its sources, and a Slot's own read of what its
+		// group consumed (016 B9 6.1).
+		ObservePieceInherited:    recorder.ObservePieceInherited,
+		ObservePieceConsumedRead: recorder.ObservePieceConsumedRead,
+		ObserveCrossPieceJudged:  recorder.ObserveCrossPieceJudged, ObserveCrossPieceConfirmation: recorder.ObserveCrossPieceConfirmation,
+		ObserveCrossPieceBehind: recorder.ObserveCrossPieceBehind,
+		Targets:                 targetResolver,
+		ScopeGroups:             scopeGroups,
 		// The State cache borrows what no Slot has reserved of the retained
 		// pool and gives it back when a Slot needs it.
 		RetainedBorrower: executionStore.StateCacheBorrower(),
 	}
-	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts, worker.ProvisionalBudget{
-		MaxSeries: cfg.PhaseTwo.Coordinator.MaxSeries, MaxRetainedBytes: cfg.PhaseTwo.Coordinator.MaxRetainedBytes,
-		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
-		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
-		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits,
-	})
+	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts, phaseTwoProvisionalBudget(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -863,10 +952,26 @@ func openProductionPhaseTwoBundleAssembly(
 	if err := recorder.BindRetainedReservation(func() uint64 { return worker.RetainedReserved(coordinator) }); err != nil {
 		return nil, err
 	}
+	if err := recorder.BindSliceMemory(func() metric.SliceMemoryReading {
+		reading := worker.SliceMemory(coordinator)
+		return metric.SliceMemoryReading{Remembered: reading.Remembered, Unswept: reading.Unswept,
+			Leaves: reading.Leaves, LeafSeries: reading.LeafSeries, Deferred: reading.Deferred, LeavesMax: reading.LeavesMax}
+	}); err != nil {
+		return nil, err
+	}
+	if err := recorder.BindWindowedSlots(func() metric.WindowedSlotsReading {
+		reading := worker.WindowedSlots(coordinator)
+		return metric.WindowedSlotsReading{Completed: reading.Completed, Failed: reading.Failed, Retried: reading.Retried}
+	}); err != nil {
+		return nil, err
+	}
 	// Sized by what the owned Query Groups were measured to retain, once
 	// every one of them has been: the cost source reads the census for the
 	// Leader's heartbeat, and the reservation from the same reading.
 	workerCosts := newWorkerCostSource(retainedPeaks, recorder, external.Now)
+	if err := recorder.BindComputeCost(workerCosts.ComputeCost); err != nil {
+		return nil, err
+	}
 	observationMemory.Reserve("retained", func() (uint64, uint64) {
 		held := worker.RetainedReserved(coordinator)
 		return workerCosts.RetainedReservation(cfg.PhaseTwo.Coordinator.MaxRetainedBytes, held), held
@@ -907,7 +1012,7 @@ func openProductionPhaseTwoBundleAssembly(
 	if err != nil {
 		return nil, err
 	}
-	eligibility, err := phaseTwoWorkerEligibility(expectedCompatibility, external.Placement)
+	eligibility, err := phaseTwoWorkerEligibility(expectedCompatibility, core.RealtimePlacement, external.Placement)
 	if err != nil {
 		return nil, err
 	}
@@ -926,10 +1031,16 @@ func openProductionPhaseTwoBundleAssembly(
 	productionOwnership, err := newProductionPhaseTwoOwnership(productionPhaseTwoOwnershipDependencies{
 		Roles:                cfg.EffectiveRoles(),
 		ControlCandidate:     phaseTwoControlCandidacy(cfg) == ownership.ControlCandidacyFallback,
+		SegmentSkip:          cfg.PhaseTwo.Control.SegmentSkip,
+		ReadyWorkers:         core.ReadyWorkers,
+		RealtimePlacement:    core.RealtimePlacement,
+		RealtimeGroups:       currentRealtimeGroups(repository),
 		SteppedDownAsLeader:  controlLeaderSteppedDown(reconciler, recorder),
 		QueryCooldowns:       newProductionQueryCooldownStore(cfg, redisForCaller(runtimeClient, redisfailure.CallerQueryCooldown), recorder, observer),
 		ReadHolds:            readHolds,
+		HandoverLedger:       handoverLedger,
 		DropRuntimeWitnesses: dropWitnesses,
+		ForgetQueryGroup:     func(queryGroup execution.QueryGroupIdentity) { worker.ForgetQueryGroup(coordinator, queryGroup) },
 		Traces:               traces,
 		DecisionLag:          recorder.RecordDecisionLag,
 		Store:                ownershipStore, WorkerID: cfg.PhaseTwo.Worker.ID, Catalog: catalog, Progress: progressStore,
@@ -985,7 +1096,14 @@ func openProductionPhaseTwoBundleAssembly(
 		return nil, err
 	}
 	viewGate.attach(viewClient)
+	installedEpoch.client.Store(viewClient)
 	productionOwnership.WithViewExecutionGate(viewGate)
+	// A Runner admits its attempts from the installed view while the Leader
+	// was heard within a heartbeat and a renewal interval (015 R1): past it
+	// a view a silent Leader left behind is not trusted, and every attempt
+	// checks its fence with the store.
+	productionOwnership.WithLocalOwnership(viewClient,
+		viewstream.HeartbeatInterval+cfg.PhaseTwo.Ownership.LeaseRenewInterval.Duration(), recorder.RecordOwnershipLocalCheck)
 	recorder.SetViewClientSource(func() metric.ViewClientCounts {
 		counts := viewClientCounts(viewClient.Stats())
 		counts.ExecutedFromView = viewGate.Counts()
@@ -1048,6 +1166,7 @@ func openProductionPhaseTwoBundleAssembly(
 	// request for the objects it tracks.
 	fleetService.SetLocalRows(fleetTracker.TrackedRow)
 	fleetService.SetLocalQueryRanges(fleetTracker.QueryRanges)
+	fleetService.SetLocalQueryPhases(fleetTracker.QueryPhases)
 	// Where an object's Plans' Runtime State comes from, read from its
 	// timeline on request: any replica can answer it.
 	fleetService.SetPlanCarries(func(ctx context.Context, queryGroup string) (controlplane.PlanCarriesReading, error) {
@@ -1055,6 +1174,15 @@ func openProductionPhaseTwoBundleAssembly(
 		recorder.ObservePlanCarriesRead(planCarriesReadResult(err))
 		return reading, err
 	})
+	// An object's Plans' segment marks, read on request: any replica reads
+	// the marks, and what was last done with them is the answering one's.
+	if executionStore != nil {
+		fleetService.SetPlanSegments(func(ctx context.Context, queryGroup string) (segment.PlansReading, error) {
+			reading, err := readPlanSegments(ctx, repository, executionStore, execution.QueryGroupIdentity(queryGroup))
+			recorder.ObservePlanSegmentsRead(planCarriesReadResult(err))
+			return reading, err
+		})
+	}
 	// Windows live under the same phase-two prefix as the rest of the runtime
 	// objects, and every replica reads them on the reconcile tick it already
 	// runs, so opening one needs neither a restart nor a release.
@@ -1232,7 +1360,21 @@ func openProductionPhaseTwoBundleAssembly(
 	}()
 	surface := publicSurfaceStandingOf(cfg, publicRestricted)
 	surface.warn(logger)
+	// The series this replica's Query Groups bind: the tracker's per-Plan
+	// counts over the Query Groups this replica runs now, read for the State
+	// cache's metric (its budget follows what the groups read a round).
+	heldSeries := func() uint64 {
+		owned := bundle.ownedQueryGroups()
+		held := make(map[string]struct{}, len(owned))
+		for _, queryGroup := range owned {
+			held[string(queryGroup)] = struct{}{}
+		}
+		return fleetTracker.SeriesMatchedIn(held, phaseTwoMaxSupportedEvaluationInterval)
+	}
 	bundle, err = newPhaseTwoWorkerBundle(phaseTwoWorkerBundleDependencies{
+		RealtimeHoldings:  realtime.holdings(),
+		RealtimeForget:    realtime.forget,
+		FrozenPlans:       frozen,
 		Flights:           flights,
 		LiveReserve:       liveReserve,
 		Lookback:          lookbackEngine,
@@ -1243,9 +1385,23 @@ func openProductionPhaseTwoBundleAssembly(
 		Config:            cfg, Health: health, Control: control, Ownership: productionOwnership,
 		Recorder: recorder, Observer: observer, TargetFlow: targetFlow, Now: external.Now,
 		FleetAPI: fleetAPI, PublicSurfaceRestricted: publicRestricted,
-		NoDataCloseAPI: noDataCloseAPIOf(core.NoDataCloses, external.Now),
-		DropStateCache: executionStore.DropStateCacheQueryGroup,
-		ControlStream:  controlStream, StreamIdentity: streamIdentity, ViewStreamStats: viewServer.Stats, ViewClient: viewClient,
+		NoDataCloseAPI:        noDataCloseAPIOf(core.NoDataCloses, external.Now),
+		DropStateCache:        executionStore.DropStateCacheQueryGroup,
+		ForgetOpenAlertMisses: forgetOpenAlertMissesOf(openAlertCopy, fleetTracker.StrategiesFor),
+		// The State cache's budget follows what the held Query Groups read
+		// a round (014 next9 1), and the cache gives back what the soft
+		// limit is passed by (014 next7 3.4).
+		SizeStateCache: func() {
+			reading := observationMemory.Read()
+			past := uint64(0)
+			if !reading.LimitUnlimited && reading.HeadroomBytes < 0 {
+				past = uint64(-reading.HeadroomBytes)
+			}
+			executionStore.SizeStateCache(past)
+		},
+		WriteHandoverLedger:  writeHandoverLedger,
+		HoldLookbackHandover: holdLookbackHandover,
+		ControlStream:        controlStream, StreamIdentity: streamIdentity, ViewStreamStats: viewServer.Stats, ViewClient: viewClient,
 		PublishFleet: func(ctx context.Context) {
 			publishRoleControlFacts(ctx, bundle, fleetStore, external.RoleRuntime)
 			observationRefresh.publish(ctx)
@@ -1283,24 +1439,28 @@ func openProductionPhaseTwoBundleAssembly(
 			return controlClient.Ping(probeCtx).Err()
 		},
 		CloseResources: func(shutdownCtx context.Context) error {
+			// First: the realtime readers closed, nothing filed after, and the early writer stopped before the
+			// events it writes to are shut down.
+			realtimeErr := realtime.stop()
 			observationMemory.Close()
 			stopDiagnosticWriter()
 			stopCMDBIndex()
 			stopLiveness()
 			viewServer.Close()
 			eventsClosed = true
-			closers := []error{events.Shutdown(shutdownCtx), closeCLI(), shutdownTraces(shutdownCtx, traces)}
+			closers := []error{shutdownStep("stop realtime", realtimeErr), shutdownStep("shut down events", events.Shutdown(shutdownCtx)),
+				shutdownStep("close cli", closeCLI()), shutdownStep("shut down traces", shutdownTraces(shutdownCtx, traces))}
 			if !runtimeClientIsSource {
-				closers = append(closers, runtimeClient.Close())
+				closers = append(closers, shutdownStep("close runtime client", runtimeClient.Close()))
 			}
 			if cmdbClientOwned {
-				closers = append(closers, cmdbClient.Close())
+				closers = append(closers, shutdownStep("close cmdb client", cmdbClient.Close()))
 			}
 			if dynamicConfigClientOwned {
-				closers = append(closers, dynamicConfigClient.Close())
+				closers = append(closers, shutdownStep("close dynamic config client", dynamicConfigClient.Close()))
 			}
 			if targetGroupClientOwned {
-				closers = append(closers, targetGroupClient.Close())
+				closers = append(closers, shutdownStep("close target group client", targetGroupClient.Close()))
 			}
 			return errors.Join(append(closers, closeLegacyClients())...)
 		},
@@ -1312,20 +1472,27 @@ func openProductionPhaseTwoBundleAssembly(
 	// The series this replica's Query Groups bind, for the State cache's
 	// budget to be read against: the tracker's per-Plan counts over the Query
 	// Groups this replica runs now, at scrape time.
-	recorder.SetStateSeriesHeldSource(func() uint64 {
-		owned := bundle.ownedQueryGroups()
-		held := make(map[string]struct{}, len(owned))
-		for _, queryGroup := range owned {
-			held[string(queryGroup)] = struct{}{}
-		}
-		return fleetTracker.SeriesMatchedIn(held, phaseTwoMaxSupportedEvaluationInterval)
-	})
+	recorder.SetStateSeriesHeldSource(heldSeries)
 	lookbackOwner.bind(bundle)
 	// A Slot a supplement or maintenance turned away from its flight runs as
 	// soon as the hold ends, not at its next turn.
 	flights.OnTurnedAwayReleased(bundle.noticeFlightReleased)
 	bundle.workerPorts = workerPorts
 	bundle.coordinator = coordinator
+	bundle.retained = func() (uint64, time.Duration, uint64) {
+		high, window := worker.RetainedHigh(coordinator)
+		return high, window, worker.RetainedShare(coordinator)
+	}
+	// Bound once the bundle holds its coordinator: the early writer judges by it, and the runtime sizes a group's
+	// share from it.
+	if err := realtime.start(bundle, evaluator, events, recorder); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, realtime.stop())
+		}
+	}()
 	bundle.cmdbIndex = cmdbIndex
 	// The link's close by filter, where its control plane is named: the
 	// inactive and scope closes send through it, and the control leader's
@@ -1403,9 +1570,14 @@ func openProductionPhaseTwoBundleAssembly(
 	})
 	// Bound after the bundle exists: the snapshot reports what this replica
 	// currently owns, which only the bundle knows.
+	var pooled *pooledStrategies
+	if catalog != nil {
+		// The catalog the Runners read their frozen schedules from.
+		pooled = newPooledStrategies(catalog)
+	}
 	publisher = fleetPublisher{
 		tracker: fleetTracker, store: fleetStore, replica: cfg.PhaseTwo.Worker.ID,
-		owned: bundle.ownedQueryGroups, now: external.Now, contentScope: bundle.ownedContentScope,
+		owned: bundle.ownedQueryGroups, now: external.Now, contentScope: bundle.ownedContentScope, pooled: pooled,
 		// Captured once, here, rather than read per publish. It is the ceiling
 		// on every duration this replica reports, and a ceiling that moves is
 		// not one.
@@ -1422,9 +1594,10 @@ func openProductionPhaseTwoBundleAssembly(
 		capacity:  capacitySnapshotSource(flights, cfg, rejectionTally, bundle.rotationFacts, seriesPullTally, bundle.shaper.facts),
 		flow:      flowFactsSource(recorder, cfg.EffectiveRoles()),
 		readEarly: lookbackReadEarly(lookbackEngine, readHolds), lateSeries: lookbackLateSeries(lookbackEngine, readHolds),
-		lookbackLate: lookbackLateRungs(lookbackEngine),
-		readHolds:    readHolds.fleetFacts,
-		holdOf:       readHolds.holdOf, onOverdue: overdueEpisodeObserver(logger, recorder),
+		lookbackLate: lookbackLateRungs(lookbackEngine), lookbackUncovered: lookbackUncovered(lookbackEngine),
+		seriesPlans: realtime.seriesPlans,
+		readHolds:   readHolds.fleetFacts,
+		holdOf:      readHolds.holdOf, onOverdue: overdueEpisodeObserver(logger, recorder),
 		onRestoreUnread: recorder.FleetRestoreUnread,
 		applied:         repository.AppliedActivationRevision,
 		// The due index is the only thing that knows an object was passed over
@@ -1473,6 +1646,8 @@ func openProductionPhaseTwoBundleAssembly(
 		tracing: tracingFacts,
 		// The coordinator that owns the pool the retained gauge reads.
 		retainedHolders: retainedHolderFacts(coordinator, fleetTracker.StrategiesFor),
+		// The realtime input's holdings and readers, nil on a worker reading none.
+		realtimeWorker: realtime.fleetFacts(),
 	}
 	// The heartbeat reports the same acknowledgement and occupancy the fleet
 	// snapshot publishes, from the same sources.
@@ -1481,6 +1656,11 @@ func openProductionPhaseTwoBundleAssembly(
 	bundle.workerCosts = workerCosts
 	bundle.applied = publisher.applied
 	bundle.capacity = publisher.capacity
+	bundle.fleetTracker = fleetTracker
+	// Where an object stands in its cycle, for the object detail: from the
+	// due index the publisher puts on every listed row, so a healthy object,
+	// which no column lists, reads its next Slot the same way.
+	fleetService.SetLocalWake(bundle.ensureDueIndex().WakeOf)
 	// The first attempt runs now, so a broker that answers is open before the
 	// worker registers, as it always was; one that does not leaves the sink
 	// retrying and the bundle told, which is what keeps this replica out of
@@ -1759,6 +1939,23 @@ func maxDuration(values ...time.Duration) time.Duration {
 }
 
 // activeCopyFactsSource is what this replica publishes about its copy.
+// forgetOpenAlertMissesOf lets go of copy's misses for the strategies a
+// Query Group's rounds named here (strategiesFor), when this process lets
+// it go; nil without a copy.
+func forgetOpenAlertMissesOf(copy *activecopy.Copy, strategiesFor func(string) []fleet.StrategyRef) func(execution.QueryGroupIdentity) {
+	if copy == nil || strategiesFor == nil {
+		return nil
+	}
+	return func(queryGroup execution.QueryGroupIdentity) {
+		strategies := strategiesFor(string(queryGroup))
+		ids := make([]string, 0, len(strategies))
+		for _, strategy := range strategies {
+			ids = append(ids, strategy.StrategyID)
+		}
+		copy.ForgetMisses(ids)
+	}
+}
+
 func activeCopyFactsSource(copy *activecopy.Copy) func() *fleet.ActiveCopyFacts {
 	return func() *fleet.ActiveCopyFacts {
 		stats := copy.Stats()
@@ -1776,14 +1973,21 @@ func productionPhaseTwoPrefix(prefix, component string) string {
 }
 
 // phaseTwoWorkerEligibility is which workers the Leader may place on: every
-// worker of the expected compatibility, narrowed by placement when a test
-// injects one. With none it is the compatibility alone, as it always was.
-func phaseTwoWorkerEligibility(expected ownership.WorkerCompatibility, placement scheduler.WorkerEligibility) (scheduler.WorkerEligibility, error) {
+// worker of the expected compatibility, a realtime Query Group only on one
+// that reads realtime input (realtimePlacement), narrowed by placement when a
+// test injects one. With neither it is the compatibility alone, as it always
+// was.
+func phaseTwoWorkerEligibility(expected ownership.WorkerCompatibility, realtime *realtimePlacement,
+	placement scheduler.WorkerEligibility) (scheduler.WorkerEligibility, error) {
 	compatible, err := scheduler.NewStaticWorkerEligibility(expected)
 	if err != nil {
 		return nil, err
 	}
-	return scheduler.AllEligible(compatible, placement), nil
+	var realtimeEligibility scheduler.WorkerEligibility
+	if realtime != nil {
+		realtimeEligibility = realtime
+	}
+	return scheduler.AllEligible(compatible, realtimeEligibility, placement), nil
 }
 
 func phaseTwoUQLimits(cfg config.Config) accessuq.Limits {
@@ -1860,5 +2064,91 @@ func planCarriesReadResult(err error) string {
 		return "no_open_segment"
 	default:
 		return "failed"
+	}
+}
+
+// listenStoreCalls hands the tracker the replica's own store calls failing,
+// as the Redis call hooks name them: a span given up while they were is the
+// store outage's even when its object's rounds never named the store. The
+// tracker keeps only the jobs whose data is this deployment's
+// (fleet.StoreOwnCallers).
+func listenStoreCalls(recorder *metric.Recorder, tracker *fleet.Tracker) {
+	recorder.OnRedisCallerFailure(func(caller, reason string, at time.Time) {
+		tracker.ObserveStoreCall(fleet.StoreCallFailure{Caller: caller, Reason: reason, At: at})
+	})
+}
+
+// phaseTwoProvisionalBudget is the Slot coordinator's budget under cfg.
+func phaseTwoProvisionalBudget(cfg config.Config) worker.ProvisionalBudget {
+	return worker.ProvisionalBudget{
+		MaxSeries: cfg.PhaseTwo.Coordinator.MaxSeries, MaxRetainedBytes: cfg.PhaseTwo.Coordinator.MaxRetainedBytes,
+		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
+		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
+		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits, PieceSeriesPlansCap: cfg.PhaseTwo.RealtimeInput.PieceSeriesPlansCap,
+	}
+}
+
+// saltSwitchoverReadInterval is how often a worker reads the tables' salt switchovers again: well inside the publishing
+// round a switchover's from is written ahead of its table's salt change by (016 section 5.7).
+const saltSwitchoverReadInterval = 10 * time.Second
+
+// saltSwitchoverLogStage is the stage the worker's warning line of a salt switchover record it refused is written under.
+const saltSwitchoverLogStage = "salt_switchover_read"
+
+// saltSwitchoverWarnInterval is how often a table whose record is refused read after read is named again: the counter
+// counts every read, and the line need only say which table, not once a read interval for as long as it stays so.
+const saltSwitchoverWarnInterval = 10 * time.Minute
+
+// saltSwitchoverSkipStage is the stage the worker's line of a round skipped for a salt switchover is written under.
+const saltSwitchoverSkipStage = "salt_switchover_skip"
+
+// saltSwitchoverSkipInterval is how often a switchover of a table that skips round after round is named again: the
+// counter counts every round, and the line need only say which table and switchover skip them and what read crossed it.
+const saltSwitchoverSkipInterval = 10 * time.Minute
+
+// saltSwitchoverSkipLogger names on an info line each round skipped for a salt switchover - the table, the switchover,
+// the seconds the read spans, the Plan and the round - once a skip interval for each switchover of a table.
+func saltSwitchoverSkipLogger(logger *observability.Logger, now func() time.Time) func(saltswitch.Skip) {
+	var mu sync.Mutex
+	named := map[string]time.Time{}
+	return func(skip saltswitch.Skip) {
+		if logger == nil {
+			return
+		}
+		key := skip.Table + "|" + strconv.FormatInt(skip.Switchover.From, 10)
+		at := now()
+		mu.Lock()
+		last, seen := named[key]
+		if seen && at.Sub(last) < saltSwitchoverSkipInterval {
+			mu.Unlock()
+			return
+		}
+		named[key] = at
+		mu.Unlock()
+		logger.InfoEvent(saltSwitchoverSkipStage, skip.Result, 0, slog.String("table", skip.Table),
+			slog.String("kind", skip.Switchover.Kind), slog.Int64("from", skip.Switchover.From),
+			slog.Int64("to", skip.Switchover.To), slog.Bool("applied", skip.Switchover.Applied),
+			slog.Int64("read_start", skip.ReadStart), slog.Int64("read_end", skip.ReadEnd),
+			slog.Int64("evaluation_time", int64(skip.EvaluationTime)), slog.String("tenant", skip.Plan.TenantID),
+			slog.String("bk_biz_id", skip.Plan.BusinessID), slog.String("strategy_id", skip.Plan.StrategyID))
+	}
+}
+
+// saltSwitchoverReadObserver counts what each read of the salt switchovers came to, and names on a warning line each
+// table whose record, or an entry of it, it refused, once a warning interval. The reader calls it under its lock.
+func saltSwitchoverReadObserver(recorder *metric.Recorder, logger *observability.Logger, now func() time.Time,
+) func(result, table string) {
+	warned := map[string]time.Time{}
+	return func(result, table string) {
+		recorder.ObserveSaltSwitchoverRead(result)
+		if result != saltswitch.RecordMalformed || logger == nil {
+			return
+		}
+		at := now()
+		if last, named := warned[table]; named && at.Sub(last) < saltSwitchoverWarnInterval {
+			return
+		}
+		warned[table] = at
+		logger.WarnEvent(saltSwitchoverLogStage, result, 0, slog.String("table", table))
 	}
 }

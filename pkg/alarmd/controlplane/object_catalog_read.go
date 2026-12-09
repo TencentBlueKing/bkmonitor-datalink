@@ -530,6 +530,7 @@ func AssembleQueryGroup(object QueryGroupObject, contexts map[execution.PlanIden
 				SourceCompatibility: context.SourceCompatibility, OutputIdentity: plan.OutputIdentity,
 				SubjectFacts: context.SubjectFacts, LegacyOutput: context.LegacyOutput, TargetScope: plan.TargetScope, TargetPlan: plan.TargetPlan,
 				NoData:                plan.NoData,
+				Realtime:              plan.Realtime,
 				EffectiveTimeSnapshot: append(json.RawMessage(nil), plan.EffectiveTimeSnapshot...),
 				StrategyIR:            strategyIR, WireFormat: context.WireFormat, SignalType: context.SignalType,
 				TerminalReasonCode: plan.TerminalReasonCode, GlobalBusiness: context.GlobalBusiness,
@@ -548,11 +549,19 @@ func AssembleQueryGroup(object QueryGroupObject, contexts map[execution.PlanIden
 // retained Segment. It neither falls back to another publication nor updates
 // the Worker's installed local view. Use a diagnostic repository with no observer.
 func (repository *RedisCatalogRepository) LoadObservedSegmentQueryGroup(ctx context.Context, segment execution.ScheduleSegmentFact, at execution.EvaluationTime) (QueryGroup, error) {
-	if repository == nil || segment.ObjectDigest == "" || !segment.Contains(at) {
-		return QueryGroup{}, ErrCatalogObjectUnavailable
-	}
-	group, _, _, err := repository.loadSegmentQueryGroupByContent(ctx, segment.At(at))
+	group, _, err := repository.loadObservedSegmentQueryGroup(ctx, segment, at)
 	return group, err
+}
+
+// loadObservedSegmentQueryGroup is LoadObservedSegmentQueryGroup with how
+// many times the object's bytes name the no-data section, for the freeze
+// that reads it to count.
+func (repository *RedisCatalogRepository) loadObservedSegmentQueryGroup(ctx context.Context, segment execution.ScheduleSegmentFact, at execution.EvaluationTime) (QueryGroup, int, error) {
+	if repository == nil || segment.ObjectDigest == "" || !segment.Contains(at) {
+		return QueryGroup{}, 0, ErrCatalogObjectUnavailable
+	}
+	group, entry, _, err := repository.loadSegmentQueryGroupByContent(ctx, segment.At(at))
+	return group, entry.noDataPlans, err
 }
 
 // LoadSegmentQueryGroup reads the Query Group a Slot at the evaluation time
@@ -583,34 +592,47 @@ func (repository *RedisCatalogRepository) LoadSegmentQueryGroupContent(
 	at execution.EvaluationTime,
 	fallback func(context.Context) (QueryGroup, error),
 ) (QueryGroup, bool, error) {
+	group, byContent, _, err := repository.loadSegmentQueryGroupContent(ctx, segment, at, fallback)
+	return group, byContent, err
+}
+
+// loadSegmentQueryGroupContent is LoadSegmentQueryGroupContent with how many
+// times the object's bytes name the no-data section when the group came
+// from them, for the freeze that reads it to count.
+func (repository *RedisCatalogRepository) loadSegmentQueryGroupContent(
+	ctx context.Context,
+	segment execution.ScheduleSegmentFact,
+	at execution.EvaluationTime,
+	fallback func(context.Context) (QueryGroup, error),
+) (QueryGroup, bool, int, error) {
 	if repository == nil || fallback == nil {
-		return QueryGroup{}, false, errors.New("alarmd controlplane: Segment Query Group read requires a fallback")
+		return QueryGroup{}, false, 0, errors.New("alarmd controlplane: Segment Query Group read requires a fallback")
 	}
 	if !segment.Contains(at) {
-		return QueryGroup{}, false, errors.New("alarmd controlplane: Segment Query Group read is outside the Segment")
+		return QueryGroup{}, false, 0, errors.New("alarmd controlplane: Segment Query Group read is outside the Segment")
 	}
 	segment = segment.At(at)
 	if segment.ObjectDigest == "" {
 		repository.observeObjectRead(ctx, objectReadKindSegment, segmentReadLegacySegment)
 		repository.localView.forget(segment.QueryGroup)
 		group, err := fallback(ctx)
-		return group, false, err
+		return group, false, 0, err
 	}
 	group, entry, result, err := repository.loadSegmentQueryGroupByContent(ctx, segment)
 	if err == nil {
 		repository.observeObjectRead(ctx, objectReadKindSegment, segmentReadObject)
 		repository.localView.record(segment.QueryGroup, entry)
-		return group, true, nil
+		return group, true, entry.noDataPlans, nil
 	}
 	if result == "" {
-		return QueryGroup{}, false, err
+		return QueryGroup{}, false, 0, err
 	}
 	repository.observeObjectRead(ctx, objectReadKindSegment, result)
 	// Served from the Snapshot, not by content: the Query Group leaves the
 	// view until a Slot is read by content again.
 	repository.localView.forget(segment.QueryGroup)
 	group, err = fallback(ctx)
-	return group, false, err
+	return group, false, 0, err
 }
 
 // loadSegmentQueryGroupByContent returns the assembled Query Group and what
@@ -665,7 +687,9 @@ func (repository *RedisCatalogRepository) loadSegmentQueryGroupByContent(
 	if err != nil {
 		return QueryGroup{}, entry, segmentReadObjectMismatch, err
 	}
-	repository.observeAssembledBytes(ctx, segment, stored.noDataOccurrences)
+	// Counted by the freeze that asked for it, beside the hops after it
+	// (observeAssembledBytes): a read that freezes nothing counts nothing.
+	entry.noDataPlans = stored.noDataOccurrences
 	return group, entry, "", nil
 }
 

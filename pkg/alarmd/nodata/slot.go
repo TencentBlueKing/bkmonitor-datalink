@@ -24,6 +24,8 @@ import (
 // value this item would call anomalous is present, and a group that sent
 // nothing is absent, and no value anywhere changes either.
 type SlotInput struct {
+	// CrossPiece is AbsenceInput.CrossPiece.
+	CrossPiece     *CrossPieceTracking
 	Plan           *contract.EvaluationPlanV2
 	EvaluationTime int64
 	PeriodSeconds  int64
@@ -178,6 +180,27 @@ const (
 	// does not clear next round: it lasts as long as the groups stay at the
 	// cap, which is the strategy's size, not a blip.
 	OutcomeSkippedAnswerTruncated SlotOutcome = "SKIPPED_ANSWER_TRUNCATED"
+	// OutcomeSkippedRealtimeChannelPending means the Plan reads a realtime
+	// input whose channel has not taken effect for its item, or could not be
+	// read (execution.ProviderRouteFacts.NoDataWithheld): its points are
+	// judged as ever, and nothing of its no-data is - no absence judged, no
+	// group judged present, its memory neither moved on nor cleared, an
+	// absence open before left open and not said again - until the channel
+	// takes effect (016 section 5.4).
+	OutcomeSkippedRealtimeChannelPending SlotOutcome = "SKIPPED_REALTIME_CHANNEL_PENDING"
+	// OutcomeSkippedPieceUnsupported means the Plan is a piece of a split
+	// strategy and this worker does not judge absence across its pieces -
+	// one not cut by series hash, or a worker without the store of the
+	// pieces' records (016 B9 6.2): a group may have series in pieces this
+	// one does not see, so a piece alone cannot say it is absent, and the
+	// whole item never can. Its points are judged; nothing of its no-data is
+	// - no group judged absent or present, its memory left as it was. The
+	// Leader places such a piece only on a worker declaring
+	// ownership.CapabilityCrossPieceNoData; this is what a worker that does
+	// not declare it reads where one is placed on it all the same - by a
+	// Leader of a build before the placement, or in the round between a
+	// strategy turning no-data on and the placement moving its piece off.
+	OutcomeSkippedPieceUnsupported SlotOutcome = "SKIPPED_PIECE_UNSUPPORTED"
 )
 
 // SlotOutcomes is every outcome a Plan that detects no-data can land on, for a
@@ -186,6 +209,7 @@ var SlotOutcomes = []SlotOutcome{
 	OutcomeEvaluated, OutcomeSkippedQueryNotFull, OutcomeSkippedSlotBudget, OutcomeSkippedMemoryUnreadable,
 	OutcomeSkippedHostsUnresolved, OutcomeSkippedTargetSelectorUnavailable, OutcomeSkippedTargetMembersDropped,
 	OutcomeSkippedDerivationFailed, OutcomeSkippedOutputFailed, OutcomeSkippedAnswerTruncated,
+	OutcomeSkippedRealtimeChannelPending, OutcomeSkippedPieceUnsupported,
 }
 
 // TargetResolutionState is what the worker's resolution of a target plan
@@ -357,6 +381,7 @@ func newSlotJudgeWith(input SlotInput, kept *PresentSet) (*absenceJudge, SlotOut
 		RecoveryDisabled:       config.RecoveryDisabled,
 		AnswerTruncated:        input.AnswerTruncated,
 		RosterUnresolved:       targetSkip != OutcomeNone,
+		CrossPiece:             input.CrossPiece,
 	}, class.Source == RosterHistory, input.ManualCloses, present)
 	return judge, outcome, nil
 }

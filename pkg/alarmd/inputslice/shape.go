@@ -15,15 +15,21 @@ import (
 )
 
 // splitKind is why a tree split a node: to start in the leaves asked
-// (New), for a slice past its limit (Split), or for a slice the Query
-// Group's next Slot is to be read split too (SplitKept).
+// (New), for a slice past its limit (Split), for a slice the Query Group's
+// next Slot is to be read split too for its time (SplitKept, and the
+// round's judgement of a tree cut by prefix, Next), or for its size
+// (SplitSized, KeepSizedSplit).
 type splitKind int
 
 const (
 	splitStarting splitKind = iota
 	splitRead
 	splitKept
+	splitSized
 )
+
+// keptForNext reports a split the Query Group's next Slot starts in.
+func (kind splitKind) keptForNext() bool { return kind == splitKept || kind == splitSized }
 
 // treeSplit is one split of a tree: the node split, the nodes made of it in
 // reading order, and why.
@@ -31,6 +37,9 @@ type treeSplit struct {
 	parent   int
 	children []int
 	kind     splitKind
+	// switching is a split of a leaf cut by prefix by its values' ends
+	// (switchSegments): the tree's switch, in no Shape (ShapeUnswitched).
+	switching bool
 }
 
 // Shape is the leaves a Slot's tree was read in that its Query Group's next
@@ -57,7 +66,7 @@ type shapeSplit struct {
 // started in the leaves asked, by New.
 func (shape Shape) IsZero() bool {
 	for _, split := range shape.splits {
-		if split.kind == splitKept {
+		if split.kind.keptForNext() {
 			return false
 		}
 	}
@@ -77,22 +86,73 @@ func (shape Shape) Leaves() int {
 func (shape Shape) Dimensions() []string { return slices.Clone(shape.dimensions) }
 
 // Shape is the tree's leaves as its Query Group's next Slot starts in them,
-// the zero Shape when the tree made no kept split.
+// the zero Shape when the tree made no kept split, or switched: a tree cut by
+// prefix a slice of which was split by its values' ends (Switched) leaves its
+// Query Group to start cut from the end, from its root.
 func (tree *Tree) Shape() Shape {
+	if tree.switched {
+		return Shape{}
+	}
+	return tree.shapeWithout(nil)
+}
+
+// ShapeUnswitched is the tree's Shape as though it had not switched: the
+// splits by its values' ends of slices cut by prefix (Switched) and every
+// split under them taken as never made, the slices they split leaves of the
+// prefix they were. It is what a Slot that switched and failed leaves its
+// retry (015 C2 section 4.9): leaves cut by prefix alone, as every Shape is,
+// from the same root slices, its splits for the provider's timeouts kept -
+// the switch is the tree's own, made again where it was, as the Slot reads
+// that slice again. A tree that did not switch has its Shape.
+func (tree *Tree) ShapeUnswitched() Shape {
+	if !tree.switched {
+		return tree.Shape()
+	}
+	skipped := map[int]bool{}
+	under := map[int]bool{}
+	for index, split := range tree.splits {
+		if split.switching || under[split.parent] {
+			skipped[index] = true
+			for _, child := range split.children {
+				under[child] = true
+			}
+		}
+	}
+	return tree.shapeWithout(func(index int) bool { return skipped[index] }, func(node int) bool { return under[node] })
+}
+
+// shapeWithout is the Shape of the tree's splits but the ones skipped says
+// are not made, and of its later splits but the ones of nodes beneath says
+// are not leaves (ShapeUnswitched); nil for none.
+func (tree *Tree) shapeWithout(skipped func(int) bool, beneath ...func(int) bool) Shape {
+	isSkipped := func(index int) bool { return skipped != nil && skipped(index) }
+	isBeneath := func(node int) bool { return len(beneath) > 0 && beneath[0](node) }
 	madeBy := map[int]int{}
 	for index, split := range tree.splits {
+		if isSkipped(index) {
+			continue
+		}
 		for _, child := range split.children {
 			madeBy[child] = index
 		}
 	}
 	// A split for a slice's size under a kept split is in the shape: the
-	// kept split's node is one of its leaves.
+	// kept split's node is one of its leaves. So is one under a split kept
+	// for a leaf read whole (KeepSizedSplit), made after the tree's own.
 	under := map[int]bool{}
-	for _, split := range tree.splits {
-		if split.kind != splitKept {
-			continue
+	parents := make([]int, 0, len(tree.splits)+len(tree.later))
+	for index, split := range tree.splits {
+		if split.kind.keptForNext() && !isSkipped(index) {
+			parents = append(parents, split.parent)
 		}
-		for node := split.parent; ; {
+	}
+	for _, later := range tree.later {
+		if !isBeneath(later.node) {
+			parents = append(parents, later.node)
+		}
+	}
+	for _, parent := range parents {
+		for node := parent; ; {
 			index, made := madeBy[node]
 			if !made {
 				break
@@ -103,7 +163,7 @@ func (tree *Tree) Shape() Shape {
 	}
 	shape := Shape{dimensions: slices.Clone(tree.dimensions)}
 	for index, split := range tree.splits {
-		if split.kind == splitRead && !under[index] {
+		if isSkipped(index) || split.kind == splitRead && !under[index] {
 			continue
 		}
 		children := make([][]segment, 0, len(split.children))
@@ -112,6 +172,18 @@ func (tree *Tree) Shape() Shape {
 		}
 		shape.splits = append(shape.splits, shapeSplit{
 			parent: slices.Clone(tree.nodes[split.parent].segments), children: children, kind: split.kind,
+		})
+	}
+	for _, later := range tree.later {
+		if isBeneath(later.node) {
+			continue
+		}
+		children := make([][]segment, 0, len(later.children))
+		for _, child := range later.children {
+			children = append(children, slices.Clone(child))
+		}
+		shape.splits = append(shape.splits, shapeSplit{
+			parent: slices.Clone(tree.nodes[later.node].segments), children: children, kind: splitSized,
 		})
 	}
 	if shape.IsZero() {
@@ -197,6 +269,7 @@ func FromShape(dimensions []string, shape Shape) (*Tree, error) {
 			return nil, &ShapeRefusedError{Reason: ShapeRefusedMaxLeaves}
 		}
 	}
+	tree.replayed = len(tree.splits)
 	return tree, nil
 }
 
@@ -205,7 +278,11 @@ func FromShape(dimensions []string, shape Shape) (*Tree, error) {
 // leaf again, the node they were split from. A split for a slice's size
 // that was in the shape only for that split goes with it. With no kept split
 // left it is the zero Shape.
-func (shape Shape) Merged() Shape {
+//
+// rebuilt is false when the shape without that split is no shape - a split
+// made after it of one of its leaves: the shape is returned as it was, for
+// the caller to keep and name, rather than every split in it lost.
+func (shape Shape) Merged() (merged Shape, rebuilt bool) {
 	last := -1
 	for index, split := range shape.splits {
 		if split.kind == splitKept {
@@ -213,15 +290,21 @@ func (shape Shape) Merged() Shape {
 		}
 	}
 	if last < 0 {
-		return Shape{}
+		return Shape{}, true
 	}
+	return shape.without(last)
+}
+
+// without is the shape with its split at index taken back, rebuilt; the
+// shape as it was and false when it does not rebuild.
+func (shape Shape) without(index int) (Shape, bool) {
 	kept := Shape{dimensions: shape.dimensions}
-	kept.splits = append(append(kept.splits, shape.splits[:last]...), shape.splits[last+1:]...)
+	kept.splits = append(append(kept.splits, shape.splits[:index]...), shape.splits[index+1:]...)
 	tree, err := FromShape(shape.dimensions, kept)
 	if err != nil {
-		return Shape{}
+		return shape, false
 	}
-	return tree.Shape()
+	return tree.Shape(), true
 }
 
 // LastKept is the leaves the tree's last kept split made, by ID, nil when
@@ -237,7 +320,8 @@ func (tree *Tree) LastKept() []int {
 
 func (s segment) equal(other segment) bool {
 	return s.dimension == other.dimension && s.exhausted == other.exhausted &&
-		slices.EqualFunc(s.path, other.path, class.equal)
+		slices.EqualFunc(s.path, other.path, class.equal) &&
+		s.byPrefix == other.byPrefix && s.prefix == other.prefix && s.except == other.except
 }
 
 func (c class) equal(other class) bool {
@@ -258,6 +342,12 @@ func (c class) equal(other class) bool {
 func partitions(parent []segment, children [][]segment, dimensions int) bool {
 	if len(parent) == 0 || len(children) < 2 {
 		return false
+	}
+	// A split by prefix, every child cut so (splitOf): one kind of leaf a
+	// shape, the switch of a tree cut by prefix never in one (Shape).
+	if first := children[0]; first[len(first)-1].byPrefix {
+		_, _, ok := splitOf(parent, children, dimensions)
+		return ok
 	}
 	last := parent[len(parent)-1]
 	kept := parent[:len(parent)-1]
@@ -291,7 +381,7 @@ func deeperOf(kept []segment, parent segment, children [][]segment) bool {
 		}
 		cut := child[len(kept)]
 		switch {
-		case cut.dimension != parent.dimension:
+		case cut.dimension != parent.dimension || cut.byPrefix:
 			return false
 		case cut.exhausted:
 			if !slices.EqualFunc(cut.path, parent.path, class.equal) {
@@ -318,7 +408,7 @@ func refinedOf(kept []segment, parent segment, children [][]segment) bool {
 			return false
 		}
 		cut := child[len(kept)]
-		if cut.dimension != parent.dimension || cut.exhausted != parent.exhausted || len(cut.path) != len(parent.path) {
+		if cut.dimension != parent.dimension || cut.byPrefix || cut.exhausted != parent.exhausted || len(cut.path) != len(parent.path) {
 			return false
 		}
 		differs := -1

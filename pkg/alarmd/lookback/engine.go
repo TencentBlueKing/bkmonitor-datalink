@@ -200,15 +200,23 @@ type Permit func() (release func(), yield <-chan struct{}, refused string)
 // Supplement runs a supplement of one Slot on the late series a directed
 // read kept for it (see directed.go); nil reads no Query Group directed.
 type Options struct {
-	Now                  func() time.Time
-	Recheck              Recheck
-	Permit               Permit
-	Refusals             []string
-	Owns                 func(execution.QueryGroupIdentity) bool
-	Owned                func() int
-	OnFault              func(reason string, queryGroup execution.QueryGroupIdentity)
-	Memory               func(bytes uint64) bool
-	Supplement           func(context.Context, SupplementJob) SupplementOutcome
+	Now        func() time.Time
+	Recheck    Recheck
+	Permit     Permit
+	Refusals   []string
+	Owns       func(execution.QueryGroupIdentity) bool
+	Owned      func() int
+	OnFault    func(reason string, queryGroup execution.QueryGroupIdentity)
+	Memory     func(bytes uint64) bool
+	Supplement func(context.Context, SupplementJob) SupplementOutcome
+	// Respec plans a Slot handed over by the previous owner again, for its
+	// reread (handover.go); nil reads none of them. ShapeKnown says whether
+	// this process has read the Query Group, so knows the slices a reread
+	// of it is read in: a restored Slot waits for it before it is planned,
+	// and so does every later Slot of its Query Group. Asked under the
+	// engine's lock, it takes none of its own callers'. Nil knows every one.
+	Respec               Respec
+	ShapeKnown           func(execution.QueryGroupIdentity) bool
 	UnspreadFirstSamples bool
 	ProbeFirstSamples    bool
 	// FreePermits is how many of the process's query permits are free now,
@@ -293,6 +301,16 @@ type Query struct {
 	Spec      execution.PhysicalQuerySpec
 	Operation execution.Operation
 	AttemptNo uint32
+	// ReplayShortOfTime marks a replay sent before its deadline for a read
+	// that would not fit (execution.QueryExecutionRequest.ReplayShortOfTime):
+	// its first read is timed for its Query Group's reading and nothing more
+	// (Begin). NormalDeadline is then the query deadline the normal round in
+	// its place is cut at - the live one, which it was diverted against: a
+	// read longer than that round's whole budget, from ReadyAt to
+	// NormalDeadline, is no reading that round could have taken, and is not
+	// timed (timedRead).
+	ReplayShortOfTime bool
+	NormalDeadline    time.Time
 	// ReadyAt is when the query was ready to read, its Slot's evaluation
 	// time plus its readiness offset; FollowingSlot is the Slot its frozen
 	// schedule has next, zero when unknown. Together they say when the
@@ -425,6 +443,10 @@ type group struct {
 	// for that, counted once.
 	sampled  bool
 	planKept bool
+	// captured says a sample of it has been taken in this process, whatever
+	// it came to: one taken and never completed is a group sampled and not
+	// measured (UncoveredUnmeasured).
+	captured bool
 	prepared *earlierSample
 	// floorProbe is its shadow probe of its floor while one runs
 	// (floor_probe.go): apart from prepared, which its trials ride on.
@@ -439,8 +461,12 @@ type group struct {
 	// period is the observed time between two of its Slots, lastSlot the
 	// latest one seen; a Query Group is sampled at its first reads, so how
 	// fresh its measurement can be depends on how often it reads.
-	period     time.Duration
-	lastSlot   execution.EvaluationTime
+	period   time.Duration
+	lastSlot execution.EvaluationTime
+	// interval is the time between two of its Slots as its frozen schedule
+	// has it (Query.FollowingSlot), which its readings age by
+	// (readingAgeLocked).
+	interval   time.Duration
 	measured   bool
 	measuredAt time.Time
 	completion time.Duration
@@ -595,8 +621,14 @@ func New(options Options) (*Engine, error) {
 // Begin sees every formal first read before it is sent. It counts it, and
 // takes it as its Query Group's sample when the group has none in flight
 // and has rested since its last; the Read it returns counts the bytes the
-// read delivers either way, and keeps a summary only of a sample.
+// read delivers either way, and keeps a summary only of a sample. The first
+// read of a replay short of time is only timed (timedRead); no other replay,
+// retry or probe is seen.
 func (engine *Engine) Begin(query Query) *Read {
+	if engine != nil && query.Operation == execution.OperationReplay && query.ReplayShortOfTime && query.AttemptNo == 1 &&
+		!query.Secondary {
+		return engine.timedRead(query)
+	}
 	if engine == nil || query.Operation != execution.OperationNormal || query.AttemptNo != 1 {
 		return nil
 	}
@@ -636,6 +668,9 @@ func (engine *Engine) Begin(query Query) *Read {
 		state.lastSlot = slot.EvaluationTime
 	}
 	state.source, state.step = source, step
+	if query.FollowingSlot > slot.EvaluationTime {
+		state.interval = time.Duration(query.FollowingSlot-slot.EvaluationTime) * time.Second
+	}
 	state.delayUnit = delayUnitOf(facts, step, slot.EvaluationTime, query.FollowingSlot)
 	if state.seriesLate != nil && engine.options.Supplement != nil {
 		read.directed = engine.captureDirectedLocked(state, query, source, step, now)
@@ -645,6 +680,19 @@ func (engine *Engine) Begin(query Query) *Read {
 	engine.attachProbeLocked(state, read, query)
 	if read.probation || read.floorProbe != nil {
 		engine.trackLocked(read, query, step, now, state.depth)
+	}
+	// A trial is of this Slot or a later one. One left by an earlier Slot
+	// whose formal read never came to take it - the Slot's first attempt
+	// failed before its query and the retry is no first read, the Slot was
+	// let go, its slice's digest moved, or it was read as a secondary - ends
+	// at the next Slot's first read, resting or not: the next Slot's Prepare
+	// returns early on no hold, no candidate or a floor probe, and nothing
+	// else would end it, where it stands in the way of every later sample. A
+	// trial reserved ahead for a later Slot stands, and so does one a formal
+	// read has taken, which that read's Complete or Discard ends.
+	if trial := state.prepared; trial != nil && !trial.formal && trial.query.Contract.Slot.EvaluationTime < slot.EvaluationTime {
+		engine.retireTrialLocked(trial, EarlierOvertaken, OvertakenNextSlot)
+		state.prepared = nil
 	}
 	if state.capturing || state.sample != nil || now.Before(state.nextAt) {
 		return read
@@ -666,7 +714,7 @@ func (engine *Engine) Begin(query Query) *Read {
 			}
 		}
 	}
-	state.capturing, read.sampled = true, true
+	state.capturing, state.captured, read.sampled = true, true, true
 	if read.summary == nil {
 		engine.trackLocked(read, query, step, now, state.depth)
 	}
@@ -713,6 +761,57 @@ type Read struct {
 	// a probation reread; either keeps summary.
 	sampled   bool
 	probation bool
+	// timedOnly is a replay short of time's first read (timedRead): timed
+	// for its group's reading, no request reading, count, byte, sample,
+	// probe or trial; and only when it took no longer than budget, the whole
+	// budget of the normal round in its place.
+	timedOnly bool
+	budget    time.Duration
+}
+
+// timedRead is the Read of a replay short of time's first read (014 next9a,
+// the boundary of B' and E): the normal round in its place, sent to replay
+// before its deadline because a read would not fit, it is timed from here -
+// after its permit - into its Query Group's first-read reading when it reads
+// whole, so a group diverted round after round by its reading keeps one. It
+// is counted among no first reads and their bytes, takes no sample, probe or
+// trial, and moves nothing else of its group: those are a normal round's.
+// A read cut short times nothing, as a normal one's; the reading ages as a
+// normal one's.
+//
+// It is timed only up to the whole budget of the normal round in its place,
+// from the Slot's readiness to the query deadline that round's read is cut
+// at - the live one, less the live reserve, which is also what the round was
+// diverted against: no reading of a normal round is longer, and every
+// reading the group has is one a normal round could finish. A replay that
+// reads whole in longer - a query slower than any normal round of its group
+// can wait for, which a replay's longer budget still answers - times nothing.
+// Timed, it would divert every normal round after it to a replay that reads
+// as long and is timed again, the group never running a normal round, and
+// the degraded pool, which only a normal round decides, never deciding: such
+// a query is the pool's to judge. A Slot read in slices is judged by its
+// round, from its first slice's send: a slice that takes the round past the
+// budget takes back the reading the Slot's earlier slices left, and its
+// later slices leave none (sliceRound.timedWithin).
+//
+// The reading ages by the Slot's frozen schedule, as a normal first read's
+// does: the interval to its next Slot.
+func (engine *Engine) timedRead(query Query) *Read {
+	step := time.Duration(query.Spec.PlanFacts.StepMillis) * time.Millisecond
+	budget := query.NormalDeadline.Sub(query.ReadyAt)
+	if step <= 0 || query.ReadyAt.UnixMilli() <= 0 || budget <= 0 {
+		return nil
+	}
+	now := engine.options.Now()
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	state := engine.groupLocked(query, now)
+	slot := query.Contract.Slot
+	if query.FollowingSlot > slot.EvaluationTime {
+		state.interval = time.Duration(query.FollowingSlot-slot.EvaluationTime) * time.Second
+	}
+	return &Read{engine: engine, queryGroup: slot.QueryGroup, sentAt: now, evaluation: slot.EvaluationTime, slice: query.Slice,
+		timedOnly: true, budget: budget}
 }
 
 // Series counts one delivered series' bytes, and on a sample adds it to the
@@ -721,7 +820,9 @@ func (read *Read) Series(dataset *execution.Dataset, bytes uint64) {
 	if read == nil {
 		return
 	}
-	read.bytes.Add(bytes)
+	if read.bytes != nil {
+		read.bytes.Add(bytes)
+	}
 	if read.summary != nil {
 		read.summary.add(dataset)
 	}
@@ -757,8 +858,7 @@ func (read *Read) Discard() {
 	// slice of the Slot may take it. The formal read that overtook a trial
 	// still running is no read either, so the slice is what ends it.
 	if read.earlier != nil {
-		read.earlier.overtakenBy = OvertakenSliceDiscarded
-		engine.dropTrialLocked(read.earlier, OvertakenSliceDiscarded)
+		engine.discardTrialLocked(read.earlier)
 		if state := engine.groups[read.queryGroup]; state != nil && state.prepared == read.earlier {
 			state.prepared = nil
 		}
@@ -799,8 +899,7 @@ func (engine *Engine) DiscardSlice(queryGroup execution.QueryGroupIdentity, eval
 	// A trial of the slice ends with it, as in Read.Discard.
 	if trial := state.prepared; trial != nil && trial.query.Contract.Slot.EvaluationTime == evaluation &&
 		!trial.query.Slice.IsZero() && trial.query.Slice.Digest() == digest {
-		trial.overtakenBy = OvertakenSliceDiscarded
-		engine.dropTrialLocked(trial, OvertakenSliceDiscarded)
+		engine.discardTrialLocked(trial)
 		state.prepared = nil
 	}
 	if probe := state.floorProbe; probe != nil {
@@ -824,10 +923,13 @@ func (read *Read) Complete(completion execution.ProviderCompletion, err error) {
 	if !read.sentAt.IsZero() && err == nil && completion.Completeness == execution.CompletenessFull {
 		now := read.engine.options.Now()
 		read.engine.mu.Lock()
-		if state := read.engine.groups[read.queryGroup]; state != nil {
-			state.requests.add(now.Sub(read.sentAt))
+		if state := read.engine.groups[read.queryGroup]; state != nil &&
+			(!read.timedOnly || state.sliceRound.timedWithin(&state.firstReads, read.evaluation, read.slice, read.sentAt, now, read.budget)) {
+			if !read.timedOnly {
+				state.requests.add(now, now.Sub(read.sentAt))
+			}
 			if read.slice.IsZero() {
-				state.firstReads.add(now.Sub(read.sentAt))
+				state.firstReads.add(now, now.Sub(read.sentAt))
 			} else {
 				state.sliceRound.complete(&state.firstReads, read.evaluation, read.sentAt, now)
 			}
@@ -960,12 +1062,18 @@ func (engine *Engine) RereadBound(queryGroup execution.QueryGroupIdentity) (time
 }
 
 // QueryDuration is the group's own reading of how long its query takes - the
-// longest of its last whole first reads, as measured - and false when this
-// process has no such reading. RereadBound keeps that reading at
-// RecheckTimeout or more, the least a read again is given; a scheduler asking
-// whether a round still has time to finish needs what the query takes, and a
-// quick query given RecheckTimeout would be judged short of time with seconds
-// to spare. Read-only.
+// longest of its last whole first reads, as measured, of those no older than
+// readingsKept of its rounds (readingAgeLocked) - and whether this process
+// has measured the group at all: zero with true is a group whose readings
+// have all aged, its rounds read otherwise than by a first read this long - a
+// group diverted every round takes a reading only from its replays short of
+// time that read whole within a normal round's budget (timedRead) - and which
+// is then judged by none, not by a reading older still. False is a group this
+// process has not measured. RereadBound keeps the reading at RecheckTimeout or
+// more, the least a read again is given; a scheduler asking whether a round
+// still has time to finish needs what the query takes, and a quick query
+// given RecheckTimeout would be judged short of time with seconds to spare.
+// Read-only.
 func (engine *Engine) QueryDuration(queryGroup execution.QueryGroupIdentity) (time.Duration, bool) {
 	if engine == nil {
 		return 0, false
@@ -973,11 +1081,26 @@ func (engine *Engine) QueryDuration(queryGroup execution.QueryGroupIdentity) (ti
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 	state := engine.groups[queryGroup]
-	if state == nil {
+	if state == nil || state.firstReads.count == 0 {
 		return 0, false
 	}
-	longest := state.firstReads.longest()
-	return longest, longest > 0
+	return state.firstReads.longestSince(engine.options.Now().Add(-state.readingAgeLocked())), true
+}
+
+// readingAgeLocked is how old a reading of the group may be and still bound
+// it: readingsKept of its rounds, the span its readings cover while it reads
+// every round - by its frozen schedule's interval, else the time seen between
+// two of its Slots, else its step - so a group read every round keeps every
+// reading its ring holds, as before readings aged.
+func (state *group) readingAgeLocked() time.Duration {
+	round := state.interval
+	if round <= 0 {
+		round = state.period
+	}
+	if round <= 0 {
+		round = state.step
+	}
+	return readingsKept * round
 }
 
 // Busy is what the lookback has of a Query Group in flight or reserved at
@@ -1065,6 +1188,9 @@ func (state *group) rereadBound() time.Duration {
 type sliceRound struct {
 	evaluation execution.EvaluationTime
 	begun      time.Time
+	// over is set once a replay short of time's slice took the round of the
+	// Slot at evaluation past its normal round's budget (timedWithin).
+	over bool
 }
 
 // complete takes a whole slice's first read of the Slot at evaluation, sent
@@ -1072,12 +1198,43 @@ type sliceRound struct {
 // reading, each later slice widens it.
 func (round *sliceRound) complete(readings *durations, evaluation execution.EvaluationTime, sent, now time.Time) {
 	if round.evaluation != evaluation || readings.count == 0 {
-		round.evaluation, round.begun = evaluation, sent
-		readings.add(now.Sub(sent))
+		round.evaluation, round.begun, round.over = evaluation, sent, false
+		readings.add(now, now.Sub(sent))
 		return
 	}
 	round.begun = minTime(round.begun, sent)
-	readings.widenLatest(now.Sub(round.begun))
+	readings.widenLatest(now, now.Sub(round.begun))
+}
+
+// timedWithin reports whether a replay short of time's whole read of the
+// Slot at evaluation, of slice, sent at sent and ended now, leaves a reading
+// within budget: its own time, or for a later slice of the Slot the round's
+// from its first slice's send. A slice that takes the round past it takes
+// back the reading the Slot's earlier slices left, and no later slice of the
+// Slot leaves one: the Slot's read is the round's, and a part of it within
+// the budget is no reading of what the round took (timedRead).
+func (round *sliceRound) timedWithin(readings *durations, evaluation execution.EvaluationTime, slice execution.InputSlice,
+	sent, now time.Time, budget time.Duration,
+) bool {
+	if slice.IsZero() {
+		return now.Sub(sent) <= budget
+	}
+	if round.evaluation == evaluation && round.over {
+		return false
+	}
+	ongoing := round.evaluation == evaluation && readings.count > 0
+	span := now.Sub(sent)
+	if ongoing {
+		span = now.Sub(minTime(round.begun, sent))
+	}
+	if span <= budget {
+		return true
+	}
+	if ongoing {
+		readings.dropLatest()
+	}
+	round.evaluation, round.over = evaluation, true
+	return false
 }
 
 func minTime(left, right time.Time) time.Time {
@@ -1087,8 +1244,32 @@ func minTime(left, right time.Time) time.Time {
 	return left
 }
 
-// Forget drops a Query Group this process no longer owns, with its samples.
-func (engine *Engine) Forget(queryGroup execution.QueryGroupIdentity) {
+// Why the lookback forgets a Query Group (Forget), closed:
+//   - moved: the Assignment gave it to another replica.
+//   - lease_lost: its lease ended, other than at a content switch.
+//   - content_switch: its lease ended at a content switch, as planned
+//     (ownership.LeaseEndedAtContentSwitch).
+//   - declined_hung: its execution hung past its deadline and was let go.
+//   - shutdown: the process is stopping.
+//   - not_owned: the lookback found it no longer this process's as it went to
+//     read it.
+const (
+	ForgottenMoved         = "moved"
+	ForgottenLeaseLost     = "lease_lost"
+	ForgottenContentSwitch = "content_switch"
+	ForgottenDeclinedHung  = "declined_hung"
+	ForgottenShutdown      = "shutdown"
+	ForgottenNotOwned      = "not_owned"
+)
+
+// ForgottenReasons is every reason the lookback forgets a group.
+var ForgottenReasons = []string{ForgottenMoved, ForgottenLeaseLost, ForgottenContentSwitch, ForgottenDeclinedHung,
+	ForgottenShutdown, ForgottenNotOwned}
+
+// Forget drops a Query Group this process no longer owns, with its samples,
+// counted by why (ForgottenReasons) when it had state to drop; a reason not
+// named is counted not_owned.
+func (engine *Engine) Forget(queryGroup execution.QueryGroupIdentity, reason string) {
 	if engine == nil {
 		return
 	}
@@ -1098,14 +1279,24 @@ func (engine *Engine) Forget(queryGroup execution.QueryGroupIdentity) {
 	if state == nil {
 		return
 	}
+	if _, named := engine.counts.forgotten[reason]; !named {
+		reason = ForgottenNotOwned
+	}
+	engine.counts.forgotten[reason]++
 	if trial := state.prepared; trial != nil {
-		trial.done, trial.outcome, trial.summary = true, EarlierOwnerLost, nil
-		if trial.cancel != nil {
-			trial.cancel()
-		}
-		if !trial.formal {
-			engine.counts.earlierReads[key2(trial.source, EarlierOwnerLost)]++
-			trial.group.reading.earlier[wordIndex(EarlierReadOutcomes, EarlierOwnerLost)]++
+		if trial.formal {
+			// Taken by a formal read still in flight: that read's Complete
+			// or Discard counts it, owner_lost unless it came to an outcome
+			// first.
+			if trial.outcome == "" {
+				trial.outcome = EarlierOwnerLost
+			}
+			trial.done, trial.summary = true, nil
+			if trial.cancel != nil {
+				trial.cancel()
+			}
+		} else {
+			engine.retireTrialLocked(trial, EarlierOwnerLost, "")
 		}
 	}
 	for _, candidate := range [...]*sample{state.sample, state.probe} {
@@ -1223,7 +1414,7 @@ func (engine *Engine) Step(ctx context.Context) {
 	// which measure and can wait for their next rung.
 	for _, slot := range directed {
 		if !engine.options.Owns(slot.queryGroup) {
-			engine.Forget(slot.queryGroup)
+			engine.Forget(slot.queryGroup, ForgottenNotOwned)
 			continue
 		}
 		release, yield, refused := engine.options.Permit()
@@ -1248,7 +1439,7 @@ func (engine *Engine) Step(ctx context.Context) {
 	}
 	for _, candidate := range due {
 		if !engine.options.Owns(candidate.queryGroup) {
-			engine.Forget(candidate.queryGroup)
+			engine.Forget(candidate.queryGroup, ForgottenNotOwned)
 			continue
 		}
 		release, yield, refused := engine.options.Permit()
@@ -1269,9 +1460,9 @@ func (engine *Engine) Step(ctx context.Context) {
 			continue
 		}
 		candidate.running = true
-		rung := candidate.rung
+		rung, kind := candidate.rung, candidate.lookbackRead()
 		engine.mu.Unlock()
-		go engine.recheck(ctx, candidate, rung, release, yield)
+		go engine.recheck(ctx, candidate, rung, kind, release, yield)
 	}
 	engine.StepEarly(ctx)
 }
@@ -1436,11 +1627,25 @@ func recheckFrom(candidate *sample) int64 {
 	return max(candidate.spec.LogicalWindow.Start, candidate.keptFrom-int64(candidate.lookback/time.Second))
 }
 
-// rung is the sample's rung as it was launched, read under the lock: the
-// sample is not read outside it while the reread runs.
-func (engine *Engine) recheck(ctx context.Context, candidate *sample, at int, release func(), yield <-chan struct{}) {
+// lookbackRead is the kind of read the sample's next rung is, read under the
+// lock: its probation round's reread, its deep recheck, or a rung of its
+// recheck. A probation reread is never probing (advanceLocked).
+func (candidate *sample) lookbackRead() execution.LookbackRead {
+	switch {
+	case candidate.probation:
+		return execution.LookbackReadProbation
+	case candidate.probing:
+		return execution.LookbackReadDeepRecheck
+	}
+	return execution.LookbackReadRecheck
+}
+
+// rung is the sample's rung as it was launched, and kind the read it is
+// (lookbackRead), read under the lock: the sample is not read outside it
+// while the reread runs.
+func (engine *Engine) recheck(ctx context.Context, candidate *sample, at int, kind execution.LookbackRead, release func(), yield <-chan struct{}) {
 	defer engine.publishReadHold()
-	readCtx, cancel := context.WithTimeout(ctx, engine.rereadTimeout(candidate.queryGroup))
+	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, kind), engine.rereadTimeout(candidate.queryGroup))
 	// The watcher waits for the read to come back, not for the read's
 	// context: a read that honours neither the yield nor its deadline is
 	// still holding its permit after its context ended, and a yield that

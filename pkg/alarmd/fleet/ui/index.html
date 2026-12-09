@@ -913,6 +913,8 @@ var DEGRADATION = {
   ACTIVATION_HEADER_MISSING: '激活记录的头不见了、正文还在，leader 没能按正文写回：检测照常按正文执行，但策略变更不会生效、当前激活的对象不再续期，到期后整个舰队停止检测；上一次写回的结果见说明',
   ACTIVATION_FAILING: '激活每一轮都失败、超过设计允许的时间（没有更新的发布在等，所以不算落后）：检测暂时照常，但当前激活的对象不再续期，到期后整个舰队停止检测；失败阶段、连续轮数与原文见说明',
   ACTIVATION_TIMELINE_UNREPAIRED: '激活里有 QG 的时间轴不见了或解不开，修复一直没成功、超过设计允许的时间：其余 QG 照常检测，这些 QG 保留在激活里但一个计划都不执行；是哪些 QG、为什么、多久见说明，时间轴恢复后自行消失',
+  REALTIME_LAGGING: '副本的实时输入读者落后超过时钟兜底的时限（ClockLag，60 秒），连续 3 次上报：这期间它持有的 QG 每个周期都按时钟关、读成 PARTIAL；落后多少、最落后的分区见说明，追上后自行消失',
+  REALTIME_HOLD_REFUSED: '副本上有实时 QG 的持有连续 3 次上报都被拒：这些 QG 的实时 Slot 按拒绝原因直接读成不可用（实时输入或其集群没配置、冻结的 Plan 持有不了）；是哪些 QG、什么原因见说明，配置补上或 QG 不再读实时后自行消失',
 };
 
 // What each line owes past its sentence, per check and held to the Go list:
@@ -929,7 +931,7 @@ var EVIDENCE = {
   CAPABILITY_UNSUPPORTED: '展开按原因看：每组带服务端给的"这是什么 / 谁能处理 / 下一步"（words.kind ∈ DEPLOYMENT_PARAMETER 部署参数不够；BUILD_CAPABILITY 本构建不支持；WRITER_AHEAD 写入方超前于本构建；STRATEGY_DEFINITION 策略定义超出护栏；UNKNOWN_REASON 页面还没有说明）与策略样本、field_path。指标 catalog_withheld_objects{disposition="UNSUPPORTED_PHASE2_CAPABILITY",reason}，reason 原样显示不落 other',
   CAPABILITY_UNLISTED: '展开按原因看：这些原因同样被记为能力不支持，但不在本构建声明的能力缺口清单里（一个没人登记的新原因，或记错处置的缺陷），所以先算本服务的，每组带服务端给的说明与策略样本、field_path',
   CONFIG_REJECTED:       '展开按原因看策略样本与字段路径（field_path 是编译器拒绝的那个字段）；指标 catalog_withheld_objects{disposition="CONFIG_REJECTED",reason}',
-  CONFIG_NOTED:     '展开按原因看策略与级别，每组带服务端给的"实际怎么用 / 下一步"；指标 catalog_withheld_objects{disposition="CONFIG_NOTED",reason}（零也可读）',
+  CONFIG_NOTED:     '展开按原因看策略与级别，每组带服务端给的"实际怎么用 / 下一步"；指标 catalog_noted_objects{reason}（零也可读；这些策略照常检测，不在 catalog_withheld_objects 里）',
   CUTOVER_FAILING:       '展开这一行：最近一次激活失败原文、阶段/类别、连续轮数；日志 activation_failed（reason_code = 阶段/类别）',
   OWNERSHIP_SKEWED:      '副本表的"持有"列与"已运行"列（持有少的那个若比同构建的其它副本晚启动很久，就是中途重启过，原因看容器上一次退出）；Leader 的再平衡这一轮（计划/发出/暂停）在这一行的句子里；指标 worker_owned_query_groups{pod}、rebalance_gap、assignment_moves_total{reason=rebalance}、rebalance_paused_total{reason=set_unstable}',
   REPLICA_DEGRADED:      '展开按种类看是哪个副本；策略源过期的组直接带最近一次刷新失败的阶段与原文（下面组名后）；输出未就绪的组带该副本的未就绪时长、重试次数与最近一次失败原文；副本表里该副本的策略源/告警集合/平台设置时钟；依赖面板"告警输出"行',
@@ -1370,7 +1372,8 @@ var GUARD_REASON = {
   QUERY_PARTIAL: '查询结果不完整',
   QUERY_EMPTY: '算法依赖的对比数据查到了但一条都没有',
   EXECUTION_BUDGET_EXHAUSTED: '那一轮的执行预算用完、结果不可信',
-  READINESS_BUDGET_INVALID: '就绪预算配置无效（要改配置才会解除）'
+  READINESS_BUDGET_INVALID: '就绪预算配置无效（要改配置才会解除）',
+  SALT_SWITCHOVER: '读取区间跨了这张表的盐值切换，这一轮没判（切换过去就自己解除）'
 };
 
 // The store's reasons for refusing to keep a memory alive, in words; a code
@@ -3383,10 +3386,10 @@ function renderSource(source, expected, standing) {
   }
   // A noted item is not withheld: the strategy runs, with a note on its
   // configuration -- read otherwise than written, or a setting that cannot
-  // take effect. It gets its own verb, or the hint counts a running
-  // strategy among the held ones.
-  var held = withheld.filter(function (g) { return g.disposition !== 'CONFIG_NOTED'; });
-  var noted = withheld.filter(function (g) { return g.disposition === 'CONFIG_NOTED'; });
+  // take effect. The source files it under noted, beside the withheld, and
+  // it gets its own verb.
+  var held = withheld;
+  var noted = (source.noted || []);
   if (held.length) {
     parts.push('扣住 ' + held.map(function (g) { return g.count + ' 条 ' + g.disposition + '/' + g.reason; }).join('、'));
   }

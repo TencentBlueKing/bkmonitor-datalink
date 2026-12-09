@@ -71,6 +71,13 @@ type ObservedContractFreezer interface {
 	FreezeObservedSlotContract(context.Context, execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error)
 }
 
+// ContractPeeker is a catalog that seals a Slot's contract as FreezeSlotContract does and observes nothing doing it
+// (controlplane.RedisCatalogRuntime.PeekSlotContractFact): what a Slot asked about ahead of its Runner is sealed by,
+// since every freeze reports the frozen Plan generation stage's observations once a Slot (016 B5, B6).
+type ContractPeeker interface {
+	PeekSlotContractFact(context.Context, execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error)
+}
+
 // FreezeSupplement freezes the Slot at at again as Next froze it: the
 // Schedule Segment that covers it, its due Plans, the contract the catalog
 // freezes for them, the boundaries every Slot carries, and the content and
@@ -156,6 +163,27 @@ func supplementFreezeError(err error) error {
 		return fmt.Errorf("%w: %v", ErrSupplementContractExpired, err)
 	}
 	return err
+}
+
+// SupplementContract is the contract a supplement of the completed Slot at
+// at is frozen with, its read hold readHoldMillis (FreezeSupplement),
+// outside the flight: what a Slot its previous owner handed over is read
+// again by (014 B4 H1), and what its supplement then freezes and finds the
+// read kept.
+func (runner *Runner) SupplementContract(ctx context.Context, at execution.EvaluationTime,
+	readHoldMillis int64) (execution.FrozenExecutionContractRef, execution.OwnerFence, error) {
+	if runner == nil {
+		return execution.FrozenExecutionContractRef{}, execution.OwnerFence{}, errors.New("alarmd scheduler: initialized Runner is required")
+	}
+	source, supported := runner.source.(SupplementSlotSource)
+	if !supported {
+		return execution.FrozenExecutionContractRef{}, execution.OwnerFence{}, ErrSupplementUnsupported
+	}
+	slot, err := source.FreezeSupplement(ctx, at, readHoldMillis)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, execution.OwnerFence{}, err
+	}
+	return slot.Contract, slot.Dispatch.OwnerFence, nil
 }
 
 // Supplement runs a supplement of the completed Slot at at over the series

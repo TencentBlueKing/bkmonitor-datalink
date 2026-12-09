@@ -15,13 +15,16 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/worker"
@@ -192,6 +195,68 @@ func TestSlotExecutionCoordinatorWritesASlotBeyondItsCapInWindows(t *testing.T) 
 	}
 }
 
+// A merge past the per-Slot cap while a window is being written is judged
+// again once that window has landed: the window's counts are what took it
+// past. Written between the merge's judgement and its look at what is in
+// flight, the window had already given its counts back, and the merge was
+// refused on counts no longer held - its Slot cut in windows completed
+// EXECUTION_BUDGET_EXHAUSTED, the series after the first window replaced by a
+// gap, twice under the gate's load (11-28). So with the Slot's first window
+// held in flight until the second series' merge is refused, and let be
+// written before the merge decides: the merge is judged again, and the Slot
+// is written in its two windows and completes, as when the window lands late
+// (TestSlotExecutionCoordinatorWritesASlotBeyondItsCapInWindows).
+func TestAMergeRefusedOnAWindowWrittenBeforeItLooksIsJudgedAgain(t *testing.T) {
+	fixture := newFixtureWithBudget(t, worker.ProvisionalBudget{
+		MaxSeries: 100, MaxRetainedBytes: 1 << 20, MaxStateMutations: 1, MaxEvents: 1, MaxGapMutations: 1, StoreMaxItems: 8192,
+	})
+	fixture.ports.reverseStateReceipts = true
+	fixture.ports.firstEventWriteHeld = make(chan struct{})
+	var refused, refusedInFlight atomic.Int32
+	letWrite := sync.OnceFunc(func() { close(fixture.ports.firstEventWriteHeld) })
+	// Let go regardless at the test's deadline: a Slot that never refuses
+	// the merge is a failure of the count below, not a hang.
+	ended := make(chan struct{})
+	go func() {
+		select {
+		case <-testwait.Expired(t):
+		case <-ended:
+		}
+		letWrite()
+	}()
+	t.Cleanup(func() { close(ended) })
+	worker.SetCapRefusedForTest(t, func(inFlight func() bool) {
+		refused.Add(1)
+		if !inFlight() {
+			return
+		}
+		refusedInFlight.Add(1)
+		letWrite()
+		// On the merging stream: waited for here, by a loop on the test's
+		// deadline, not by testwait.Until, which fails t off its goroutine.
+		deadline := testwait.Deadline(t)
+		for inFlight() {
+			if time.Now().After(deadline) {
+				t.Errorf("the first window was not written by the test's deadline once let")
+				return
+			}
+			runtime.Gosched()
+		}
+	})
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if refusedInFlight.Load() != 1 {
+		t.Fatalf("merges refused %d times, %d with a window in flight; want the second series' refused once, its first window in flight",
+			refused.Load(), refusedInFlight.Load())
+	}
+	if err != nil || !result.Completed || result.ReasonCode == execution.ReasonCode(contract.ReasonExecutionBudgetExhausted) {
+		t.Fatalf("Execute() result=%+v error=%v, want the merge judged again and the Slot written in windows and completed", result, err)
+	}
+	if fixture.ports.eventCount != 2 || fixture.ports.stateApplyCalls != 2 || len(fixture.ports.eventBatches) != 2 {
+		t.Fatalf("events=%d in %d batches, State writes=%d; want one window per series", fixture.ports.eventCount,
+			len(fixture.ports.eventBatches), fixture.ports.stateApplyCalls)
+	}
+}
+
 // The series budget refuses a Slot with more series than it allows, the pool's
 // pause (RESOURCE_HARD_STOP); retained bytes refuse a Slot whose own series
 // take it past its Query Group's share - a 1 MiB pool's share is 768 KiB and
@@ -359,15 +424,17 @@ func TestSlotExecutionCoordinatorOrdersRequiredSideEffects(t *testing.T) {
 		// dropped before being judged", and nothing told the two apart.
 		observability.StageNoDataDecided,
 		observability.StageQueryCompleted,
-		observability.StageSideEffectAdmission,
+		// A Plan's step admitted by its activation alone; the fence is
+		// checked before the step's first write whose script does not run
+		// it (014 ⑩ F1), the events below.
+		observability.StagePlanActivationChecked,
+		// One compare per mutation. The Plan's write-reuse counts are no
+		// longer a compare of their own: they are reported with the series
+		// classes at the attempt's census (frozen_state_renewed below).
 		observability.StageMutationCompared,
-		// Two compares: one per mutation, then one carrying the Plan's
-		// write-reuse counts. What this test pins is the order the side effects
-		// are committed in, and that is unchanged -- the second compare sits
-		// inside the same compare phase and writes nothing.
-		observability.StageMutationCompared,
-		observability.StageSideEffectAdmission,
+		observability.StagePlanActivationChecked,
 		observability.StageStateAdmission,
+		observability.StageSideEffectAdmission,
 		observability.StageEventACKed,
 		observability.StageStateApplied,
 		observability.StageGapGuardCommitted,
@@ -479,8 +546,8 @@ func TestSlotExecutionCoordinatorDoesNotCommitNormalProgressAfterActivationChang
 		result.ReasonCode != execution.ReasonCode(contract.ReasonConfigDrift) {
 		t.Fatalf("Execute() result=%+v error=%v", result, err)
 	}
-	assertTrace(t, fixture.trace, append(append([]string(nil), fullTrace[:11]...),
-		"sequence", "admission_progress", "gap_load", "gap_before"))
+	assertTrace(t, fixture.trace, append(append([]string(nil), fullTrace[:12]...),
+		"sequence", "activation_progress", "gap_load", "fence", "gap_before"))
 	if !isZeroProgressCommit(fixture.ports.lastProgress) {
 		t.Fatalf("activation change committed Progress: %+v", fixture.ports.lastProgress)
 	}
@@ -739,6 +806,10 @@ func TestSlotExecutionCoordinatorRequiresAdmissionBeforeNormalProgress(t *testin
 	}
 }
 
+// A PARTIAL PRIMARY no Level of the Plan can prove anything from - the
+// fixture's own, its evidence of a version its Level is not registered for,
+// as a polled query's is - is set aside as incomplete as it always was: no
+// State read, no evaluation, the gap guard written, the trace the same.
 func TestSlotExecutionCoordinatorPersistsDegradedGapBeforeEvents(t *testing.T) {
 	fixture := newFixture(t, true, "")
 	fixture.ports.degraded = true
@@ -747,7 +818,7 @@ func TestSlotExecutionCoordinatorPersistsDegradedGapBeforeEvents(t *testing.T) {
 		t.Fatalf("Execute() result=%+v error=%v", result, err)
 	}
 	assertTrace(t, fixture.trace, []string{
-		"query", "gap_load", "sequence", "admission_initial", "gap_before", "activation_progress", "progress_commit",
+		"query", "gap_load", "sequence", "admission_initial", "fence", "gap_before", "activation_progress", "progress_commit",
 	})
 	if fixture.ports.lastProgress.Completion.Kind != execution.CompletionPartialGap {
 		t.Fatalf("completion=%q, want=%q", fixture.ports.lastProgress.Completion.Kind, execution.CompletionPartialGap)
@@ -761,6 +832,66 @@ func TestSlotExecutionCoordinatorPersistsDegradedGapBeforeEvents(t *testing.T) {
 	}
 	if queryObservation.Result != observability.ResultDegraded || queryObservation.ReasonCode != contract.ReasonQueryPartial {
 		t.Fatalf("query observation result=%q reason=%q", queryObservation.Result, queryObservation.ReasonCode)
+	}
+}
+
+// A PARTIAL PRIMARY whose evidence its Plan's Level is registered to prove
+// an abnormal outcome from is evaluated (016 B3b): its State read, its series
+// judged, its ABNORMAL and the proof it carries sent, with the gap guard for
+// the PARTIAL written before the event, and the Slot completed with its
+// partial gap.
+func TestSlotExecutionCoordinatorEvaluatesAProvablePartialUnderItsGuard(t *testing.T) {
+	fixture := newFixture(t, true, "")
+	fixture.ports.degraded, fixture.ports.degradedProvable = true, true
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	position := func(step string) int {
+		for index, traced := range *fixture.trace {
+			if traced == step {
+				return index
+			}
+		}
+		return -1
+	}
+	if fixture.ports.stateLoadCalls == 0 || position("evaluate") < 0 {
+		t.Fatalf("trace %v: a provable PARTIAL series was not read and evaluated", *fixture.trace)
+	}
+	if fixture.ports.eventCount != 1 || position("gap_before") < 0 || position("event_ack") < 0 || position("gap_before") > position("event_ack") {
+		t.Fatalf("events %d, trace %v: want the ABNORMAL sent after the guard for the PARTIAL", fixture.ports.eventCount, *fixture.trace)
+	}
+	if len(fixture.ports.gapMutations) == 0 || len(fixture.ports.gapMutations[0].Scopes) != 1 ||
+		fixture.ports.gapMutations[0].Scopes[0].ReasonCode != execution.ReasonCode(contract.ReasonQueryPartial) {
+		t.Fatalf("gap mutations %+v, want the guard held for QUERY_PARTIAL", fixture.ports.gapMutations)
+	}
+	if fixture.ports.lastProgress.Completion.Kind != execution.CompletionPartialGap {
+		t.Fatalf("completion=%q, want=%q", fixture.ports.lastProgress.Completion.Kind, execution.CompletionPartialGap)
+	}
+}
+
+// A provable PARTIAL PRIMARY under a Plan marker already open for another
+// reason is set aside as incomplete: its proofs would need the guard held for
+// the PARTIAL, which the stronger reason folds away, and the evaluation would
+// refuse it.
+func TestSlotExecutionCoordinatorSetsAsideAProvablePartialUnderAGuardHeldForAnotherReason(t *testing.T) {
+	fixture := newFixture(t, true, "")
+	fixture.ports.degraded, fixture.ports.degradedProvable = true, true
+	identity := execution.PlanGapIdentity{Plan: planIdentity(), StateGeneration: "state-v1"}
+	fixture.ports.activatedGapMarkers = map[execution.PlanGapIdentity]execution.GapGuardSnapshot{identity: {
+		Identity: identity, Status: execution.GapFound, MarkerRevision: 1, LastScheduleRevision: "plan-schedule-v1",
+		PersistedMutationDigest: "previous-gap", PersistedApplyVersion: execution.ApplyVersion{
+			StateApplyEpoch: 1, EvaluationTime: frozenContract().Slot.EvaluationTime - 60, SlotDigest: "previous-slot"},
+		Scopes: []execution.GapScopeState{{Status: execution.GapStatusGapped,
+			ReasonCode: execution.ReasonCode(contract.ReasonQueryTimeout), RequiredFullSlots: 1}},
+	}}
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	if fixture.ports.stateLoadCalls != 0 || fixture.ports.eventCount != 0 {
+		t.Fatalf("state loads %d, events %d: a PARTIAL under a guard held for another reason was evaluated",
+			fixture.ports.stateLoadCalls, fixture.ports.eventCount)
 	}
 }
 
@@ -862,7 +993,7 @@ func TestSlotExecutionCoordinatorPreservesStateTerminalAsPlanCompletion(t *testi
 		t.Fatalf("Execute() result=%+v error=%v", result, err)
 	}
 	assertTrace(t, fixture.trace, []string{
-		"query", "gap_load", "state_load", "evaluate", "sequence", "admission_initial", "gap_before", "activation_progress", "progress_commit",
+		"query", "gap_load", "state_load", "evaluate", "sequence", "admission_initial", "fence", "gap_before", "activation_progress", "progress_commit",
 	})
 	if fixture.ports.lastProgress.Completion.Kind != execution.CompletionTerminal {
 		t.Fatalf("completion=%q", fixture.ports.lastProgress.Completion.Kind)
@@ -942,7 +1073,7 @@ func TestSlotExecutionCoordinatorIsolatesDeterministicStateAdmission(t *testing.
 			}
 			assertTrace(t, fixture.trace, []string{
 				"query", "gap_load", "state_load", "evaluate", "evaluate", "sequence", "admission_initial",
-				"admission_event", "state_admission", "event_ack", "state_apply", "gap_after",
+				"admission_event", "state_admission", "fence", "event_ack", "state_apply", "gap_after",
 				"activation_progress", "progress_commit",
 			})
 			if fixture.ports.eventCount != 1 || fixture.ports.lastProgress.Completion.Kind != execution.CompletionTerminal {
@@ -1015,7 +1146,7 @@ func TestSlotExecutionCoordinatorRejectsDeterministicStateApplyAsContractViolati
 	}
 	assertTrace(t, fixture.trace, []string{
 		"query", "gap_load", "state_load", "evaluate", "sequence", "admission_initial",
-		"admission_event", "state_admission", "event_ack", "state_apply",
+		"admission_event", "state_admission", "fence", "event_ack", "state_apply",
 	})
 	if !isZeroProgressCommit(fixture.ports.lastProgress) {
 		t.Fatalf("contract violation must not commit Progress: %+v", fixture.ports.lastProgress)
@@ -1088,7 +1219,7 @@ func TestSlotExecutionCoordinatorCompletesSiblingSeriesButKeepsSlotRetryPending(
 	}
 	assertTrace(t, fixture.trace, []string{
 		"query", "gap_load", "state_load", "evaluate", "evaluate", "sequence", "admission_initial",
-		"admission_event", "state_admission", "event_ack", "state_apply", "gap_after",
+		"admission_event", "state_admission", "fence", "event_ack", "state_apply", "gap_after",
 	})
 	if fixture.ports.eventCount != 1 || !isZeroProgressCommit(fixture.ports.lastProgress) {
 		t.Fatalf("sibling evidence events=%d progress=%+v", fixture.ports.eventCount, fixture.ports.lastProgress)
@@ -1125,7 +1256,7 @@ func TestSlotExecutionCoordinatorObserverPanicIsFailOpen(t *testing.T) {
 	}
 	assertTrace(t, fixture.trace, []string{
 		"query", "gap_load", "state_load", "evaluate", "sequence", "admission_initial",
-		"admission_event", "state_admission", "event_ack", "state_apply", "gap_after", "activation_progress", "progress_commit",
+		"admission_event", "state_admission", "fence", "event_ack", "state_apply", "gap_after", "activation_progress", "progress_commit",
 	})
 }
 
@@ -1145,12 +1276,24 @@ func TestSlotExecutionCoordinatorRejectsMismatchedStoreReceipts(t *testing.T) {
 			if result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal)); err == nil || result.Completed {
 				t.Fatalf("Execute() result=%+v error=%v", result, err)
 			}
-			last := (*fixture.observations)[len(*fixture.observations)-1]
+			last := lastBesideTheCensus(*fixture.observations)
 			if last.Result != observability.ResultFailed {
 				t.Fatalf("last observation=%+v, want failed", last)
 			}
 		})
 	}
+}
+
+// lastBesideTheCensus is the last observation that is not the census: a
+// failed attempt reports its census at the Slot's end, after the stage that
+// failed has said so.
+func lastBesideTheCensus(observations []observability.Observation) observability.Observation {
+	for index := len(observations) - 1; index >= 0; index-- {
+		if observations[index].Stage != observability.StageFrozenStateRenewed {
+			return observations[index]
+		}
+	}
+	return observability.Observation{}
 }
 
 func TestSlotExecutionCoordinatorAcceptsUnorderedStoreReceipts(t *testing.T) {
@@ -1162,7 +1305,7 @@ func TestSlotExecutionCoordinatorAcceptsUnorderedStoreReceipts(t *testing.T) {
 	}
 	assertTrace(t, fixture.trace, []string{
 		"query", "gap_load", "state_load", "evaluate", "evaluate", "sequence", "admission_initial",
-		"admission_event", "state_admission", "event_ack", "state_apply", "gap_after", "activation_progress", "progress_commit",
+		"admission_event", "state_admission", "fence", "event_ack", "state_apply", "gap_after", "activation_progress", "progress_commit",
 	})
 	if len(fixture.ports.lastSequenceScope.StateKeys) != 2 || len(fixture.ports.lastSequenceScope.GapKeys) != 1 {
 		t.Fatalf("sequencing scope=%+v", fixture.ports.lastSequenceScope)
@@ -1182,10 +1325,11 @@ func TestSlotExecutionCoordinatorFailsClosedBeforeLaterSideEffects(t *testing.T)
 		{stage: "admission_initial", want: fullTrace[:6]},
 		{stage: "admission_event", want: fullTrace[:7]},
 		{stage: "state_admission", want: fullTrace[:8]},
-		{stage: "state_apply", want: fullTrace[:10]},
-		{stage: "gap_after", want: fullTrace[:11]},
-		{stage: "activation_progress", want: fullTrace[:12]},
-		{stage: "progress_commit", want: fullTrace[:13]},
+		{stage: "fence", want: fullTrace[:9]},
+		{stage: "state_apply", want: fullTrace[:11]},
+		{stage: "gap_after", want: fullTrace[:12]},
+		{stage: "activation_progress", want: fullTrace[:13]},
+		{stage: "progress_commit", want: fullTrace[:14]},
 	}
 	for _, test := range tests {
 		t.Run(test.stage, func(t *testing.T) {
@@ -1196,7 +1340,7 @@ func TestSlotExecutionCoordinatorFailsClosedBeforeLaterSideEffects(t *testing.T)
 			}
 			assertTrace(t, fixture.trace, test.want)
 			if test.stage != "sequence" {
-				last := (*fixture.observations)[len(*fixture.observations)-1]
+				last := lastBesideTheCensus(*fixture.observations)
 				if last.Result != observability.ResultFailed || last.Operation != observability.OperationNormal {
 					t.Fatalf("last observation=%+v", last)
 				}
@@ -1212,7 +1356,7 @@ func TestSlotExecutionCoordinatorKeepsEventACKUnknownRetryable(t *testing.T) {
 		result.ReasonCode != execution.ReasonCode(contract.ReasonOutputACKUnknown) {
 		t.Fatalf("Execute() result=%+v error=%v", result, err)
 	}
-	assertTrace(t, fixture.trace, fullTrace[:9])
+	assertTrace(t, fixture.trace, fullTrace[:10])
 	// The ACK failure is the last thing that happened to this Plan, rather
 	// than the last line of the Slot: the Slot still reports its series census
 	// on the way out, which writes nothing. What the test is actually about --
@@ -1236,7 +1380,7 @@ func TestSlotExecutionCoordinatorKeepsEventACKUnknownRetryable(t *testing.T) {
 
 var fullTrace = []string{
 	"query", "gap_load", "state_load", "evaluate", "sequence", "admission_initial",
-	"admission_event", "state_admission", "event_ack", "state_apply", "gap_after", "activation_progress", "progress_commit",
+	"admission_event", "state_admission", "fence", "event_ack", "state_apply", "gap_after", "activation_progress", "progress_commit",
 }
 
 type fixture struct {
@@ -1296,7 +1440,7 @@ func buildFixtureWithBudget(
 		Finalization: ports, Activation: ports,
 		Query: ports, Sequencer: ports, Evaluator: ports, Admission: ports, GapGuard: ports, NoData: worker.SharedNoDataStore, Hosts: worker.SharedHostBusiness,
 		Events: ports, State: ports, Progress: ports,
-		Observer: observer,
+		Observer: observer, Now: ports.clock,
 	}, budget)
 	if err != nil {
 		t.Fatalf("NewSlotExecutionCoordinator() error: %v", err)
@@ -1308,6 +1452,9 @@ func (ports *recordingPorts) ResolveFinalization(
 	_ context.Context,
 	request execution.SlotExecutionRequest,
 ) (execution.QueryFreeFinalization, error) {
+	if err := ports.fail("finalization"); err != nil {
+		return execution.QueryFreeFinalization{}, err
+	}
 	// A Slot the Runner gave up for its share, as the production source
 	// finalizes it (cmd/alarmd productionFrozenExecution).
 	if request.ShareExceeded {
@@ -1320,6 +1467,13 @@ func (ports *recordingPorts) ResolveFinalization(
 		mode = execution.FinalizationQueryRequired
 	}
 	finalization := execution.QueryFreeFinalization{Contract: request.Contract, Mode: mode}
+	// The two modes that ask for the attempt again carry their own words.
+	switch mode {
+	case execution.FinalizationSnapshotRetry:
+		finalization.ReasonCode = execution.ReasonCode(contract.ReasonSnapshotRetryPending)
+	case execution.FinalizationExactSetBlocked:
+		finalization.ReasonCode = execution.ReasonBlockedExactSetUnavailable
+	}
 	if mode == execution.FinalizationGapSkipped || mode == execution.FinalizationSnapshotUnavailable {
 		// A query-free finalization carries the due Plans it is finalizing:
 		// that frozen set is the only thing the path has to work from.
@@ -1400,6 +1554,11 @@ type recordingPorts struct {
 	// a Slot evaluates a batch's series side by side and reads the next
 	// batch's State beside them.
 	traceMu, callMu sync.Mutex
+	// openAlertsMu guards what the open alert copy was told.
+	openAlertsMu sync.Mutex
+	// sequencesNow is the Sequences running now, and sequencesMost the most
+	// that ever ran at once: a Slot holds one at a time.
+	sequencesNow, sequencesMost atomic.Int64
 	// refuseGapStage refuses one of the Slot's two gap applies ("gap_before"
 	// or "gap_after"), so a case can tell which of them a refusal came from;
 	// refuseGapStatus is the status it answers with, CONFLICT when empty.
@@ -1430,6 +1589,13 @@ type recordingPorts struct {
 	// eventFailureKind is the kind a failed write's dependency error says,
 	// as the sink's errors do; empty says none.
 	eventFailureKind string
+	// eventAckPlain makes a failed event_ack a plain error: neither a
+	// retryable dependency nor the sink's rejection.
+	eventAckPlain bool
+	// firstEventWriteHeld, when set, holds the first event write until it
+	// is closed: the Slot's first window stays in flight until a case lets
+	// it be written.
+	firstEventWriteHeld chan struct{}
 	// outputWrite, when set, is the count the fake sink reports for every
 	// batch, the way the real sink counts what a batch became.
 	outputWrite *observability.OutputWriteFacts
@@ -1438,13 +1604,24 @@ type recordingPorts struct {
 	beginStatus    execution.ProgressCommitStatus
 	lastBegin      execution.ProgressBeginRequest
 	admissionCalls int
+	// fenceChecks is the owner fence checks before unfenced writes.
+	fenceChecks    int
 	contractDrift  bool
 	alreadyApplied bool
 	// stateApplyAlreadyApplied makes every state write report that an earlier
 	// attempt had already written it, which is what a retry of a Slot whose
 	// first attempt got that far actually sees.
-	stateApplyAlreadyApplied    bool
-	degraded                    bool
+	stateApplyAlreadyApplied bool
+	degraded                 bool
+	// hostOverlays, when set, is every series batch's host overlays by Plan,
+	// as access admits a host CMDB places by id with another address.
+	hostOverlays map[execution.PlanIdentity]map[string]json.RawMessage
+	// degradedProvable makes the degraded input's PARTIAL evidence the
+	// version the fixture Plan's Level is registered for (016 B3b), so the
+	// worker evaluates it. Otherwise it is a version no Level is registered
+	// for - valid evidence no Level can prove anything from, as a polled
+	// query's is - and the input is set aside as incomplete.
+	degradedProvable            bool
 	completionCompleteness      execution.Completeness
 	wrongGapIdentity            bool
 	wrongStateAdmissionIdentity bool
@@ -1460,6 +1637,16 @@ type recordingPorts struct {
 	// the header is begun: the observation-only words a requirement carries,
 	// or a requirement added beside the primary.
 	shapeRequirements func([]execution.DataRequirement) []execution.DataRequirement
+	// shapeHeader, when set, shapes the header the stub query begins with.
+	shapeHeader func(*execution.InternalExecutionHeader)
+	// progressLoads counts the Progress reads made outside a commit;
+	// groupProgress is the Progress a read of a group finds, MISSING for one
+	// not listed.
+	progressLoads   int
+	progressLoadsOf map[execution.QueryGroupIdentity]int
+	groupProgress   map[execution.QueryGroupIdentity]execution.ProgressLoadResult
+	// now, when set, is the coordinator's clock.
+	now func() time.Time
 	// witness, with withheld, streams one series for every requirement other
 	// than the primary - an unfiltered witness - each on its own physical
 	// query, before the primary's empty completion.
@@ -1492,6 +1679,9 @@ type recordingPorts struct {
 	stateLoadStatus           execution.StateLoadStatus
 	// stateLoadedBytes is what the fake store says a preflight read back.
 	stateLoadedBytes int64
+	// stateCacheDiverged is the State cache's first defect of its compact
+	// form the fake store hands every preflight.
+	stateCacheDiverged *execution.StateCacheMismatch
 	// stateFetch and stateDecode are what the fake store adds to the
 	// preflight timing its caller asked for.
 	stateFetch, stateDecode time.Duration
@@ -1532,6 +1722,12 @@ type recordingPorts struct {
 	// written window by window.
 	failEventAckAt, failStateApplyAt int
 	eventAckCalls                    int
+	// stateApplyEntered, when set, hears each State apply as it begins,
+	// which then waits for stateApplyReleased to close: a Slot held past its
+	// admission and before its census, as one still running when its
+	// process stops.
+	stateApplyEntered  chan struct{}
+	stateApplyReleased chan struct{}
 	// eventBatches is the series of every event batch the sink took, and
 	// appliedKeys every State key a write sent, in the order they came.
 	eventBatches [][]string
@@ -1618,8 +1814,11 @@ func (ports *recordingPorts) Execute(ctx context.Context, request execution.Quer
 		input.Inputs[0].Disposition = execution.AccessDegraded
 		input.Inputs[0].ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
 		input.Inputs[0].PartialEvidence = &execution.PartialEvidence{
-			Kind: execution.PartialEvidenceOmissionStable, Version: 1, EvidenceDigest: strings.Repeat("d", 64),
+			Kind: execution.PartialEvidenceOmissionStable, Version: unregisteredEvidenceVersion, EvidenceDigest: strings.Repeat("d", 64),
 			OmissionOnly: true, ReturnedRecordsStable: true,
+		}
+		if ports.degradedProvable {
+			input.Inputs[0].PartialEvidence.Version = 1
 		}
 	}
 	degradedEvidence := input.Inputs[0].PartialEvidence
@@ -1643,6 +1842,9 @@ func (ports *recordingPorts) Execute(ctx context.Context, request execution.Quer
 				Digest: execution.PhysicalQueryDigest("physical-" + string(requirement.RequirementID)), QueryRevision: execution.QueryRevision(requirement.LogicalQueryRef),
 			})
 		}
+	}
+	if ports.shapeHeader != nil {
+		ports.shapeHeader(&header)
 	}
 	if err := consumer.Begin(ctx, header); err != nil {
 		return execution.QueryExecutionCompletion{}, err
@@ -1745,7 +1947,7 @@ func (ports *recordingPorts) Execute(ctx context.Context, request execution.Quer
 		if err := consumer.ConsumeSeries(ctx, execution.SeriesExecutionBatch{
 			PhysicalQuery: "physical-query-1", QueryRevision: queryRevision,
 			CompletionRef: "provider-result-1", Dataset: seriesDataset, Inputs: []execution.NamedInputBinding{binding},
-			Delivery: batchDelivery,
+			Delivery: batchDelivery, HostOverlays: ports.hostOverlays,
 		}); err != nil {
 			return execution.QueryExecutionCompletion{}, err
 		}
@@ -1777,6 +1979,10 @@ func (ports *recordingPorts) Sequence(
 	ports.lastSequenceScope = scope
 	if err := ports.fail("sequence"); err != nil {
 		return err
+	}
+	now := ports.sequencesNow.Add(1)
+	defer ports.sequencesNow.Add(-1)
+	for most := ports.sequencesMost.Load(); now > most && !ports.sequencesMost.CompareAndSwap(most, now); most = ports.sequencesMost.Load() {
 	}
 	return run(ctx)
 }
@@ -1959,7 +2165,8 @@ func (ports *recordingPorts) LoadRuntime(ctx context.Context, request execution.
 		timing.Fetch += ports.stateFetch
 		timing.Decode += ports.stateDecode
 	}
-	return execution.StatePreflightResult{Items: items, LoadedBytes: ports.stateLoadedBytes}, ports.fail("state_load")
+	return execution.StatePreflightResult{Items: items, LoadedBytes: ports.stateLoadedBytes, CacheDiverged: ports.stateCacheDiverged},
+		ports.fail("state_load")
 }
 
 func (ports *recordingPorts) LoadGapsInto(ctx context.Context, request execution.GapLoadRequest, accept func(execution.GapGuardSnapshot) error) error {
@@ -2034,10 +2241,18 @@ func (ports *recordingPorts) Check(context.Context, execution.SideEffectAdmissio
 	return execution.SideEffectAdmissionResult{Admitted: true}, ports.fail(stage)
 }
 
-// CheckActivation is the admission before Progress, which reads no fence.
+// CheckActivation is an admission without the fence (014 ⑩ F1): a Plan's
+// step, named as Check names its admissions, and the admission before
+// Progress, once the activation has been read again for it.
 func (ports *recordingPorts) CheckActivation(context.Context, execution.SideEffectAdmissionRequest) (execution.SideEffectAdmissionResult, error) {
 	ports.admissionCalls++
-	stage := "activation_progress"
+	stage := "admission_initial"
+	if ports.admissionCalls > 1 {
+		stage = "admission_event"
+	}
+	if ports.progressActivationChecked {
+		stage = "activation_progress"
+	}
 	ports.record(stage)
 	if ports.admissionRejectAt == ports.admissionCalls {
 		return execution.SideEffectAdmissionResult{
@@ -2045,6 +2260,14 @@ func (ports *recordingPorts) CheckActivation(context.Context, execution.SideEffe
 		}, nil
 	}
 	return execution.SideEffectAdmissionResult{Admitted: true}, ports.fail(stage)
+}
+
+// CheckOwnerFence is the fence checked before a write whose script does not
+// run it (014 ⑩ F1).
+func (ports *recordingPorts) CheckOwnerFence(context.Context, execution.FrozenExecutionContractRef, execution.OwnerFence) error {
+	ports.fenceChecks++
+	ports.record("fence")
+	return ports.fail("fence")
 }
 
 func (ports *recordingPorts) ApplyGap(_ context.Context, request execution.GapGuardApplyRequest) (execution.GapGuardApplyResult, error) {
@@ -2101,14 +2324,24 @@ func (ports *recordingPorts) Contains(tenantID, strategyID, fingerprint string) 
 	return ports.openAlerts[tenantID+"/"+strategyID+"/"+fingerprint]
 }
 
+// The copy is told of a Slot's Plans as its series are evaluated and of what
+// was acknowledged as its windows are written, which a Slot cut into windows
+// does on two goroutines (014 next9 4): the production copy locks, and so do
+// these.
 func (ports *recordingPorts) TrackPlans(_ execution.QueryGroupIdentity, plans []execution.PlanIdentity) {
+	last := ports.lastTrace()
+	ports.openAlertsMu.Lock()
+	defer ports.openAlertsMu.Unlock()
 	ports.trackedPlans = append(ports.trackedPlans, plans...)
-	ports.openAlertCalls = append(ports.openAlertCalls, "track after "+ports.lastTrace())
+	ports.openAlertCalls = append(ports.openAlertCalls, "track after "+last)
 }
 
 func (ports *recordingPorts) Acknowledged(events []contract.TriggerEventV1) {
+	last := ports.lastTrace()
+	ports.openAlertsMu.Lock()
+	defer ports.openAlertsMu.Unlock()
 	ports.acknowledged = append(ports.acknowledged, events...)
-	ports.openAlertCalls = append(ports.openAlertCalls, "ack after "+ports.lastTrace())
+	ports.openAlertCalls = append(ports.openAlertCalls, "ack after "+last)
 }
 
 func (ports *recordingPorts) lastTrace() string {
@@ -2121,6 +2354,9 @@ func (ports *recordingPorts) lastTrace() string {
 }
 
 func (ports *recordingPorts) WriteBatch(ctx context.Context, events []contract.TriggerEventV1) error {
+	if ports.firstEventWriteHeld != nil && ports.eventAckCalls == 0 {
+		<-ports.firstEventWriteHeld
+	}
 	ports.record("event_ack")
 	ports.eventAckCalls++
 	ports.eventCount += len(events)
@@ -2137,6 +2373,9 @@ func (ports *recordingPorts) WriteBatch(ctx context.Context, events []contract.T
 		observability.ReportOutputWrite(ctx, int(ports.outputWrite.Published), int(ports.outputWrite.WithoutMessage), ports.outputWrite.WithoutMessageBy)
 	}
 	if err := ports.fail("event_ack"); err != nil {
+		if ports.eventAckPlain {
+			return err
+		}
 		if ports.eventRejection != nil {
 			// The sink refusing to write, as the sink states it: not a
 			// retryable dependency, and named by reason word and sentence.
@@ -2223,6 +2462,13 @@ func (ports *recordingPorts) AdmitRuntime(_ context.Context, request execution.S
 }
 
 func (ports *recordingPorts) ApplyRuntime(_ context.Context, request execution.StateApplyRequest) (execution.StateApplyResult, error) {
+	if ports.stateApplyEntered != nil {
+		select {
+		case ports.stateApplyEntered <- struct{}{}:
+		default:
+		}
+		<-ports.stateApplyReleased
+	}
 	ports.record("state_apply")
 	ports.stateApplyCalls++
 	ports.lastStateApply = request
@@ -2278,8 +2524,24 @@ func (ports *recordingPorts) BeginSlot(_ context.Context, request execution.Prog
 	return execution.ProgressBeginResult{Status: execution.ProgressCommitted}, nil
 }
 
-func (ports *recordingPorts) LoadProgress(context.Context, execution.ProgressIdentity) (execution.ProgressLoadResult, error) {
+func (ports *recordingPorts) LoadProgress(_ context.Context, identity execution.ProgressIdentity) (execution.ProgressLoadResult, error) {
+	ports.progressLoads++
+	if ports.progressLoadsOf == nil {
+		ports.progressLoadsOf = make(map[execution.QueryGroupIdentity]int)
+	}
+	ports.progressLoadsOf[identity.QueryGroup]++
+	if load, listed := ports.groupProgress[identity.QueryGroup]; listed {
+		return load, nil
+	}
 	return execution.ProgressLoadResult{Status: execution.ProgressMissing}, nil
+}
+
+// clock is the coordinator's clock: now where a case sets it.
+func (ports *recordingPorts) clock() time.Time {
+	if ports.now != nil {
+		return ports.now()
+	}
+	return time.Now()
 }
 
 func (ports *recordingPorts) record(stage string) {
@@ -2393,6 +2655,13 @@ func validInternalExecution() execution.InternalExecution {
 		}},
 	}
 }
+
+// unregisteredEvidenceVersion is a PARTIAL evidence version no Level of the
+// fixture Plan is registered to prove from: the fixtures' PARTIAL inputs
+// carry it unless a case is about a provable PARTIAL (016 B3b), as a polled
+// query's evidence is one no polled Plan is registered for (its Levels
+// REQUIRES_FULL, controlplane levelPartialCapabilities).
+const unregisteredEvidenceVersion = 2
 
 func baseDuePlanAndRequirements() ([]execution.DuePlan, []execution.DataRequirement) {
 	plan := planIdentity()
@@ -2685,6 +2954,13 @@ func publicMethodNames(value reflect.Type) []string {
 		methods[index] = value.Method(index).Name
 	}
 	return methods
+}
+
+// ReleaseSlotWitnesses keeps no witnesses to let go of.
+func (*recordingPorts) ReleaseSlotWitnesses(execution.SlotIdentity) {}
+
+// ReleaseRuntimeWitnesses holds nothing to let go of: a test double, in no production wiring.
+func (*recordingPorts) ReleaseRuntimeWitnesses(execution.SlotIdentity, []execution.StateKeyIdentity) {
 }
 
 // RenewFrozenRuntime records what the Slot asked about and answers with what

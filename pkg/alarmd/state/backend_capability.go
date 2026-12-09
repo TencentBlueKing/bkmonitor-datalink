@@ -40,6 +40,11 @@ const (
 	CapabilityNoDataHash    BackendCapability = "no_data_hash"
 	CapabilitySlotApplied   BackendCapability = "slot_applied_mark"
 	CapabilityNoDataEnd     BackendCapability = "no_data_end_index"
+	// CapabilityNoDataMerge: a piece joined back from several sources merges
+	// their no-data memories in place (NoDataMergeBackend, 016 B9 6.1). There
+	// is no slower path to fall back on: without it the piece would start from
+	// nothing and every absence its sources held would be lost.
+	CapabilityNoDataMerge BackendCapability = "no_data_merge"
 )
 
 // executionStoreCapabilities is what the execution store needs of every
@@ -48,7 +53,7 @@ const (
 // sequential path is its documented fallback, so a backend without it works,
 // only slower.
 var executionStoreCapabilities = []BackendCapability{
-	CapabilityCompareAndSet, CapabilityLifetime, CapabilityNoDataHash, CapabilityNoDataEnd,
+	CapabilityCompareAndSet, CapabilityLifetime, CapabilityNoDataHash, CapabilityNoDataEnd, CapabilityNoDataMerge,
 }
 
 // slotAppliedMarkCapabilities is what the slot-applied mark store needs.
@@ -76,6 +81,9 @@ func backendHas(backend Backend, capability BackendCapability) bool {
 		return ok
 	case CapabilityNoDataEnd:
 		_, ok := backend.(NoDataEndBackend)
+		return ok
+	case CapabilityNoDataMerge:
+		_, ok := backend.(NoDataMergeBackend)
 		return ok
 	}
 	return false

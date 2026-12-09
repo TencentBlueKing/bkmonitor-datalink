@@ -312,6 +312,49 @@ func TestAcceptReadsSentSupersededClosesAsWhatTheDeploymentDid(t *testing.T) {
 	}
 }
 
+// An eviction policy evicts only once used memory reaches maxmemory: a server with no ceiling (maxmemory 0) evicts
+// nothing whatever its policy, and its policy is said, not failed. A server with a ceiling is held to noeviction, and
+// any server that evicted fails, ceiling or not.
+func TestAcceptHoldsTheEvictionPolicyToAServerWithACeiling(t *testing.T) {
+	const item = "redis noeviction and nothing evicted"
+	fieldsOf := func(ceiling, policy, evicted string) map[string]any {
+		fields := map[string]any{"used_memory": "500", "maxmemory_policy": policy, "evicted_keys": evicted}
+		if ceiling != "" {
+			fields["maxmemory"] = ceiling
+		}
+		return fields
+	}
+	for _, c := range []struct {
+		name                     string
+		ceiling, policy, evicted string
+		want, detail             string
+	}{
+		{name: "no ceiling", ceiling: "0", policy: "volatile-lru", evicted: "0", want: verdictInfo, detail: "no ceiling"},
+		{name: "a ceiling", ceiling: "1000", policy: "volatile-lru", evicted: "0", want: verdictFail, detail: "not noeviction"},
+		{name: "evicted without a ceiling", ceiling: "0", policy: "volatile-lru", evicted: "3", want: verdictFail, detail: "evicted"},
+		{name: "noeviction with a ceiling", ceiling: "1000", policy: "noeviction", evicted: "0", want: verdictPass},
+		// A ceiling not read is held to noeviction, as one that is: it is not taken for no ceiling.
+		{name: "a ceiling not reported", ceiling: "", policy: "volatile-lru", evicted: "0", want: verdictFail, detail: "not noeviction"},
+		{name: "a ceiling not a number", ceiling: "lots", policy: "volatile-lru", evicted: "0", want: verdictFail, detail: "not noeviction"},
+	} {
+		f := healthyFixture()
+		f.override = map[string]func() (string, map[string]any){"store.info": func() (string, map[string]any) {
+			return "ok", map[string]any{"complete": true, "servers": []any{map[string]any{"roles": []any{"runtime"}, "status": "ok",
+				"fields": fieldsOf(c.ceiling, c.policy, c.evicted)}}}
+		}}
+		code, verdicts, result := acceptRunOf(t, f, "--window", "0")
+		if verdicts[item] != c.want {
+			t.Errorf("%s: %s = %q, want %q", c.name, item, verdicts[item], c.want)
+		}
+		if c.detail != "" && !strings.Contains(itemDetail(t, result, item), c.detail) {
+			t.Errorf("%s: %s detail %q, want it to say %q", c.name, item, itemDetail(t, result, item), c.detail)
+		}
+		if c.want != verdictFail && code != 0 {
+			t.Errorf("%s: exit %d, want 0", c.name, code)
+		}
+	}
+}
+
 // Each fact the deployment gets wrong fails its own item and the run.
 func TestAcceptFailsEachWrongFact(t *testing.T) {
 	f := healthyFixture()

@@ -131,9 +131,10 @@ return 1
 // sreEffect is the list an operation's receipts go to when it takes effect.
 func sreEffect(op string) string {
 	switch op {
-	case OpSetImage, OpRevert, pod.OpApply, pod.OpDelete, pod.OpPatch, pod.OpDeletePod, pod.OpRestartWorkload, pod.OpScaleWorkload, pod.OpEditConfigMapText:
+	case OpSetImage, OpRevert, pod.OpApply, pod.OpDelete, pod.OpPatch, pod.OpDeletePod, pod.OpRestartWorkload, pod.OpScaleWorkload, pod.OpEditConfigMapText,
+		OpFeedTopicCreate:
 		return SREEffectChange
-	case OpNodeExec, OpNodeCancel, OpNodeEnded, opPodExec:
+	case OpNodeExec, OpNodeCancel, OpNodeEnded, opPodExec, OpFeedSend:
 		return SREEffectExec
 	}
 	return SREEffectAccess

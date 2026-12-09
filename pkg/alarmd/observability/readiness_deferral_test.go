@@ -67,3 +67,48 @@ func TestANotReadyLineNamesWhatItWaitsFor(t *testing.T) {
 		t.Fatal("readiness facts rode on a line that is not QUERY_NOT_READY")
 	}
 }
+
+// A realtime Slot's period waiting on its watermark names the partition it
+// waits on and that partition's watermark; a line of any other basis
+// carries neither, whatever its facts held.
+func TestANotReadyLineOfAWatermarkNamesThePartitionItWaitsOn(t *testing.T) {
+	line := func(facts *ReadinessDeferralFacts) map[string]any {
+		t.Helper()
+		var output bytes.Buffer
+		limiter, err := NewScopedLogLimiter(ScopedLogLimiterConfig{Window: time.Hour, MaxEvents: 100, MaxScopes: 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := NewScopedBoundedLogPolicy(limiter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		NewLoggingObserver(New("alarmd", &output), policy).Observe(context.Background(), NormalizeObservation(Observation{
+			Component: ComponentAccess, Stage: StageQueryCompleted, Result: ResultRetrying,
+			ReasonCode: ReasonCode(contract.ReasonQueryNotReady), Duration: time.Millisecond, ReadinessDeferral: facts}))
+		var decoded map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &decoded); err != nil {
+			t.Fatalf("%v: %s", err, output.String())
+		}
+		return decoded
+	}
+	waiting := line(&ReadinessDeferralFacts{Requirement: "primary", ReadyAtUnixMilli: 1_788_000_090_000, Basis: ReadinessBasisWatermark,
+		WaitingPartition: 3, WatermarkUnixMilli: 1_788_000_050_000})
+	if waiting["not_ready_basis"] != ReadinessBasisWatermark || waiting["not_ready_partition"] != float64(3) ||
+		waiting["not_ready_watermark_ms"] != float64(1_788_000_050_000) {
+		t.Fatalf("a watermark deferral line %v, want partition 3 at its watermark", waiting)
+	}
+	settling := line(&ReadinessDeferralFacts{Requirement: "primary", ReadyAtUnixMilli: 1_788_000_090_000, Basis: ReadinessBasisSettleWait,
+		WaitingPartition: 3, WatermarkUnixMilli: 1_788_000_050_000})
+	if _, found := settling["not_ready_partition"]; found {
+		t.Fatalf("a settling line names a partition: %v", settling)
+	}
+	if _, found := settling["not_ready_watermark_ms"]; found {
+		t.Fatalf("a settling line names a watermark: %v", settling)
+	}
+	unheld := line(&ReadinessDeferralFacts{Requirement: "primary", ReadyAtUnixMilli: 1_788_000_096_000,
+		Basis: ReadinessBasisRealtimeNotHeld, WaitingPartition: -1})
+	if _, found := unheld["not_ready_partition"]; unheld["not_ready_basis"] != ReadinessBasisRealtimeNotHeld || found {
+		t.Fatalf("a not-held deferral line %v, want its own basis and no partition", unheld)
+	}
+}

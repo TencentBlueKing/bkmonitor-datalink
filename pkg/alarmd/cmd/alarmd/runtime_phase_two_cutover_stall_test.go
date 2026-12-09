@@ -81,10 +81,18 @@ type cutoverStallFixture struct {
 	// uqHosts selects the series the UQ stub returns for a query ending at
 	// the given Unix second; nil serves one constant series.
 	uqHosts func(end int64) []string
+	// uqValue is the value the UQ stub answers every series with for a query
+	// ending at the given Unix second; nil answers 5, under the strategy's
+	// threshold.
+	uqValue func(end int64) float64
 	// uqPartial marks the UQ answer for a query ending at the given Unix
 	// second as partial, so the PRIMARY input is genuinely incomplete; nil
 	// answers every query FULL.
 	uqPartial func(end int64) bool
+	// uqTakes, when set, is how long the UQ stub's read of a query ending at
+	// the given Unix second takes on the fixture's clock, which it moves on
+	// by that much before it answers.
+	uqTakes atomic.Pointer[func(end int64) time.Duration]
 	// stopInRead, when set, is called by the next query that arrives, which then
 	// answers nothing: the round is stopped inside its read.
 	stopInRead atomic.Pointer[context.CancelFunc]
@@ -197,9 +205,11 @@ func openCutoverFixtureSharing(
 		end, err := strconv.ParseInt(payload.EndTime, 10, 64)
 		if err != nil || end <= 0 {
 			end = fixture.clock.Load() / 1000
-		}
-		if end > 1_000_000_000_000 {
-			end /= 1000
+		} else {
+			if end > 1_000_000_000_000 {
+				end /= 1000
+			}
+			end = askedWindowEnd(end, payload.NotTimeAlign)
 		}
 		// The point of the window's bucket. An unaligned request - a Plan
 		// detected more often than it aggregates - gets its bucket where the
@@ -219,10 +229,17 @@ func openCutoverFixtureSharing(
 		if fixture.uqHosts != nil {
 			hosts = fixture.uqHosts(end)
 		}
+		value := "5"
+		if fixture.uqValue != nil {
+			value = strconv.FormatFloat(fixture.uqValue(end), 'f', -1, 64)
+		}
 		series := make([]string, 0, len(hosts))
 		for _, host := range hosts {
 			series = append(series, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],"group_keys":["host"],"group_values":["`+host+`"],"values":[[`+
-				strconv.FormatInt(at*1000, 10)+`,5]]}`)
+				strconv.FormatInt(at*1000, 10)+`,`+value+`]]}`)
+		}
+		if takes := fixture.uqTakes.Load(); takes != nil {
+			fixture.clock.Add((*takes)(end).Milliseconds())
 		}
 		partial := "false"
 		if fixture.uqPartial != nil && fixture.uqPartial(end) {
@@ -319,7 +336,7 @@ func openCutoverFixtureSharing(
 	if fixture.initialSchedule.Segment.Start != execution.EvaluationTime(base) || fixture.initialSchedule.Plans[0].Spec.EvaluationIntervalSeconds != 60 {
 		t.Fatalf("initial Segment = %+v, want start %d on a 60s grid", fixture.initialSchedule.Segment, base)
 	}
-	fixture.runner = settledRunner(bundle, fixture.queryGroup)
+	fixture.runner = settledRunner(t, bundle, fixture.queryGroup)
 	progressStore, ok := fixture.production.dependencies.Progress.(*progress.Store)
 	if !ok {
 		t.Fatalf("production Progress store type = %T", fixture.production.dependencies.Progress)

@@ -44,7 +44,10 @@
 //     tag and the host identity CMDB fills in). A dimension added is then
 //     not decided: the record omits a grouping dimension the series did not
 //     carry, so an alert lacking one of the current dimensions may be
-//     either. Dynamic dimensions are not compared at all.
+//     either. Where the Plans group by every dimension (dynamic) and the
+//     alert's facts state a grouping, the alert was raised under a fixed
+//     grouping and the grouping changed; otherwise dynamic dimensions are
+//     not compared at all.
 //   - level_removed: a threshold alert whose level is no longer among the
 //     Plans' Levels. Decided only when every Level the strategy declares is
 //     detected (a refused Level is not a removed one) and only for the
@@ -59,6 +62,15 @@
 //   - no_data_disabled: a no-data alert of a strategy that no longer
 //     configures no-data detection. A strategy that configures it and whose
 //     Plans do not attach it is not switched off and is not decided.
+//
+// An alert at the current revision is not a candidate, with one exception
+// (NoteGroupingDrift): its strategy facts state a grouping digest and the
+// current Plans' grouping is another, or every dimension. The compiler can
+// change a grouping without the platform's revision moving - a REAL_TIME
+// item identified by all its labels is one - and such an alert would wait
+// forever: its series are not among the new grouping's, so neither recovery
+// nor no-data ever reaches it. It is decided dimensions_changed and nothing
+// else; the caller caps how many a round closes this way.
 //
 // The strategy facts are read only when the alert's carry a schema this
 // build reads (v2) and the Plans carry facts too. An alert without them -
@@ -151,7 +163,7 @@ var Decisions = []string{OutcomeCurrentRevision, OutcomeRevisionAhead, OutcomeRe
 
 // Notes is every word Decide returns as its note.
 var Notes = []string{OutcomeFactsMissing, OutcomeFactsUnknownSchema, OutcomePlanFactsMissing, OutcomeConditionRuleHeld,
-	OutcomeSnapshotUnreadable}
+	OutcomeSnapshotUnreadable, NoteGroupingDrift}
 
 // Closes reports whether a decision is a close.
 func Closes(decision string) bool {
@@ -240,6 +252,13 @@ var addedDimensions = map[string]struct{}{
 // writes them (linkdoutput.SeverityFor): its default severities, by name.
 var builtInLevels = map[string]uint32{"critical": 1, "warning": 2, "info": 3}
 
+// NoteGroupingDrift is the note of a dimensions_changed decision at the
+// current revision: the alert, or the bucket, was raised under a grouping
+// the current Plans no longer have, and the platform revision did not move
+// with it. The caller counts these and caps them per round, apart from the
+// edit closes the revision orders.
+const NoteGroupingDrift = "grouping_drift"
+
 // OutcomeRevisionIncomparable is an alert, or a bucket of them, whose
 // revision is of the other scheme than the current Plans' (see
 // RevisionsComparable): which of the two is newer is not known, so the
@@ -279,6 +298,9 @@ func Decide(plan Plan, alert Alert) (decision, note string) {
 		return OutcomeRevisionUnknown, ""
 	case !RevisionsComparable(alert.Revision, plan.Revision):
 	case alert.Revision == plan.Revision:
+		if groupingDrifted(plan, alert) {
+			return OutcomeDimensionsChanged, NoteGroupingDrift
+		}
 		return OutcomeCurrentRevision, ""
 	case alert.Revision > plan.Revision:
 		return OutcomeRevisionAhead, ""
@@ -360,10 +382,49 @@ func alertFamily(alert Alert) (noData, known bool) {
 // otherwise by the removed-or-renamed check over the alert's dimension
 // names, which a dynamic grouping skips.
 func groupingChanged(facts *contract.StrategyFactsV2, current string, keys, grouping, carried []string, dynamic bool) bool {
-	if facts != nil && facts.DimensionDigest != "" && current != "" {
-		return facts.DimensionDigest != current
+	if facts != nil && facts.DimensionDigest != "" {
+		if dynamic {
+			// Raised under a fixed grouping; the Plans group by every
+			// dimension now.
+			return true
+		}
+		if current != "" {
+			return facts.DimensionDigest != current
+		}
 	}
 	return !dynamic && carriesDroppedDimension(keys, grouping, carried)
+}
+
+// groupingDrifted reports whether an alert at the current revision was
+// raised under a grouping the current Plans no longer have
+// (NoteGroupingDrift): only from strategy facts both sides can compare, and
+// only where the alert's state a grouping.
+func groupingDrifted(plan Plan, alert Alert) bool {
+	noData, known := alertFamily(alert)
+	if !known {
+		return false
+	}
+	facts, _ := comparableFacts(plan, alert)
+	return facts != nil && driftedFrom(plan, facts.DimensionDigest, noData)
+}
+
+// driftedFrom reports whether digest, the grouping an alert or a bucket was
+// raised under, is not the current Plans' grouping for its family: another
+// digest, or - for a threshold alert - Plans grouping by every dimension. An
+// empty digest states nothing and never drifted.
+func driftedFrom(plan Plan, digest string, noData bool) bool {
+	if digest == "" {
+		return false
+	}
+	if noData {
+		current := planGrouping(plan.Facts, true)
+		return plan.NoData && current != "" && current != digest
+	}
+	if plan.DynamicDimensions {
+		return true
+	}
+	current := planGrouping(plan.Facts, false)
+	return current != "" && current != digest
 }
 
 // carriesDroppedDimension reports whether the alert has a dimension the

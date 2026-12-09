@@ -16,6 +16,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 )
 
 const executionGapSchemaV2 = "alarmd-plan-gap-v2"
@@ -104,13 +105,31 @@ type ExecutionStoreOptions struct {
 	RestoreProgressCheck func(ctx context.Context, group execution.QueryGroupIdentity, slot execution.EvaluationTime) (bool, error)
 	// Now is the cache's clock; nil is time.Now.
 	Now func() time.Time
+	// Segments is what a found record's read is extended by, a series of a
+	// Plan's stable segments (014 B3 3.2). Nil reads every record as stored:
+	// no Plan's segments are known.
+	Segments SegmentCoverage
 }
+
+// SegmentCoverage is a series' coverage by its Plan's stable segments, when
+// it is a member: its entry and the Plan's mark and grid (segment.Coverage).
+// Every read of a stored record asks it, in the one place a record becomes a
+// view (decodeRuntime), so no reader reads a member another way.
+type SegmentCoverage = segment.Source
 
 type ExecutionStore struct {
 	options   ExecutionStoreOptions
 	witnesses *runtimeWitnessCache
+	// segments are the counts of the Plans' segments' reads and writes
+	// (segment_store.go); what is kept of them is the cache's.
+	segments *segmentStats
+	// uses is what this process last did with each Plan's segments, for a
+	// reader of the object (segment_reading.go).
+	uses *segmentUses
 	// cache is the write-through State cache, nil when it is off.
 	cache *stateCache
+	// reads counts every MGET the store sends, by purpose (state_reads.go).
+	reads *stateReads
 	// renewals is what this process already asked Redis about the life of the
 	// generation-scoped keys it loads. Per store rather than per package so
 	// two stores in one process cannot answer for each other's keys.
@@ -165,6 +184,7 @@ func NewExecutionStore(options ExecutionStoreOptions) (*ExecutionStore, error) {
 		options.Now = time.Now
 	}
 	return &ExecutionStore{options: options, witnesses: newRuntimeWitnessCache(),
+		segments: newSegmentStats(), uses: newSegmentUses(), reads: newStateReads(),
 		renewals: newRenewalGate(), frozenRenewals: newRenewalGate(),
 		cache: newStateCache(options.StateCacheBudgetBytes, options.StateCacheReplayAge, options.Now)}, nil
 }
@@ -175,6 +195,23 @@ func NewExecutionStore(options ExecutionStoreOptions) (*ExecutionStore, error) {
 // still applying, its writes would find no witness and be judged conflicts.
 func (store *ExecutionStore) DropRuntimeWitnesses(queryGroup execution.QueryGroupIdentity, upTo execution.EvaluationTime) {
 	store.witnesses.forget(queryGroup, upTo)
+}
+
+// ReleaseSlotWitnesses lets go of the preflight witnesses slot's attempt left
+// once it is done applying (runtimeWitnessCache.release); the witnesses of any
+// other Slot of the Query Group stay.
+func (store *ExecutionStore) ReleaseSlotWitnesses(slot execution.SlotIdentity) {
+	store.witnesses.release(slot)
+}
+
+// ReleaseRuntimeWitnesses lets go of the preflight witnesses of keys, read
+// by slot's attempt in a window that has landed: the ones its writes took
+// are gone, and nothing of the attempt takes the rest - the members its
+// round left unwritten, the Plans it held back or replaced, the mutations
+// admission refused, the series found already applied or superseded
+// (runtimeWitnessCache.releaseLanded).
+func (store *ExecutionStore) ReleaseRuntimeWitnesses(slot execution.SlotIdentity, keys []execution.StateKeyIdentity) {
+	store.witnesses.releaseLanded(slot, keys)
 }
 
 // RuntimeWitnessStats reports the witness cache's items and estimated bytes.
@@ -284,8 +321,15 @@ func (store *ExecutionStore) LoadRuntime(ctx context.Context, request execution.
 		return execution.StatePreflightResult{}, fmt.Errorf("state: invalid runtime load request")
 	}
 	result := execution.StatePreflightResult{Items: make([]execution.RuntimeStateView, len(request.Items))}
-	store.cache.sweep(request.Contract.Slot.QueryGroup)
+	store.cache.sweep(request.Contract.Slot)
 	pass := &runtimeLoadPass{}
+	// The Slot's own read under its fence offers the cache what it reads
+	// back of the members their round leaves unwritten (014 next7 3.1).
+	var source segment.Source
+	if store.cache != nil && !request.Unwitnessed && !request.OwnerFence.IsZero() {
+		source = segment.SourceFrom(ctx)
+		pass.members = make([]readbackMember, len(request.Items))
+	}
 	batch := &runtimeLoadBatch{}
 	roundLargest, anyRead := 0, false
 	flush := func() {
@@ -315,15 +359,52 @@ func (store *ExecutionStore) LoadRuntime(ctx context.Context, request execution.
 			result.Items[index] = runtimeLoadFailure(view, err)
 			continue
 		}
-		if entry, _ := store.cache.lookup(framedKey, request, item); entry != nil {
-			// Served from what this process last wrote: the same bytes the
-			// store holds while every rule of §4.3 holds, decoded and
-			// witnessed exactly as bytes read back are.
-			result.Items[index] = store.readFramedRecord(request, item, entry.raw)
+		// What the Slot's coverage says of the series, the cache told it
+		// with the lookup (StateCacheCell): nothing without coverage or for
+		// a split strategy's piece.
+		membership := stateCacheMembershipUnknown
+		if source != nil && !item.Sharded {
+			membership = stateCacheMembershipNot
+			if coverage, member := source.Coverage(item.Identity); member && coverage.Entry.Open() {
+				pass.members[index] = readbackMember{member: true, coverage: coverage}
+				membership = stateCacheMembershipOpen
+			}
+		}
+		entry, member, word := store.cache.lookup(framedKey, request, item, membership)
+		// Served from what this process last wrote, or read back while its
+		// round left it unwritten: the same bytes the store holds while every
+		// rule of §4.3 holds, decoded and witnessed exactly as bytes read
+		// back are - a compact one decoded without its bytes, to the view
+		// they decode to (014 next7 3.3).
+		served := false
+		switch {
+		case item.VerifyCached && (entry != nil || member != nil):
+			// The Plan's sampled round: read back all the same, and checked
+			// against what the cache held (014 next7 3.6).
+			if pass.verify == nil {
+				pass.verify = map[int]cachedValue{}
+			}
+			pass.verify[index] = cachedValue{entry: entry, member: member}
+		case member != nil:
+			if decoded, err := member.view(item.Identity); err == nil {
+				result.Items[index], served = store.readKeptRecord(ctx, request, item, member.digest(), decoded), true
+			} else {
+				// Unreachable: checked as it was taken in. Read back.
+				store.cache.dropState(framedKey, request.Contract.Slot.QueryGroup, item.Identity, StateCacheDepartConflict)
+			}
+		case entry != nil:
+			result.Items[index], served = store.readFramedRecord(ctx, request, item, entry.raw), true
+		}
+		if served {
 			if !request.Unwitnessed {
 				store.witnesses.markCached(request.Contract.Slot, item.Identity)
 			}
 			continue
+		}
+		if pass.members != nil && pass.members[index].coverage.Leaves {
+			// A member its round leaves unwritten, read back all the same:
+			// why (014 next7 3.4).
+			store.cache.countFallback(word)
 		}
 		if len(batch.indexes) > 0 && (batch.target.Name != target.Name || len(batch.indexes) >= store.runtimeLoadBatchLimit(request.Contract.Slot.QueryGroup, roundLargest, anyRead)) {
 			flush()
@@ -365,6 +446,8 @@ func (store *ExecutionStore) LoadRuntime(ctx context.Context, request execution.
 	}
 	flush()
 	result.CarryFound, result.CarryMissing, result.CarryUnreadable = pass.carryFound, pass.carryMissing, pass.carryUnreadable
+	result.CacheVerify = pass.verified
+	result.CacheDiverged = store.cache.writtenDivergedFirst()
 	// One commit for the whole preflight: the round read every key of the
 	// Query Group, so this is a complete measurement of the population rather
 	// than whatever the last batch happened to hold.
@@ -402,7 +485,7 @@ func (store *ExecutionStore) AdmitRuntime(_ context.Context, request execution.S
 		}
 		// Sized in the representation the write stores. The revision only
 		// widens one varint in the header, so any revision measures the same.
-		encoded, refusal, legacyIDs := store.encodeForWrite(mutation, mutation.ExpectedBlobRevision+1)
+		encoded, parts, refusal, legacyIDs := store.encodeForWrite(mutation, mutation.ExpectedBlobRevision+1)
 		if refusal.reason != "" {
 			item.Status, item.ReasonCode = execution.StateAdmissionDeterministicInvalid, execution.ReasonCode(refusal.reason)
 			item.RefusalRule, item.RefusalText = refusal.rule, refusal.text
@@ -412,7 +495,7 @@ func (store *ExecutionStore) AdmitRuntime(_ context.Context, request execution.S
 			// revision is still the one the mutation expects; handed back so
 			// a caller that holds it spares the write the same encode.
 			item.Frame = &execution.EncodedStateFrame{MutationDigest: mutation.MutationDigest,
-				Revision: mutation.ExpectedBlobRevision + 1, Bytes: encoded, LegacyRecordIDs: legacyIDs}
+				Revision: mutation.ExpectedBlobRevision + 1, Bytes: encoded, LegacyRecordIDs: legacyIDs, Parts: parts}
 		}
 		result.Items[index] = item
 	}
@@ -423,12 +506,13 @@ func (store *ExecutionStore) AdmitRuntime(_ context.Context, request execution.S
 // encoded, when it was encoded from this mutation for this revision, and a
 // fresh encode otherwise. The two are the same bytes where the first is used
 // -- one encoder, one mutation, one revision -- so which one is written is a
-// matter of cost only.
+// matter of cost only. The parts it was framed from come with it: the
+// admission's when it kept them, nil when it did not.
 func (store *ExecutionStore) frameForWrite(
 	request execution.StateApplyRequest, index int, mutation execution.StateMutation, revision uint64, checked bool,
-) ([]byte, writeRefusal, int) {
+) ([]byte, *packedParts, writeRefusal, int) {
 	if frame := admittedFrame(request, index, mutation); frame != nil && frame.Revision == revision {
-		return frame.Bytes, writeRefusal{}, frame.LegacyRecordIDs
+		return frame.Bytes, partsOf(frame), writeRefusal{}, frame.LegacyRecordIDs
 	}
 	return store.encodeChecked(mutation, revision, checked)
 }
@@ -451,33 +535,90 @@ func (store *ExecutionStore) ApplyRuntime(ctx context.Context, request execution
 	return store.applyRuntime(ctx, request, nil)
 }
 
-// decodeRuntime reads a stored framed record and classifies it against the
-// candidate the caller is about to apply. Bytes that do not carry the frame's
-// magic are corrupt: no writer of this or the previous snapshot stores any
-// other shape under the runtime key.
-func decodeRuntime(raw []byte, identity execution.StateKeyIdentity, contractRef execution.FrozenExecutionContractRef, candidate execution.ApplyVersion) execution.RuntimeStateView {
+// decodeRuntime is decodeRuntimeCovered with the segments of the Slot
+// reading under ctx (segment.WithSource), or else the store's: every reader
+// of a stored record in the store reads it through here. A member's read
+// is counted by what its extension did (state_segment_extend_total).
+func (store *ExecutionStore) decodeRuntime(ctx context.Context, raw []byte, identity execution.StateKeyIdentity, contractRef execution.FrozenExecutionContractRef, candidate execution.ApplyVersion) execution.RuntimeStateView {
+	segments := segment.SourceFrom(ctx)
+	if segments == nil {
+		segments = store.options.Segments
+	}
+	view, extension := decodeRuntimeCovered(raw, identity, contractRef, candidate, segments)
+	if extension != "" {
+		store.segments.extended(extension)
+	}
+	return view
+}
+
+// finishRuntime is decodeRuntime for a view already decoded from the record's
+// bytes: what the State cache keeps compact (finishRuntimeCovered).
+func (store *ExecutionStore) finishRuntime(ctx context.Context, decoded execution.RuntimeStateView, identity execution.StateKeyIdentity,
+	contractRef execution.FrozenExecutionContractRef, candidate execution.ApplyVersion) execution.RuntimeStateView {
+	segments := segment.SourceFrom(ctx)
+	if segments == nil {
+		segments = store.options.Segments
+	}
+	view, extension := finishRuntimeCovered(decoded, identity, contractRef, candidate, segments)
+	if extension != "" {
+		store.segments.extended(extension)
+	}
+	return view
+}
+
+// decodeRuntimeCovered reads a stored framed record, extends a member's read
+// by its segment (segment.Extend: the State's own points, then normal ones
+// where the segment covers, up to the mark and never further), and
+// classifies it against the candidate the caller is about to apply. It is the
+// one place a stored record becomes a view: the Slot's preflight, a cache hit
+// (the cache keeps the bytes), the first-seen pre-pass and the no-data
+// series' reads (both preflights), a carried generation's read, and the
+// write path's conflict decode all come here. Bytes that do not carry the
+// frame's magic are corrupt: no writer of this or the previous snapshot
+// stores any other shape under the runtime key.
+func decodeRuntimeCovered(raw []byte, identity execution.StateKeyIdentity, contractRef execution.FrozenExecutionContractRef,
+	candidate execution.ApplyVersion, segments SegmentCoverage) (execution.RuntimeStateView, segment.Extension) {
 	invalid := func(reason string) execution.RuntimeStateView {
 		return execution.RuntimeStateView{Identity: identity, BlobRevision: 1, Status: execution.StateDeterministicInvalid,
 			ReasonCode: execution.ReasonCode(reason)}
 	}
 	if !packedFrame(raw) {
-		return invalid(contract.ReasonStateCorrupt)
+		return invalid(contract.ReasonStateCorrupt), ""
 	}
 	view, err := decodeRuntimePacked(raw, identity)
 	switch {
 	case errors.Is(err, ErrUnsupportedState):
-		return invalid(contract.ReasonStateSchemaUnsupported)
+		return invalid(contract.ReasonStateSchemaUnsupported), ""
 	case err != nil:
-		return invalid(contract.ReasonStateCorrupt)
+		return invalid(contract.ReasonStateCorrupt), ""
+	}
+	return finishRuntimeCovered(view, identity, contractRef, candidate, segments)
+}
+
+// finishRuntimeCovered is a framed record's view, decoded, as every reader
+// reads it: its load status, extended by its segment, classified against the
+// candidate. A value the State cache keeps compact is decoded to the same
+// view without its bytes (014 next7 3.3) and finished here as bytes are.
+func finishRuntimeCovered(view execution.RuntimeStateView, identity execution.StateKeyIdentity, contractRef execution.FrozenExecutionContractRef,
+	candidate execution.ApplyVersion, segments SegmentCoverage) (execution.RuntimeStateView, segment.Extension) {
+	invalid := func(reason string) execution.RuntimeStateView {
+		return execution.RuntimeStateView{Identity: identity, BlobRevision: 1, Status: execution.StateDeterministicInvalid,
+			ReasonCode: execution.ReasonCode(reason)}
 	}
 	view.Representation = execution.StateRepresentationFramed
 	view.Status = storedLoadStatus(view.Levels, view.SeriesGuard)
+	var extension segment.Extension
+	if segments != nil {
+		if coverage, member := segments.Coverage(identity); member {
+			view, extension = segment.Extend(view, coverage)
+		}
+	}
 	classified, err := execution.ClassifyStatePreflight(execution.StatePreflightRequest{Contract: contractRef,
 		Items: []execution.StatePreflightItem{{Identity: identity, ApplyVersion: candidate}}}, execution.StatePreflightResult{Items: []execution.RuntimeStateView{view}})
 	if err != nil {
-		return invalid(contract.ReasonStateCorrupt)
+		return invalid(contract.ReasonStateCorrupt), extension
 	}
-	return classified.Items[0]
+	return classified.Items[0], extension
 }
 
 // storedLoadStatus is what the Levels and the series guard say about a record
@@ -501,8 +642,8 @@ func storedLoadStatus(levels []execution.RuntimeLevelStateView, guard *execution
 	return status
 }
 
-// readOneRenewing reads one generation-scoped key and, when it is there and its
-// life is running out, extends it.
+// readOne reads one generation-scoped key and, when renew is set and it is
+// there and its life is running out, extends it.
 //
 // The renewal is on this path because this is the path a live key is on every
 // Slot. A key whose Plan no longer exists, or whose execution content changed,
@@ -512,10 +653,12 @@ func storedLoadStatus(levels []execution.RuntimeLevelStateView, guard *execution
 //
 // A key that is not there is not renewed, which saves the command for every
 // Plan that has never written a record - that being every Plan until its first
-// no-data round.
-func (store *ExecutionStore) readOneRenewing(
+// no-data round. Nor is a key read with renew unset: a source's marker read
+// for a piece that inherits from it, which lives out the life its source's
+// last write gave it (016 B9 6.1).
+func (store *ExecutionStore) readOne(
 	ctx context.Context, plan execution.PlanIdentity, retention []execution.StateRetentionRequirement,
-	key func() (string, error),
+	key func() (string, error), renew bool,
 ) ([]byte, error) {
 	resolved, err := key()
 	if err != nil {
@@ -525,15 +668,15 @@ func (store *ExecutionStore) readOneRenewing(
 	if err != nil {
 		return nil, err
 	}
-	values, err := target.Backend.MGet(ctx, []string{resolved})
+	values, err := store.mget(ctx, target.Backend, StateReadGapLoad, []string{resolved})
 	if err != nil {
 		return nil, err
 	}
 	if len(values) != 1 {
 		return nil, fmt.Errorf("state: invalid backend read cardinality")
 	}
-	if values[0] == nil {
-		return nil, nil
+	if values[0] == nil || !renew {
+		return values[0], nil
 	}
 	if err := RenewGenerationKey(ctx, target, resolved, retention,
 		store.options.RestartMargin, store.options.MinTTL, store.options.MaxTTL, store.renewals, store.options.ReadHoldBound); err != nil {
@@ -566,8 +709,10 @@ func (store *ExecutionStore) LoadGapsInto(ctx context.Context, request execution
 			return err
 		}
 		snapshot := execution.GapGuardSnapshot{Identity: item.Identity, Status: execution.GapMissing}
-		raw, err := store.readOneRenewing(ctx, item.Identity.Plan, item.Retention,
-			func() (string, error) { return PlanGapKeyV2(store.options.Prefix, item.Identity) })
+		// A source's marker, read for a piece that inherits from it, is read
+		// and left to the life its last write gave it.
+		raw, err := store.readOne(ctx, item.Identity.Plan, item.Retention,
+			func() (string, error) { return PlanGapKeyV2(store.options.Prefix, item.Identity) }, !item.WithoutRenewal)
 		if err != nil {
 			var identityErr *IdentityError
 			if errors.Is(err, ErrLifetimeUnsupported) {
@@ -642,7 +787,7 @@ func (store *ExecutionStore) ApplyGap(ctx context.Context, request execution.Gap
 			result.Items[index] = item
 			continue
 		}
-		values, readErr := backend.MGet(ctx, []string{key})
+		values, readErr := store.mget(ctx, backend, StateReadGapApply, []string{key})
 		if readErr != nil || len(values) != 1 {
 			item.Status, item.ReasonCode = execution.GapGuardRetryable, execution.ReasonCode(contract.ReasonRedisUnavailable)
 			result.Items[index] = item

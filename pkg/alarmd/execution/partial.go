@@ -9,6 +9,8 @@
 
 package execution
 
+import "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+
 type PartialPolicy string
 
 const (
@@ -44,4 +46,66 @@ func partialEvidenceSupports(capability LevelPartialCapability, evidence *Partia
 	return capability.Policy == PartialProvableAbnormalOnly && capability.Proof != nil && evidence != nil &&
 		capability.Proof.EvidenceKind == evidence.Kind && capability.Proof.EvidenceVersion == evidence.Version &&
 		evidence.EvidenceDigest != "" && evidence.OmissionOnly && evidence.ReturnedRecordsStable
+}
+
+// PartialPrimaryProvable is whether a series of plan whose PRIMARY input came
+// back PARTIAL may be evaluated rather than set aside as incomplete (016
+// B3b). Each Level of the Plan is asked by the bindings that affect it, as
+// the result contract counts them (affectedBindingsOf): one PRIMARY, either
+// whole or PARTIAL with evidence the Level is registered to prove an
+// abnormal outcome from, and every other binding whole. At least one
+// PRIMARY came back PARTIAL. inputs are the series' bindings.
+func PartialPrimaryProvable(plan DuePlan, inputs []NamedInputBinding) bool {
+	if plan.CompiledPlan == nil || plan.CompiledPlan.Levels().Len() == 0 {
+		return false
+	}
+	partial := false
+	for _, level := range plan.CompiledPlan.Levels().All() {
+		levelID := level.Definition().LevelID
+		capability, registered := partialCapability(plan, levelID)
+		primaries := 0
+		for _, binding := range affectedBindingsOf(inputs, plan.Identity, levelID) {
+			if binding.Role == InputRolePrimary {
+				primaries++
+			}
+			switch {
+			case binding.Completeness == CompletenessFull && binding.Disposition == AccessAvailable:
+			case binding.Role == InputRolePrimary && binding.Completeness == CompletenessPartial && registered &&
+				partialEvidenceSupports(capability, binding.PartialEvidence):
+				partial = true
+			default:
+				return false
+			}
+		}
+		if primaries != 1 {
+			return false
+		}
+	}
+	return partial
+}
+
+// PartialGuardCompatible is whether the gap guard a provable PARTIAL round of
+// plan runs under is one its proofs stand on (016 B3b): each proof needs the
+// guard on its Level, before and after the round's events, to be held for
+// the PARTIAL input itself (validateDegradedGuardCoverage), and a marker
+// already open for a stronger reason folds the round's into it. So the
+// Plan's marker is absent or cleared, or every scope it holds is held for
+// QUERY_PARTIAL; a marker not loaded, unreadable or terminal is not.
+func PartialGuardCompatible(plan DuePlan, gaps GapLoadResult) bool {
+	snapshot, loaded := gaps.Find(plan.GapIdentity())
+	if !loaded {
+		return false
+	}
+	switch snapshot.Status {
+	case GapMissing, GapClearedTombstone:
+		return true
+	case GapFound:
+		for _, scope := range snapshot.Scopes {
+			if scope.ReasonCode != ReasonCode(contract.ReasonQueryPartial) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

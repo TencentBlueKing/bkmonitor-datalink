@@ -194,6 +194,34 @@ type EditInput struct {
 	// Period is how often the strategy is evaluated (settle); zero where
 	// it is not known.
 	Period time.Duration
+	// driftLeft is how many alerts Edit may still close as raised under a
+	// grouping the Plans no longer have (editclose.NoteGroupingDrift) in
+	// this turn; set by Edit, nil anywhere else (a fresh turn's budget).
+	driftLeft *int
+}
+
+// maxGroupingDriftClosesPerTurn bounds the alerts one strategy's edit turn
+// closes as raised under a grouping the Plans no longer have. Before a
+// REAL_TIME item of no agg_dimension was identified by all its labels, every
+// series of it was one, so such an item had at most one threshold and one
+// no-data alert open: a legitimate turn closes two. A turn that would close
+// more is a digest that drifted for every alert at once - a build change
+// to the grouping digest - and stops, counted (OutcomeGroupingDriftCapped),
+// rather than closing them all.
+const maxGroupingDriftClosesPerTurn = 10
+
+// currentDigests are the facts digests the current Plans' events carry,
+// threshold and no-data: an alert of the current version with another was
+// raised under facts the Plans no longer state.
+func currentDigests(plan editclose.Plan) []string {
+	if plan.Facts == nil || plan.Facts.Schema != contract.StrategyFactsSchemaV2 {
+		return nil
+	}
+	digests := []string{plan.Facts.ForEvent(false).Digest()}
+	if plan.NoData {
+		digests = append(digests, plan.Facts.ForEvent(true).Digest())
+	}
+	return digests
 }
 
 // Edit closes the alerts an edit of their strategy orphaned. Each bucket of
@@ -226,7 +254,9 @@ func (closer *Closer) Edit(ctx context.Context, input EditInput) (string, int) {
 		return "", 0
 	}
 	current := strconv.FormatInt(plan.Revision, 10)
-	buckets, samples, complete, word := closer.enumerate(ctx, input.Scope, current)
+	driftLeft := maxGroupingDriftClosesPerTurn
+	input.driftLeft = &driftLeft
+	buckets, samples, complete, word := closer.enumerate(ctx, input.Scope, current, currentDigests(plan))
 	if word != "" {
 		return word, 0
 	}
@@ -313,7 +343,11 @@ func (closer *Closer) Edit(ctx context.Context, input EditInput) (string, int) {
 		closer.count("edit_"+decision, 1)
 		closer.count("edit_"+note, 1)
 		switch {
-		case decision == editclose.OutcomeGroupDimensionsUndecided:
+		case decision == editclose.OutcomeGroupDimensionsUndecided,
+			// A bucket of the current version raised under a grouping the
+			// Plans no longer have: alert by alert, so the turn's cap counts
+			// the alerts before any is closed.
+			note == editclose.NoteGroupingDrift:
 			if word := closer.oneByOneSettling(ctx, input, bucket, time.Time{}); word == OutcomeUnsupported {
 				return word, len(buckets)
 			}
@@ -454,11 +488,11 @@ func editReason(scope Scope, decision, version string) string {
 // enumerate is the strategy's buckets other than the current version's,
 // each with the one alert that found it, and whether the walk reached its
 // end.
-func (closer *Closer) enumerate(ctx context.Context, scope Scope, current string) ([]Bucket, []linkdmanage.Alert, bool, string) {
+func (closer *Closer) enumerate(ctx context.Context, scope Scope, current string, currentDigests []string) ([]Bucket, []linkdmanage.Alert, bool, string) {
 	var buckets []Bucket
 	var samples []linkdmanage.Alert
 	for len(buckets) < maxBuckets {
-		filter, err := enumerationFilter(scope, current, buckets)
+		filter, err := enumerationFilter(scope, current, currentDigests, buckets)
 		if err == nil {
 			filter, err = activeOnly(filter)
 		}
@@ -593,6 +627,10 @@ func (closer *Closer) oneByOne(ctx context.Context, input EditInput, bucket Buck
 	after := closer.buckets[walkKey]
 	closer.mu.Unlock()
 	decided := map[string][]string{}
+	// drifted are the alerts decided dimensions_changed as raised under a
+	// grouping the Plans no longer have (editclose.NoteGroupingDrift), held
+	// apart until the turn's cap has seen them all.
+	var drifted []string
 	n := 0
 	for n < maxAlertsPerTurn {
 		page, err := closer.link.Search(ctx, input.Scope.TenantID, read.body, after, min(linkdmanage.MaxLimit, maxAlertsPerTurn-n))
@@ -617,6 +655,10 @@ func (closer *Closer) oneByOne(ctx context.Context, input EditInput, bucket Buck
 				closer.count("edit_"+editclose.OutcomeRevisionIncomparable, 1)
 			}
 			if editclose.Closes(decision) {
+				if note == editclose.NoteGroupingDrift {
+					drifted = append(drifted, alert.AlertID)
+					continue
+				}
 				decided[decision] = append(decided[decision], alert.AlertID)
 			}
 		}
@@ -627,6 +669,27 @@ func (closer *Closer) oneByOne(ctx context.Context, input EditInput, bucket Buck
 		}
 	}
 	closer.count(OutcomeAlertsRead, n)
+	if len(drifted) > 0 {
+		left := maxGroupingDriftClosesPerTurn
+		if input.driftLeft != nil {
+			left = *input.driftLeft
+		}
+		if len(drifted) > left {
+			// More than the turn may close this way: none closes, and the
+			// walk is not remembered.
+			closer.count(OutcomeGroupingDriftCapped, 1)
+			closer.notice(Notice{Outcome: OutcomeGroupingDriftCapped, Scope: input.Scope, Decision: "edit", Read: len(drifted),
+				Elapsed: time.Since(started)})
+			closer.mu.Lock()
+			pass.clean = false
+			closer.mu.Unlock()
+		} else {
+			if input.driftLeft != nil {
+				*input.driftLeft -= len(drifted)
+			}
+			decided[editclose.OutcomeDimensionsChanged] = append(decided[editclose.OutcomeDimensionsChanged], drifted...)
+		}
+	}
 	if after != "" {
 		closer.count(OutcomeAlertsTruncated, 1)
 		closer.notice(Notice{Outcome: OutcomeAlertsTruncated, Scope: input.Scope, Decision: "edit", Read: n, Elapsed: time.Since(started)})

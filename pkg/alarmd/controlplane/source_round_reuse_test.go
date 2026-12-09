@@ -10,6 +10,7 @@
 package controlplane_test
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
@@ -130,6 +131,33 @@ func TestARoundBuildsWhenWhatItStoodOnMoved(t *testing.T) {
 		harness.signal(harness.clock)
 		harness.settleAfter(controlplane.SourceReadChanged)
 		harness.wantBuild(harness.refresh(controlplane.SourceRefreshUnchanged, controlplane.SourceReadSkipped, controlplane.SourceReadUnchanged, 0), controlplane.SourceRefreshRebuilt)
+	})
+	t.Run("a pending REAL_TIME item turned missing", func(t *testing.T) {
+		harness := newChangeGateHarness(t)
+		// 1002 is a REAL_TIME item its table's channel has not applied:
+		// polled, pending until ten minutes past its strategy's update.
+		harness.edit("1002", 1, `"agg_method":"avg"`, `"agg_method":"REAL_TIME"`)
+		harness.edit("1002", 1, `"agg_dimension":["host"]`, `"agg_dimension":[]`)
+		channel := controlplane.RealtimeChannelKey{Tenant: "tenant-a", ResultTable: "system.cpu"}
+		if err := harness.reconciler.ConfigureRealtimeInput(func(context.Context) controlplane.RealtimeInput {
+			return controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: true, Known: true},
+				Channels: map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel{channel: {Key: channel, Topic: "inner_system_cpu",
+					KafkaCluster: "kafka-inner", SchemaVersion: 1, SourceKind: "plugin_flat", Phase: "Ok"}}}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		harness.settleActive()
+		missingAt := time.Unix(1725000001, 0).Add(controlplane.RealtimeChannelMissingAfter)
+		harness.clock = missingAt.Add(-2 * time.Minute)
+		harness.wantBuild(harness.refresh(controlplane.SourceRefreshUnchanged, controlplane.SourceReadFull, controlplane.SourceReadPeriodic, 1), controlplane.SourceRefreshRebuilt)
+		harness.clock = missingAt.Add(-time.Second)
+		harness.wantBuild(harness.refresh(controlplane.SourceRefreshUnchanged, controlplane.SourceReadSkipped, controlplane.SourceReadUnchanged, 0), controlplane.SourceRefreshReused)
+		harness.clock = missingAt
+		result, err := harness.reconciler.Refresh(harness.ctx, harness.source, harness.planner)
+		if err != nil || result.ReadMode != controlplane.SourceReadSkipped {
+			t.Fatalf("Refresh() = (%+v, %v), want a skipped read", result, err)
+		}
+		harness.wantBuild(result, controlplane.SourceRefreshRebuilt)
 	})
 	t.Run("the absence grace ran out", func(t *testing.T) {
 		harness := newChangeGateHarness(t)

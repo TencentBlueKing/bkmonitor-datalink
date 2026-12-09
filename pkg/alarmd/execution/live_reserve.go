@@ -74,7 +74,8 @@ func (tails *groupTails) longest() time.Duration {
 // supported-interval check do not move with load. The worker sizes only the
 // deadline its queries run under from what the reserve has to cover in this
 // runtime: the measured post-query tail, from a query's return to its Slot's
-// return, which the runtime's scheduler shaper publishes here. Until the
+// return - for a Slot read in slices, from its last slice's return, its input
+// whole (015 O5) - which the runtime's scheduler shaper publishes here. Until the
 // runtime has measured enough Slots for that percentile to exist there is
 // none, and the frozen value - today's fixed reserve - is used, as it always
 // was.

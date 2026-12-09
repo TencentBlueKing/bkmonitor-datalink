@@ -36,6 +36,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
@@ -251,6 +252,19 @@ func runPhaseTwoApplicationWithDependencies(
 			slog.String("domain", divergence.Domain), slog.String("served", divergence.Served),
 			slog.String("established", divergence.Established))
 	})
+	// A direct encoder of the canonical form that differed from it (014
+	// next9 ⑤): counted on canonical_encoder_divergences_total, said here
+	// once an encoder a process, and the encoder off since. No input's value
+	// is on the line: the encoder, the Go type, what was compared, the first
+	// byte that differs and the field path there - none for a digest
+	// (compared=digest), which differs as a whole; the parts' own lines name
+	// the field.
+	contract.SetCanonicalEncoderDivergenceReporter(func(divergence contract.CanonicalEncoderDivergence) {
+		logger.WarnEvent("canonical_encoder", "encoder_differed", 1,
+			slog.String("encoder", divergence.Encoder), slog.String("type", divergence.Type),
+			slog.String("compared", divergence.Compared), slog.Int("offset", divergence.Offset),
+			slog.String("path", divergence.Path))
+	})
 
 	// The distribution routes answer 503 without a usable release; this line
 	// is where an operator reading the Pod finds out which of the two it is.
@@ -433,6 +447,9 @@ type phaseTwoControlRefreshResult struct {
 	// composition it last had rather than reporting an empty one, because
 	// empty and "the Catalog has nothing in it" are not the same answer.
 	Composition *controlplane.CatalogComposition
+	// PieceSplits are the realtime Query Groups the round's publication split
+	// into more pieces (controlplane.SourceRefreshResult.PieceSplits).
+	PieceSplits []controlplane.RealtimePieceSplit
 	// ChangeSignalPresent and ChangeSignalAgeSeconds are the source's change
 	// marker as the round read it, delivered with the composition so the
 	// fleet can say how old the writer's content is beside what it withheld.
@@ -497,6 +514,14 @@ type phaseTwoOwnershipRuntime interface {
 	// old, and nothing read it again until the new owner's own write
 	// conflicted.
 	LoadOpened(context.Context, []execution.QueryGroupIdentity)
+	// ForgetTakeover lets go of when this process took a Query Group over
+	// (scheduler.TakeoverClock.Forget), for one it let go of - moved away or
+	// declined - once its Runner stopped and its lease was given back: given
+	// back to this process before anyone else acquired it, it comes back one
+	// epoch later and is a takeover all the same. Required: a Query Group
+	// read as rebuilt here would give up for distance the Slots due while
+	// nobody here could run them.
+	ForgetTakeover(execution.QueryGroupIdentity)
 	Close() error
 }
 
@@ -605,6 +630,11 @@ type phaseTwoQueryGroupLifecycle struct {
 	// waits on idle waits for exactly what is already running.
 	inflight int
 	idle     chan struct{}
+	// realtime numbers the lifecycle for the realtime input runtime, which holds the group's realtime input under it
+	// (realtimeruntime.Lifecycle); realtimeHeld says the runtime was asked to, once a lifecycle, by the Runner's first
+	// realtime Slot.
+	realtime     realtimeruntime.Lifecycle
+	realtimeHeld atomic.Bool
 }
 
 // declinedQueryGroup is a Query Group this replica will not run while the
@@ -658,6 +688,14 @@ type phaseTwoQueryGroupRuntime interface {
 
 type phaseTwoWorkerBundleDependencies struct {
 	Config config.Config
+	// RealtimeHoldings is the realtime input runtime, holding a group's realtime input under its Runner's lifecycle;
+	// nil on a worker that reads none. RealtimeForget drops what the query port knows of a group let go of.
+	RealtimeHoldings phaseTwoRealtimeHoldings
+	RealtimeForget   func(execution.QueryGroupIdentity)
+	// FrozenPlans resolves a Slot contract to its Plans, the worker's own
+	// (newProductionFrozenExecution): what FrozenPlanAt answers a Slot peeked
+	// ahead of its Runner with, observing no freeze (016 B5, B6).
+	FrozenPlans peekedFrozenPlans
 	// Flights is the process's query coordinator, whose budget the bundle
 	// sizes from the work it owns (schedulerShaper); nil keeps the startup
 	// shape.
@@ -693,6 +731,10 @@ type phaseTwoWorkerBundleDependencies struct {
 	// into the process copy and brings what evaluates by it up to date; run
 	// once at start and then once a minute.
 	RefreshPlatformSettings func(context.Context)
+	// SizeStateCache sizes the State cache by the series this replica holds
+	// and gives back what the soft limit is passed by (014 next7 3.4), once a
+	// minute; nil without a cache.
+	SizeStateCache func()
 	// PublishFleet writes this replica's contribution to them.
 	FleetAPI http.Handler
 	// NoDataCloseAPI records manual closes of no-data alerts (decision-024),
@@ -718,6 +760,18 @@ type phaseTwoWorkerBundleDependencies struct {
 	// State cache when this process starts, stops, declines or hands it over;
 	// nil where there is no cache.
 	DropStateCache func(execution.QueryGroupIdentity)
+	// ForgetOpenAlertMisses lets go of what the link's active-alert copy
+	// judged missed for a Query Group's strategies when this process lets
+	// it go (activecopy.Copy.ForgetMisses); nil without a copy.
+	ForgetOpenAlertMisses func(execution.QueryGroupIdentity)
+	// WriteHandoverLedger writes a Query Group's handover ledger as this
+	// process lets it go - moved away, declined, stopping, or opened and not
+	// started - after its last Slot here and before its release; nil where
+	// there is nothing to hand over (productionHandoverLedger).
+	// HoldLookbackHandover keeps what the lookback had of it as it was
+	// forgotten on its way out, for that ledger.
+	WriteHandoverLedger  func(context.Context, execution.QueryGroupIdentity)
+	HoldLookbackHandover func(execution.QueryGroupIdentity, *lookback.Handover)
 	// MeasureStores takes a census of what the stores this process writes to
 	// hold, by key family (package storecensus), while it is the Control
 	// Leader, and forgets the last one when it is not: one census for the
@@ -764,6 +818,8 @@ type phaseTwoWorkerBundle struct {
 	dependencies  phaseTwoWorkerBundleDependencies
 	// liveness is what the liveness probe judges; see phaseTwoLiveness.
 	liveness *phaseTwoLiveness
+	// realtimeLifecycles numbers the Runners' lifecycles for the realtime input runtime, from one.
+	realtimeLifecycles atomic.Uint64
 	// workerPorts is what this runtime actually handed the coordinator.
 	//
 	// Kept so a test can read it. A port that may be nil is a port a production
@@ -782,6 +838,12 @@ type phaseTwoWorkerBundle struct {
 	// carries neither, which readers take as unknown.
 	applied  func() uint64
 	capacity func() *fleet.Capacity
+	// fleetTracker is the tracker the replica's observations and its store
+	// call failures pass through, the one the fleet snapshot publishes.
+	fleetTracker *fleet.Tracker
+	// retained is the coordinator's retained high-water, the window it
+	// covers and its per-Query-Group share, for the heartbeat's load.
+	retained func() (uint64, time.Duration, uint64)
 
 	registrationMu sync.Mutex
 	mu             sync.RWMutex
@@ -922,6 +984,10 @@ type phaseTwoScheduledRunner struct {
 	// result, so a Slot that returns unfinished is requeued in the place it
 	// had rather than a new one. Empty until the Runner is first queued.
 	place phaseTwoQueuePlace
+	// slotWait is how long this dispatch was ready to go while every
+	// execution slot was in use (executionSlotsFull), set as it is
+	// dispatched and handed to the Slot it starts (withDispatchSlotWait).
+	slotWait time.Duration
 }
 
 // phaseTwoQueuePlace is one Slot's standing in the queue, given when the
@@ -935,6 +1001,9 @@ type phaseTwoQueuePlace struct {
 	deadline time.Time
 	sequence uint64
 	cohort   string
+	// interval is the shortest due interval the cohort is of, in seconds:
+	// the period the Slot's execution is judged slow against.
+	interval int64
 }
 
 type phaseTwoScheduledResult struct {
@@ -962,6 +1031,44 @@ type phaseTwoQueuedRunner struct {
 	deadline time.Time
 	sequence uint64
 	cohort   string
+	// readyFull is executionSlotsFull at the moment the entry could first be
+	// dispatched - queued and past its readiness - once readyStamped; its
+	// wait for an execution slot is the full time since (slotWaitOf).
+	readyFull    time.Duration
+	readyStamped bool
+}
+
+// executionSlotsFull is F: how long every execution slot has been in use, on
+// the dispatcher's clock. Whether they are is the condition that holds a
+// dispatch back (slotsFull), and it changes only where the loop dispatches
+// or takes a result back. A dispatch takes a slot, so F takes the new state
+// there, at the pass's reading of the clock, the instant the dispatch was
+// decided; left to the next pass, the moments between would count under the
+// state before it. A result gives a slot back while the loop sleeps waiting
+// for one, so F is brought up to date at the top of every pass under the
+// state the loop slept in, full or not.
+type executionSlotsFull struct {
+	total time.Duration
+	at    time.Time
+	full  bool
+}
+
+// until is F at t, for t at or after the last pass: the state the last pass
+// saw holds until the next one.
+func (slots *executionSlotsFull) until(t time.Time) time.Duration {
+	if slots.full && !slots.at.IsZero() && t.After(slots.at) {
+		return slots.total + t.Sub(slots.at)
+	}
+	return slots.total
+}
+
+// advance brings F to now and takes the state the slots are in now.
+func (slots *executionSlotsFull) advance(now time.Time, full bool) {
+	slots.total = slots.until(now)
+	if slots.at.IsZero() || now.After(slots.at) {
+		slots.at = now
+	}
+	slots.full = full
 }
 
 // deadlineBefore orders two queued Runners by when their work expires:
@@ -1029,6 +1136,10 @@ type phaseTwoRunnerDispatcher struct {
 	// says the ready queue took entries since it was last ordered.
 	queueSequence uint64
 	normalDirty   bool
+
+	// slotsFullFor is F, the time every execution slot has been in use
+	// (executionSlotsFull), from which each dispatch's wait for one is read.
+	slotsFullFor executionSlotsFull
 
 	// preferDelayed alternates the two queues only when neither candidate
 	// carries a deadline; whenever one does, the deadline decides.
@@ -1471,6 +1582,24 @@ func (dispatcher *phaseTwoRunnerDispatcher) oneShotTargetsUnqueued() bool {
 	return true
 }
 
+// oneShotTargetsWaitForLater says every target of a one-shot run still to
+// run waits in the recovery queue for an instant after now: a first round
+// queued for its read, which a running dispatcher's timer starts at the read.
+// A one-shot run is one instant of its clock, so it ends there, and a run at
+// or past the read dispatches the round.
+func (dispatcher *phaseTwoRunnerDispatcher) oneShotTargetsWaitForLater(now time.Time) bool {
+	if len(dispatcher.oneShotTargets) == 0 {
+		return false
+	}
+	waiting := 0
+	for _, entry := range dispatcher.delayed {
+		if entry.readyAt.After(now) && dispatcher.oneShotTargets[entry.scheduled.queryGroup] == entry.scheduled.lifecycle {
+			waiting++
+		}
+	}
+	return waiting == len(dispatcher.oneShotTargets)
+}
+
 // oneShotGenerationLimit bounds the ticks a one-shot run issues itself: a
 // target still not dispatched after this many is one the dispatcher never
 // reaches, which the run reports rather than waits on.
@@ -1626,6 +1755,10 @@ func (dispatcher *phaseTwoRunnerDispatcher) executeScheduled(ctx context.Context
 	dispatcher.changeExecuting(1)
 	result := phaseTwoScheduledResult{scheduled: scheduled}
 	runCtx := dispatcher.bundle.dependencies.TargetFlow.Context(ctx, string(scheduled.queryGroup))
+	runCtx = withDispatchSlotWait(runCtx, scheduled.slotWait, scheduled.place.cohort, scheduled.place.interval)
+	// The lifecycle the Slot runs under, for the realtime input runtime: a realtime Slot holds its group's input under
+	// it, and is compared with that lifecycle's holding only.
+	runCtx = realtimeruntime.WithLifecycle(runCtx, scheduled.lifecycle.realtime)
 	if observability.TargetFlowEnabled(runCtx) {
 		runCtx = observability.ContextWithTraceFields(runCtx, observability.TraceFields{QueryGroupKey: string(scheduled.queryGroup)})
 		observability.EmitTargetFlow(runCtx, "runner_dispatch", observability.TraceFields{},
@@ -1673,6 +1806,7 @@ func (dispatcher *phaseTwoRunnerDispatcher) run(ctx context.Context, wake <-chan
 	}
 	for {
 		began := liveness.clock()
+		dispatcher.accountSlotsFull(dispatcher.bundle.schedulerNow())
 		dispatcher.observeOccupancy(ctx)
 		if canceled != nil && len(dispatcher.active) == 0 {
 			return canceled
@@ -1693,6 +1827,11 @@ func (dispatcher *phaseTwoRunnerDispatcher) run(ctx context.Context, wake <-chan
 			}
 			dispatcher.beginGeneration()
 			continue
+		}
+		if dispatcher.oneShot && dispatcher.generation > 0 && len(dispatcher.active) == 0 && len(dispatcher.normal) == 0 &&
+			dispatcher.walkGeneration == dispatcher.generation && dispatcher.walked >= dispatcher.walkSize &&
+			dispatcher.oneShotTargetsWaitForLater(dispatcher.bundle.schedulerNow()) {
+			return nil
 		}
 
 		// Consume completed work before admitting another normal item. This
@@ -1753,9 +1892,11 @@ func (dispatcher *phaseTwoRunnerDispatcher) run(ctx context.Context, wake <-chan
 		if selectDelayed {
 			dispatch = dispatcher.jobs
 			scheduled = dispatcher.delayed[delayedIndex].scheduled
+			scheduled.slotWait = dispatcher.slotWaitOf(dispatcher.delayed[delayedIndex], now)
 		} else if selectNormal {
 			dispatch = dispatcher.jobs
 			scheduled = dispatcher.normal[0].scheduled
+			scheduled.slotWait = dispatcher.slotWaitOf(dispatcher.normal[0], now)
 		}
 
 		var retryTimer *time.Timer
@@ -1778,6 +1919,7 @@ func (dispatcher *phaseTwoRunnerDispatcher) run(ctx context.Context, wake <-chan
 		select {
 		case dispatch <- scheduled:
 			dispatcher.markDispatched(scheduled, selectDelayed, delayedIndex, delayedDue)
+			dispatcher.slotsFullFor.advance(now, dispatcher.slotsFull())
 		case result := <-dispatcher.results:
 			dispatcher.handleResult(ctx, result, canceled == nil)
 		case <-wake:
@@ -2453,15 +2595,50 @@ func (dispatcher *phaseTwoRunnerDispatcher) queueEntry(scheduled phaseTwoSchedul
 	deadline := scheduled.lifecycle.runner.NextDeadline()
 	if scheduled.place.sequence == 0 || !deadline.Equal(scheduled.place.deadline) {
 		dispatcher.queueSequence++
+		interval := scheduled.lifecycle.runner.DueBound().IntervalSeconds
 		scheduled.place = phaseTwoQueuePlace{
 			deadline: deadline, sequence: dispatcher.queueSequence,
-			cohort: scheduler.ShortPeriodCohortForInterval(scheduled.lifecycle.runner.DueBound().IntervalSeconds),
+			cohort: scheduler.ShortPeriodCohortForInterval(interval), interval: interval,
 		}
 	}
-	return phaseTwoQueuedRunner{
+	entry := phaseTwoQueuedRunner{
 		scheduled: scheduled, readyAt: readyAt,
 		deadline: deadline, sequence: scheduled.place.sequence, cohort: scheduled.place.cohort,
 	}
+	// An entry ready when queued could go from now; one ready later is
+	// stamped when its readiness comes (accountSlotsFull).
+	if now := dispatcher.bundle.schedulerNow(); !readyAt.After(now) {
+		entry.readyFull, entry.readyStamped = dispatcher.slotsFullFor.until(now), true
+	}
+	return entry
+}
+
+// accountSlotsFull brings F to now at the top of a pass. The recovery
+// entries whose readiness came since the last pass are stamped first, with F
+// at that moment, under the state the last pass left; then the state the
+// slots are in now is taken. The time from the last pass is the loop's
+// sleep or its work, and the state did not change in it.
+func (dispatcher *phaseTwoRunnerDispatcher) accountSlotsFull(now time.Time) {
+	for index := range dispatcher.delayed {
+		entry := &dispatcher.delayed[index]
+		if entry.readyStamped || entry.readyAt.After(now) {
+			continue
+		}
+		entry.readyFull, entry.readyStamped = dispatcher.slotsFullFor.until(entry.readyAt), true
+	}
+	dispatcher.slotsFullFor.advance(now, dispatcher.slotsFull())
+}
+
+// slotWaitOf is how long entry, dispatched at now, was ready to go while
+// every execution slot was in use: F since the moment it could first go.
+// Waits that are not for a slot - the walk held back by a full ready queue,
+// the Query Group busy with its previous round - come before that moment and
+// are not in it.
+func (dispatcher *phaseTwoRunnerDispatcher) slotWaitOf(entry phaseTwoQueuedRunner, now time.Time) time.Duration {
+	if !entry.readyStamped {
+		return 0
+	}
+	return max(dispatcher.slotsFullFor.until(now)-entry.readyFull, 0)
 }
 
 // recordDueBound rewrites the index entry from the round that has just
@@ -2777,6 +2954,15 @@ func (bundle *phaseTwoWorkerBundle) schedulerNow() time.Time {
 	return time.Now()
 }
 
+// shutdownStep is err said with the step of a shutdown it came from, nil for none: a joined shutdown error names
+// where each of its parts was raised.
+func shutdownStep(step string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", step, err)
+}
+
 func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 	if bundle == nil {
 		return nil
@@ -2786,7 +2972,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 	}
 	bundle.shutdownOnce.Do(func() {
 		var result []error
-		result = append(result, bundle.beginDraining(ctx))
+		result = append(result, shutdownStep("begin draining", bundle.beginDraining(ctx)))
 		bundle.mu.RLock()
 		cancelMaintain := bundle.cancelMaintain
 		bundle.mu.RUnlock()
@@ -2798,13 +2984,13 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		// spend the whole of this context on them and leave no time for the
 		// releases below, and every lease would expire by TTL instead.
 		if drain := bundle.shutdownDrain(); drain == nil || drain.Unreturned == 0 {
-			result = append(result, waitPhaseTwoGroup(ctx, &bundle.inflightWG))
+			result = append(result, shutdownStep("wait in-flight", waitPhaseTwoGroup(ctx, &bundle.inflightWG)))
 		}
 		bundle.mu.Lock()
 		runners := make([]*phaseTwoQueryGroupLifecycle, 0, len(bundle.runners))
 		queryGroups := make([]execution.QueryGroupIdentity, 0, len(bundle.runners))
 		for queryGroup, lifecycle := range bundle.runners {
-			bundle.removeRunnerLocked(queryGroup)
+			bundle.removeRunnerLocked(queryGroup, lookback.ForgottenShutdown)
 			lifecycle.cancel()
 			runners = append(runners, lifecycle)
 			queryGroups = append(queryGroups, queryGroup)
@@ -2812,7 +2998,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		bundle.setOwnedQueryGroupsLocked()
 		bundle.mu.Unlock()
 		maintenanceErr := waitPhaseTwoGroup(ctx, &bundle.maintenanceWG)
-		result = append(result, maintenanceErr)
+		result = append(result, shutdownStep("wait maintenance", maintenanceErr))
 		// What is counted on a lifecycle besides the dispatcher's Slots - a
 		// supplement, a close send - is waited for before its lease goes, as
 		// a handover waits for it; skipped, as the scheduler's group is, when
@@ -2828,8 +3014,9 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 			}
 		}
 		for index, lifecycle := range runners {
+			bundle.writeHandoverLedger(ctx, queryGroups[index])
 			releaseErr := lifecycle.runner.Release(ctx)
-			result = append(result, releaseErr)
+			result = append(result, shutdownStep("release query group "+string(queryGroups[index]), releaseErr))
 			transitionResult := observability.Result(observability.ResultSuccess)
 			if releaseErr != nil {
 				transitionResult = observability.ResultFailed
@@ -2839,7 +3026,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		// The worker session goes after the Query Group leases, so the Control
 		// Leader reads this worker as gone once its Query Groups are let go.
 		if maintainer, ok := bundle.dependencies.Ownership.(phaseTwoWorkerSessionMaintainer); ok {
-			result = append(result, maintainer.ReleaseWorkerSession(ctx))
+			result = append(result, shutdownStep("release worker session", maintainer.ReleaseWorkerSession(ctx)))
 		}
 		// The Control Leader lease goes last among the leases, and only when
 		// every leader task has stopped: a wait that timed out may leave one
@@ -2851,14 +3038,15 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 			if released {
 				bundle.dependencies.Recorder.RecordControlLeaderTransition("none", "release")
 			}
-			result = append(result, releaseErr)
+			result = append(result, shutdownStep("release held control leader", releaseErr))
 		} else if releaser, ok := bundle.dependencies.Ownership.(phaseTwoControlLeaderReleaser); ok && maintenanceErr == nil {
-			result = append(result, releaser.ReleaseControlLeader(ctx))
+			result = append(result, shutdownStep("release control leader", releaser.ReleaseControlLeader(ctx)))
 		}
 		if bundle.dependencies.CloseResources != nil {
-			result = append(result, bundle.dependencies.CloseResources(ctx))
+			result = append(result, shutdownStep("close resources", bundle.dependencies.CloseResources(ctx)))
 		}
-		result = append(result, bundle.dependencies.Control.Close(), bundle.dependencies.Ownership.Close())
+		result = append(result, shutdownStep("close control", bundle.dependencies.Control.Close()),
+			shutdownStep("close ownership", bundle.dependencies.Ownership.Close()))
 		bundle.mu.Lock()
 		bundle.closed = true
 		bundle.mu.Unlock()
@@ -3047,7 +3235,7 @@ func (bundle *phaseTwoWorkerBundle) loadFacts() *ownership.WorkerLoad {
 	if capacity == nil {
 		return nil
 	}
-	return &ownership.WorkerLoad{
+	load := &ownership.WorkerLoad{
 		OwnedQueryGroups: len(bundle.ownedQueryGroups()),
 		PermitsHeld:      capacity.PermitsHeld, PermitBudget: capacity.PermitBudget,
 		PermitSeconds: capacity.PermitSeconds, Waiting: capacity.Waiting,
@@ -3058,6 +3246,17 @@ func (bundle *phaseTwoWorkerBundle) loadFacts() *ownership.WorkerLoad {
 		// limit with a divisor of its own.
 		RetainedPoolBytes: bundle.dependencies.Config.PhaseTwo.Coordinator.MaxRetainedBytes,
 	}
+	if bundle.retained != nil {
+		// What the Slots held reserved at once over the hour, and the peaks
+		// of the Query Groups whose period the hour may not have seen (014 C1
+		// section 8), and the share a Query Group is held to here: the Leader
+		// judges the byte constraint by these, as this replica measured them.
+		high, window, share := bundle.retained()
+		load.RetainedHigh = &ownership.RetainedHighReading{Bytes: high, WindowSeconds: int64(window / time.Second),
+			LongPeriodBytes: bundle.workerCosts.LongPeriodPeaks(window)}
+		load.RetainedShareBytes = share
+	}
+	return load
 }
 
 func phaseTwoWorkerRegistration(
@@ -3085,7 +3284,7 @@ func phaseTwoWorkerRegistration(
 		Applied:                 applied, Load: load,
 		// The control contracts this binary takes part in. The leader
 		// starts a contract only when every ready worker declares it.
-		Capabilities: []string{ownership.CapabilityContentScope, ownership.CapabilityShardAware},
+		Capabilities: phaseTwoWorkerCapabilities(cfg),
 		// Where this process serves the view stream and what a Worker must
 		// present to it (decision-016); empty for a process without one.
 		Endpoint: stream.Endpoint, StreamToken: stream.Token,
@@ -3094,6 +3293,27 @@ func phaseTwoWorkerRegistration(
 		return ownership.WorkerRegistration{}, err
 	}
 	return registration, nil
+}
+
+// phaseTwoWorkerCapabilities is the control contracts a worker of this
+// binary takes part in under cfg. Realtime input is one only where the worker
+// reads it: configured with its clusters, the same judgement the bundle
+// builds the realtime runtime by, and a bundle that cannot build it does not
+// open. A worker that does not read it refuses a realtime Query Group by name,
+// so the Leader compiles none while any ready worker is not configured
+// (016 B7 section 6). Reading it, it takes a piece's series alone
+// (series-hash-pieces.v1, 016 B9 section 11, item 4) and judges absence
+// across the pieces of a split (cross-piece-no-data.v1, section 6.2): the
+// groups split by series hash are realtime groups, and its pieces' records
+// are kept in the execution store every worker has.
+func phaseTwoWorkerCapabilities(cfg config.Config) []string {
+	capabilities := []string{ownership.CapabilityContentScope, ownership.CapabilityShardAware, ownership.CapabilitySegmentSkip,
+		ownership.CapabilitySegmentSkipNoData, ownership.CapabilityMultiDetect, ownership.CapabilityViewAssignment}
+	if cfg.PhaseTwo.RealtimeInput.Configured() {
+		capabilities = append(capabilities, ownership.CapabilityRealtimeInput, ownership.CapabilitySeriesHashPieces,
+			ownership.CapabilityCrossPieceNoData)
+	}
+	return capabilities
 }
 
 func (bundle *phaseTwoWorkerBundle) startMaintenance() {
@@ -3150,6 +3370,10 @@ func (bundle *phaseTwoWorkerBundle) startMaintenance() {
 		bundle.maintenanceWG.Add(1)
 		go bundle.refreshPlatformSettings()
 	}
+	if bundle.dependencies.SizeStateCache != nil {
+		bundle.maintenanceWG.Add(1)
+		go bundle.sizeStateCache()
+	}
 	if bundle.dependencies.MeasureStores != nil {
 		bundle.maintenanceWG.Add(1)
 		go bundle.measureStores()
@@ -3196,6 +3420,23 @@ func (bundle *phaseTwoWorkerBundle) refreshPlatformSettings() {
 			return
 		case <-ticker.C:
 			bundle.dependencies.RefreshPlatformSettings(bundle.maintenanceCtx)
+		}
+	}
+}
+
+// sizeStateCache sizes the State cache once a minute (014 next7 3.4): the
+// series held move with every Query Group taken or let go, and the budget
+// with them.
+func (bundle *phaseTwoWorkerBundle) sizeStateCache() {
+	defer bundle.maintenanceWG.Done()
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-bundle.maintenanceCtx.Done():
+			return
+		case <-ticker.C:
+			bundle.dependencies.SizeStateCache()
 		}
 	}
 }
@@ -3401,7 +3642,7 @@ func (bundle *phaseTwoWorkerBundle) applyAssignment(
 		if _, keep := desired[queryGroup]; keep {
 			continue
 		}
-		bundle.removeRunnerLocked(queryGroup)
+		bundle.removeRunnerLocked(queryGroup, lookback.ForgottenMoved)
 		removed[queryGroup] = lifecycle
 		// The handover is counted here, under the lock that saw the bundle
 		// not draining, so Shutdown's wait on the group cannot begin before it.
@@ -3511,6 +3752,8 @@ func (bundle *phaseTwoWorkerBundle) releaseUnstarted(
 	queryGroup execution.QueryGroupIdentity,
 	runner phaseTwoQueryGroupRuntime,
 ) error {
+	// What its ledger was read for goes on to the next owner.
+	bundle.writeHandoverLedger(ctx, queryGroup)
 	err := runner.Release(ctx)
 	if err != nil {
 		bundle.observeOwnership(ctx, observability.StageAssignmentLost, observability.ResultFailed, queryGroup, err)
@@ -3624,7 +3867,8 @@ func (bundle *phaseTwoWorkerBundle) startQueryGroup(
 		return false
 	}
 	leaseCtx, cancel := context.WithCancel(bundle.maintenanceCtx)
-	lifecycle := &phaseTwoQueryGroupLifecycle{runner: runner, cancel: cancel, done: make(chan struct{})}
+	lifecycle := &phaseTwoQueryGroupLifecycle{runner: runner, cancel: cancel, done: make(chan struct{}),
+		realtime: realtimeruntime.Lifecycle(bundle.realtimeLifecycles.Add(1))}
 	bundle.setRunnerLocked(queryGroup, lifecycle)
 	bundle.maintenanceWG.Add(1)
 	bundle.mu.Unlock()
@@ -3664,7 +3908,11 @@ func (bundle *phaseTwoWorkerBundle) handOverQueryGroup(
 	lifecycle *phaseTwoQueryGroupLifecycle,
 ) {
 	bundle.dropStateCache(queryGroup)
+	bundle.forgetOpenAlertMisses(queryGroup)
 	defer bundle.maintenanceWG.Done()
+	// Last, once the Runner has stopped and the lease was given back or let
+	// run out: a round still draining would note the epoch let go of again.
+	defer bundle.dependencies.Ownership.ForgetTakeover(queryGroup)
 	bound := bundle.dependencies.Config.ShutdownTimeout.Duration()
 	began := time.Now()
 	waited, idle := bundle.slotsInFlight(lifecycle)
@@ -3699,8 +3947,13 @@ func (bundle *phaseTwoWorkerBundle) handOverQueryGroup(
 	case <-lifecycle.done:
 	case <-time.After(bound):
 	}
+	// After the drain: the Slot that was running took its period first.
+	bundle.releaseRealtime(queryGroup, lifecycle)
 	releaseCtx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
+	// After the Runner stopped, so every Slot that ran here is in it; under
+	// the lease the move's grace still lets this process hold.
+	bundle.writeHandoverLedger(releaseCtx, queryGroup)
 	if err := lifecycle.runner.Release(releaseCtx); err != nil {
 		bundle.observeOwnership(releaseCtx, observability.StageAssignmentLost, observability.ResultFailed, queryGroup,
 			fmt.Errorf("phase-two release Query Group %s: %w", queryGroup, err))
@@ -3737,9 +3990,11 @@ func (bundle *phaseTwoWorkerBundle) stopLostQueryGroup(
 	err error,
 ) {
 	bundle.dropStateCache(queryGroup)
-	if !bundle.detachQueryGroup(queryGroup, lifecycle) {
+	if !bundle.detachQueryGroup(queryGroup, lifecycle, lostForgetReason(err)) {
 		return
 	}
+	// Off the Runner table, at once: a lost lease waits for no Slot.
+	bundle.releaseRealtime(queryGroup, lifecycle)
 	lifecycle.cancel()
 	select {
 	case <-lifecycle.done:
@@ -3759,9 +4014,11 @@ func (bundle *phaseTwoWorkerBundle) detachLostQueryGroup(
 	lifecycle *phaseTwoQueryGroupLifecycle,
 	err error,
 ) {
-	if !bundle.detachQueryGroup(queryGroup, lifecycle) {
+	if !bundle.detachQueryGroup(queryGroup, lifecycle, lostForgetReason(err)) {
 		return
 	}
+	// Off the Runner table, at once: a lost lease waits for no Slot.
+	bundle.releaseRealtime(queryGroup, lifecycle)
 	releaseCtx, cancel := context.WithTimeout(context.Background(), bundle.dependencies.Config.ShutdownTimeout.Duration())
 	defer cancel()
 	if releaseErr := lifecycle.runner.Release(releaseCtx); releaseErr != nil {
@@ -3784,16 +4041,28 @@ func lostResult(err error) observability.Result {
 	return observability.ResultFailed
 }
 
+// lostForgetReason is why the lookback forgets a Query Group let go of
+// outside a planned stop, told apart as lostResult tells it: content_switch
+// when its lease ran out at a content switch, lease_lost otherwise.
+func lostForgetReason(err error) string {
+	var switched *ownership.LeaseEndedAtContentSwitch
+	if errors.As(err, &switched) {
+		return lookback.ForgottenContentSwitch
+	}
+	return lookback.ForgottenLeaseLost
+}
+
 func (bundle *phaseTwoWorkerBundle) detachQueryGroup(
 	queryGroup execution.QueryGroupIdentity,
 	lifecycle *phaseTwoQueryGroupLifecycle,
+	reason string,
 ) bool {
 	bundle.mu.Lock()
 	defer bundle.mu.Unlock()
 	if bundle.runners[queryGroup] != lifecycle {
 		return false
 	}
-	bundle.removeRunnerLocked(queryGroup)
+	bundle.removeRunnerLocked(queryGroup, reason)
 	return true
 }
 
@@ -3857,14 +4126,26 @@ func (bundle *phaseTwoWorkerBundle) setRunnerLocked(
 	bundle.setOwnedQueryGroupsLocked()
 }
 
-func (bundle *phaseTwoWorkerBundle) removeRunnerLocked(queryGroup execution.QueryGroupIdentity) {
+// removeRunnerLocked takes a Query Group out of the Runner set, for why the
+// lookback is told (lookback.ForgottenReasons).
+func (bundle *phaseTwoWorkerBundle) removeRunnerLocked(queryGroup execution.QueryGroupIdentity, reason string) {
 	delete(bundle.runners, queryGroup)
 	// Not owned here any more: its timeline is its next owner's to report.
 	delete(bundle.unreadableTimelines, queryGroup)
 	bundle.setOwnedQueryGroupsLocked()
 	// A Query Group no longer owned is no longer rechecked. The lookback
 	// never takes the bundle's lock under its own, so this order is safe.
-	bundle.dependencies.Lookback.Forget(queryGroup)
+	// One let go to another owner takes its lookback with it, to its ledger
+	// (014 B4 H1): on the lost paths no ledger is written.
+	switch reason {
+	case lookback.ForgottenMoved, lookback.ForgottenDeclinedHung, lookback.ForgottenShutdown:
+		handover := bundle.dependencies.Lookback.ForgetHandingOver(queryGroup, reason)
+		if hold := bundle.dependencies.HoldLookbackHandover; hold != nil {
+			hold(queryGroup, handover)
+		}
+	default:
+		bundle.dependencies.Lookback.Forget(queryGroup, reason)
+	}
 }
 
 // setOwnedQueryGroupsLocked follows every change to the owned Runner set, so
@@ -4091,7 +4372,7 @@ func (bundle *phaseTwoWorkerBundle) declineHungExecutions(now time.Time) {
 			continue
 		}
 		entry := &declinedQueryGroup{lifecycle: lifecycle, stage: stage, deadline: deadline, since: now}
-		bundle.removeRunnerLocked(queryGroup)
+		bundle.removeRunnerLocked(queryGroup, lookback.ForgottenDeclinedHung)
 		if bundle.declined == nil {
 			bundle.declined = make(map[execution.QueryGroupIdentity]*declinedQueryGroup)
 		}
@@ -4111,7 +4392,10 @@ func (bundle *phaseTwoWorkerBundle) declineHungExecutions(now time.Time) {
 // next round rather than at the next renewal.
 func (bundle *phaseTwoWorkerBundle) declineQueryGroup(queryGroup execution.QueryGroupIdentity, entry *declinedQueryGroup) {
 	bundle.dropStateCache(queryGroup)
+	bundle.forgetOpenAlertMisses(queryGroup)
 	defer bundle.maintenanceWG.Done()
+	// As for a Query Group handed over: let go of, its return is a takeover.
+	defer bundle.dependencies.Ownership.ForgetTakeover(queryGroup)
 	bound := bundle.dependencies.Config.ShutdownTimeout.Duration()
 	lifecycle := entry.lifecycle
 	lifecycle.cancel()
@@ -4121,6 +4405,9 @@ func (bundle *phaseTwoWorkerBundle) declineQueryGroup(queryGroup execution.Query
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
+	// The hung Slot writes nothing more once claimed (execution.EnterCommit),
+	// so what the ledger hands over is all this process did.
+	bundle.writeHandoverLedger(ctx, queryGroup)
 	releaseErr := lifecycle.runner.Release(ctx)
 	bundle.recordHungExecution(queryGroup, entry, observability.ExecutionHungDeclined, releaseErr)
 	if err := bundle.register(ctx, ownership.WorkerReady); err != nil {
@@ -4866,6 +5153,22 @@ func (dispatcher *phaseTwoRunnerDispatcher) slotsFull() bool {
 // dropStateCache takes the Query Group's entries out of the State cache
 // (fourth-batch design §4.3, rule 1): a held entry is written under a fence
 // this process no longer holds, or will hold anew.
+// forgetOpenAlertMisses lets go of the active-alert copy's misses for a
+// Query Group's strategies as this process lets it go: at once, as its
+// strategies are still known, and harmless early - a miss let go of is
+// only asked of the link again.
+func (bundle *phaseTwoWorkerBundle) writeHandoverLedger(ctx context.Context, queryGroup execution.QueryGroupIdentity) {
+	if write := bundle.dependencies.WriteHandoverLedger; write != nil {
+		write(ctx, queryGroup)
+	}
+}
+
+func (bundle *phaseTwoWorkerBundle) forgetOpenAlertMisses(queryGroup execution.QueryGroupIdentity) {
+	if forget := bundle.dependencies.ForgetOpenAlertMisses; forget != nil {
+		forget(queryGroup)
+	}
+}
+
 func (bundle *phaseTwoWorkerBundle) dropStateCache(queryGroup execution.QueryGroupIdentity) {
 	if drop := bundle.dependencies.DropStateCache; drop != nil {
 		drop(queryGroup)

@@ -337,6 +337,10 @@ func (converter *Converter) Convert(event *contract.TriggerEventV1) (Event, erro
 		if event.EventKind != contract.TriggerEventRecovery {
 			message.ExtraData.NoDataPeriods = event.Observed.Values[contract.NoDataPeriodFactField]
 		}
+	} else if event.ObservedByInput {
+		// No unit: one would describe a single value, and each input's is in
+		// the snapshot beside its value.
+		message.Values = inputValues(event.Observed)
 	} else {
 		message.Values = observedValues(event.Observed)
 		message.ExtraData.Unit = event.Observed.Unit
@@ -479,30 +483,61 @@ func isJSONNull(raw json.RawMessage) bool {
 // observedValues is the measurement the decision was made on, as the flat
 // numeric snapshot the consumer accepts.
 //
-// Only a finite number is a value there; a decision over several values has
-// no single observed value, and picking one would state a measurement the
-// strategy did not make. The values are all in the content either way, which
-// is where a reader sees them. Nothing is written when there is nothing to
-// say: the consumer reads an absent map as empty.
-//
-// The number is written as the record carried it. Read through a float64 an
-// integer above 2^53 or a long decimal would come out as a different number
-// than the one the strategy decided on.
+// Only a finite number is a value there; a decision of one query over several
+// values has no single observed value, and picking one would state a
+// measurement the strategy did not make. The values are all in the content
+// either way, which is where a reader sees them. Nothing is written when there
+// is nothing to say: the consumer reads an absent map as empty.
 func observedValues(observed contract.TriggerObservedV1) map[string]json.Number {
-	raw := bytes.TrimSpace(soleObservedValue(observed))
-	// A JSON string decodes into a json.Number when its text is a number;
-	// only a number token is a value here.
-	if len(raw) == 0 || raw[0] == '"' {
-		return nil
-	}
-	var number json.Number
-	if err := json.Unmarshal(raw, &number); err != nil {
-		return nil
-	}
-	if value, err := strconv.ParseFloat(number.String(), 64); err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+	number, ok := finiteNumber(soleObservedValue(observed))
+	if !ok {
 		return nil
 	}
 	return map[string]json.Number{observedValueName: number}
+}
+
+// inputValues is the decision of an item detected over several inputs as
+// the consumer's values (015 F1 section 7): each input's own value under its
+// reference, and none under "value", so that a reader comparing one value
+// with every input's threshold finds none and words the decision from the
+// content. An input referenced as "value" is therefore left out, as is one
+// whose value is not a finite number; its value is in the content and the
+// snapshot either way. Nothing is written when no input is left.
+func inputValues(observed contract.TriggerObservedV1) map[string]json.Number {
+	values := make(map[string]json.Number, len(observed.Values))
+	for ref, raw := range observed.Values {
+		if ref == observedValueName {
+			continue
+		}
+		if number, ok := finiteNumber(raw); ok {
+			values[ref] = number
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	return values
+}
+
+// finiteNumber is a value as the consumer's values hold one: a finite number
+// token, written as the record carried it. Read through a float64 an integer
+// above 2^53 or a long decimal would come out as a different number than the
+// one the strategy decided on.
+func finiteNumber(value json.RawMessage) (json.Number, bool) {
+	raw := bytes.TrimSpace(value)
+	// A JSON string decodes into a json.Number when its text is a number;
+	// only a number token is a value here.
+	if len(raw) == 0 || raw[0] == '"' {
+		return "", false
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return "", false
+	}
+	if parsed, err := strconv.ParseFloat(number.String(), 64); err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return "", false
+	}
+	return number, true
 }
 
 // soleObservedValue is the observation's value when there is exactly one, and
@@ -666,6 +701,9 @@ func content(event *contract.TriggerEventV1, primary contract.LevelResultV1, noD
 		return noDataEndRecovered
 	}
 	values := renderedValues(event.Observed)
+	if inputs := renderedInputs(event.DetectionSnapshot); inputs != "" {
+		values = inputs
+	}
 	if values == "" {
 		values = "no value"
 	}
@@ -684,6 +722,59 @@ func noDataPeriods(observed contract.TriggerObservedV1) string {
 		return string(raw)
 	}
 	return "an unknown number of"
+}
+
+// renderedInputs is the decided record of an item detected over several
+// inputs as its content words it (015 F1 section 7): each input as its shown
+// name, its value and unit, in the order the item lists them, joined by 且.
+// Read off the event's snapshot, which alone carries the names; "" for an
+// event of one query, or one whose snapshot was dropped - its values are
+// then named by their references.
+func renderedInputs(snapshot json.RawMessage) string {
+	if len(snapshot) == 0 {
+		return ""
+	}
+	var decoded contract.DetectionSnapshotV1
+	if err := json.Unmarshal(snapshot, &decoded); err != nil || decoded.Version != contract.DetectionSnapshotVersionMultiDetect ||
+		len(decoded.Inputs) == 0 || len(decoded.Levels) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(decoded.Inputs))
+	for _, algorithm := range decoded.Levels[0].Algorithms {
+		input, found := decoded.Inputs[algorithm.InputRef]
+		if !found || input.State != "SUCCESS" {
+			return ""
+		}
+		parts = append(parts, input.DisplayName+"="+trimmedDecimal(string(input.Value))+unitSuffix(input.Unit))
+	}
+	return strings.Join(parts, " 且 ")
+}
+
+// unitSuffix is how the content writes the unit a judged value is in (a
+// platform unit id): percent as %, a unit of no scale as nothing, any other
+// by its id.
+func unitSuffix(unit string) string {
+	switch unit {
+	case "percent":
+		return "%"
+	case "", "none", "short":
+		return ""
+	}
+	return " " + unit
+}
+
+// trimmedDecimal is a judged value as a reader reads it: the snapshot holds
+// it at the threshold's precision, 86.000000, and the content says 86.
+// A value rounded to zero from below reads as 0, not -0.
+func trimmedDecimal(value string) string {
+	if !strings.Contains(value, ".") || strings.ContainsAny(value, "eE") {
+		return value
+	}
+	trimmed := strings.TrimSuffix(strings.TrimRight(value, "0"), ".")
+	if trimmed == "-0" {
+		return "0"
+	}
+	return trimmed
 }
 
 func renderedValues(observed contract.TriggerObservedV1) string {

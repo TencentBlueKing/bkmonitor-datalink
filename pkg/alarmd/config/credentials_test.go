@@ -36,8 +36,8 @@ var credentialConnections = []string{
 }
 
 // credentialConfig renders a configuration stating every connection, each
-// with the extra lines given for its path; "cli" and "phase_two.linkd"
-// take extra lines too. Indentation is the helper's.
+// with the extra lines given for its path; "cli", "phase_two.linkd" and
+// "phase_two.realtime_input" take extra lines too. Indentation is the helper's.
 func credentialConfig(extra map[string][]string) string {
 	lines := func(path, indent string) string {
 		var b strings.Builder
@@ -73,6 +73,9 @@ func credentialConfig(extra map[string][]string) string {
 	linkd := linkdControlPlaneYAML
 	if _, stated := extra["phase_two.linkd"]; stated {
 		linkd = "  linkd:\n" + lines("phase_two.linkd", "    ")
+	}
+	if _, stated := extra["phase_two.realtime_input"]; stated {
+		linkd += "  realtime_input:\n" + lines("phase_two.realtime_input", "    ")
 	}
 	return fmt.Sprintf(`http:
   listen: 127.0.0.1:8080

@@ -152,6 +152,11 @@ const (
 	NoDataRepresentationNone NoDataRepresentation = "NONE"
 	// NoDataRepresentationPerGroup is the record this build writes.
 	NoDataRepresentationPerGroup NoDataRepresentation = "PER_GROUP"
+	// NoDataRepresentationSources is a statement a piece derived from its sources' memories over an older record of
+	// its own (016 B9 6.1, item 3): the whole memory, as one derived from no record carries, replacing the piece's own
+	// record at the revision it read - which a write derived from no record cannot name. Only a statement says it; no
+	// load reads a record as it, so it is not among NoDataRepresentations.
+	NoDataRepresentationSources NoDataRepresentation = "SOURCES"
 )
 
 // NoDataRepresentations is every value the label may take, for the metric to

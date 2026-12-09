@@ -44,6 +44,17 @@ const (
 	queryGroupObjectContractVersionV3 = "alarmd-query-group-object-v3"
 	// v4 prevents older workers from silently dropping target exclusions.
 	queryGroupObjectContractVersionV4 = "alarmd-query-group-object-v4"
+	// queryGroupObjectContractVersionV5 is written on an object whose Plan
+	// carries a realtime part: a reader that predates the field refuses the
+	// object by name instead of decoding it without its metric and
+	// conditions and running the realtime item as a queried one.
+	queryGroupObjectContractVersionV5 = "alarmd-query-group-object-v5"
+	// queryGroupObjectContractVersionV6 is written on an object whose Plans
+	// are a piece of a realtime group split by series hash (016 B9 section
+	// 11, item 4): a reader that does not take a piece's series alone
+	// refuses it by name instead of judging every series of the group's
+	// input in the piece, each series once a piece.
+	queryGroupObjectContractVersionV6 = "alarmd-query-group-object-v6"
 	outputContextContractVersion      = "alarmd-output-context-v1"
 
 	// The two contracts' version strings are a prefix and a number, and the
@@ -52,7 +63,7 @@ const (
 	// corruption. The latest numbers are the ones the known-version checks
 	// above accept; a version bump moves both.
 	queryGroupObjectContractPrefix = "alarmd-query-group-object-v"
-	queryGroupObjectContractLatest = 4
+	queryGroupObjectContractLatest = 6
 	outputContextContractPrefix    = "alarmd-output-context-v"
 	outputContextContractLatest    = 1
 )
@@ -70,9 +81,16 @@ func newerContractVersion(version, prefix string, latest int) bool {
 }
 
 // queryGroupObjectVersion selects the oldest contract that preserves every
-// Plan: v4 for exclusions, v3 for effective-time snapshots, v2 for target
-// plans, and v1 otherwise.
+// Plan: v6 for pieces of a split by series hash, v5 for realtime parts, v4 for
+// exclusions, v3 for effective-time snapshots, v2 for target plans, and v1
+// otherwise.
 func queryGroupObjectVersion(plans []QueryGroupPlanObject) string {
+	if planObjectsArePiecesOfASeriesHashSplit(plans) {
+		return queryGroupObjectContractVersionV6
+	}
+	if planObjectsCarryRealtime(plans) {
+		return queryGroupObjectContractVersionV5
+	}
 	for _, plan := range plans {
 		if plan.TargetPlan.HasExclusions() {
 			return queryGroupObjectContractVersionV4
@@ -94,7 +112,8 @@ func queryGroupObjectVersion(plans []QueryGroupPlanObject) string {
 // knownQueryGroupObjectVersion reports whether this build reads objects of
 // that contract version.
 func knownQueryGroupObjectVersion(version string) bool {
-	return version == queryGroupObjectContractVersion || version == queryGroupObjectContractVersionV2 || version == queryGroupObjectContractVersionV3 || version == queryGroupObjectContractVersionV4
+	return version == queryGroupObjectContractVersion || version == queryGroupObjectContractVersionV2 || version == queryGroupObjectContractVersionV3 || version == queryGroupObjectContractVersionV4 ||
+		version == queryGroupObjectContractVersionV5 || version == queryGroupObjectContractVersionV6
 }
 
 // queryGroupObjectDomain reads the contract version a stored object declares
@@ -188,7 +207,11 @@ type QueryGroupPlanObject struct {
 	// Continuous is the trigger window the synthetic series is read with. It is
 	// omitted when the item does not detect no-data, which keeps the digest of
 	// every Plan that does not off this field - see the placement test.
-	NoData             *contract.NoDataConfigV1 `json:"no_data,omitempty"`
+	NoData *contract.NoDataConfigV1 `json:"no_data,omitempty"`
+	// Realtime is execution content: the metric a realtime item's points are
+	// and the conditions they are judged by as they are read (016). Omitted
+	// for a queried item, which keeps the digest of every other Plan.
+	Realtime           *contract.RealtimeItemV2 `json:"realtime,omitempty"`
 	StrategyIR         contract.StrategyIRV2    `json:"strategy_ir"`
 	TerminalReasonCode string                   `json:"terminal_reason_code,omitempty"`
 	// Shard is the piece of a split strategy this Plan is; omitted for a
@@ -295,7 +318,8 @@ func buildQueryGroupPlanObject(plan FrozenPlan) QueryGroupPlanObject {
 		RequirementTemplates: plan.RequirementTemplates, QueryPlans: plan.QueryPlans,
 		PlanID: plan.Plan.PlanID, Strategy: strategyIdentity(plan.Plan.StrategyRef),
 		InputProjection: plan.Plan.InputProjection, OutputIdentity: plan.Plan.OutputIdentity,
-		TargetScope: plan.Plan.TargetScope, TargetPlan: plan.Plan.TargetPlan, NoData: plan.Plan.NoData, StrategyIR: strategyIR,
+		TargetScope: plan.Plan.TargetScope, TargetPlan: plan.Plan.TargetPlan, NoData: plan.Plan.NoData, Realtime: plan.Plan.Realtime,
+		StrategyIR:            strategyIR,
 		EffectiveTimeSnapshot: append(json.RawMessage(nil), plan.Plan.EffectiveTimeSnapshot...),
 		TerminalReasonCode:    plan.Plan.TerminalReasonCode,
 		Shard:                 plan.Shard,
@@ -312,9 +336,49 @@ func strategyIdentity(ref contract.StrategyRefV2) contract.StrategyRefV2 {
 // Two Query Groups with equal digests execute identically; a publication that
 // leaves a Query Group's digest where it was has not changed that Query Group.
 func DeriveQueryGroupObjectDigest(group QueryGroup) (execution.ObjectDigest, error) {
-	object := BuildQueryGroupObject(group)
+	return queryGroupObjectDigest(BuildQueryGroupObject(group))
+}
+
+// queryGroupObjectDigest is a built object's digest (DeriveQueryGroupObjectDigest).
+func queryGroupObjectDigest(object QueryGroupObject) (execution.ObjectDigest, error) {
 	digest, err := contract.DeriveCanonicalDigestV2(object.ContractVersion, object)
 	return execution.ObjectDigest(digest), err
+}
+
+// planObjectsCarryRealtime is whether a Query Group's Plans carry a realtime
+// part: the one judgement its object's contract version (v5, which a worker
+// that does not read realtime input refuses by name) and the index's
+// realtime mark (ContentEntry.Realtime) are both made by.
+func planObjectsCarryRealtime(plans []QueryGroupPlanObject) bool {
+	for _, plan := range plans {
+		if plan.Realtime != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// planObjectsArePiecesDetectingNoData is whether a Query Group has a Plan
+// that is a piece of a split strategy - any shard, whatever cuts it - and
+// detects no-data (ContentEntry.Split, 016 B9 6.2).
+func planObjectsArePiecesDetectingNoData(plans []QueryGroupPlanObject) bool {
+	for _, plan := range plans {
+		if !execution.ShardOf(plan.Shard).IsZero() && plan.NoData != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// planObjectsArePiecesOfASeriesHashSplit is whether a Query Group's Plans are
+// pieces of one split by series hash (ContentEntry.Piece, 016 B9 section 5).
+func planObjectsArePiecesOfASeriesHashSplit(plans []QueryGroupPlanObject) bool {
+	for _, plan := range plans {
+		if execution.ShardOf(plan.Shard).Dimension == execution.SeriesHashDimension {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildOutputContext projects the rendering context out of a published Plan.

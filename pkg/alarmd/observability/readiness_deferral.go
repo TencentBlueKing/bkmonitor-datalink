@@ -25,6 +25,18 @@ const (
 	// ReadinessBasisReadHold is a Slot with a read hold: it comes back when
 	// the last of its queries is ready, the settling wait plus the hold.
 	ReadinessBasisReadHold = "read_hold"
+	// ReadinessBasisWatermark is a realtime Slot whose period has not
+	// closed: it comes back when its watermark may have passed its end, or
+	// when the clock closes it (realtimeperiod.PeriodClosing).
+	ReadinessBasisWatermark = "watermark"
+	// ReadinessBasisRealtimeNotHeld is a realtime Slot whose Query Group's
+	// buckets are not held here yet - a Slot of a group taken over or
+	// restarted arrives before its reader does - asked again a step on until
+	// its period would close by the clock (realtimeperiod).
+	ReadinessBasisRealtimeNotHeld = "realtime_not_held"
+	// ReadinessBasisRealtimeCrosscheck is a realtime Slot whose period the
+	// crosscheck of its channel asked to be asked again, once (016 B4).
+	ReadinessBasisRealtimeCrosscheck = "realtime_crosscheck"
 	// ReadinessBasisOther keeps the word closed against one minted elsewhere.
 	ReadinessBasisOther = "other"
 )
@@ -47,6 +59,13 @@ type ReadinessDeferralFacts struct {
 	// ReadHoldMillis is the read hold inside ReadyAtUnixMilli; zero without
 	// one.
 	ReadHoldMillis int64
+	// WaitingPartition and WatermarkUnixMilli are, with
+	// ReadinessBasisWatermark, the partition the period waits on - the first
+	// not placed and read, else the one whose watermark is furthest behind -
+	// and its watermark, zero for one not read; -1 and zero when the topic's
+	// partitions are not known. Written for that basis alone.
+	WaitingPartition   int32
+	WatermarkUnixMilli int64
 }
 
 func boundedDeferralName(name string) string {
@@ -66,7 +85,8 @@ func normalizeReadinessDeferral(observation Observation) *ReadinessDeferralFacts
 	normalized.Requirement = boundedDeferralName(normalized.Requirement)
 	normalized.PhysicalQuery = boundedDeferralName(normalized.PhysicalQuery)
 	switch normalized.Basis {
-	case ReadinessBasisSettleWait, ReadinessBasisReadHold:
+	case ReadinessBasisSettleWait, ReadinessBasisReadHold, ReadinessBasisWatermark, ReadinessBasisRealtimeNotHeld,
+		ReadinessBasisRealtimeCrosscheck:
 	default:
 		normalized.Basis = ReadinessBasisOther
 	}
@@ -84,11 +104,17 @@ func appendReadinessDeferral(attributes []slog.Attr, facts *ReadinessDeferralFac
 	if facts == nil {
 		return attributes
 	}
-	return append(attributes,
+	attributes = append(attributes,
 		slog.String("not_ready_requirement", facts.Requirement),
 		slog.String("not_ready_query", facts.PhysicalQuery),
 		slog.Int64("not_ready_at_ms", facts.ReadyAtUnixMilli),
 		slog.String("not_ready_basis", facts.Basis),
 		slog.Int64("not_ready_read_hold_ms", facts.ReadHoldMillis),
 	)
+	// A realtime period waits on a partition: which, and its watermark.
+	if facts.Basis == ReadinessBasisWatermark {
+		attributes = append(attributes, slog.Int64("not_ready_partition", int64(facts.WaitingPartition)),
+			slog.Int64("not_ready_watermark_ms", facts.WatermarkUnixMilli))
+	}
+	return attributes
 }

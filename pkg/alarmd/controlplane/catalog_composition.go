@@ -81,9 +81,9 @@ type CatalogComposition struct {
 	// (disposition, reason). The disposition alone cannot be acted on: a
 	// CONFIG_REJECTED strategy has stopped detecting, while a STALE_CONFIG one
 	// is still running its last good Plan, and the reason says which change
-	// caused either. It is a partition of every object whose disposition is not
-	// ACCEPTED, carrying the
-	// reason the disposition partition has one.
+	// caused either. It is a partition of every object that did not run: every
+	// disposition but ACCEPTED and CONFIG_NOTED (Noted), carrying the reason
+	// the disposition partition has one.
 	//
 	// It exists because a reason nobody can read is not a diagnosis. These
 	// reasons were written to be read on a live deployment, and until this they
@@ -109,6 +109,17 @@ type CatalogComposition struct {
 	// the shape where the page says forty and the log names thirty-nine and
 	// nothing is wrong with either.
 	WithheldObjects []ObjectDisposition
+	// Noted counts the objects that run with a note on their configuration
+	// (CONFIG_NOTED), by reason: a part read otherwise than written, the way
+	// the platform's own reader reads it, or one that runs as written and
+	// cannot do what it appears to. They are Plans like any accepted object,
+	// so they are not in Withheld, which counts what does not run: a reader
+	// summing withheld for how many strategies stopped would otherwise count
+	// strategies that are detecting.
+	Noted map[string]int
+	// NotedObjects is the same objects, one record each, as WithheldObjects
+	// is for Withheld.
+	NotedObjects []ObjectDisposition
 	// ListedStrategies names every strategy the source listed this round,
 	// once each, sorted: every disposition but the two that mean the source
 	// no longer lists the strategy (PENDING_REMOVAL, REMOVED). A reader that
@@ -275,6 +286,7 @@ func ComposeCatalog(catalog Catalog) CatalogComposition {
 		Plans:       make(map[string]int, len(SupportedSourceSemantics)+2),
 		Objects:     make(map[Disposition]int, len(CatalogDispositions)+1),
 		Withheld:    make(map[WithheldKey]int),
+		Noted:       make(map[string]int, len(AlwaysReportedNoted)),
 		NoDataPlans: make(map[nodata.RosterSource]int, 3),
 		Retention:   catalog.Retention,
 	}
@@ -299,6 +311,9 @@ func ComposeCatalog(catalog Catalog) CatalogComposition {
 	}
 	for _, key := range AlwaysReportedWithheld {
 		composition.Withheld[key] = 0
+	}
+	for _, reason := range AlwaysReportedNoted {
+		composition.Noted[reason] = 0
 	}
 	for _, group := range catalog.QueryGroups {
 		label := SourceSemanticsLabel(group.QueryPlan.SourceSemantics)
@@ -368,6 +383,12 @@ func ComposeCatalog(catalog Catalog) CatalogComposition {
 			composition.ListedStrategies = append(composition.ListedStrategies, disposition.SourceID)
 		}
 		if kind == DispositionAccepted {
+			continue
+		}
+		if kind == DispositionConfigNoted {
+			// It runs: counted with the noted, not the withheld.
+			composition.Noted[disposition.Reason]++
+			composition.NotedObjects = append(composition.NotedObjects, disposition)
 			continue
 		}
 		composition.Withheld[WithheldKey{Disposition: kind, Reason: disposition.Reason}]++
@@ -477,43 +498,64 @@ func suspendedNoDataSource(reason string) (nodata.RosterSource, bool) {
 var AlwaysReportedWithheld = []WithheldKey{
 	{Disposition: DispositionUnsupported, Reason: contract.ReasonSnapshotRetentionInsufficient},
 	{Disposition: DispositionUnsupported, Reason: contract.ReasonCompletionOffsetBelowReserve},
-	// "No strategy's effective time was widened to the whole day because a
-	// range did not parse" is a claim a reader acts on: the widening is the
-	// direction of more detection, and the only way to see it is this pair.
-	{Disposition: DispositionConfigNoted, Reason: ReasonEffectiveTimeRangeInvalid},
-	// "No strategy here takes part in priority arbitration" is the zero that
-	// says every strategy detects exactly as it would alone on the platform.
-	{Disposition: DispositionConfigNoted, Reason: ReasonPriorityIgnored},
-	// "No strategy here runs a level on another level's trigger."
-	{Disposition: DispositionConfigNoted, Reason: ReasonLevelTriggerBorrowed},
-	// "No strategy here runs on a period it did not write."
-	{Disposition: DispositionConfigNoted, Reason: ReasonAggIntervalDefaulted},
-	// "No strategy here aggregates by a method it did not write", one pair
-	// for each of the platform's fallbacks.
-	{Disposition: DispositionConfigNoted, Reason: ReasonAggMethodVariableDefaulted},
-	{Disposition: DispositionConfigNoted, Reason: ReasonAggMethodUndefinedDefaulted},
-	{Disposition: DispositionConfigNoted, Reason: ReasonAggMethodWithoutTimeDefaulted},
-	// "No strategy here has a no-data trigger the tracking horizon stops
-	// before it can fire."
-	{Disposition: DispositionConfigNoted, Reason: ReasonNoDataTriggerBeyondHorizon},
-	// "No strategy here pays a one-off Redis cost for a no-data group bound
-	// above the default."
-	{Disposition: DispositionConfigNoted, Reason: ReasonNoDataGroupBoundAboveDefault},
-	// "No strategy here ends its alerts other than as it wrote."
-	{Disposition: DispositionConfigNoted, Reason: ReasonRecoveryStatusSetterDefaulted},
-	// "No strategy here keeps its alerts open past recovery: every one
-	// recovers on its own."
-	{Disposition: DispositionConfigNoted, Reason: ReasonRecoveryDisabledByConfig},
-	// "No strategy here compares raw values because its unit or its prefix
-	// could not be read", and "no strategy's threshold prefix is ignored".
-	{Disposition: DispositionConfigNoted, Reason: ReasonDataUnitUnknownComparedRaw},
-	{Disposition: DispositionConfigNoted, Reason: ReasonUnitPrefixOutsideStepsReadAsSmallest},
-	{Disposition: DispositionConfigNoted, Reason: ReasonUnitPrefixIgnoredNoUnit},
 	// "No strategy's compile returned an error": one on its last good Plan,
 	// one out of the Catalog. Either is a strategy the compiler could not
 	// answer for while the rest of the round published.
 	{Disposition: DispositionStaleConfig, Reason: ReasonRuntimePlanCompileFailed},
 	{Disposition: DispositionConfigRejected, Reason: ReasonRuntimePlanCompileFailed},
+}
+
+// AlwaysReportedNoted are the reasons catalog_noted_objects publishes even when
+// no object carries them, each for the same cause as AlwaysReportedWithheld's:
+// its zero is a claim a reader acts on.
+var AlwaysReportedNoted = []string{
+	// "No strategy's effective time was widened to the whole day because a
+	// range did not parse" is a claim a reader acts on: the widening is the
+	// direction of more detection, and the only way to see it is this pair.
+	ReasonEffectiveTimeRangeInvalid,
+	// "No strategy here takes part in priority arbitration" is the zero that
+	// says every strategy detects exactly as it would alone on the platform.
+	ReasonPriorityIgnored,
+	// "No strategy here runs a level on another level's trigger."
+	ReasonLevelTriggerBorrowed,
+	// "No strategy here runs on a period it did not write."
+	ReasonAggIntervalDefaulted,
+	// "No strategy here aggregates by a method it did not write", one pair
+	// for each of the platform's fallbacks.
+	ReasonAggMethodVariableDefaulted,
+	ReasonAggMethodUndefinedDefaulted,
+	ReasonAggMethodWithoutTimeDefaulted,
+	// "No strategy here has a no-data trigger the tracking horizon stops
+	// before it can fire."
+	ReasonNoDataTriggerBeyondHorizon,
+	// "No strategy here pays a one-off Redis cost for a no-data group bound
+	// above the default."
+	ReasonNoDataGroupBoundAboveDefault,
+	// "No strategy here ends its alerts other than as it wrote."
+	ReasonRecoveryStatusSetterDefaulted,
+	// "No strategy here keeps its alerts open past recovery: every one
+	// recovers on its own."
+	ReasonRecoveryDisabledByConfig,
+	// "No strategy here compares raw values because its unit or its prefix
+	// could not be read", and "no strategy's threshold prefix is ignored".
+	ReasonDataUnitUnknownComparedRaw,
+	ReasonUnitPrefixOutsideStepsReadAsSmallest,
+	ReasonUnitPrefixIgnoredNoUnit,
+	// "No REAL_TIME item here is polled for this reason", one pair for each
+	// of the reasons an item is not read in process (016 section 5.4).
+	ReasonRealtimeChannelAbsent,
+	ReasonRealtimeConditionUnsupported,
+	ReasonRealtimeConditionInvalid,
+	ReasonRealtimeShapeUnsupported,
+	ReasonRealtimeIntervalUnsupported,
+	ReasonRealtimeAlgorithmUnsupported,
+	ReasonRealtimeInputHeld,
+	ReasonRealtimeRuleRefused,
+	ReasonRealtimeChannelPending,
+	ReasonRealtimeChannelMissing,
+	// "No realtime Query Group here waits for a ready worker to be split
+	// further" (016 B9 section 11, 3c).
+	ReasonPieceSplitHeld,
 }
 
 // WithheldKey pairs what happened to an object with why. Neither half answers

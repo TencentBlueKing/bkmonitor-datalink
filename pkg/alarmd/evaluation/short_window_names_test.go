@@ -93,7 +93,9 @@ func TestANamedWindowCarriesItsOwnGuardReasonAndFreshness(t *testing.T) {
 	held := requestFixtureForPlan(t, compiledWindow(t, 2, 1), record, nil)
 	held.State.Items[0].Levels[0].HistoryCompleteness = execution.HistoryGapped
 	held.State.Items[0].Levels[0].GapReasonCode = execution.ReasonCode(contract.ReasonConfigDrift)
-	held.State.Items[0].Levels[0].LastProcessedEventTime = 60
+	// Written the round before, its guard's reason still carried
+	// (execution.LevelGuardLapsed).
+	held.State.Items[0].Levels[0].LastProcessedEventTime = 240
 	result, err := newEvaluator(t).Evaluate(context.Background(), held)
 	if err != nil {
 		t.Fatalf("Evaluate() error = %v", err)

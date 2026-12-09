@@ -93,9 +93,10 @@ func TestAGroupLeavesToEachAlertWhatOnlyItCanSay(t *testing.T) {
 		"a level the version detected was removed": {withoutWarning, groupOf(8, "metric_algorithm", now, "critical", "warning"), OutcomeGroupLevelUndecided},
 		"the version's levels are all still there": {withoutWarning, groupOf(8, "metric_algorithm", now, "critical", "info"), OutcomeKept},
 		"a level of the strategy refused now":      {partial, groupOf(8, "metric_algorithm", now, "critical"), OutcomeGroupLevelUndecided},
-		"a dynamic grouping now":                   {dynamic, groupOf(8, "metric_algorithm", now, "critical"), OutcomeGroupDimensionsUndecided},
-		"a dynamic grouping then":                  {now, groupOf(8, "metric_algorithm", dynamic, "critical"), OutcomeGroupDimensionsUndecided},
-		"the current version":                      {now, groupOf(9, "metric_algorithm", now, "critical"), OutcomeCurrentRevision},
+		// Raised under a fixed grouping, the Plans now grouping by every dimension: the grouping changed, as for each alert.
+		"a dynamic grouping now":  {dynamic, groupOf(8, "metric_algorithm", now, "critical"), OutcomeDimensionsChanged},
+		"a dynamic grouping then": {now, groupOf(8, "metric_algorithm", dynamic, "critical"), OutcomeGroupDimensionsUndecided},
+		"the current version":     {now, groupOf(9, "metric_algorithm", now, "critical"), OutcomeCurrentRevision},
 		// A version past the current one: the publication has not caught
 		// up, so nothing is decided, as for each alert of it.
 		"a larger version": {now, groupOf(10, "metric_algorithm", now, "critical"), OutcomeRevisionAhead},
@@ -118,4 +119,49 @@ func TestAGroupLeavesToEachAlertWhatOnlyItCanSay(t *testing.T) {
 	if got, _ := Decide(metricMoved, alert); got != OutcomeRevisionAhead {
 		t.Fatalf("each alert of it: %s", got)
 	}
+}
+
+// A group at the current version decides only the grouping rule: closed
+// dimensions_changed (drift) when the facts it was raised under state a
+// grouping the current Plans no longer have, as Decide does each alert of
+// it; otherwise the current version's, as before.
+func TestAGroupAtTheCurrentVersionClosesOnlyOnAGroupingThePlansNoLongerHave(t *testing.T) {
+	now := planWithFacts()
+	regrouped := planWithFacts()
+	regrouped.Facts.DimensionDigest = contract.GroupingDigest([]string{"ip"})
+	dynamic := planWithFacts()
+	dynamic.DynamicDimensions, dynamic.Facts.DimensionDigest = true, ""
+	for name, test := range map[string]struct {
+		plan       Plan
+		group      Group
+		want, note string
+	}{
+		"the Plans group otherwise now":           {regrouped, groupOf(9, "metric_algorithm", now, "critical"), OutcomeDimensionsChanged, NoteGroupingDrift},
+		"the Plans group by every dimension now":  {dynamic, groupOf(9, "metric_algorithm", now, "critical"), OutcomeDimensionsChanged, NoteGroupingDrift},
+		"the Plans group as the group was raised": {now, groupOf(9, "metric_algorithm", now, "critical"), OutcomeCurrentRevision, ""},
+		"a dynamic group under dynamic Plans":     {dynamic, groupOf(9, "metric_algorithm", dynamic, "critical"), OutcomeCurrentRevision, ""},
+		"a no-data group, its grouping kept":      {dynamic, groupOf(9, "no_data", now), OutcomeCurrentRevision, ""},
+	} {
+		got, note := DecideGroup(test.plan, test.group)
+		if got != test.want || note != test.note {
+			t.Fatalf("%s: %s, %q; want %s, %q", name, got, note, test.want, test.note)
+		}
+		if test.group.Family != "metric_algorithm" {
+			continue
+		}
+		alert := withFacts(threshold(test.group.Revision, "critical", "ip", "device"), mustJSON(t, test.group.Facts))
+		if each, eachNote := Decide(test.plan, alert); each != got || eachNote != note {
+			t.Fatalf("%s: each alert of it %s, %q; the group %s, %q", name, each, eachNote, got, note)
+		}
+	}
+}
+
+// mustJSON is facts as the bytes an opening event carries.
+func mustJSON(t *testing.T, facts contract.StrategyFactsV2) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }

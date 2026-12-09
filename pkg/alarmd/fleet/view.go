@@ -244,6 +244,20 @@ type QueryRangeFact struct {
 	AcceptedSeconds int64  `json:"accepted_seconds"`
 }
 
+// QueryPhases is the object's latest completed Slot's physical queries split
+// at their answers' first byte: the wait before it (the query service
+// computing the query) and the body after (the answer carried, read and
+// decoded), summed over the Slot's queries and the longest query's of each,
+// in milliseconds - the Slot's own slot_budget_usage, which a Slot that
+// completes writes no line of.
+type QueryPhases struct {
+	Slot          int64  `json:"slot"`
+	WaitMillis    uint64 `json:"wait_millis"`
+	BodyMillis    uint64 `json:"body_millis"`
+	WaitMillisMax uint64 `json:"wait_millis_max"`
+	BodyMillisMax uint64 `json:"body_millis_max"`
+}
+
 // MaxQueryRanges bounds the physical queries an object keeps a range for.
 const MaxQueryRanges = 4
 
@@ -1556,11 +1570,48 @@ type AwaitingView struct {
 	BoundSeconds  int64     `json:"bound_seconds"`
 }
 
+// newestOwnerPerQueryGroup keeps one pooled row a Query Group: the one its
+// newest owner reported (CooldownOwnerEpoch), the first listed of equal
+// epochs. Rolling or changing owner, a Query Group is in the old owner's
+// snapshot and the new one's for a moment; counted twice it would read as
+// two strategies' worth of a pool. It says how many rows it dropped.
+func newestOwnerPerQueryGroup(rows []Anomaly) ([]Anomaly, int) {
+	at := make(map[string]int, len(rows))
+	kept := rows[:0:0]
+	for _, row := range rows {
+		if index, seen := at[row.QueryGroup]; seen {
+			if row.CooldownOwnerEpoch > kept[index].CooldownOwnerEpoch {
+				kept[index] = row
+			}
+			continue
+		}
+		at[row.QueryGroup] = len(kept)
+		kept = append(kept, row)
+	}
+	return kept, len(rows) - len(kept)
+}
+
 type Anomaly struct {
 	QueryCooldown *observability.QueryCooldownFacts `json:"query_cooldown,omitempty"`
-	QueryGroup    string                            `json:"query_group"`
-	Kind          string                            `json:"kind"`
-	ReasonCode    string                            `json:"reason_code,omitempty"`
+	// RequestTargets is what the pool's latest failed query had asked for,
+	// and CooldownOwnerEpoch the epoch of the owner that reported the pool:
+	// of two replicas listing one Query Group in a handover, the row of the
+	// newer owner is kept (aggregate). Zero for a row of a build before it,
+	// which any epoch outranks.
+	RequestTargets     *observability.RequestTargetsFacts `json:"request_targets,omitempty"`
+	CooldownOwnerEpoch uint64                             `json:"cooldown_owner_epoch,omitempty"`
+	// PoolReason is the reason the pool holds the Query Group under, as its
+	// entry, record or probes said it; empty outside the pool.
+	PoolReason string `json:"pool_reason,omitempty"`
+	QueryGroup string `json:"query_group"`
+	Kind       string `json:"kind"`
+	ReasonCode string `json:"reason_code,omitempty"`
+	// FailedStep is, for a row whose latest round returned an error, the step
+	// of Execute it failed in (observability.Observation.SlotStep), and
+	// ProgressRefusal the word of a Progress commit the store refused: where
+	// the row is stuck when no code says (blockedOf).
+	FailedStep      string `json:"failed_step,omitempty"`
+	ProgressRefusal string `json:"progress_refusal,omitempty"`
 	// Cause separates the conditions that share one completion kind. Without it
 	// a page can list hundreds of objects as degraded and give the reader no
 	// way to tell which ones anyone can do something about, which is the same
@@ -1849,6 +1900,14 @@ type Anomaly struct {
 	// after a restart rather than over-reports.
 	Stalled    bool          `json:"stalled,omitempty"`
 	Strategies []StrategyRef `json:"strategies,omitempty"`
+	// StrategiesFrom is where Strategies came from when not from the rounds
+	// this replica watched - a pooled row's frozen schedule - or why a pooled
+	// row's could not be read (strategies_from.go); empty for a row whose
+	// strategies are the rounds'. StrategiesTotal is how many strategies the
+	// schedule's Plans have, all of them: more than Strategies lists when its
+	// list was cut.
+	StrategiesFrom  string `json:"strategies_from,omitempty"`
+	StrategiesTotal int    `json:"strategies_total,omitempty"`
 }
 
 // MarshalJSON leaves failing_since off the wire while it is zero. The outer
@@ -1897,13 +1956,46 @@ type Snapshot struct {
 	// holding more than the budget publishes a short list beside a full count
 	// rather than a smaller count.
 	OwnedObjects []string `json:"owned_objects,omitempty"`
+	// OwnedInKey says a summarized publish wrote the snapshot without its
+	// owned list, which is in the replica's owned key whole: the store's
+	// load reads it from there, and hands on the snapshot with the list and
+	// without this.
+	OwnedInKey bool `json:"owned_in_key,omitempty"`
 	// LookbackLate is the Query Groups this replica's lookback reads directed
 	// on its own evidence, by the rung their late series were last seen at.
 	// It is not part of the snapshot's body: the store writes it to a key of
 	// its own beside it, for the control plane's lookback planning to read
 	// without loading every snapshot (RedisStore.LoadLookbackLate).
-	LookbackLate map[string]int           `json:"-"`
-	ReadHolds    map[string]ReadHoldFacts `json:"read_holds,omitempty"`
+	LookbackLate map[string]int `json:"-"`
+	// SeriesPlans is what this replica observed of each realtime Query Group
+	// it holds, the numbers the Leader splits a group by (016 B9 section 11,
+	// 3b). Like LookbackLate it is not part of the snapshot's body: the store
+	// writes it to a key of its own beside it, with the snapshot's life
+	// (RedisStore.LoadSeriesPlans).
+	SeriesPlans map[string]SeriesPlanReading `json:"-"`
+	// LookbackUncovered is the owned objects the late-data lookback has no
+	// fresh measurement of, the largest first, at most MaxLookbackUncovered,
+	// each with why: what the coverage gauge counts, named. Bounded, it rides
+	// in the summary's head, for the deployment's health to read.
+	LookbackUncovered []LookbackUncoveredFacts `json:"lookback_uncovered,omitempty"`
+	// ReadinessSlack is the held objects whose normal Slots read their data
+	// with the most slack past 2 s over the last hour, at most
+	// MaxReadinessSlack (Tracker.ReadinessSlack). Bounded, it rides in the
+	// summary's head, for the deployment's health to read.
+	ReadinessSlack []ReadinessSlackFacts `json:"readiness_slack,omitempty"`
+	// FallbackWrites is the latest pages this replica's rounds wrote whole
+	// because renewals did not keep them alive, at most
+	// MaxFallbackWritesKept, and FallbackWritesEvicted the older ones pushed
+	// out (Tracker.FallbackWrites). Bounded, they ride in the summary's head,
+	// for the deployment's health to read.
+	FallbackWrites        []FallbackWriteFacts `json:"fallback_writes,omitempty"`
+	FallbackWritesEvicted uint64               `json:"fallback_writes_evicted,omitempty"`
+	// CrossPieceSplits is the splits this replica's pieces 0 wrote the watermark of, each its latest, those standing
+	// first, at most MaxCrossPieceSplitsKept, and CrossPieceSplitsEvicted those pushed out (Tracker.CrossPieceSplits).
+	// Bounded, they ride in the summary's head, for the deployment's health to read.
+	CrossPieceSplits        []CrossPieceSplitFacts   `json:"cross_piece_splits,omitempty"`
+	CrossPieceSplitsEvicted uint64                   `json:"cross_piece_splits_evicted,omitempty"`
+	ReadHolds               map[string]ReadHoldFacts `json:"read_holds,omitempty"`
 	// ReadHoldsCut says ReadHolds was cut to its budget, so a group it does
 	// not list may hold one (ReadHoldFacts).
 	ReadHoldsCut bool `json:"read_holds_cut,omitempty"`
@@ -2187,6 +2279,10 @@ type Snapshot struct {
 	// it are named only here, for the same reason. Absent on a build before
 	// this fact existed.
 	RetainedHolders *RetainedHolderFacts `json:"retained_holders,omitempty"`
+	// RealtimeWorker is this worker's realtime input as it published (016 B8
+	// section 5): its holdings, its readers' lag and the standings they keep.
+	// Absent on a worker reading no realtime input, or a build before it.
+	RealtimeWorker *RealtimeWorkerFacts `json:"realtime_worker,omitempty"`
 }
 
 // OutputProtocolFacts is one process's output protocol choice: the word in
@@ -2340,6 +2436,12 @@ type RebalanceFacts struct {
 	// first few by name with their hops and each decliner's hang stage.
 	DeclinedEverywhere       int                                      `json:"declined_everywhere,omitempty"`
 	DeclinedEverywhereSample []observability.DeclinedEverywhereSample `json:"declined_everywhere_sample,omitempty"`
+	// CapabilityHeld is how many Query Groups no ready worker took because
+	// each lacks a capability they need - not counted in Unplaceable - and
+	// the first few with the capabilities they wait for (016 B9 section 11,
+	// 3e).
+	CapabilityHeld       int                                  `json:"capability_held,omitempty"`
+	CapabilityHeldSample []observability.CapabilityHeldSample `json:"capability_held_sample,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7): each judged Worker's sum of its Query Groups' per-Slot
 	// retained-byte peaks, who was over the share, and what moved for it.
@@ -2350,6 +2452,22 @@ type RebalanceFacts struct {
 	// goes 0 -> n -> 0; after it, empty for good, and a rollback puts the
 	// rolled-back replica back on it.
 	ShardAware *ShardAwareFacts `json:"shard_aware,omitempty"`
+	// RealtimeInput is the same round's realtime input gate (016 B7): open
+	// while every ready worker declares realtime-input.v1, the ready workers
+	// that do not by id. While it is closed every REAL_TIME item is read
+	// polled, detected as ever, and counted
+	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}.
+	RealtimeInput *RealtimeInputFacts `json:"realtime_input,omitempty"`
+	// SegmentSkip is the Leader's segment skip word for the page (014 B3
+	// stage 3), as the round's log line carries it.
+	SegmentSkip *observability.SegmentSkipFacts `json:"segment_skip,omitempty"`
+}
+
+// RealtimeInputFacts is the Leader's realtime input gate for the page.
+type RealtimeInputFacts struct {
+	Admitted bool     `json:"admitted"`
+	Ready    int      `json:"ready"`
+	Unaware  []string `json:"unaware,omitempty"`
 }
 
 // ShardAwareFacts is the Leader's split gate for the page.
@@ -2384,6 +2502,25 @@ type ByteConstraintFacts struct {
 	// ReadPeaks is the distribution of the peaks read this round, which the
 	// estimate for an unread Query Group is its ninetieth percentile of.
 	ReadPeaks *BytePeakDistribution `json:"read_peaks,omitempty"`
+	// Judgement is what the round judged each Worker by (014 C1 section 8):
+	// occupancy, its concurrent occupancy as the Sums break it down, or
+	// peak_sum, the sum of its Query Groups' peaks - and then NotReporting
+	// names the ready Workers whose missing high-water made it so. AllOver
+	// is every judged Worker over the line, a move made only where the
+	// destination ends below the source; Held is the term's first hour
+	// (TermAgeSeconds), no byte move made. OverShare names the Query Groups
+	// past every other Worker's share: theirs to split, not to move.
+	Judgement      string   `json:"judgement"`
+	NotReporting   []string `json:"not_reporting,omitempty"`
+	AllOver        bool     `json:"all_over,omitempty"`
+	Held           bool     `json:"held,omitempty"`
+	TermAgeSeconds int64    `json:"term_age_seconds"`
+	OverShare      []string `json:"over_share,omitempty"`
+	// CutUnread is how many pieces of a re-split were counted at the
+	// estimate for want of their sources' readings, CutUnreadSample up to
+	// five of them.
+	CutUnread       int      `json:"cut_unread,omitempty"`
+	CutUnreadSample []string `json:"cut_unread_sample,omitempty"`
 }
 
 // ByteSumSample is one judged Worker's sum of peaks before the round's moves.
@@ -2395,6 +2532,31 @@ type ByteSumSample struct {
 	// Worker from being a destination.
 	Unread       int      `json:"unread,omitempty"`
 	UnreadSample []string `json:"unread_sample,omitempty"`
+	// Occupancy is the Worker's concurrent occupancy as the round judged it,
+	// under occupancy: nil under peak_sum.
+	Occupancy *ByteOccupancy `json:"occupancy,omitempty"`
+}
+
+// ByteOccupancy is what a Worker's occupancy was made of: Bytes = HighBytes
+// + LongPeriodBytes + ArrivingBytes - LeavingBytes. HighBytes is the
+// retained high-water the Worker reported over WindowSeconds;
+// LongPeriodBytes the peaks of its Query Groups whose period the window may
+// not have seen; ArrivingBytes the Query Groups landing on it (Arriving,
+// Waiting of them past the hour and not yet reported by it, a few named in
+// WaitingSample); LeavingBytes
+// the ones gone from it that its window still holds.
+type ByteOccupancy struct {
+	Bytes           uint64 `json:"bytes"`
+	HighBytes       uint64 `json:"high_bytes"`
+	WindowSeconds   int64  `json:"window_seconds"`
+	LongPeriodBytes uint64 `json:"long_period_bytes"`
+	ArrivingBytes   uint64 `json:"arriving_bytes"`
+	Arriving        int    `json:"arriving"`
+	Waiting         int    `json:"waiting,omitempty"`
+	LeavingBytes    uint64 `json:"leaving_bytes"`
+	Leaving         int    `json:"leaving"`
+	// WaitingSample names up to five of the Waiting, lowest first.
+	WaitingSample []string `json:"waiting_sample,omitempty"`
 }
 
 // BytePeakDistribution is the peaks read in the round the estimate for an
@@ -2748,6 +2910,19 @@ const (
 	// no longer says so; the Query Group keeps its place and executes none of
 	// its Plans until the timeline is back. The text names them.
 	DegradationActivationTimelineUnrepaired DegradationKind = "ACTIVATION_TIMELINE_UNREPAIRED"
+	// DegradationRealtimeLagging: a worker's realtime input readers have
+	// been behind past the clock's limit a period closes by
+	// (realtimeperiod.ClockLag) RealtimeStandingReports reports in a row.
+	// While it lasts every period of the groups it holds closes by the clock
+	// and is read PARTIAL; the text says how far behind and which partitions
+	// are furthest (016 B8 section 5).
+	DegradationRealtimeLagging DegradationKind = "REALTIME_LAGGING"
+	// DegradationRealtimeHoldRefused: groups of a worker's realtime input
+	// have been refused RealtimeStandingReports reports in a row or more, so
+	// their Slots are read unavailable by the refusal's detail - the input
+	// not configured, its cluster not configured, the frozen Plan not held.
+	// The text names them and why.
+	DegradationRealtimeHoldRefused DegradationKind = "REALTIME_HOLD_REFUSED"
 )
 
 // DegradationKinds is the closed set, for the page's wording table and the
@@ -2757,7 +2932,8 @@ var DegradationKinds = []DegradationKind{
 	DegradationActiveCopyUnsupported, DegradationPlatformSettingsStale, DegradationSourceBlocked,
 	DegradationOutputNotReady, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
-	DegradationActivationFailing, DegradationActivationTimelineUnrepaired,
+	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
+	DegradationRealtimeHoldRefused,
 }
 
 // endpointByRole is the entry under role in a replica's list, or nil.
@@ -2968,6 +3144,9 @@ type ReplicaView struct {
 	// and the pool's figure beside theirs. Absent when it published none (an
 	// older build).
 	RetainedHolders *RetainedHolderFacts `json:"retained_holders,omitempty"`
+	// RealtimeWorker is this replica's realtime input, as it published it.
+	// Absent on a worker reading none, or an older build.
+	RealtimeWorker *RealtimeWorkerFacts `json:"realtime_worker,omitempty"`
 }
 
 // copyRoundMemory copies a published round memory summary, the largest
@@ -3039,9 +3218,12 @@ type View struct {
 	// off the wire and shared read-only, so detail can distinguish a quiet
 	// active object from an absent one without another control-plane read.
 	expectation Expectation
-	Health      Health `json:"health"`
-	Expected    *int   `json:"expected"`
-	Covered     int    `json:"covered"`
+	// expectedReplicas is how many replicas the view was read from the
+	// registry as expecting, whether or not each was counted.
+	expectedReplicas int
+	Health           Health `json:"health"`
+	Expected         *int   `json:"expected"`
+	Covered          int    `json:"covered"`
 	// Determined is the subset of Covered whose owning replica has actually
 	// observed a conclusive round. Covered minus Determined is counted into
 	// Unknown, not into health.
@@ -3098,7 +3280,24 @@ type View struct {
 	// AddressDiffers is every replica's latest records whose address is not
 	// their host's, newest first and bounded.
 	AddressDiffers []AddressDiffersSample `json:"address_differs_samples,omitempty"`
-	Anomalies      []Anomaly              `json:"anomalies"`
+	// LookbackUncovered is every replica's owned objects its lookback has no
+	// fresh measurement of, the largest first and bounded
+	// (aggregateLookbackUncovered).
+	LookbackUncovered []LookbackUncoveredFacts `json:"lookback_uncovered,omitempty"`
+	// ReadinessSlack is every replica's objects with the most slack past 2 s,
+	// ordered and bounded alike (aggregateReadinessSlack).
+	ReadinessSlack []ReadinessSlackFacts `json:"readiness_slack,omitempty"`
+	// FallbackWrites is every replica's latest fallback_write pages, the
+	// latest first and bounded, and FallbackWritesEvicted what the replicas
+	// pushed out and the bound left out (aggregateFallbackWrites).
+	FallbackWrites        []FallbackWriteFacts `json:"fallback_writes,omitempty"`
+	FallbackWritesEvicted uint64               `json:"fallback_writes_evicted,omitempty"`
+	// CrossPieceSplits is every replica's splits' watermarks, one row a split - the latest written, its piece 0 may
+	// have moved - those standing first and bounded, and CrossPieceSplitsEvicted what the replicas pushed out and the
+	// bound left out (aggregateCrossPieceSplits).
+	CrossPieceSplits        []CrossPieceSplitFacts `json:"cross_piece_splits,omitempty"`
+	CrossPieceSplitsEvicted uint64                 `json:"cross_piece_splits_evicted,omitempty"`
+	Anomalies               []Anomaly              `json:"anomalies"`
 	// Healthy is Determined minus the listed columns. It is computed here
 	// rather than left to the page because it is the column a reader trusts
 	// most, and a page that derives it by subtraction can be made to show a
@@ -3372,6 +3571,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 	if len(expectedReplicas) == 0 {
 		view.Gaps = append(view.Gaps, Gap{Kind: GapNoReplicas})
 	}
+	view.expectedReplicas = len(expectedReplicas)
 
 	for _, replica := range expectedReplicas {
 		snapshot, published := byReplica[replica]
@@ -3499,6 +3699,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		if snapshot.CLIUnavailable {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationCLIAuthUnavailable, Replica: replica})
 		}
+		view.Degradations = append(view.Degradations, realtimeDegradations(replica, snapshot.RealtimeWorker)...)
 		// The horizon every replica resolves from the same layers; the first
 		// counted replica that reports one speaks for the deployment, and
 		// its name travels with it so a disagreement can be traced.
@@ -3589,6 +3790,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		// the snapshot's.
 		perReplica.RoundMemory = copyRoundMemory(snapshot.RoundMemory)
 		perReplica.RetainedHolders = CopyRetainedHolderFacts(snapshot.RetainedHolders)
+		perReplica.RealtimeWorker = CopyRealtimeWorkerFacts(snapshot.RealtimeWorker)
 		view.OutputProtocols = addToOutputProtocolGroup(view.OutputProtocols, snapshot.OutputProtocol, replica)
 		view.Tracings = addToTracingGroup(view.Tracings, snapshot.Tracing, replica)
 		view.Retentions = addToRetentionGroup(view.Retentions, snapshot.Retention, replica)
@@ -3667,6 +3869,10 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 	aggregateDue(&view, counted)
 	aggregateDispatchSuppression(&view, counted)
 	aggregateAddressDiffers(&view, counted)
+	aggregateLookbackUncovered(&view, counted)
+	aggregateReadinessSlack(&view, counted)
+	aggregateFallbackWrites(&view, counted)
+	aggregateCrossPieceSplits(&view, counted)
 	aggregateTrackerDropped(&view, counted)
 	aggregateEffectiveTimeUnread(&view, counted)
 	aggregateUndetermined(&view, counted)
@@ -3724,6 +3930,11 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		}
 	}
 
+	// A Query Group a handover's two owners both list is one Query Group:
+	// the newer owner's row stays, and the total counts it once.
+	var twice int
+	view.Demoted, twice = newestOwnerPerQueryGroup(view.Demoted)
+	view.DemotedTotal = max(view.DemotedTotal-twice, len(view.Demoted))
 	sortAnomalies(view.Anomalies)
 	sortAnomalies(view.Demoted)
 	sortAnomalies(view.Undecidable)
@@ -4354,6 +4565,15 @@ type SkippedSpan struct {
 	// this replica's process started: the failure is kept in memory only.
 	DependencyReason string     `json:"dependency_reason,omitempty"`
 	DependencyAt     *time.Time `json:"dependency_at,omitempty"`
+	// DependencyFrom is where the store failure was seen (DependencyFrom*),
+	// and DependencyCalls the reasons the replica's own store calls failed
+	// with around the span, by the closed set of package redisfailure.
+	DependencyFrom  string         `json:"dependency_from,omitempty"`
+	DependencyCalls map[string]int `json:"dependency_calls,omitempty"`
+	// callsBefore are the reasons of the runs the span met before the one
+	// that began at callsRunFrom; never published.
+	callsBefore  map[string]int
+	callsRunFrom time.Time
 }
 
 // ExecutionEvidence is one completion's reading of an earlier attempt, as
@@ -4446,4 +4666,14 @@ func (view *View) OwnerOf(queryGroup string) (string, time.Time, bool) {
 		return "", time.Time{}, false
 	}
 	return replica, view.takenAt[replica], true
+}
+
+// SeriesPlanReading is one realtime Query Group's numbers on the replica that
+// holds it (016 B9 section 11, 3b): Observed, the most (series, Plan) records
+// its last periods filed and refused (realtimeperiod.SeriesPlansObserved);
+// Bound, the most one Slot of it holds within its share
+// (worker.SeriesPlanBound).
+type SeriesPlanReading struct {
+	Observed uint64 `json:"observed"`
+	Bound    uint64 `json:"bound"`
 }

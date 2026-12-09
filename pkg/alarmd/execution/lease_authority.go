@@ -57,3 +57,14 @@ func LeaseAuthorityFromContext(ctx context.Context) (LeaseAuthority, bool) {
 	authority, ok := ctx.Value(leaseAuthorityKey{}).(LeaseAuthority)
 	return authority, ok && authority != nil
 }
+
+// LeaseAuthorities hands work other than a Slot that writes under a Query
+// Group's lease - a realtime point's event written early (016 B5) - the
+// lease the Query Group's Slots write under. EnterLease is that authority,
+// the work counted in flight on the Query Group until done is called, so a
+// handover waits for it before the lease is released; false, with nothing
+// counted, when this replica does not hold the Query Group, is stopping, or
+// its runtime holds no lease.
+type LeaseAuthorities interface {
+	EnterLease(queryGroup QueryGroupIdentity) (authority LeaseAuthority, done func(), ok bool)
+}

@@ -33,8 +33,9 @@ var warnReasons = makeReasonSet([]ReasonCode{
 	"OUTPUT_CONVERSION_REJECTED", "OUTPUT_LEASE_EXPIRING", "OWNERSHIP_LEASE_BUSY",
 	"OWNERSHIP_NOT_DESIRED", "OWNERSHIP_STALE_FENCE", "PROGRESS_BEGIN_FAILED",
 	"PROGRESS_BEGIN_REJECTED", "PROVIDER_UNAVAILABLE", "QUERY_PARTIAL", "QUERY_TIMEOUT", "QUERY_DELIVERY_TIMEOUT",
-	"QUERY_UNAVAILABLE", "READINESS_BUDGET_INVALID", "RECORD_TOO_LARGE", "REDIS_UNAVAILABLE",
-	"RESOURCE_HARD_STOP", "RESOURCE_POOL_HELD_BY_OTHERS", "SCHEDULE_PRUNED", "SCHEDULE_REPAIRED", "SCHEDULE_REOPENED", "SLOT_BUDGET_EXCEEDED", "SLOT_SOURCE_RETRY",
+	"QUERY_UNAVAILABLE", "READ_AHEAD_CONTEXT_ENDED", "READINESS_BUDGET_INVALID", "RECORD_TOO_LARGE", "REDIS_UNAVAILABLE",
+	"PIECE_SOURCE_UNSETTLED",
+	"RESOURCE_HARD_STOP", "RESOURCE_POOL_HELD_BY_OTHERS", "RESOURCE_POOL_OVER_RELEASE", "SCHEDULE_PRUNED", "SEGMENT_READ_FAILED", "SEGMENT_WRITE_FAILED", "SCHEDULE_REPAIRED", "SCHEDULE_REOPENED", "SLOT_BUDGET_EXCEEDED", "SLOT_SOURCE_RETRY",
 	"SNAPSHOT_RETENTION_INSUFFICIENT", "SNAPSHOT_RETRY_PENDING", "SNAPSHOT_UNAVAILABLE",
 	"STATE_BUDGET_EXCEEDED", "STATE_CORRUPT", "STATE_LEVEL_CONTRACT_MISMATCH", "STATE_READ_DEADLINE",
 	"STATE_READ_TIMEOUT", "STATE_SCHEMA_UNSUPPORTED", "STATE_STALE_VERSION", "STATE_VERSION_CONFLICT",
@@ -46,7 +47,7 @@ var warnReasons = makeReasonSet([]ReasonCode{
 	// stalled: once per stall, and the Plan is not detecting absence.
 	"SKIPPED_QUERY_NOT_FULL", "SKIPPED_SLOT_BUDGET", "SKIPPED_MEMORY_UNREADABLE", "SKIPPED_HOSTS_UNRESOLVED",
 	"SKIPPED_DERIVATION_FAILED", "SKIPPED_TARGET_SELECTOR_UNAVAILABLE", "SKIPPED_TARGET_MEMBERS_DROPPED",
-	"SKIPPED_OUTPUT_FAILED", "SKIPPED_ANSWER_TRUNCATED",
+	"SKIPPED_OUTPUT_FAILED", "SKIPPED_ANSWER_TRUNCATED", "SKIPPED_REALTIME_CHANNEL_PENDING", "SKIPPED_PIECE_UNSUPPORTED",
 	// A reason that could not be named is never quiet: the word for a site
 	// that failed to report one, and the one an unlisted word folds into.
 	ReasonInternalUnknown, ReasonNotReported, ReasonOther,
@@ -76,7 +77,7 @@ var warnViewStreamReasons = makeReasonSet([]ReasonCode{
 	"SNAPSHOT_INCOMPLETE", "VIEW_FOR_ANOTHER_WORKER", "UNKNOWN_WORKER", "BAD_TOKEN", "PROTOCOL_VERSION",
 	"HELLO_EXPECTED", "REGISTRY_UNAVAILABLE", "DISCOVERY_FAILED", "NO_ROUTE", "RECV_FAILED",
 	"LEADER_NO_ENDPOINT", "LEADER_UNREGISTERED",
-	"LEADER_UNAVAILABLE", "CONNECT_FAILED", "DIAL_FAILED", "HELLO_SEND_FAILED",
+	"LEADER_UNAVAILABLE", "CONNECT_FAILED", "DIAL_FAILED", "HELLO_SEND_FAILED", "HEARTBEAT_VERSION_AHEAD",
 })
 
 // warnRunOutcomes are the Runner round outcomes the fleet page files under
@@ -95,9 +96,13 @@ var warnCursorRefusals = makeReasonSet([]ReasonCode{
 })
 
 // warnSlotPathReasons are the Slot path's own words for a Slot attempt held
-// up: a wait inside it that outlasted a settling wait. It was written at
-// WARN as reason_not_reported and keeps it.
-var warnSlotPathReasons = makeReasonSet([]ReasonCode{ReasonSlotWaitSlow})
+// up: a wait inside it that outlasted a settling wait, written at WARN as
+// reason_not_reported before it had a word and keeping it; and a completed
+// Slot that bound series to a Plan and never took them up, a defect of this
+// deployment's own; a Plan's page renewals did not keep alive; and a Slot
+// attempt whose execution ran past half its period.
+var warnSlotPathReasons = makeReasonSet([]ReasonCode{ReasonSlotWaitSlow, ReasonSeriesNotEvaluated,
+	ReasonSegmentRenewalFallback, ReasonSlotExecuteSlow})
 
 // warnDecisionReasons are the scheduler decisions that say it could not
 // decide or could not do what it decided; the others are a replay or range
@@ -259,7 +264,8 @@ func cutoverChanged(observation Observation) bool {
 }
 
 // roundChanged says a Control Leader round line has something new on it: the
-// round moved, rewrote or found missing something, read the source changed,
+// round moved, rewrote or found missing something, found its segment skip
+// gate moved (SegmentSkipFacts.Changed), read the source changed,
 // holds Query Groups draining, or found a record changed under it. Two of the
 // stages carry no facts at all on their line and never have anything new.
 func roundChanged(observation Observation) bool {
@@ -267,7 +273,8 @@ func roundChanged(observation Observation) bool {
 	case StageRebalancePlanned:
 		facts := observation.Rebalance
 		return facts != nil && (facts.PlannedMoves > 0 || facts.PublishedMoves > 0 || facts.Conflicts > 0 || facts.Paused ||
-			facts.Placed > 0 || facts.Replaced > 0 || facts.Unfit > 0 || (facts.Bytes != nil && facts.Bytes.PublishedMoves > 0))
+			facts.Placed > 0 || facts.Replaced > 0 || facts.Unfit > 0 || (facts.Bytes != nil && facts.Bytes.PublishedMoves > 0) ||
+			(facts.SegmentSkip != nil && facts.SegmentSkip.Changed))
 	case StageAssignmentIndexRead:
 		// A worker that reads just before the Leader writes sees the previous
 		// round once: stale for one round is the ordinary race, the same

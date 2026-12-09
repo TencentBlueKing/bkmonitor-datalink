@@ -67,7 +67,8 @@ type StageMarker struct {
 	stage    atomic.Value
 	deadline atomic.Int64
 	commit   atomic.Uint64
-	// queryReturned is when the execution's query returned (UnixNano), zero
+	// queryReturned is when the execution's query returned (UnixNano) - for
+	// one read in slices, when its last slice returned - zero
 	// until it does: what follows it is the post-query tail the downstream
 	// execution reserve has to cover.
 	queryReturned atomic.Int64

@@ -74,6 +74,8 @@ func TestASliceWhosePermitWaitMeetsTheDeadlineIsNoSliceTooLarge(t *testing.T) {
 	var mu sync.Mutex
 	var ended []observability.QueryFailureFacts
 	var usages []observability.SlotBudgetUsageFacts
+	// attempts is the failed attempts' slices, on their slot_completed lines.
+	var attempts []observability.SliceAttemptFacts
 	// errs is the first few errors any stage raised, for a case that fails
 	// to say how.
 	var errs []string
@@ -88,6 +90,9 @@ func TestASliceWhosePermitWaitMeetsTheDeadlineIsNoSliceTooLarge(t *testing.T) {
 		}
 		if observation.Stage == observability.StageSlotCompleted && observation.SlotBudgetUsage != nil {
 			usages = append(usages, *observation.SlotBudgetUsage)
+		}
+		if observation.Stage == observability.StageSlotCompleted && observation.SliceAttempt != nil {
+			attempts = append(attempts, *observation.SliceAttempt)
 		}
 	})
 	sink := &countingWindowEventSink{}
@@ -110,7 +115,9 @@ func TestASliceWhosePermitWaitMeetsTheDeadlineIsNoSliceTooLarge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = bundle.Shutdown(ctx) }()
-	settleExecutableView(ctx, bundle, 10*time.Second)
+	if err := settleExecutableView(t, ctx, bundle, settleBound); err != nil {
+		t.Fatal(err)
+	}
 
 	// slicesOf runs the Slot at base+60*slot, and returns the slices its
 	// queries read, sorted, and its usage when it completed. A run that
@@ -166,7 +173,15 @@ func TestASliceWhosePermitWaitMeetsTheDeadlineIsNoSliceTooLarge(t *testing.T) {
 	}
 	mu.Lock()
 	failures := append([]observability.QueryFailureFacts(nil), ended[endedBefore:]...)
+	said := append([]observability.SliceAttemptFacts(nil), attempts...)
 	mu.Unlock()
+	// The failed attempt says on its line what it read in slices: the
+	// slices it read and the ones it started in, the Slot before's two; no
+	// timeout the provider made, so none split and no slice named.
+	if len(said) != 1 || said[0].InputSlices == 0 || said[0].ShapeLeaves < 2 || said[0].InputSliceTimeouts != 0 ||
+		said[0].TimedOutSlice != "" {
+		t.Fatalf("the failed attempt's lines said %+v, want one saying its slices read and started in, no timeout split", said)
+	}
 	if len(failures) != 1 || failures[0].Code != "QUERY_PERMIT_DEADLINE" || failures[0].SliceTimeout != observability.InputSliceTimeoutNotSplit {
 		t.Fatalf("the slice's time out ended %+v, want QUERY_PERMIT_DEADLINE not_split once", failures)
 	}

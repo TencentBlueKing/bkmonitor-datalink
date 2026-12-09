@@ -736,8 +736,15 @@ func testProductionFullTargetFlow(t *testing.T, diagnostic, split bool) {
 		if len(payload["query_list"].([]any)) != 1 {
 			t.Errorf("UQ request query_list = %#v", payload["query_list"])
 		}
+		// The provider's own time to run the query, before the answer's first
+		// byte: the Slot's usage carries it apart from the reading.
+		time.Sleep(50 * time.Millisecond) // fixed-wait: the provider's run time, the reading under test
+		// The window's point, with one a day before the range the query
+		// accepts and one an hour after it: the provider's own, let go and
+		// counted, never evaluated.
 		_, _ = writer.Write([]byte(`{"series":[{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],"group_keys":["host"],"group_values":["127.0.0.1"],"values":[[` +
-			strconv.FormatInt((base-1)*1000, 10) + `,95]]}],"status":null,"trace_id":"g1-full-uq","is_partial":false,"result_table_id":["system.cpu"]}`))
+			strconv.FormatInt((base-86400)*1000, 10) + `,1],[` + strconv.FormatInt((base-1)*1000, 10) + `,95],[` +
+			strconv.FormatInt((base+3600)*1000, 10) + `,2]]}],"status":null,"trace_id":"g1-full-uq","is_partial":false,"result_table_id":["system.cpu"]}`))
 	}))
 	defer uqServer.Close()
 
@@ -776,8 +783,9 @@ func testProductionFullTargetFlow(t *testing.T, diagnostic, split bool) {
 		cfg.HTTP.Listen = reserveBundleAddress()
 	}
 	workerRuntime := openRoleRuntimeForTest(t, cfg)
+	recorder := metric.NewRecorder(metric.BuildInfo{})
 	bundle, err := openProductionPhaseTwoBundleWithDependencies(
-		ctx, cfg, metric.NewRecorder(metric.BuildInfo{}), observability.Discard(observability.ComponentRuntime),
+		ctx, cfg, recorder, observability.Discard(observability.ComponentRuntime),
 		newPhaseTwoApplicationHealth(),
 		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
 			return controlplane.NewLegacyRedisStrategySource(client, prefix)
@@ -819,7 +827,7 @@ func testProductionFullTargetFlow(t *testing.T, diagnostic, split bool) {
 		bundle.dependencies.TargetFlow = f
 	}
 	clock.Store(base + 1)
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("phase-two production Slot error = %v", err)
 	}
 	if uqCalls.Load() != 1 {
@@ -895,7 +903,43 @@ func testProductionFullTargetFlow(t *testing.T, diagnostic, split bool) {
 
 	observationsMu.Lock()
 	stages := observedStages(observations)
+	// The two points outside the range are the Slot's own on its completion
+	// line and its query's, by side, and the worker's counter's.
+	var completedDrops, queryDrops *observability.PointDrops
+	var completedUsage *observability.SlotBudgetUsageFacts
+	for _, observation := range observations {
+		if observation.Stage == observability.StageSlotCompleted && observation.SlotBudgetUsage != nil {
+			drops := observation.SlotBudgetUsage.PointsDropped
+			completedDrops = &drops
+			completedUsage = observation.SlotBudgetUsage
+		}
+		if observation.Stage == observability.StageQueryCompleted && observation.QueryPointsDropped != nil {
+			queryDrops = observation.QueryPointsDropped
+		}
+	}
 	observationsMu.Unlock()
+	// The Slot's one query waited the provider's 50 ms before its answer's
+	// first byte, on its completion line apart from reading the answer.
+	if completedUsage == nil || completedUsage.QueryWaitMillis < 50 || completedUsage.QueryWaitMillisMax < 50 ||
+		completedUsage.QueryWaitMillisMax > completedUsage.QueryWaitMillis || completedUsage.QueryBodyMillisMax > completedUsage.QueryBodyMillis {
+		t.Fatalf("the Slot's usage %+v, want its query's 50 ms wait apart from its body", completedUsage)
+	}
+	want := observability.PointDrops{OutsideRangeBefore: 1, OutsideRangeAfter: 1}
+	if completedDrops == nil || *completedDrops != want || queryDrops == nil || *queryDrops != want {
+		t.Fatalf("points dropped: on the Slot's completion %+v, on its query %+v; want %+v on each", completedDrops, queryDrops, want)
+	}
+	if before, after := counterValue(t, recorder, "alarmd_access_query_points_dropped_total", map[string]string{"reason": "outside_range_before"}),
+		counterValue(t, recorder, "alarmd_access_query_points_dropped_total", map[string]string{"reason": "outside_range_after"}); before < 1 || after < 1 || before != after {
+		t.Fatalf("points dropped counted %v before and %v after, want each answer's one of each", before, after)
+	}
+	if missing := counterValue(t, recorder, "alarmd_access_query_points_dropped_total", map[string]string{"reason": "row_missing_columns"}); missing != 0 {
+		t.Fatalf("row_missing_columns = %v, want the reason built at zero", missing)
+	}
+	// The strategy's bk_monitor time series asked a second before its
+	// window's end, counted on the process's counter.
+	if trimmed := counterValue(t, recorder, "alarmd_access_query_request_end_total", map[string]string{"outcome": "trimmed"}); trimmed < 1 {
+		t.Fatalf("request_end{trimmed} = %v, want the Slot's query asked a second before its window's end", trimmed)
+	}
 	assertObservedOrder(t, stages, []observability.Stage{
 		observability.StageSnapshotRefreshed, observability.StageAssignmentAcquired,
 		observability.StageScheduleDue, observability.StageSlotStarted, observability.StageEvaluationCompleted,
@@ -903,6 +947,17 @@ func testProductionFullTargetFlow(t *testing.T, diagnostic, split bool) {
 		observability.StageEventACKed, observability.StageStateApplied,
 		observability.StageProgressCommitted, observability.StageSlotCompleted,
 	})
+	// Read on the bundle's own object route. The split fixture's public
+	// surface serves that route only inside a CLI session; the wiring read
+	// is the same bundle code either way.
+	if !split {
+		// A return with nothing due, as every return between two rounds is:
+		// the bound it leaves names the Slot it waits for.
+		if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
+			t.Fatal(err)
+		}
+		assertTheObjectReadsItsPlanSegmentsAndNextSlot(t, bundle, queryGroup, stateIdentity.Plan, stateIdentity.StateGeneration, firstSlot)
+	}
 	if err := bundle.Shutdown(ctx); err != nil {
 		t.Fatalf("phase-two production Shutdown() error = %v", err)
 	}
@@ -1020,7 +1075,7 @@ func TestProductionPhaseTwoBundleKeepsHealthyQueryGroupWhenSiblingEventACKIsRetr
 	}
 	bundle.mu.Unlock()
 	clock.Store(base + 1)
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("runScheduledOnce(retryable sibling) error = %v", err)
 	}
 	if uqCalls.Load() != 2 {
@@ -1172,7 +1227,7 @@ func TestProductionPhaseTwoBundleKeepsHealthyQueryGroupWhenSiblingInitialFreezeL
 	clock.Store((base + 1) * 1000)
 	healthy := queryGroupsByStrategy["1002"]
 	failed := queryGroupsByStrategy["1001"]
-	healthyResult, healthyAttempted, err := settledRunner(bundle, healthy).RunOne(ctx)
+	healthyResult, healthyAttempted, err := settledRunner(t, bundle, healthy).RunOne(ctx)
 	if err != nil || !healthyAttempted || !healthyResult.Completed {
 		t.Fatalf("healthy RunOne() = (%+v, %t, %v)", healthyResult, healthyAttempted, err)
 	}
@@ -1194,7 +1249,7 @@ func TestProductionPhaseTwoBundleKeepsHealthyQueryGroupWhenSiblingInitialFreezeL
 	if err := repository.ConfigureObjectCache(1, 1); err != nil {
 		t.Fatal(err)
 	}
-	failedResult, failedAttempted, failedErr := settledRunner(bundle, failed).RunOne(ctx)
+	failedResult, failedAttempted, failedErr := settledRunner(t, bundle, failed).RunOne(ctx)
 	if failedErr != nil || !failedAttempted || failedResult.Completed || failedResult.Result != observability.ResultRetrying ||
 		failedResult.ReasonCode != execution.ReasonCode(contract.ReasonSlotSourceRetry) {
 		t.Fatalf("failed RunOne() = (%+v, %t, %v)", failedResult, failedAttempted, failedErr)
@@ -1222,7 +1277,7 @@ func TestProductionPhaseTwoBundleKeepsHealthyQueryGroupWhenSiblingInitialFreezeL
 		t.Fatal(err)
 	}
 	clock.Store((base + int64((30*time.Minute)/time.Second)) * 1000)
-	recoveredResult, recoveredAttempted, err := settledRunner(bundle, failed).RunOne(ctx)
+	recoveredResult, recoveredAttempted, err := settledRunner(t, bundle, failed).RunOne(ctx)
 	if err != nil || !recoveredAttempted || !recoveredResult.Completed ||
 		recoveredResult.ReasonCode != execution.ReasonCode(contract.ReasonSnapshotUnavailable) {
 		t.Fatalf("RunOne(recovered after deadline) = (%+v, %t, %v)", recoveredResult, recoveredAttempted, err)
@@ -1359,7 +1414,7 @@ func TestProductionPhaseTwoBundleDrainsExpiredRetiredBacklogWithoutProjection(t 
 	}
 
 	clock.Store((int64(retiredBoundary) + int64((30*time.Minute)/time.Second)) * 1000)
-	result, attempted, err := settledRunner(bundle, retired).RunOne(ctx)
+	result, attempted, err := settledRunner(t, bundle, retired).RunOne(ctx)
 	if err != nil || !attempted || !result.Completed ||
 		result.ReasonCode != execution.ReasonCode(contract.ReasonSnapshotUnavailable) {
 		t.Fatalf("RunOne(expired retired backlog) = (%+v, %t, %v)", result, attempted, err)
@@ -1487,7 +1542,7 @@ func TestProductionPhaseTwoBundleSharesOneProcessRecoveryPermitBudgetAcrossOwned
 	clock.Store(time.Unix(base, 0).Add(500 * time.Millisecond).UnixMilli())
 
 	tickDone := make(chan error, 1)
-	go func() { tickDone <- runScheduledOnceSettled(ctx, bundle) }()
+	go func() { tickDone <- runScheduledOnceSettled(t, ctx, bundle) }()
 	select {
 	case <-firstEntered:
 	case err := <-tickDone:
@@ -1508,7 +1563,7 @@ func TestProductionPhaseTwoBundleSharesOneProcessRecoveryPermitBudgetAcrossOwned
 	if err := <-tickDone; err != nil {
 		t.Fatalf("production tick error = %v", err)
 	}
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("second production tick error = %v", err)
 	}
 	if uqCalls.Load() != 2 || maxInflight.Load() != 1 {
@@ -1592,7 +1647,7 @@ func TestProductionPhaseTwoBundleCommitsBudgetExhaustedRecoveryCompletionWithout
 
 	clock.Store(time.Unix(base, 0).Add(500 * time.Millisecond).UnixMilli())
 	for tick := 1; tick <= 2; tick++ {
-		if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+		if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 			t.Fatalf("budget-exhausted production tick %d error = %v", tick, err)
 		}
 	}
@@ -1730,7 +1785,7 @@ func TestProductionPhaseTwoBundleLetsNormalUseRemainingProcessPermitDuringRecove
 		}
 		queryGroupsByStrategy[schedule.Plans[0].Identity.StrategyID] = queryGroup
 	}
-	normalRunner := settledRunner(bundle, queryGroupsByStrategy["1002"])
+	normalRunner := settledRunner(t, bundle, queryGroupsByStrategy["1002"])
 	// The preparation has to have been answered, not only attempted: a round
 	// that timed out before its query was sent leaves this Query Group's Slot
 	// to the tick below as well, and the tick then waits on a recovery query
@@ -1746,7 +1801,7 @@ func TestProductionPhaseTwoBundleLetsNormalUseRemainingProcessPermitDuringRecove
 	clock.Store(time.Unix(base+1, 0).Add(2 * time.Millisecond).UnixMilli())
 
 	tickDone := make(chan error, 1)
-	go func() { tickDone <- runScheduledOnceSettled(ctx, bundle) }()
+	go func() { tickDone <- runScheduledOnceSettled(t, ctx, bundle) }()
 	waitSignal(t, recoveryEntered, "recovery Query Group UQ")
 	waitSignal(t, normalEntered, "normal Query Group UQ while recovery is inflight")
 	release()
@@ -1788,7 +1843,8 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 			QueryList []struct {
 				TableID string `json:"table_id"`
 			} `json:"query_list"`
-			EndTime string `json:"end_time"`
+			EndTime      string `json:"end_time"`
+			NotTimeAlign bool   `json:"not_time_align"`
 		}
 		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil || len(payload.QueryList) != 1 {
 			t.Errorf("decode UQ request: payload=%+v error=%v", payload, err)
@@ -1801,6 +1857,7 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 			writer.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		end = askedWindowEnd(end, payload.NotTimeAlign)
 		body := `{"series":[{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],"group_keys":["host"],"group_values":["127.0.0.1"],"values":[[` +
 			strconv.FormatInt((end-1)*1000, 10) + `,95]]}],"status":null,"trace_id":"g3b-recovered","is_partial":false,"result_table_id":[]}`
 		if payload.QueryList[0].TableID == "system.cpu" {
@@ -1873,7 +1930,7 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 	}
 
 	clock.Store(base)
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("runScheduledOnce(partial sibling) error = %v", err)
 	}
 	failed := loadPhaseTwoProgress(t, ctx, productionOwnership, queryGroupsByStrategy["1001"])
@@ -1904,7 +1961,7 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 	}
 
 	clock.Store(base + 1)
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("runScheduledOnce(unavailable sibling) error = %v", err)
 	}
 	failed = loadPhaseTwoProgress(t, ctx, productionOwnership, queryGroupsByStrategy["1001"])
@@ -1918,7 +1975,7 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 	}
 
 	clock.Store(base + 2)
-	if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("runScheduledOnce(recovered sibling) error = %v", err)
 	}
 	recovered := loadPhaseTwoProgress(t, ctx, productionOwnership, queryGroupsByStrategy["1001"])
@@ -2358,10 +2415,10 @@ func TestProductionRunOneReadsControlBodiesOncePerRevisionAndVersion(t *testing.
 		var result execution.SlotExecutionResult
 		var attempted bool
 		if strategyID == "1002" {
-			result, attempted, err = settledRunner(bundle, queryGroupsByStrategy[strategyID]).RunOne(ctx)
+			result, attempted, err = settledRunner(t, bundle, queryGroupsByStrategy[strategyID]).RunOne(ctx)
 		} else {
 			var denied bool
-			result, attempted, denied, err = settledRunner(bundle, queryGroupsByStrategy[strategyID]).RunOneAdmitted(ctx, func(execution.Operation) (func(), bool) { return func() {}, true })
+			result, attempted, denied, err = settledRunner(t, bundle, queryGroupsByStrategy[strategyID]).RunOneAdmitted(ctx, func(execution.Operation) (func(), bool) { return func() {}, true })
 			if denied {
 				t.Fatal("denied")
 			}
@@ -2448,9 +2505,12 @@ func TestProductionRunOneReadsControlBodiesOncePerRevisionAndVersion(t *testing.
 	if len(beforeDeferred) > 0 {
 		deferredLastID = beforeDeferred[0].ID
 	}
-	deferredResult, deferredAttempted, err := settledRunner(bundle, queryGroupsByStrategy["1002"]).RunOne(ctx)
-	if err != nil || !deferredAttempted || deferredResult.Completed || uqCalls.Load() != beforeDeferredCalls {
-		t.Fatalf("expected readiness deferral before Query: %+v %v calls=%d", deferredResult, err, uqCalls.Load())
+	// The next round, before its read: the source answers it not due and
+	// names the read, so no Slot is frozen and nothing is queried.
+	deferredResult, deferredAttempted, err := settledRunner(t, bundle, queryGroupsByStrategy["1002"]).RunOne(ctx)
+	if err != nil || deferredAttempted || deferredResult.Completed || uqCalls.Load() != beforeDeferredCalls {
+		t.Fatalf("expected the next round answered not due before its read, without a Query: %+v attempted=%v %v calls=%d",
+			deferredResult, deferredAttempted, err, uqCalls.Load())
 	}
 	deferredEntries, err := redisClient.SlowLogGet(ctx, 2048).Result()
 	if err != nil {
@@ -2463,6 +2523,11 @@ func TestProductionRunOneReadsControlBodiesOncePerRevisionAndVersion(t *testing.
 	}
 	// The Snapshot facts are lost as a whole - the body and the catalog
 	// object the Segment names - and this process has not kept the object.
+	// The round at the read cannot freeze its Slot without them: the source
+	// answers a retry, and nothing is queried. A Slot frozen before they were
+	// lost re-enters as SNAPSHOT_RETRY_PENDING instead, which the production
+	// query-free finalization cases cover; no round is frozen before its read
+	// to make that case here.
 	deferredSchedule, err := production.dependencies.Catalog.ReadInitialFrozenSchedule(ctx, queryGroupsByStrategy["1002"])
 	if err != nil || deferredSchedule.Segment.ObjectDigest == "" {
 		t.Fatalf("deferred Query Group schedule=(%+v, %v), want a Segment naming its object", deferredSchedule.Segment, err)
@@ -2473,10 +2538,16 @@ func TestProductionRunOneReadsControlBodiesOncePerRevisionAndVersion(t *testing.
 	if err := repository.ConfigureObjectCache(1, 1); err != nil {
 		t.Fatal(err)
 	}
-	clock.Store(bundle.runners[queryGroupsByStrategy["1002"]].runner.NextReadyAt().UnixMilli())
-	reentry, _, err := settledRunner(bundle, queryGroupsByStrategy["1002"]).RunOne(ctx)
-	if err != nil || reentry.Completed || reentry.ReasonCode != execution.ReasonCode(contract.ReasonSnapshotRetryPending) || uqCalls.Load() != beforeDeferredCalls {
-		t.Fatalf("deferred reentry result=%+v error=%v clock=%v", reentry, err, now())
+	// At the read: the bound is the second before the one the read falls in,
+	// so the whole second after that is past it.
+	bound := bundle.runners[queryGroupsByStrategy["1002"]].runner.DueBound().NotDueUntilUnix
+	if bound == 0 {
+		t.Fatal("the round before its read left no bound naming it")
+	}
+	clock.Store((bound + 2) * 1000)
+	reentry, _, err := settledRunner(t, bundle, queryGroupsByStrategy["1002"]).RunOne(ctx)
+	if err != nil || reentry.Completed || reentry.ReasonCode != execution.ReasonCode(contract.ReasonSlotSourceRetry) || uqCalls.Load() != beforeDeferredCalls {
+		t.Fatalf("round at the read with the Snapshot facts lost: result=%+v error=%v clock=%v, want a source retry and no Query", reentry, err, now())
 	}
 }
 

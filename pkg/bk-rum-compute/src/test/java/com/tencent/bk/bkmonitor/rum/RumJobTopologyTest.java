@@ -13,12 +13,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.flink.api.java.functions.KeySelector;
 import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.TaskManagerOptions;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.graph.StreamNode;
 import org.apache.flink.util.ParameterTool;
@@ -34,8 +36,10 @@ class RumJobTopologyTest {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
     RumJobTopology.build(env, RumJobConfig.from(ParameterTool.fromMap(values)));
     List<StreamNode> aggregations = env.getStreamGraph().getStreamNodes().stream()
-        .filter(node -> "session-precompute".equals(node.getOperatorName())
-            || "view-precompute".equals(node.getOperatorName()))
+        .filter(
+            node ->
+                node.getOperatorName().startsWith("session-window(")
+                    || node.getOperatorName().startsWith("view-window("))
         .collect(Collectors.toList());
     assertThat(aggregations).hasSize(2);
 
@@ -75,8 +79,8 @@ class RumJobTopologyTest {
     RumJobTopology.build(env, config);
 
     String plan = env.getExecutionPlan();
-    assertThat(plan.contains("session-precompute")).isTrue();
-    assertThat(plan.contains("view-precompute")).isTrue();
+    assertThat(plan.contains("session-window(15m-idle,4h-max,2h-late)")).isTrue();
+    assertThat(plan.contains("view-window(15m-idle,4h-max,2h-late)")).isTrue();
     assertThat(plan.contains("rum-events-source")).isTrue();
     assertThat(plan.contains("late-events-kafka-sink")).isFalse();
   }
@@ -152,6 +156,31 @@ class RumJobTopologyTest {
         .isEqualTo("filesystem");
     assertThat(env.getConfiguration().get(CheckpointingOptions.CHECKPOINTS_DIRECTORY))
         .isEqualTo("hdfs://hdfs-default/flink/checkpoints/rum");
+  }
+
+  @Test
+  void enablesUnalignedCheckpointsAndBufferDebloatingWithoutClobberingCheckpointSettings() {
+    Map<String, String> values = requiredParameters();
+    values.put("checkpoint.aligned-timeout.ms", "45000");
+    RumJobConfig config = RumJobConfig.from(ParameterTool.fromMap(values));
+    StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+
+    RumPrecomputeJob.configureBackpressureResilience(env, config.checkpoint());
+    env.enableCheckpointing(60_000L);
+    env.getCheckpointConfig().setMinPauseBetweenCheckpoints(30_000L);
+
+    assertThat(env.getCheckpointConfig().isUnalignedCheckpointsEnabled()).isTrue();
+    assertThat(env.getCheckpointConfig().getAlignedCheckpointTimeout())
+        .isEqualTo(Duration.ofMillis(45_000L));
+    assertThat(env.getCheckpointConfig().getCheckpointInterval()).isEqualTo(60_000L);
+    assertThat(env.getCheckpointConfig().getMinPauseBetweenCheckpoints()).isEqualTo(30_000L);
+    assertThat(env.getConfiguration().get(TaskManagerOptions.BUFFER_DEBLOAT_ENABLED)).isTrue();
+
+    Map<String, String> badAlignedTimeout = requiredParameters();
+    badAlignedTimeout.put("checkpoint.aligned-timeout.ms", "-1");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(badAlignedTimeout)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("checkpoint.aligned-timeout.ms");
   }
 
   @Test
@@ -351,6 +380,93 @@ class RumJobTopologyTest {
     newlineInPassword.put("kafka.sasl.username", "alice");
     newlineInPassword.put("kafka.sasl.password", "bad\npass");
     assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(newlineInPassword)))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void buildsSqlMetricsBranchAndRoutesToVmOrStdoutBySinkMode() {
+    Map<String, String> stdoutValues = requiredParameters();
+    stdoutValues.put("sink.type", "stdout");
+    stdoutValues.put("late.sink.type", "none");
+    StreamExecutionEnvironment stdoutEnv = StreamExecutionEnvironment.getExecutionEnvironment();
+    RumJobTopology.build(stdoutEnv, RumJobConfig.from(ParameterTool.fromMap(stdoutValues)));
+
+    String stdoutPlan = stdoutEnv.getExecutionPlan();
+    assertThat(stdoutPlan).contains("metrics-1m-tumble-api-requests");
+    assertThat(stdoutPlan).contains("metrics-1m-tumble-static-assets");
+    assertThat(stdoutPlan).doesNotContain("metrics-remote-write-sink");
+    assertThat(stdoutPlan).doesNotContain("metrics-watermark");
+
+    Map<String, String> esValues = requiredParameters();
+    esValues.put("sink.type", "es");
+    esValues.put("late.sink.type", "none");
+    esValues.put("metrics.watermark.out-of-orderness.seconds", "30");
+    RumJobConfig esConfig = RumJobConfig.from(ParameterTool.fromMap(esValues));
+    assertThat(esConfig.watermark().outOfOrdernessSeconds()).isEqualTo(30L);
+    assertThat(esConfig.watermark().metricsOutOfOrdernessSeconds()).isEqualTo(30L);
+
+    StreamExecutionEnvironment esEnv = StreamExecutionEnvironment.getExecutionEnvironment();
+    RumJobTopology.build(esEnv, esConfig);
+    String esPlan = esEnv.getExecutionPlan();
+    assertThat(esPlan).contains("metrics-watermark");
+    assertThat(esPlan).contains("metrics-1m-tumble-api-requests");
+    assertThat(esPlan).contains("metrics-1m-tumble-static-assets");
+    assertThat(esPlan).contains("metrics-remote-write-sink");
+
+    Map<String, String> badMetricsWatermark = requiredParameters();
+    badMetricsWatermark.put("metrics.watermark.out-of-orderness.seconds", "-1");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(badMetricsWatermark)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("metrics.watermark.out-of-orderness.seconds");
+  }
+
+  @Test
+  void validatesVictoriaMetricsConfiguration() {
+    RumJobConfig defaults = RumJobConfig.from(ParameterTool.fromMap(requiredParameters()));
+    assertThat(defaults.victoriaMetrics().url())
+        .isEqualTo("http://localhost:4318/prometheus/write");
+    assertThat(defaults.victoriaMetrics().token()).isNull();
+    assertThat(defaults.victoriaMetrics().batchMaxBytes()).isEqualTo(1_048_576);
+    assertThat(defaults.victoriaMetrics().timeoutMs()).isEqualTo(15_000L);
+    assertThat(defaults.victoriaMetrics().retryDelayMs()).isEqualTo(500L);
+    assertThat(defaults.victoriaMetrics().maxRetryDelayMs()).isEqualTo(10_000L);
+
+    Map<String, String> badRetryRange = requiredParameters();
+    badRetryRange.put("sink.vm.retry-delay-ms", "5000");
+    badRetryRange.put("sink.vm.max-retry-delay-ms", "1000");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(badRetryRange)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("sink.vm.max-retry-delay-ms");
+
+    Map<String, String> badMaxBytes = requiredParameters();
+    badMaxBytes.put("sink.vm.batch.max-bytes", "0");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(badMaxBytes)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("sink.vm.batch.max-bytes");
+
+    Map<String, String> withTokenAndBearer = requiredParameters();
+    withTokenAndBearer.put("sink.vm.token", "bk-token-1");
+    withTokenAndBearer.put("sink.vm.bearer-token", "bearer-1");
+    RumJobConfig parsed = RumJobConfig.from(ParameterTool.fromMap(withTokenAndBearer));
+    assertThat(parsed.victoriaMetrics().token()).isEqualTo("bk-token-1");
+    assertThat(parsed.victoriaMetrics().bearerToken()).isEqualTo("bearer-1");
+
+    Map<String, String> badUrl = requiredParameters();
+    badUrl.put("sink.vm.url", "ftp://vm.local/import");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(badUrl)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("sink.vm.url");
+
+    Map<String, String> conflictingAuth = requiredParameters();
+    conflictingAuth.put("sink.vm.username", "u");
+    conflictingAuth.put("sink.vm.password", "p");
+    conflictingAuth.put("sink.vm.bearer-token", "t");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(conflictingAuth)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> partialAuth = requiredParameters();
+    partialAuth.put("sink.vm.username", "u");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(partialAuth)))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

@@ -9,6 +9,7 @@
 package com.tencent.bk.bkmonitor.rum.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
 import javax.annotation.Nullable;
 import lombok.Getter;
 import lombok.Setter;
@@ -46,9 +47,55 @@ public class RumEvent {
   @Nullable
   private String spanType;
 
+  // null 表示尚未从属性提取，空串表示已确认缺失。审计 JSON 仍使用原始属性。
+  @JsonIgnore @Nullable private String viewId;
+
+  // ES 路由保留原始 sessionId，仅在分区值不同时额外传输一份字符串。
+  @JsonIgnore @Nullable private String trimmedSessionId;
+
+  /** 保留原始身份，同时准备会话分区值。 */
+  public void setSessionId(@Nullable String value) {
+    sessionId = value;
+    String trimmed = value == null ? null : value.trim();
+    trimmedSessionId = value != null && !value.equals(trimmed) ? trimmed : null;
+  }
+
+  /** 分区与有效性检查共用同一个值，缺失时返回空串。 */
+  public String sessionIdForKey() {
+    if (trimmedSessionId != null) {
+      return trimmedSessionId;
+    }
+    return sessionId == null ? "" : sessionId;
+  }
+
+  /** 仅归一化显式类型，基于 spanName 的推断由各业务分支决定。 */
+  public void setSpanType(@Nullable String value) {
+    spanType = value == null ? null : SpanAttributes.normalizeKey(value);
+  }
+
+  /** 直接构造的事件也允许只在属性中提供类型。 */
+  public String normalizedSpanType() {
+    if (spanType != null && !spanType.isEmpty()) {
+      return spanType;
+    }
+    return SpanAttributes.normalizeKey(
+        SpanAttributes.getAttributeString(span == null ? null : span.getAttributes(), "span_type"));
+  }
+
+  /** 返回去除首尾空白的页面 ID，缺失时返回空串。 */
+  public String viewId() {
+    if (viewId != null) {
+      return viewId;
+    }
+    String id =
+        SpanAttributes.getAttributeStringTrimmed(
+            span == null ? null : span.getAttributes(), "view.id");
+    return id == null ? "" : id;
+  }
+
   /** 是否具备进入会话聚合的最小条件。 */
   @JsonIgnore
   public boolean hasSessionAndTime() {
-    return sessionId != null && !sessionId.trim().isEmpty() && eventTime > 0L;
+    return !sessionIdForKey().isEmpty() && eventTime > 0L;
   }
 }

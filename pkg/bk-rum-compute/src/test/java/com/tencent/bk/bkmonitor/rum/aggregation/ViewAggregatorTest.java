@@ -14,7 +14,9 @@ import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import com.tencent.bk.bkmonitor.rum.model.SpanLink;
 import com.tencent.bk.bkmonitor.rum.model.SpanStatus;
-import com.tencent.bk.bkmonitor.rum.model.ViewEventDocument;
+import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
+import com.tencent.bk.bkmonitor.rum.serde.RumEventDeserializationSchema;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +26,7 @@ class ViewAggregatorTest {
 
   @Test
   void aggregatesFieldsCountsAndSpanLinksWithoutWindowState() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
     state.setViewId("view-1");
 
     ViewAggregator.add(
@@ -46,16 +48,16 @@ class ViewAggregatorTest {
 
     assertThat(state.getViewName()).isEqualTo("home");
     assertThat(state.getNetworkType()).isEqualTo("4g");
-    assertThat(state.getActionCount()).isEqualTo(1L);
-    assertThat(state.getResourceCount()).isEqualTo(1L);
-    assertThat(state.getRequestCount()).isEqualTo(1L);
+    assertThat(state.getActionCount()).isEqualTo(1);
+    assertThat(state.getResourceCount()).isEqualTo(1);
+    assertThat(state.getRequestCount()).isEqualTo(1);
     assertThat(state.getTraceCount()).isEqualTo(2);
     assertThat(state.getLastEventTs()).isEqualTo(2_000L);
 }
 
   @Test
   void classifiesFailedRequestFromResourceFieldsAndStatus() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
     RumEvent event =
         event(
             "resource",
@@ -68,15 +70,15 @@ class ViewAggregatorTest {
 
     ViewAggregator.add(state, event);
 
-    assertThat(state.getResourceCount()).isEqualTo(1L);
-    assertThat(state.getRequestCount()).isEqualTo(1L);
-    assertThat(state.getRequestErrorCount()).isEqualTo(1L);
-    assertThat(state.getErrorCount()).isEqualTo(1L);
+    assertThat(state.getResourceCount()).isEqualTo(1);
+    assertThat(state.getRequestCount()).isEqualTo(1);
+    assertThat(state.getRequestErrorCount()).isEqualTo(1);
+    assertThat(state.getErrorCount()).isEqualTo(1);
   }
 
   @Test
   void keepsClsUnitlessAndConvertsTimeVitalsToMicros() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
 
     ViewAggregator.add(
         state,
@@ -98,8 +100,19 @@ class ViewAggregatorTest {
   }
 
   @Test
+  void convertsFractionalLoadingTimeToMicrosWithoutTruncatingMilliseconds() {
+    ViewDocument state = new ViewDocument();
+
+    ViewAggregator.add(
+        state,
+        event("view", 1_000L, Map.of("view.loading_time", 737.800048828125D), List.of()));
+
+    assertThat(state.getViewLoadingTime()).isEqualTo(737_800L);
+  }
+
+  @Test
   void usesEndTimeForMaxEndTimeAndKeepsFirstIndexDate() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
     RumEvent first = event("view", 86_399_000_000L, Map.of(), List.of());
     first.setEndTime(86_401_000_000L);
     RumEvent outOfOrder = event("view", 1_000_000L, Map.of(), List.of());
@@ -117,9 +130,9 @@ class ViewAggregatorTest {
   void keepsIndexDateWhenStartedAtArrivesInLaterEvent() {
     RumEvent first = event("view", 86_401_000_000L, Map.of(), List.of());
     RumEvent later = event("view", 86_402_000_000L, Map.of("view.started_at", 1_000L), List.of());
-    ViewEventDocument initialSnapshot = new ViewEventDocument();
+    ViewDocument initialSnapshot = new ViewDocument();
     ViewAggregator.add(initialSnapshot, first);
-    ViewEventDocument nextSnapshot = new ViewEventDocument();
+    ViewDocument nextSnapshot = new ViewDocument();
     ViewAggregator.add(nextSnapshot, first);
     ViewAggregator.add(nextSnapshot, later);
 
@@ -128,8 +141,41 @@ class ViewAggregatorTest {
   }
 
   @Test
+  void usesViewStartSpanTimeWhenSdkOmitsStartedAt() {
+    long viewStartUs = 1_785_847_595_000_000L;
+    ViewDocument state = new ViewDocument();
+
+    ViewAggregator.add(
+        state,
+        event("view", viewStartUs, Map.of("view.phase", "start"), List.of()));
+
+    assertThat(state.getMinStartTime()).isEqualTo(viewStartUs);
+    assertThat(state.getIndexDate()).isEqualTo("2026-08-04");
+  }
+
+  @Test
+  void derivesViewStartFromLatestSdkFlatSpanAfterDeserialization() throws Exception {
+    String json =
+        "{\"app_name\":\"rum-app\",\"bk_biz_id\":1,\"span_name\":\"browser.view.start\","
+            + "\"start_time\":1785847595000000,\"end_time\":1785847595000000,"
+            + "\"resource\":{\"telemetry.sdk.version\":\"0.1.11\"},"
+            + "\"attributes\":{\"span_type\":\"view\",\"view.id\":\"view-1\","
+            + "\"view.phase\":\"start\"}}";
+    RumEvent event =
+        new RumEventDeserializationSchema()
+            .deserializeMany(json.getBytes(StandardCharsets.UTF_8))
+            .get(0);
+    ViewDocument state = new ViewDocument();
+
+    ViewAggregator.add(state, event);
+
+    assertThat(event.getEventTime()).isEqualTo(1_785_847_595_000_000L);
+    assertThat(state.getMinStartTime()).isEqualTo(event.getEventTime());
+  }
+
+  @Test
   void recordsNormalCloseFromViewPhase() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
     state.setViewId("view-1");
 
     ViewAggregator.add(
@@ -141,7 +187,7 @@ class ViewAggregatorTest {
 
   @Test
   void countsSpanLinksWithoutDeduplication() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
 
     ViewAggregator.add(
         state,
@@ -156,7 +202,7 @@ class ViewAggregatorTest {
 
   @Test
   void normalizesMicrosecondStartedAtAndRejectsZeroOrNonFiniteVitals() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
     long eventTimeUs = 1_785_847_595_000_000L;
 
     ViewAggregator.add(
@@ -198,7 +244,7 @@ class ViewAggregatorTest {
 
   @Test
   void truncatesOverlongDisplayFieldsToConfiguredLimit() {
-    ViewEventDocument state = new ViewEventDocument();
+    ViewDocument state = new ViewDocument();
     String overlongUrl = "/" + "a".repeat(600);
 
     ViewAggregator.add(

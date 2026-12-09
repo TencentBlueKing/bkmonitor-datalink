@@ -11,7 +11,7 @@ package com.tencent.bk.bkmonitor.rum.aggregation;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import com.tencent.bk.bkmonitor.rum.model.SpanStatus;
-import com.tencent.bk.bkmonitor.rum.utils.SpanAttributeUtils;
+import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
 import java.util.Map;
 import javax.annotation.Nullable;
 
@@ -30,21 +30,15 @@ final class RumEventClassification {
 
   static int classify(RumEvent event, @Nullable Map<String, Object> attributes) {
     Span span = event.getSpan();
-    String spanType = SpanAttributeUtils.normalizeKey(event.getSpanType());
-    if (spanType.isEmpty()) {
-      spanType =
-          SpanAttributeUtils.normalizeKey(
-              SpanAttributeUtils.getAttributeStringTrimmed(attributes, "span_type"));
-    }
-
+    String spanType = event.normalizedSpanType();
     String spanName =
-        SpanAttributeUtils.normalizeKey(span == null ? null : span.getSpanName());
+        SpanAttributes.normalizeKey(span == null ? null : span.getSpanName());
     String outcome =
-        SpanAttributeUtils.normalizeKey(
-            SpanAttributeUtils.getAttributeStringTrimmed(attributes, "outcome.type"));
+        SpanAttributes.normalizeKey(
+            SpanAttributes.getAttributeStringTrimmed(attributes, "outcome.type"));
     String resourceType =
-        SpanAttributeUtils.normalizeKey(
-            SpanAttributeUtils.getAttributeStringTrimmed(attributes, "resource.type"));
+        SpanAttributes.normalizeKey(
+            SpanAttributes.getAttributeStringTrimmed(attributes, "resource.type"));
 
     boolean action =
         "action".equals(spanType)
@@ -60,7 +54,7 @@ final class RumEventClassification {
             || hasErrorStatus(event, span);
     boolean longTask = "long_task".equals(spanType) || spanName.contains("long_task");
     boolean frustration =
-        action && SpanAttributeUtils.hasAttribute(attributes, "action.frustration.type");
+        action && SpanAttributes.hasAttribute(attributes, "action.frustration.type");
 
     int classification = 0;
     classification = action ? classification | ACTION : classification;

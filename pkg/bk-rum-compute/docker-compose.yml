@@ -51,3 +51,18 @@ services:
       - ./docs/elasticsearch/rum-session-precalculate-auto-template.json:/precalculate-session-template.json:ro
     command: >
       sh -c "curl -fsS -X PUT http://elasticsearch:9200/_index_template/rum-view-precalculate-auto -H 'Content-Type: application/json' --data-binary @/precalculate-view-template.json && curl -fsS -X PUT http://elasticsearch:9200/_index_template/rum-session-precalculate-auto -H 'Content-Type: application/json' --data-binary @/precalculate-session-template.json"
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.110.0
+    ports:
+      - "8428:8428"
+    volumes:
+      - vmdata:/victoria-metrics-data
+    command:
+      - "--storageDataPath=/victoria-metrics-data"
+      - "--httpListenAddr=:8428"
+      - "--retentionPeriod=30d"
+      - "--search.latencyOffset=5s"
+
+volumes:
+  vmdata:

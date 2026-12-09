@@ -15,6 +15,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -27,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.TaskManagerOptions;
 import org.apache.flink.core.execution.CheckpointingMode;
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.core.execution.SavepointFormatType;
@@ -44,8 +46,8 @@ import org.slf4j.LoggerFactory;
  *   Kafka(rum-events) -> watermark -> 过滤非法事件 / 缺身份事件
  *      -> keyBy(会话 / 视图 ID)
  *      -> BoundedEventTimeSessionWindows + SessionSnapshotTrigger
- *      -> RumWindowProcessFunction（Session / View 聚合快照）
- *      -> 主输出:SessionSummary / ViewEventDocument -> ES / stdout
+ *      -> SessionWindowFunctions / ViewWindowFunctions（聚合快照）
+ *      -> 主输出:SessionDocument / ViewDocument -> ES / stdout
  *      -> side output:缺身份事件 -> Kafka / stdout / 丢弃
  * </pre>
  *
@@ -72,6 +74,7 @@ public final class RumPrecomputeJob {
     env.getConfig().enableObjectReuse();
     configureParallelism(env, config.parallelism());
     configureCheckpointStorage(env, config.checkpoint());
+    configureBackpressureResilience(env, config.checkpoint());
     // Checkpoint 调度由作业级参数管理；存储目录可由作业参数覆盖，其余存储策略由集群配置管理。
     env.enableCheckpointing(
         config.checkpoint().intervalMs(), CheckpointingMode.EXACTLY_ONCE);
@@ -88,11 +91,13 @@ public final class RumPrecomputeJob {
     LOG.info(
         "starting rum precompute job: jobName={}, parallelism={}, checkpointIntervalMs={},"
             + " checkpointTimeoutMs={}, checkpointTolerableFailures={}, checkpointMinPauseMs={},"
+            + " checkpointAlignedTimeoutMs={},"
             + " windowEmitSeconds=60, windowIdleMinutes=15, sessionMaxDurationHours={},"
             + " sessionAllowedLatenessHours={}, kafkaBootstrapServers={},"
             + " kafkaTopic={}, kafkaGroupId={}, kafkaStartupMode={},"
             + " watermarkOutOfOrdernessSeconds={}, watermarkIdleMinutes={},"
-            + " sinkType={}, lateSinkType={},"
+            + " metricsWatermarkOutOfOrdernessSeconds={},"
+            + " sinkType={}, lateSinkType={}, vmUrl={}, vmTokenConfigured={}, vmBatchMaxBytes={},"
             + " shutdownTimeoutSeconds={}, shutdownSavepointPath={}",
         config.jobName(),
         env.getParallelism(),
@@ -100,6 +105,7 @@ public final class RumPrecomputeJob {
         config.checkpoint().timeoutMs(),
         config.checkpoint().tolerableFailures(),
         config.checkpoint().minPauseMs(),
+        config.checkpoint().alignedTimeoutMs(),
         config.window().maxDurationHours(),
         config.window().allowedLatenessHours(),
         config.kafka().bootstrapServers(),
@@ -108,8 +114,14 @@ public final class RumPrecomputeJob {
         config.kafka().startupMode().name().toLowerCase(Locale.ROOT),
         config.watermark().outOfOrdernessSeconds(),
         config.watermark().idleMinutes(),
+        config.watermark().metricsOutOfOrdernessSeconds() != null
+            ? config.watermark().metricsOutOfOrdernessSeconds()
+            : config.watermark().outOfOrdernessSeconds(),
         config.sinkMode().name().toLowerCase(Locale.ROOT),
         config.lateSinkMode().name().toLowerCase(Locale.ROOT),
+        config.victoriaMetrics().url(),
+        config.victoriaMetrics().token() != null,
+        config.victoriaMetrics().batchMaxBytes(),
         config.shutdown().timeoutSeconds(),
         config.shutdown().savepointPath());
 
@@ -162,6 +174,22 @@ public final class RumPrecomputeJob {
     storageConfig.set(CheckpointingOptions.CHECKPOINT_STORAGE, "filesystem");
     storageConfig.set(CheckpointingOptions.CHECKPOINTS_DIRECTORY, storagePath);
     env.configure(storageConfig);
+  }
+
+  /**
+   * 缓解单分支背压对全作业 Checkpoint 的拖累：平时走 Aligned Checkpoint，背压导致 Barrier 超过
+   * {@code checkpoint.aligned-timeout.ms} 未对齐时自动降级为 Unaligned Checkpoint，并开启 Buffer
+   * Debloating 收缩在途网络缓冲。
+   */
+  static void configureBackpressureResilience(
+      StreamExecutionEnvironment env, RumJobConfig.CheckpointConfig checkpoint) {
+    Configuration networkConfig = new Configuration();
+    networkConfig.set(TaskManagerOptions.BUFFER_DEBLOAT_ENABLED, true);
+    env.configure(networkConfig);
+    // 必须在 env.configure() 之后调用，避免空 CheckpointOptions 覆盖已开启的 Unaligned 配置。
+    env.getCheckpointConfig().enableUnalignedCheckpoints();
+    env.getCheckpointConfig()
+        .setAlignedCheckpointTimeout(Duration.ofMillis(checkpoint.alignedTimeoutMs()));
   }
 
   /**

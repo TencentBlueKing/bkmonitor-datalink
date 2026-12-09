@@ -8,14 +8,13 @@
 // specific language governing permissions and limitations under the License.
 package com.tencent.bk.bkmonitor.rum.aggregation;
 
+import com.tencent.bk.bkmonitor.rum.aggregation.FieldAggregation.FieldRule;
 import com.tencent.bk.bkmonitor.rum.model.Resource;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
-import com.tencent.bk.bkmonitor.rum.model.ViewEventDocument;
-import com.tencent.bk.bkmonitor.rum.utils.FieldAggregation;
-import com.tencent.bk.bkmonitor.rum.utils.FieldAggregation.FieldRule;
-import com.tencent.bk.bkmonitor.rum.utils.SpanAttributeUtils;
-import com.tencent.bk.bkmonitor.rum.utils.TimeUtils;
+import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
+import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
+import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -39,6 +38,7 @@ public final class ViewAggregator {
   private static final String ATTR_VIEW_LOADING_TIME = "view.loading_time";
   private static final String ATTR_VIEW_STARTED_AT = "view.started_at";
   private static final String ATTR_VIEW_PHASE = "view.phase";
+  private static final String VIEW_PHASE_START = "start";
   private static final String ATTR_VITAL_METRIC = "vital.metric";
   private static final String ATTR_VITAL_VALUE = "vital.value";
   private static final String VIEW_PHASE_END = "end";
@@ -48,178 +48,179 @@ public final class ViewAggregator {
   private static final String VITAL_INP = "inp";
   private static final String VITAL_LCP = "lcp";
 
-  private static final List<FieldRule<ViewEventDocument>> VIEW_FIELD_RULES =
+  private static final List<FieldRule<ViewDocument>> VIEW_FIELD_RULES =
       List.of(
           // ── 路由身份（不截断）──
           FieldAggregation.firstNonEmpty(
               (event, resource, attributes) -> event.getSessionId(),
-              ViewEventDocument::getSessionId,
-              ViewEventDocument::setSessionId),
+              ViewDocument::getSessionId,
+              ViewDocument::setSessionId),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromSpan(Span::getAppName),
-              ViewEventDocument::getAppName,
-              ViewEventDocument::setAppName),
+              ViewDocument::getAppName,
+              ViewDocument::setAppName),
           FieldAggregation.firstNonNullBoxed(
               FieldAggregation.fromSpan(Span::getBkBizId),
-              ViewEventDocument::getBkBizId,
-              ViewEventDocument::setBkBizId),
+              ViewDocument::getBkBizId,
+              ViewDocument::setBkBizId),
 
           // ── 服务与部署 ──
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getServiceName),
-              ViewEventDocument::getServiceName,
-              ViewEventDocument::setServiceName),
+              ViewDocument::getServiceName,
+              ViewDocument::setServiceName),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getServiceVersion),
-              ViewEventDocument::getServiceVersion,
-              ViewEventDocument::setServiceVersion),
+              ViewDocument::getServiceVersion,
+              ViewDocument::setServiceVersion),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getDeploymentEnvironmentName),
-              ViewEventDocument::getEnvironment,
-              ViewEventDocument::setEnvironment),
+              ViewDocument::getEnvironment,
+              ViewDocument::setEnvironment),
 
           // ── SDK 与客户端 ──
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getTelemetrySdkName),
-              ViewEventDocument::getSdkName,
-              ViewEventDocument::setSdkName),
+              ViewDocument::getSdkName,
+              ViewDocument::setSdkName),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getTelemetrySdkLanguage),
-              ViewEventDocument::getSdkLang,
-              ViewEventDocument::setSdkLang),
+              ViewDocument::getSdkLang,
+              ViewDocument::setSdkLang),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getTelemetrySdkVersion),
-              ViewEventDocument::getSdkVersion,
-              ViewEventDocument::setSdkVersion),
+              ViewDocument::getSdkVersion,
+              ViewDocument::setSdkVersion),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getUserAgentName),
-              ViewEventDocument::getBrowser,
-              ViewEventDocument::setBrowser),
+              ViewDocument::getBrowser,
+              ViewDocument::setBrowser),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getUserAgentVersion),
-              ViewEventDocument::getBrowserVersion,
-              ViewEventDocument::setBrowserVersion),
+              ViewDocument::getBrowserVersion,
+              ViewDocument::setBrowserVersion),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getUserAgentOsName),
-              ViewEventDocument::getOs,
-              ViewEventDocument::setOs),
+              ViewDocument::getOs,
+              ViewDocument::setOs),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromResource(Resource::getDeviceType),
-              ViewEventDocument::getDeviceType,
-              ViewEventDocument::setDeviceType),
+              ViewDocument::getDeviceType,
+              ViewDocument::setDeviceType),
 
           // ── 用户与网络 ──
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_USER_ID),
-              ViewEventDocument::getUserId,
-              ViewEventDocument::setUserId),
+              ViewDocument::getUserId,
+              ViewDocument::setUserId),
+          FieldAggregation.firstNonEmpty(
+              FieldAggregation.fromAttribute("user.ext1", "user_ext1"),
+              ViewDocument::getUserExt1,
+              ViewDocument::setUserExt1),
+          FieldAggregation.firstNonEmpty(
+              FieldAggregation.fromAttribute("user.ext2", "user_ext2"),
+              ViewDocument::getUserExt2,
+              ViewDocument::setUserExt2),
+          FieldAggregation.firstNonEmpty(
+              FieldAggregation.fromAttribute("user.ext3", "user_ext3"),
+              ViewDocument::getUserExt3,
+              ViewDocument::setUserExt3),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_NETWORK_EFFECTIVE_TYPE),
-              ViewEventDocument::getNetworkType,
-              ViewEventDocument::setNetworkType),
+              ViewDocument::getNetworkType,
+              ViewDocument::setNetworkType),
 
           // ── View 元数据 ──
           FieldAggregation.firstNonNullBoxed(
               (event, resource, attributes) -> lngAttr(attributes, ATTR_VIEW_VERSION),
-              ViewEventDocument::getVersion,
-              ViewEventDocument::setVersion),
+              ViewDocument::getVersion,
+              ViewDocument::setVersion),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_VIEW_NAME),
-              ViewEventDocument::getViewName,
-              ViewEventDocument::setViewName),
+              ViewDocument::getViewName,
+              ViewDocument::setViewName),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_VIEW_URL_TEMPLATE),
-              ViewEventDocument::getUrlTemplate,
-              ViewEventDocument::setUrlTemplate),
+              ViewDocument::getUrlTemplate,
+              ViewDocument::setUrlTemplate),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_VIEW_PREVIOUS_URL_TEMPLATE),
-              ViewEventDocument::getPreviousUrlTemplate,
-              ViewEventDocument::setPreviousUrlTemplate),
+              ViewDocument::getPreviousUrlTemplate,
+              ViewDocument::setPreviousUrlTemplate),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_VIEW_LOADING_TYPE),
-              ViewEventDocument::getViewLoadingType,
-              ViewEventDocument::setViewLoadingType),
+              ViewDocument::getViewLoadingType,
+              ViewDocument::setViewLoadingType),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_VIEW_LOADING_TIME_SOURCE),
-              ViewEventDocument::getViewLoadingTimeSource,
-              ViewEventDocument::setViewLoadingTimeSource),
+              ViewDocument::getViewLoadingTimeSource,
+              ViewDocument::setViewLoadingTimeSource),
           FieldAggregation.firstNonEmpty(
               FieldAggregation.fromAttribute(ATTR_VIEW_END_REASON),
-              ViewEventDocument::getViewEndReason,
-              ViewEventDocument::setViewEndReason),
+              ViewDocument::getViewEndReason,
+              ViewDocument::setViewEndReason),
 
           // ── View 耗时（数值换算）──
           FieldAggregation.firstNonNegativeLong(
               (event, resource, attributes) -> {
-                Long value = lngAttr(attributes, ATTR_VIEW_LOADING_TIME);
-                return value == null || value < 0L ? null : TimeUtils.millisecondsToMicros(value);
+                Double value = parseDouble(attributes, ATTR_VIEW_LOADING_TIME);
+                return value == null || !Double.isFinite(value) || value < 0D
+                    ? null
+                    : TimeUtils.millisecondsToMicros(value);
               },
-              ViewEventDocument::getViewLoadingTime,
-              ViewEventDocument::setViewLoadingTime),
-          FieldAggregation.firstNonNegativeLong(
-              (event, resource, attributes) -> {
-                Long value = lngAttr(attributes, ATTR_VIEW_STARTED_AT);
-                if (value == null || value <= 0L) {
-                  return null;
-                }
-                long normalized = TimeUtils.normalizeEpochMicros(value);
-                return normalized > 0L ? normalized : null;
-              },
-              ViewEventDocument::getMinStartTime,
-              ViewEventDocument::setMinStartTime));
+              ViewDocument::getViewLoadingTime,
+              ViewDocument::setViewLoadingTime),
+          new ViewStartTimeRule());
 
-  private static final EventCounting.Counters<ViewEventDocument> COUNTERS =
-      new EventCounting.Counters<>() {
-        @Override
-        public void incrementAction(ViewEventDocument stats) {
-          stats.setActionCount(EventCounting.saturatingIncrement(stats.getActionCount()));
-        }
+  /** 单个窗口沿用首次有效的开始时间，窗口合并时取两者中更早的有效时间。 */
+  private static final class ViewStartTimeRule implements FieldRule<ViewDocument> {
+    @Override
+    public void apply(
+        ViewDocument target,
+        RumEvent event,
+        @Nullable Resource resource,
+        @Nullable Map<String, Object> attributes) {
+      if (target.getMinStartTime() != null) {
+        return;
+      }
+      Long value = lngAttr(attributes, ATTR_VIEW_STARTED_AT);
+      long normalized;
+      if (value != null && value > 0L) {
+        normalized = TimeUtils.normalizeEpochMicros(value);
+      } else if (VIEW_PHASE_START.equals(strAttr(attributes, ATTR_VIEW_PHASE))) {
+        // SDK 0.1.11 omits view.started_at; the start snapshot's OTLP time is the View start.
+        normalized = event.getEventTime();
+      } else {
+        return;
+      }
+      if (normalized > 0L) {
+        target.setMinStartTime(normalized);
+      }
+    }
 
-        @Override
-        public void incrementResource(ViewEventDocument stats) {
-          stats.setResourceCount(EventCounting.saturatingIncrement(stats.getResourceCount()));
-        }
-
-        @Override
-        public void incrementRequest(ViewEventDocument stats) {
-          stats.setRequestCount(EventCounting.saturatingIncrement(stats.getRequestCount()));
-        }
-
-        @Override
-        public void incrementError(ViewEventDocument stats) {
-          stats.setErrorCount(EventCounting.saturatingIncrement(stats.getErrorCount()));
-        }
-
-        @Override
-        public void incrementRequestError(ViewEventDocument stats) {
-          stats.setRequestErrorCount(
-              EventCounting.saturatingIncrement(stats.getRequestErrorCount()));
-        }
-
-        @Override
-        public void incrementLongTask(ViewEventDocument stats) {
-          stats.setLongTaskCount(EventCounting.saturatingIncrement(stats.getLongTaskCount()));
-        }
-
-        @Override
-        public void incrementFrustration(ViewEventDocument stats) {
-          stats.setFrustrationCount(
-              EventCounting.saturatingIncrement(stats.getFrustrationCount()));
-        }
-      };
+    @Override
+    public void merge(ViewDocument target, ViewDocument source) {
+      Long current = target.getMinStartTime();
+      Long candidate = source.getMinStartTime();
+      if (candidate != null && candidate > 0L
+          && (current == null || current <= 0L || candidate < current)) {
+        target.setMinStartTime(candidate);
+      }
+    }
+  }
 
   private static final int DEFAULT_MAX_STRING_CHARS = 512;
 
   private ViewAggregator() {}
 
   /** 把一条事件按 View 规则折叠到当前 keyed state（默认字符串长度上限 512）。 */
-  public static void add(ViewEventDocument stats, @Nullable RumEvent event) {
+  public static void add(ViewDocument stats, @Nullable RumEvent event) {
     add(stats, event, DEFAULT_MAX_STRING_CHARS);
   }
 
   /** 把一条事件按 View 规则折叠到当前 keyed state，并按 {@code maxStringChars} 截断展示类字段。 */
   public static void add(
-      ViewEventDocument stats, @Nullable RumEvent event, int maxStringChars) {
+      ViewDocument stats, @Nullable RumEvent event, int maxStringChars) {
     if (stats == null || event == null) {
       return;
     }
@@ -228,8 +229,7 @@ public final class ViewAggregator {
     FieldAggregation.applyAll(VIEW_FIELD_RULES, stats, event, resource, attributes);
     truncateDisplayFields(stats, maxStringChars);
     updateVitals(stats, attributes);
-    EventCounting.count(RumEventClassification.classify(event, attributes), stats, COUNTERS);
-    stats.setTraceCount(EventCounting.countLinks(event.getSpan(), stats.getTraceCount()));
+    EventCounting.count(stats, RumEventClassification.classify(event, attributes), event.getSpan());
     long eventTime = event.getEventTime();
     long endTime = event.getEndTime() > 0L ? event.getEndTime() : eventTime;
     stats.setLastEventTs(Math.max(stats.getLastEventTs(), eventTime));
@@ -245,89 +245,14 @@ public final class ViewAggregator {
   }
 
   /** 将另一个窗口分片的 View 累加状态合并到目标状态中（用于 Flink Session Window merge）。 */
-  public static void merge(ViewEventDocument target, ViewEventDocument source) {
+  public static void merge(ViewDocument target, ViewDocument source) {
     if (target == null || source == null) {
       return;
     }
     if (target.getViewId() == null) {
       target.setViewId(source.getViewId());
     }
-    if (target.getSessionId() == null) {
-      target.setSessionId(source.getSessionId());
-    }
-    if (target.getAppName() == null) {
-      target.setAppName(source.getAppName());
-    }
-    if (target.getBkBizId() == null) {
-      target.setBkBizId(source.getBkBizId());
-    }
-    if (target.getServiceName() == null) {
-      target.setServiceName(source.getServiceName());
-    }
-    if (target.getServiceVersion() == null) {
-      target.setServiceVersion(source.getServiceVersion());
-    }
-    if (target.getEnvironment() == null) {
-      target.setEnvironment(source.getEnvironment());
-    }
-    if (target.getSdkName() == null) {
-      target.setSdkName(source.getSdkName());
-    }
-    if (target.getSdkLang() == null) {
-      target.setSdkLang(source.getSdkLang());
-    }
-    if (target.getSdkVersion() == null) {
-      target.setSdkVersion(source.getSdkVersion());
-    }
-    if (target.getBrowser() == null) {
-      target.setBrowser(source.getBrowser());
-    }
-    if (target.getBrowserVersion() == null) {
-      target.setBrowserVersion(source.getBrowserVersion());
-    }
-    if (target.getOs() == null) {
-      target.setOs(source.getOs());
-    }
-    if (target.getDeviceType() == null) {
-      target.setDeviceType(source.getDeviceType());
-    }
-    if (target.getUserId() == null) {
-      target.setUserId(source.getUserId());
-    }
-    if (target.getNetworkType() == null) {
-      target.setNetworkType(source.getNetworkType());
-    }
-    if (target.getVersion() == null) {
-      target.setVersion(source.getVersion());
-    }
-    if (target.getViewName() == null) {
-      target.setViewName(source.getViewName());
-    }
-    if (target.getUrlTemplate() == null) {
-      target.setUrlTemplate(source.getUrlTemplate());
-    }
-    if (target.getPreviousUrlTemplate() == null) {
-      target.setPreviousUrlTemplate(source.getPreviousUrlTemplate());
-    }
-    if (target.getViewLoadingType() == null) {
-      target.setViewLoadingType(source.getViewLoadingType());
-    }
-    if (target.getViewLoadingTimeSource() == null) {
-      target.setViewLoadingTimeSource(source.getViewLoadingTimeSource());
-    }
-    if (target.getViewEndReason() == null) {
-      target.setViewEndReason(source.getViewEndReason());
-    }
-    if (target.getViewLoadingTime() == null) {
-      target.setViewLoadingTime(source.getViewLoadingTime());
-    }
-    if (source.getMinStartTime() != null
-        && source.getMinStartTime() > 0L
-        && (target.getMinStartTime() == null
-            || target.getMinStartTime() <= 0L
-            || source.getMinStartTime() < target.getMinStartTime())) {
-      target.setMinStartTime(source.getMinStartTime());
-    }
+    FieldAggregation.mergeAll(VIEW_FIELD_RULES, target, source);
     if (target.getIndexDate() == null) {
       target.setIndexDate(source.getIndexDate());
     }
@@ -341,28 +266,14 @@ public final class ViewAggregator {
     target.setInp(Math.max(target.getInp(), source.getInp()));
     target.setLcp(Math.max(target.getLcp(), source.getLcp()));
 
-    target.setActionCount(saturatingAdd(target.getActionCount(), source.getActionCount()));
-    target.setResourceCount(saturatingAdd(target.getResourceCount(), source.getResourceCount()));
-    target.setErrorCount(saturatingAdd(target.getErrorCount(), source.getErrorCount()));
-    target.setRequestCount(saturatingAdd(target.getRequestCount(), source.getRequestCount()));
-    target.setRequestErrorCount(
-        saturatingAdd(target.getRequestErrorCount(), source.getRequestErrorCount()));
-    target.setLongTaskCount(saturatingAdd(target.getLongTaskCount(), source.getLongTaskCount()));
-    target.setFrustrationCount(
-        saturatingAdd(target.getFrustrationCount(), source.getFrustrationCount()));
-    long traceSum = (long) target.getTraceCount() + source.getTraceCount();
-    target.setTraceCount(traceSum >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) traceSum);
+    EventCounting.merge(target, source);
 
     target.setLastEventTs(Math.max(target.getLastEventTs(), source.getLastEventTs()));
     target.setMaxEndTime(Math.max(target.getMaxEndTime(), source.getMaxEndTime()));
     target.setNormalCloseSeen(target.isNormalCloseSeen() || source.isNormalCloseSeen());
   }
 
-  private static long saturatingAdd(long left, long right) {
-    return left >= Long.MAX_VALUE - right ? Long.MAX_VALUE : left + right;
-  }
-
-  private static void truncateDisplayFields(ViewEventDocument stats, int maxChars) {
+  private static void truncateDisplayFields(ViewDocument stats, int maxChars) {
     if (maxChars <= 0) {
       return;
     }
@@ -377,6 +288,9 @@ public final class ViewAggregator {
     stats.setOs(truncate(stats.getOs(), maxChars));
     stats.setDeviceType(truncate(stats.getDeviceType(), maxChars));
     stats.setUserId(truncate(stats.getUserId(), maxChars));
+    stats.setUserExt1(truncate(stats.getUserExt1(), maxChars));
+    stats.setUserExt2(truncate(stats.getUserExt2(), maxChars));
+    stats.setUserExt3(truncate(stats.getUserExt3(), maxChars));
     stats.setNetworkType(truncate(stats.getNetworkType(), maxChars));
     stats.setViewName(truncate(stats.getViewName(), maxChars));
     stats.setUrlTemplate(truncate(stats.getUrlTemplate(), maxChars));
@@ -413,19 +327,19 @@ public final class ViewAggregator {
 
   @Nullable
   private static String strAttr(@Nullable Map<String, Object> attributes, String key) {
-    return SpanAttributeUtils.getAttributeStringTrimmed(attributes, key);
+    return SpanAttributes.getAttributeStringTrimmed(attributes, key);
   }
 
   @Nullable
   private static Long lngAttr(@Nullable Map<String, Object> attributes, String key) {
-    return SpanAttributeUtils.getAttributeLong(attributes, key);
+    return SpanAttributes.getAttributeLong(attributes, key);
   }
 
   private static void updateVitals(
-      ViewEventDocument stats, @Nullable Map<String, Object> attributes) {
+      ViewDocument stats, @Nullable Map<String, Object> attributes) {
     String metric =
-        SpanAttributeUtils.normalizeKey(
-            SpanAttributeUtils.getAttributeString(attributes, ATTR_VITAL_METRIC));
+        SpanAttributes.normalizeKey(
+            SpanAttributes.getAttributeString(attributes, ATTR_VITAL_METRIC));
     if (!isSupportedVital(metric)) {
       return;
     }

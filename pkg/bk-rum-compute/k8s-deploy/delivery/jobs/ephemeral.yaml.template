@@ -46,6 +46,9 @@ spec:
                 -Dexecution.checkpointing.dir=file:///opt/flink/state/checkpoints/bk-monitor-datalink-rum-precompute-ephemeral \
                 -Dexecution.checkpointing.savepoint-dir=file:///opt/flink/state/savepoints/bk-monitor-datalink-rum-precompute-ephemeral \
                 -Dexecution.checkpointing.incremental=true \
+                -Dmetrics.reporters=prom \
+                -Dmetrics.reporter.prom.factory.class=org.apache.flink.metrics.prometheus.PrometheusReporterFactory \
+                -Dmetrics.reporter.prom.port=9249 \
                 -Djobmanager.memory.process.size=2048m \
                 -Dtaskmanager.memory.process.size=4096m \
                 -Dtaskmanager.numberOfTaskSlots=2 \

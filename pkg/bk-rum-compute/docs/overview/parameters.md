@@ -1,12 +1,12 @@
 # 作业参数说明
 
-本文对应当前 `rum-compute` 的应用启动参数，默认值以源码为准。Session 和 View 按事件时间空闲 15 分钟关闭，默认最长 4 小时，关闭后默认保留 24 小时迟到归入。
-
-参数读取入口：[RumPrecomputeJob](../../src/main/java/com/tencent/bk/bkmonitor/rum/RumPrecomputeJob.java)、[RumJobConfig](../../src/main/java/com/tencent/bk/bkmonitor/rum/RumJobConfig.java) 和 [PrecalculateElasticsearchSink](../../src/main/java/com/tencent/bk/bkmonitor/rum/sink/PrecalculateElasticsearchSink.java)。本文不列举 Flink 集群自身的所有配置；状态后端、存储、内存、slot 和部署参数见 [部署](operation.md)。
+作业参数由 [RumJobConfig](../../src/main/java/com/tencent/bk/bkmonitor/rum/RumJobConfig.java) 解析，ES 连接参数见 [ElasticsearchSinkFactory](../../src/main/java/com/tencent/bk/bkmonitor/rum/sink/elasticsearch/ElasticsearchSinkFactory.java)。Flink 集群配置见[部署](operation.md)。
 
 ## 1. 配置加载与作业
 
-优先级从高到低：**命令行参数 → JSON 配置文件 → 代码默认值**。
+[RumPrecomputeJob](../../src/main/java/com/tencent/bk/bkmonitor/rum/RumPrecomputeJob.java) 按以下优先级加载配置（从高到低）
+
+**命令行参数 → JSON 配置文件 → 代码默认值**。
 
 - 命令行使用 `--key value`，例如 `--kafka.startup.mode earliest`。
 - `--config <path>` 读取扁平 JSON 对象；所有值必须是字符串，包括数值和布尔值，如 `"120"`、`"false"`。不支持嵌套对象、数组、JSON 数字或 JSON 布尔值。
@@ -57,8 +57,9 @@
 
 | 参数 | 默认值 | 单位 / 约束 | 说明 |
 | --- | --- | --- | --- |
-| `watermark.out-of-orderness.seconds` | `120`（2 分钟） | 秒，非负整数 | 有界乱序 Watermark 的滞后时长；不是事件接收时长的硬上限 |
+| `watermark.out-of-orderness.seconds` | `30` | 秒，非负整数 | 有界乱序 Watermark 的滞后时长；不是事件接收时长的硬上限 |
 | `watermark.idle.minutes` | `1` | 分钟，正整数 | 分区没有新记录后的等待时长。从未读到数据的分区标记为 idle；已经读到过数据的分区改为按处理时间推进 Watermark |
+| `metrics.watermark.out-of-orderness.seconds` | 未设置（复用全局） | 秒，非负整数，可选 | 指标 1 分钟滚动窗口独立的乱序滞后时长；配置后仅覆盖指标分支 Watermark，不影响 Session/View |
 
 Watermark 决定 Session/View 窗口何时关闭。有数据时 Watermark 停在最大事件时间减去乱序滞后。分区安静超过 `watermark.idle.minutes` 后，已有数据的分区继续按处理时间推进，因此没有后续数据时窗口也会关闭。反压期间不计入空闲。窗口关闭后是否还接收迟到事件，由下面的宽限期决定。
 
@@ -69,7 +70,7 @@ Watermark 决定 Session/View 窗口何时关闭。有数据时 Watermark 停在
 | 参数 | 默认值 | 单位 / 约束 | 说明 |
 | --- | --- | --- | --- |
 | `session.max-duration.hours` | `4` | 小时，正整数 | 从窗口内最早事件起算的最长时长。到达后同一 ID 另开一个窗口 |
-| `session.allowed-lateness.hours` | `24` | 小时，非负整数 | 窗口关闭后仍接受原窗口内迟到事件的时长。`0` 表示关闭后立即丢弃 |
+| `session.allowed-lateness.hours` | `2` | 小时，非负整数 | 窗口关闭后仍接受原窗口内迟到事件的时长。`0` 表示关闭后立即丢弃 |
 
 Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更新同一份结果；宽限结束后丢弃。没有后续数据时，水位按处理时间推进，窗口仍会关闭。
 
@@ -83,9 +84,10 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 | `checkpoint.timeout.ms` | `600000`（10 分钟） | 毫秒，至少 `10` | 单次 Checkpoint 允许的最长执行时间 |
 | `checkpoint.tolerable-failures` | `3` | 次，非负整数 | Flink Checkpoint 失败管理的容忍次数；`0` 表示不容忍，不是作业重启次数 |
 | `checkpoint.min-pause.ms` | `30000`（30 秒） | 毫秒，非负整数 | 下一次 Checkpoint 触发前的最小暂停；`0` 表示不额外暂停 |
+| `checkpoint.aligned-timeout.ms` | `30000`（30 秒） | 毫秒，非负整数 | 对齐超时后自动降级为 Unaligned Checkpoint；`0` 表示全程使用 Unaligned Checkpoint |
 | `checkpoint.storage.path` | 未设置 | Flink 文件系统 URI | 可选地覆盖本作业的 Checkpoint 存储目录，例如 `hdfs://hdfs-default/flink/checkpoints/rum`；未设置时沿用 Flink 集群配置 |
 
-入口固定启用 Flink `EXACTLY_ONCE` Checkpoint 模式。ES Sink 和迟到 Kafka Sink 使用 `AT_LEAST_ONCE` 投递，不能据此宣称整个外部存储链路具有 exactly-once 结果保证。
+入口固定启用 Flink `EXACTLY_ONCE` Checkpoint 模式，并默认开启 Unaligned Checkpoint（超 `checkpoint.aligned-timeout.ms` 自动降级）与 Buffer Debloating（`taskmanager.network.memory.buffer-debloat.enabled=true`）以缓解背压对 Checkpoint 的拖累。ES Sink、VictoriaMetrics Sink 和迟到 Kafka Sink 使用 `AT_LEAST_ONCE` 投递，不能据此宣称整个外部存储链路具有 exactly-once 结果保证。
 
 状态后端由部署方案配置；当前 Kubernetes 部署方案使用 RocksDB。JobFlow 默认使用 Pod `emptyDir` 保存 Checkpoint，Pod 被删除或重建后不能从该状态恢复。需要持久化恢复时，可选择 HA 共享 PV、HDFS、COS 或非 HA 本地 PV。设置 `checkpoint.storage.path` 后，本作业改用该 URI 并启用 filesystem checkpoint storage。使用 HDFS 时，运行集群必须提供 Hadoop 文件系统实现和 HDFS 客户端配置。恢复兼容性见 [恢复与升级](architecture.md#恢复与升级)。
 
@@ -93,7 +95,7 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 
 | 参数 | 默认值 | 类型 / 约束 | 说明 |
 | --- | --- | --- | --- |
-| `sink.type` | `es` | `es` / `elasticsearch` / `stdout` | Session 和 View 的主输出目标；前两个值等价 |
+| `sink.type` | `es` | `es` / `elasticsearch` / `stdout` | 主输出模式：`es`/`elasticsearch` 时 Session/View 写 ES 且指标分支写 VictoriaMetrics；`stdout` 时三路均打印到控制台 |
 | `late.sink.type` | `kafka` | `kafka` / `stdout` / `none` | Session 审计侧输出的目标；`none` 不注册审计 Sink |
 | `late.kafka.bootstrap.servers` | 继承输入 `kafka.bootstrap.servers` | 非空字符串 | 审计 Kafka 地址，可与输入 Kafka 不同 |
 | `late.kafka.topic` | `rum-events-late` | 非空字符串 | 审计 topic，需要可用的目标 topic |
@@ -147,7 +149,28 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 
 索引命名和日期规则由代码确定，见 [索引命名](../index-naming.md)。历史的 `sink.es.index*`、`view.es.index*` 和 `*.daily-index` 参数当前不被读取。TTL 也不控制 ES 已写文档的保留或删除。
 
-## 8. 客户端停止
+## 8. 指标写入（Prometheus Remote Write）
+
+`sink.type` 为 `es` 或 `elasticsearch` 时，[VictoriaMetricsSink](../../src/main/java/com/tencent/bk/bkmonitor/rum/sink/victoriametrics/VictoriaMetricsSink.java) 使用 Remote Write 1.0（Protobuf + Snappy）向 `sink.vm.url` 发送 HTTP POST 请求。
+
+| 参数 | 默认值 | 类型 / 约束 | 说明 |
+| --- | --- | --- | --- |
+| `sink.vm.url` | `http://localhost:4318/prometheus/write` | `http(s)` URL | Prometheus Remote Write 写入地址，按原样 URL 发送 `POST` 请求 |
+| `sink.vm.result-table-id` | 不设置 | 字符串，可选 | 配置后自动注入 `result_table_id` 标签 |
+| `sink.vm.token` | 不设置 | 字符串，可选 | 自定义鉴权令牌，通过 `X-BK-TOKEN` 请求头发送；可与 Basic / Bearer 认证共存 |
+| `sink.vm.username` / `sink.vm.password` | 不设置 | 字符串，可选 | HTTP Basic Auth（`Authorization`），须成对提供且与 `sink.vm.bearer-token` 互斥 |
+| `sink.vm.bearer-token` | 不设置 | 字符串，可选 | HTTP Bearer Token 认证（`Authorization`），与 `username`/`password` 互斥 |
+| `sink.vm.batch.max-size` | `2000` | 条，正整数 | 单批最大指标样本数（触发立即 flush） |
+| `sink.vm.batch.max-bytes` | `1048576`（1 MiB） | 字节，正整数 | 单次请求体最大字节数；超出或收到 HTTP `413` 时自动拆分多个请求写入（单条本身超限时单独发送） |
+| `sink.vm.batch.flush-interval-ms` | `2000`（2 秒） | 毫秒，正整数 | 定时 flush 间隔 |
+| `sink.vm.timeout-ms` | `15000`（15 秒） | 毫秒，正整数 | HTTP 连接与请求超时 |
+| `sink.vm.max-retries` | `3` | 次，非负整数 | 对 `429`/5xx/网络异常的最大重试次数（4xx 客户端错误不重试，`413` 触发自动拆分） |
+| `sink.vm.retry-delay-ms` | `500`（0.5 秒） | 毫秒，正整数 | 指数退避初始延迟（附带 ±30% 随机抖动，须不大于 `sink.vm.max-retry-delay-ms`） |
+| `sink.vm.max-retry-delay-ms` | `10000`（10 秒） | 毫秒，正整数 | 指数退避与 `Retry-After` 等待的最大封顶时长 |
+| `sink.vm.max-tag-length` | `512` | 字符，正整数 | 标签值最大长度，超出按安全字符边界截断 |
+| `sink.vm.timestamp-check.enabled` | `true` | 布尔值 | 是否拦截 `[now - 7d, now + 1d]` 之外的异常时间戳 |
+
+## 9. 客户端停止
 
 | 参数 | 默认值 | 单位 / 约束 | 说明 |
 | --- | --- | --- | --- |
@@ -156,7 +179,7 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 
 这两个参数用于附着运行客户端的关闭钩子。Web UI 提交分支不注册该钩子；独立集群的停止和恢复应使用 Flink CLI / REST，见 [部署](operation.md)。Savepoint 路径需要对执行保存的集群可写，不能仅在提交客户端存在。
 
-## 9. 配置示例
+## 10. 配置示例
 
 ### 本地观察结果
 
@@ -175,7 +198,9 @@ flink run \
 
 ### 写入 ES 并保留审计
 
-将以下扁平 JSON 保存为 `rum-config.json`，替换 Kafka/ES 地址。示例保留窗口、Watermark、Checkpoint 和批量写入的默认值；省略的参数使用本文列出的默认值。
+本例将迟到宽限期从默认 2 小时延长至 24 小时，页面体验指标的等待时间相应延长至 28 小时 15 分钟。
+
+将配置保存为 `rum-config.json`，按环境替换 Kafka、ES 和 Remote Write 地址。
 
 ```json
 {
@@ -185,7 +210,7 @@ flink run \
   "kafka.topic": "rum-events",
   "kafka.group.id": "rum-session-precompute",
   "kafka.startup.mode": "latest",
-  "watermark.out-of-orderness.seconds": "120",
+  "watermark.out-of-orderness.seconds": "30",
   "watermark.idle.minutes": "1",
   "session.max-duration.hours": "4",
   "session.allowed-lateness.hours": "24",
@@ -200,6 +225,8 @@ flink run \
   "sink.es.bulk.flush.interval.ms": "2000",
   "precalculate.dispersed-count": "5",
   "precalculate.es.cluster-id": "1",
+  "sink.vm.url": "http://bk-collector:4318/prometheus/write",
+  "sink.vm.result-table-id": "2_rum_metrics",
   "late.sink.type": "kafka",
   "late.kafka.topic": "rum-events-late"
 }
@@ -217,7 +244,7 @@ flink run \
 
 配置文件的环境变量占位符不会由当前 JSON 加载器自动展开。认证信息应由部署环境生成或挂载到配置文件中，不应把真实凭据写入示例或提交到仓库。
 
-## 10. 修改参数后的生效边界
+## 11. 修改参数后的生效边界
 
 - 修改文件不会更新正在运行的作业，需要重新提交或按发布流程恢复作业。
 - 旧窗口状态不兼容当前实现，不能直接从旧 savepoint 恢复。

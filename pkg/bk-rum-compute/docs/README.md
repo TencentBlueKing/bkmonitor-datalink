@@ -1,5 +1,11 @@
 # 文档目录
 
+|常见问题|文档|
+| --- | --- |
+|有哪些指标，如何查询？|[指标口径与查询示例](Precalculate-metrics.md)|
+|哪些标签可以筛选？|[维度对账](Precalculate-metrics-dimensions.md)|
+|如何新增 SQL 聚合？|[Flink SQL 设计与扩展](development.md)|
+
 ## 使用与维护
 
 | 文档 | 内容 |
@@ -18,7 +24,6 @@
 | [代码结构](overview/code_framework.md) | 包与主要类的职责 |
 | [SDK 字段（新版草稿）](RUM-SDK-Fields.md) | 新协议字段与 `[更新]`、`[删除]`、`[新增]` 标记 |
 | [Span 协议新版对照](RUM-Span-Protocol-Comparison.md) | 新语义约定与旧 SDK 字段文档的差异、迁移项和待确认问题 |
-| [SDK 源码快照](../sdk-source/open-telemetry-0.0.34/README.md) | `@blueking/open-telemetry` 0.0.34 发布源码说明 |
 | [SDK 字段 v1 归档](archive/RUM-SDK-Fields-v1.md) | 被新版文档替换的旧字段清单 |
 | [Span 清单](RUM-Span.md) | 上游事件类型 |
 | [Session 字段表](RUM-Session-Schema.csv) | 字段来源与定义 |

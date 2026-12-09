@@ -19,4 +19,4 @@
 
 同步主分支时优先 rebase，逐项解决冲突，不用整批 `ours` / `theirs` 覆盖。不要 force push 已合并的分支。
 
-发布分支合并后使用 `vX.Y.Z` 标签，并更新 [CHANGELOG](../../CHANGELOG.md)。
+发布分支合并后使用 `vX.Y.Z` 标签，并更新 `CHANGELOG.md`。

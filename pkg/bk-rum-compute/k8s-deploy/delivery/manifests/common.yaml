@@ -35,3 +35,35 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: bk-monitor-datalink-flink-application
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bk-rum-precompute-jm-metrics
+  namespace: blueking
+spec:
+  selector:
+    app: bk-monitor-datalink-rum-precompute-ephemeral
+    component: jobmanager
+    type: flink-native-kubernetes
+  ports:
+    - name: metrics
+      port: 9249
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bk-rum-precompute-tm-metrics
+  namespace: blueking
+spec:
+  selector:
+    app: bk-monitor-datalink-rum-precompute-ephemeral
+    component: taskmanager
+    type: flink-native-kubernetes
+  ports:
+    - name: metrics
+      port: 9249
+      targetPort: metrics
+      protocol: TCP

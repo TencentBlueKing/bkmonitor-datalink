@@ -9,25 +9,26 @@
 package com.tencent.bk.bkmonitor.rum;
 
 import com.tencent.bk.bkmonitor.rum.eventtime.IdleProgressWatermarks;
+import com.tencent.bk.bkmonitor.rum.identity.RumEntityKey;
+import com.tencent.bk.bkmonitor.rum.identity.RumEventIdentity;
+import com.tencent.bk.bkmonitor.rum.metrics.MetricsPipeline;
+import com.tencent.bk.bkmonitor.rum.model.MetricSample;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
-import com.tencent.bk.bkmonitor.rum.model.SessionEvent;
-import com.tencent.bk.bkmonitor.rum.model.ViewEventDocument;
-import com.tencent.bk.bkmonitor.rum.process.window.BoundedEventTimeSessionWindows;
-import com.tencent.bk.bkmonitor.rum.process.window.RumWindowProcessFunction;
-import com.tencent.bk.bkmonitor.rum.process.window.SessionSnapshotTrigger;
-import org.apache.flink.api.common.typeinfo.TypeInformation;
-import org.apache.flink.streaming.api.functions.ProcessFunction;
-import org.apache.flink.util.Collector;
-import org.apache.flink.util.OutputTag;
+import com.tencent.bk.bkmonitor.rum.model.SessionDocument;
+import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
 import com.tencent.bk.bkmonitor.rum.serde.RumEventDeserializationSchema;
 import com.tencent.bk.bkmonitor.rum.serde.RumEventSerializationSchema;
-import com.tencent.bk.bkmonitor.rum.sink.PrecalculateElasticsearchSink;
-import com.tencent.bk.bkmonitor.rum.utils.RumEntityKey;
-import com.tencent.bk.bkmonitor.rum.utils.RumEventIdentity;
-import com.tencent.bk.bkmonitor.rum.utils.TimeUtils;
+import com.tencent.bk.bkmonitor.rum.sink.elasticsearch.ElasticsearchSinkFactory;
+import com.tencent.bk.bkmonitor.rum.sink.victoriametrics.VictoriaMetricsSink;
+import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
+import com.tencent.bk.bkmonitor.rum.window.BoundedEventTimeSessionWindows;
+import com.tencent.bk.bkmonitor.rum.window.SessionSnapshotTrigger;
+import com.tencent.bk.bkmonitor.rum.window.SessionWindowFunctions;
+import com.tencent.bk.bkmonitor.rum.window.ViewWindowFunctions;
 import java.time.Duration;
-import java.util.Map;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
+import org.apache.flink.api.common.functions.OpenContext;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.connector.base.DeliveryGuarantee;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
@@ -35,27 +36,43 @@ import org.apache.flink.connector.kafka.sink.KafkaSinkBuilder;
 import org.apache.flink.connector.kafka.source.KafkaSource;
 import org.apache.flink.connector.kafka.source.KafkaSourceBuilder;
 import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsInitializer;
+import org.apache.flink.metrics.Counter;
+import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.ProcessFunction;
+import org.apache.flink.util.Collector;
+import org.apache.flink.util.OutputTag;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.clients.producer.ProducerConfig;
 
 /**
  * RUM 作业拓扑装配层。
  *
- * <p>两条分支共用同一架构：
+ * <p>单一 KafkaSource + Watermark 分流为 3 条独立窗口分支：
  *
  * <pre>
- *   Kafka -> watermark -> Session 过滤非法和缺身份事件，View 过滤缺 view.id
- *          -> keyBy(会话 / 视图 ID)
- *          -> event-time Session Window（15 分钟空闲，4 小时最长时长，关闭后可迟到归入）
+ *   Kafka(rum-events) + IdleProgressWatermarks
+ *     ├─ [1] Session 会话窗口分支
+ *     │      过滤缺 sessionId/时间 -> 缺身份事件侧输出审计
+ *     │      -> keyBy(biz, app, sessionId)
+ *     │      -> BoundedEventTimeSessionWindows(15m 空闲 / 4h 上限 / 1m 快照) -> ES / stdout
+ *     │
+ *     ├─ [2] View 会话窗口分支
+ *     │      过滤缺 view.id/时间
+ *     │      -> keyBy(biz, app, viewId)
+ *     │      -> BoundedEventTimeSessionWindows(15m 空闲 / 4h 上限 / 1m 快照) -> ES / stdout
+ *     │
+ *     └─ [3] 指标 1 分钟滚动窗口分支（Flink SQL）
+ *            资源和错误按分钟去重，页面开始事件直接计数 -> rum_events 视图
+ *            -> TUMBLE(1m) 多指标域聚合（API 请求 / 静态资源 / JS 异常 / PV / 分钟 UV / 页面体验 / 访问结果）-> VictoriaMetrics / stdout
  * </pre>
  */
 public final class RumJobTopology {
   private static final Duration SESSION_GAP = Duration.ofMinutes(15);
   private static final Duration SNAPSHOT_INTERVAL = Duration.ofMinutes(1);
-  static final OutputTag<RumEvent> AUDIT_EVENTS =
+  static final OutputTag<RumEvent> MISSING_IDENTITY_EVENTS =
       new OutputTag<>("missing-identity-events", TypeInformation.of(RumEvent.class));
 
   private RumJobTopology() {}
@@ -64,26 +81,22 @@ public final class RumJobTopology {
    * 装配完整作业 DAG。该方法只向 {@link StreamExecutionEnvironment} 注册算子，不执行或提交作业，因此可在单测中直接检查执行计划。
    */
   public static void build(StreamExecutionEnvironment env, RumJobConfig config) {
+    DataStream<RumEvent> events = buildSourceStream(env, config);
+
+    attachSessionWindowBranch(events, config);
+    attachViewWindowBranch(events, config);
+    attachMetricsBranch(env, events, config);
+  }
+
+  // ---- 0. 公共数据源与 Watermark ----
+
+  private static DataStream<RumEvent> buildSourceStream(
+      StreamExecutionEnvironment env, RumJobConfig config) {
     KafkaSource<RumEvent> source = createSource(config.kafka());
     WatermarkStrategy<RumEvent> watermarkStrategy = createWatermarkStrategy(config.watermark());
-    DataStream<RumEvent> events =
-        env.fromSource(source, watermarkStrategy, "rum-events-source")
-            .name("rum-events-source")
-            .uid("rum-events-source");
-
-    SingleOutputStreamOperator<RumEvent> sessionEvents = events
-        .filter(RumEvent::hasSessionAndTime)
-        .name("drop-malformed-events")
-        .uid("drop-malformed-events")
-        .process(new SessionIdentityFilter())
-        .name("drop-missing-identity")
-        .uid("drop-missing-identity");
-    writeDedupAuditSink(config, sessionEvents.getSideOutput(AUDIT_EVENTS));
-    SingleOutputStreamOperator<SessionEvent> sessions = buildSessionStream(sessionEvents, config);
-    writeSessionSink(config, sessions);
-
-    SingleOutputStreamOperator<ViewEventDocument> views = buildViewStream(events, config);
-    writeViewSink(config, views);
+    return env.fromSource(source, watermarkStrategy, "rum-events-source")
+        .name("rum-events-source")
+        .uid("rum-events-source");
   }
 
   private static KafkaSource<RumEvent> createSource(RumJobConfig.KafkaConfig config) {
@@ -96,7 +109,8 @@ public final class RumJobTopology {
             .setProperty("client.id.prefix", "rum-session-precompute-")
             .setProperty("fetch.min.bytes", Long.toString(config.fetchMinBytes()))
             .setProperty("fetch.max.wait.ms", Long.toString(config.fetchMaxWaitMs()))
-            .setProperty("max.partition.fetch.bytes", Long.toString(config.maxPartitionFetchBytes()))
+            .setProperty(
+                "max.partition.fetch.bytes", Long.toString(config.maxPartitionFetchBytes()))
             .setProperty("max.poll.records", Integer.toString(config.maxPollRecords()))
             .setProperty("receive.buffer.bytes", Integer.toString(config.receiveBufferBytes()))
             .setProperty("connections.max.idle.ms", Long.toString(config.connectionsMaxIdleMs()))
@@ -111,60 +125,17 @@ public final class RumJobTopology {
 
   private static WatermarkStrategy<RumEvent> createWatermarkStrategy(
       RumJobConfig.WatermarkConfig config) {
+    return createWatermarkStrategy(config.outOfOrdernessSeconds(), config.idleMinutes());
+  }
+
+  private static WatermarkStrategy<RumEvent> createWatermarkStrategy(
+      long outOfOrdernessSeconds, long idleMinutes) {
     // 有数据时按事件时间减乱序滞后。分区安静后，空分区标记 idle；已有数据的分区改按处理时间推进，
     // 否则没有后续记录时水位停住，事件时间窗口无法关闭。
     return IdleProgressWatermarks.<RumEvent>strategy(
-            Duration.ofSeconds(config.outOfOrdernessSeconds()),
-            Duration.ofMinutes(config.idleMinutes()))
+            Duration.ofSeconds(outOfOrdernessSeconds), Duration.ofMinutes(idleMinutes))
         // 事件时间在链路内为微秒；Flink watermark 域固定为毫秒，此处降精度对齐。
         .withTimestampAssigner((event, recordTimestamp) -> event.getEventTime() / TimeUtils.US_TO_MS);
-  }
-
-  private static SingleOutputStreamOperator<SessionEvent> buildSessionStream(
-      DataStream<RumEvent> events, RumJobConfig config) {
-    return events
-        .keyBy(event -> RumEntityKey.of(event.getSpan(), sessionIdOf(event)))
-        .window(sessionWindows(config))
-        .allowedLateness(config.window().allowedLateness())
-        .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
-        .aggregate(
-            new RumWindowProcessFunction.SessionAggregateFunction(config.maxStringChars()),
-            new RumWindowProcessFunction.SessionWindowFunction())
-        .name("session-precompute")
-        .uid("session-session-window");
-  }
-
-  private static SingleOutputStreamOperator<ViewEventDocument> buildViewStream(
-      DataStream<RumEvent> events, RumJobConfig config) {
-    return events
-        .filter(RumEventDedupTopologyFilters::hasViewIdAndTime)
-        .name("filter-view-events")
-        .uid("filter-view-events")
-        .keyBy(event -> RumEntityKey.of(event.getSpan(), viewIdOf(event)))
-        .window(sessionWindows(config))
-        .allowedLateness(config.window().allowedLateness())
-        .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
-        .aggregate(
-            new RumWindowProcessFunction.ViewAggregateFunction(config.maxStringChars()),
-            new RumWindowProcessFunction.ViewWindowFunction())
-        .name("view-precompute")
-        .uid("view-session-window");
-  }
-
-  private static BoundedEventTimeSessionWindows sessionWindows(RumJobConfig config) {
-    return BoundedEventTimeSessionWindows.of(SESSION_GAP, config.window().maxDuration());
-  }
-
-  /** 提取归一化后的 sessionId；调用前须通过 {@link RumEvent#hasSessionAndTime} 过滤。 */
-  private static String sessionIdOf(RumEvent event) {
-    String sessionId = event.getSessionId();
-    return sessionId == null ? "" : sessionId.trim();
-  }
-
-  /** 提取归一化后的 view.id；调用前须通过 {@link RumEventDedupTopologyFilters#hasViewIdAndTime} 过滤。 */
-  private static String viewIdOf(RumEvent event) {
-    Object viewId = event.getSpan().getAttributes().get("view.id");
-    return viewId == null ? "" : viewId.toString().trim();
   }
 
   /** Kafka 启动位点:latest / earliest / committed 三选一,缺省 latest。 */
@@ -178,11 +149,38 @@ public final class RumJobTopology {
     return OffsetsInitializer.latest();
   }
 
+  // ---- 1. Session 会话窗口分支（15m 空闲 / 4h 上限 / 1m 快照 -> ES + 缺身份审计侧输出）----
+
+  private static void attachSessionWindowBranch(DataStream<RumEvent> events, RumJobConfig config) {
+    SingleOutputStreamOperator<RumEvent> sessionEvents =
+        events
+            .filter(RumEvent::hasSessionAndTime)
+            .name("session-filter-malformed")
+            .uid("drop-malformed-events")
+            .process(new SessionIdentityFilter())
+            .name("session-audit-missing-identity")
+            .uid("drop-missing-identity");
+    writeMissingIdentityAuditSink(config, sessionEvents.getSideOutput(MISSING_IDENTITY_EVENTS));
+
+    SingleOutputStreamOperator<SessionDocument> sessions =
+        sessionEvents
+            .keyBy(event -> RumEntityKey.of(event.getSpan(), event.sessionIdForKey()))
+            .window(sessionWindows(config))
+            .allowedLateness(config.window().allowedLateness())
+            .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
+            .aggregate(
+                new SessionWindowFunctions.SessionAggregateFunction(config.maxStringChars()),
+                new SessionWindowFunctions.SessionWindowFunction(emittedStateTtl(config)))
+            .name(windowOperatorName("session-window", config))
+            .uid("session-session-window");
+    writeSessionSink(config, sessions);
+  }
+
   private static void writeSessionSink(
-      RumJobConfig config, SingleOutputStreamOperator<SessionEvent> sessions) {
+      RumJobConfig config, SingleOutputStreamOperator<SessionDocument> sessions) {
     if (config.sinkMode() == RumJobConfig.SinkMode.ELASTICSEARCH) {
       sessions
-          .sinkTo(PrecalculateElasticsearchSink.forSession(config.rawParameters()))
+          .sinkTo(ElasticsearchSinkFactory.forSession(config.rawParameters()))
           .name("session-precalculate-es-sink")
           .uid("session-precalculate-es-sink");
       return;
@@ -190,8 +188,7 @@ public final class RumJobTopology {
     sessions.print("session-precalculate").uid("session-precalculate-stdout-sink");
   }
 
-  private static void writeDedupAuditSink(
-      RumJobConfig config, DataStream<RumEvent> audit) {
+  private static void writeMissingIdentityAuditSink(RumJobConfig config, DataStream<RumEvent> audit) {
     if (config.lateSinkMode() == RumJobConfig.LateSinkMode.KAFKA) {
       KafkaSinkBuilder<RumEvent> builder =
           KafkaSink.<RumEvent>builder()
@@ -206,7 +203,10 @@ public final class RumJobTopology {
               // 关闭它可兼容开启旧消息格式（log.message.format.version < 0.11.0）或未授予 IDEMPOTENT_WRITE 权限的 Kafka 0.11 集群。
               .setProperty(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "false");
       config.lateKafkaAuth().toClientProperties().forEach(builder::setProperty);
-      audit.sinkTo(builder.build()).name("late-events-kafka-sink").uid("late-events-kafka-sink");
+      audit
+          .sinkTo(builder.build())
+          .name("session-audit-kafka-sink")
+          .uid("late-events-kafka-sink");
       return;
     }
     if (config.lateSinkMode() == RumJobConfig.LateSinkMode.STDOUT) {
@@ -215,11 +215,31 @@ public final class RumJobTopology {
     // NONE 模式故意不注册 sink。
   }
 
+  // ---- 2. View 会话窗口分支（15m 空闲 / 4h 上限 / 1m 快照 -> ES）----
+
+  private static void attachViewWindowBranch(DataStream<RumEvent> events, RumJobConfig config) {
+    SingleOutputStreamOperator<ViewDocument> views =
+        events
+            .filter(WindowInputFilters::hasViewIdAndTime)
+            .name("view-filter-events")
+            .uid("filter-view-events")
+            .keyBy(event -> RumEntityKey.of(event.getSpan(), event.viewId()))
+            .window(sessionWindows(config))
+            .allowedLateness(config.window().allowedLateness())
+            .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
+            .aggregate(
+                new ViewWindowFunctions.ViewAggregateFunction(config.maxStringChars()),
+                new ViewWindowFunctions.ViewWindowFunction(emittedStateTtl(config)))
+            .name(windowOperatorName("view-window", config))
+            .uid("view-session-window");
+    writeViewSink(config, views);
+  }
+
   private static void writeViewSink(
-      RumJobConfig config, SingleOutputStreamOperator<ViewEventDocument> views) {
+      RumJobConfig config, SingleOutputStreamOperator<ViewDocument> views) {
     if (config.sinkMode() == RumJobConfig.SinkMode.ELASTICSEARCH) {
       views
-          .sinkTo(PrecalculateElasticsearchSink.forView(config.rawParameters()))
+          .sinkTo(ElasticsearchSinkFactory.forView(config.rawParameters()))
           .name("view-precalculate-es-sink")
           .uid("view-precalculate-es-sink");
       return;
@@ -227,22 +247,99 @@ public final class RumJobTopology {
     views.print("view-precalculate").uid("view-precalculate-stdout-sink");
   }
 
+  // ---- 3. 指标 1 分钟滚动窗口分支（Flink SQL TUMBLE 1m -> VictoriaMetrics）----
+
+  private static void attachMetricsBranch(
+      StreamExecutionEnvironment env, DataStream<RumEvent> events, RumJobConfig config) {
+    DataStream<RumEvent> metricsInput = events;
+    Long metricsOutOfOrderness = config.watermark().metricsOutOfOrdernessSeconds();
+    if (metricsOutOfOrderness != null) {
+      metricsInput =
+          events
+              .assignTimestampsAndWatermarks(
+                  createWatermarkStrategy(metricsOutOfOrderness, config.watermark().idleMinutes()))
+              .name("metrics-watermark(" + metricsOutOfOrderness + "s-ooo)")
+              .uid("metrics-watermark");
+    }
+    DataStream<MetricSample> metrics =
+        MetricsPipeline.build(
+            env,
+            metricsInput,
+            config.maxStringChars(),
+            SESSION_GAP,
+            config.window().maxDuration(),
+            config.window().allowedLateness());
+    writeMetricsSink(config, metrics);
+  }
+
+  private static void writeMetricsSink(RumJobConfig config, DataStream<MetricSample> metrics) {
+    if (config.sinkMode() == RumJobConfig.SinkMode.ELASTICSEARCH) {
+      metrics
+          .sinkTo(new VictoriaMetricsSink(config.victoriaMetrics()))
+          .name("metrics-remote-write-sink")
+          .uid("sql-metrics-vm-sink");
+      return;
+    }
+    metrics.print("sql-metrics").uid("sql-metrics-stdout-sink");
+  }
+
+  // ---- Session / View 共享窗口工具与入口过滤器 ----
+
+  static String windowOperatorName(String prefix, RumJobConfig config) {
+    return prefix
+        + "("
+        + SESSION_GAP.toMinutes()
+        + "m-idle,"
+        + config.window().maxDurationHours()
+        + "h-max,"
+        + config.window().allowedLatenessHours()
+        + "h-late)";
+  }
+
+  private static BoundedEventTimeSessionWindows sessionWindows(RumJobConfig config) {
+    return BoundedEventTimeSessionWindows.of(SESSION_GAP, config.window().maxDuration());
+  }
+
+  private static Duration viewRetention(RumJobConfig config) {
+    return config.window().maxDuration().plus(SESSION_GAP).plus(config.window().allowedLateness());
+  }
+
+  /** 发射计数状态的兜底 TTL，覆盖窗口最长存活期（maxDuration + gap + allowedLateness）及 1h 缓冲。 */
+  private static Duration emittedStateTtl(RumJobConfig config) {
+    return viewRetention(config).plusHours(1);
+  }
+
   private static final class SessionIdentityFilter extends ProcessFunction<RumEvent, RumEvent> {
     private static final long serialVersionUID = 1L;
+    private transient Counter validIdentityCounter;
+    private transient Counter missingIdentityCounter;
+
+    @Override
+    public void open(OpenContext openContext) {
+      MetricGroup group = getRuntimeContext().getMetricGroup().addGroup("session");
+      this.validIdentityCounter = group.counter("valid_identity_events");
+      this.missingIdentityCounter = group.counter("missing_identity_events");
+    }
 
     @Override
     public void processElement(RumEvent event, Context context, Collector<RumEvent> out) {
-      if (!RumEventDedupTopologyFilters.hasFullEventIdentity(event)) {
-        context.output(AUDIT_EVENTS, event);
+      if (!WindowInputFilters.hasFullEventIdentity(event)) {
+        if (missingIdentityCounter != null) {
+          missingIdentityCounter.inc();
+        }
+        context.output(MISSING_IDENTITY_EVENTS, event);
         return;
+      }
+      if (validIdentityCounter != null) {
+        validIdentityCounter.inc();
       }
       out.collect(event);
     }
   }
 
   /** 窗口入口过滤器：view.id 存在，或 Session 事件身份完整。 */
-  static final class RumEventDedupTopologyFilters {
-    private RumEventDedupTopologyFilters() {}
+  static final class WindowInputFilters {
+    private WindowInputFilters() {}
 
     /** 事件身份（bkBizId + appName + traceId + spanId）全部存在。缺任一字段的 Session 事件进入审计侧输出。 */
     static boolean hasFullEventIdentity(RumEvent event) {
@@ -256,15 +353,7 @@ public final class RumJobTopology {
 
     /** 判定是否为带 view.id 的 span。 */
     static boolean hasViewId(RumEvent event) {
-      if (event == null || event.getSpan() == null) {
-        return false;
-      }
-      Map<String, Object> attrs = event.getSpan().getAttributes();
-      if (attrs == null) {
-        return false;
-      }
-      Object viewId = attrs.get("view.id");
-      return viewId != null && !viewId.toString().trim().isEmpty();
+      return event != null && !event.viewId().isEmpty();
     }
   }
 }

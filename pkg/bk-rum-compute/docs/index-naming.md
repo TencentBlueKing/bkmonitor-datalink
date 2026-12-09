@@ -1,6 +1,6 @@
 # 索引命名
 
-`rum-compute` 为 Session 和 View 分别生成预计算索引。名称由 `PrecalculateFamily` 和 `NamingPolicy` 生成，需与 BK-Monitor 的存储配置一致。
+`rum-compute` 为 Session 和 View 分别生成预计算索引。名称由 `IndexFamily` 和 `IndexNamingPolicy` 生成，需与 BK-Monitor 的存储配置一致。
 
 ## 索引与分表
 
@@ -12,7 +12,7 @@
 - `N` 从 1 开始，分表数由 `precalculate.dispersed-count` 设置，默认 5。
 - 日期使用 UTC，在窗口首次事件创建状态时确定，之后不随乱序事件变化。
 - 逻辑表名中的 `.` 转为 `_` 后得到索引集名称。
-- `NamingPolicy.searchPattern` 返回 `{indexSet}*`，用于存储侧读名称。直接查询作业写入的物理索引时，需使用包含 `write_` 日期前缀的模式。
+- `IndexNamingPolicy.searchPattern` 返回 `{indexSet}*`，用于存储侧读名称。直接查询作业写入的物理索引时，需使用包含 `write_` 日期前缀的模式。
 
 分表选择使用 Rendezvous Hash，对各候选节点计算 SHA-1 权重并取最大值：
 
@@ -34,7 +34,7 @@ _id       = hex_lowercase(SHA-256(UTF-8(entityKey))) + ":" + window_id
 
 `entityId` 为 Session ID 或 View ID。长度按 Java `String.length()` 计算，编码由 `RumEntityKey` 实现，身份字段不修剪或截断。
 
-`window_id` 为窗口创建时生成的 UUID，随状态保存。同一窗口的快照复用 ID；重开窗口使用新 ID。该字段不参与聚合分组或分表选择。
+`window_id` 取累加器收到的第一条事件的时间（毫秒），随状态保存。更早的事件乱序到达时不改写 ID。窗口合并保留先创建的累加器的 ID。该字段不参与分组或分表。
 
 ## 查询与模板
 

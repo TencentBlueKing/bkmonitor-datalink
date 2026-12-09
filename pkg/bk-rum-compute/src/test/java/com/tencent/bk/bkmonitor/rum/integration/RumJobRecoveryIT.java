@@ -61,7 +61,8 @@ class RumJobRecoveryIT {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String INDEX_PATTERN = "write_*_rum_global_*_precalculate_auto_*";
     private static final long FIRST_EVENT_US = Instant.parse("2020-01-02T00:00:01Z").toEpochMilli() * 1_000;
-    private static final long LATE_EVENT_US = FIRST_EVENT_US - Duration.ofDays(1).toMillis() * 1_000;
+    // 跨过 UTC 午夜和默认 30 秒乱序容忍时间，同时保持在 15 分钟的会话间隔内。
+    private static final long LATE_EVENT_US = FIRST_EVENT_US - Duration.ofMinutes(1).toMillis() * 1_000;
     private static final List<Integer> TENANTS = List.of(42, 43);
 
     @TempDir
@@ -101,7 +102,9 @@ class RumJobRecoveryIT {
         String auditTopic = topic + "-late";
         try (Admin admin = Admin.create(Map.of("bootstrap.servers", broker))) {
             admin.createTopics(List.of(
-                    new NewTopic(topic, 2, (short) 1), new NewTopic(auditTopic, 1, (short) 1))).all().get();
+                    new NewTopic(topic, 2, (short) 1),
+                    // 审计消息沿用 2020 年的事件时间，避免 Kafka 在恢复校验前将其按过期消息清理。
+                    new NewTopic(auditTopic, 1, (short) 1).configs(Map.of("retention.ms", "-1")))).all().get();
         }
         Configuration configuration = new Configuration();
         configuration.set(CheckpointingOptions.CHECKPOINT_STORAGE, "filesystem");
@@ -241,7 +244,11 @@ class RumJobRecoveryIT {
             documents.clear();
             Request refresh = new Request("POST", "/" + INDEX_PATTERN + "/_refresh");
             refresh.addParameter("allow_no_indices", "true");
-            es.performRequest(refresh);
+            // 首次写入会自动建索引，分片尚未就绪时直接搜索可能返回 503。
+            JsonNode shards = JSON.readTree(es.performRequest(refresh).getEntity().getContent()).path("_shards");
+            if (shards.path("successful").asInt() == 0) {
+                return false;
+            }
             Request search = new Request("GET", "/" + INDEX_PATTERN + "/_search");
             search.addParameter("size", "100");
             JsonNode hits = JSON.readTree(es.performRequest(search).getEntity().getContent()).path("hits");

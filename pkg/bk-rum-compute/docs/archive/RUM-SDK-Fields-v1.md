@@ -1,6 +1,6 @@
 # RUM 字段协议
 
-上游 SDK 字段参考 [Telemetry 文档](https://bk-rum-wiki.vercel.app/reference/telemetry)。网关消息格式见 [数据流](overview/architecture.md#输入)，本作业的 Elasticsearch 输出见 [预计算字段](Precalculate-index-fields.md)。
+上游 SDK 字段参考 [Telemetry 文档](https://bk-rum-wiki.vercel.app/reference/telemetry)。网关消息格式见 [数据流](../overview/architecture.md#输入)，本作业的 Elasticsearch 输出见 [预计算字段](../Precalculate-index-fields.md)。
 
 ## 1. OTLP Span Envelope 字段
 
@@ -124,7 +124,7 @@ Resource 字段描述 SDK、应用和运行环境，同一 SDK 实例的 Span �
 
 ## 5. 内置 Span 清单
 
-见 [Span 清单](RUM-Span.md)。
+见 [Span 清单](../RUM-Span.md)。
 
 ## 6. Session 字段
 

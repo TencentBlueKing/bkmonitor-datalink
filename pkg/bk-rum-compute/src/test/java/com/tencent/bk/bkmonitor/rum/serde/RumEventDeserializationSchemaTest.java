@@ -22,6 +22,26 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class RumEventDeserializationSchemaTest {
 
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "{\"items\":[{\"attributes\":{\"session.id\":\" S \",\"span_type\":\" Long-Task \",\"view.id\":\" V \"}}]}",
+      "{\"session_id\":\" S \",\"span_type\":\" Long-Task \",\"attributes\":{\"view.id\":\" V \"}}",
+      "{\"sessionId\":\" S \",\"spanType\":\" Long-Task \",\"span\":{\"attributes\":{"
+          + "\"session.id\":\"other\",\"span_type\":\"error\",\"view.id\":\" V \"}}}"
+  })
+  void normalizesCommonFieldsBeforeFanOut(String json) throws Exception {
+    List<RumEvent> events =
+        new RumEventDeserializationSchema().deserializeMany(json.getBytes(StandardCharsets.UTF_8));
+
+    assertThat(events).singleElement().satisfies(event -> {
+      assertThat(event.getSessionId()).isEqualTo(" S ");
+      assertThat(event.sessionIdForKey()).isEqualTo("S");
+      assertThat(event.getSpanType()).isEqualTo("long_task");
+      assertThat(event.getViewId()).isEqualTo("V");
+      assertThat(event.getSpan().getAttributes()).containsEntry("view.id", " V ");
+    });
+  }
+
   @Test
   void reportsMalformedMapFieldPath() {
     ObjectMapper mapper = new ObjectMapper();

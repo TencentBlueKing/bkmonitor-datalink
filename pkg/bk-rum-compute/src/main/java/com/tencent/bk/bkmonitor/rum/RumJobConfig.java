@@ -8,7 +8,8 @@
 // specific language governing permissions and limitations under the License.
 package com.tencent.bk.bkmonitor.rum;
 
-import com.tencent.bk.bkmonitor.rum.utils.TimeUtils;
+import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
+import java.net.URI;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -30,6 +31,8 @@ public final class RumJobConfig {
 
   /** KafkaSource 默认每 5 分钟发现一次新增 partition；在 builder 中显式传递，避免依赖隐式默认值。 */
   private static final long DEFAULT_PARTITION_DISCOVERY_INTERVAL_MS = 300_000L;
+  private static final String DEFAULT_VM_URL = "http://localhost:4318/prometheus/write";
+  private static final int DEFAULT_VM_BATCH_MAX_BYTES = 1_048_576;
 
   /** Kafka Source 初始 offset 策略；用 enum 防止拓扑层继续比较原始字符串。 */
   public enum StartupMode {
@@ -44,7 +47,7 @@ public final class RumJobConfig {
     STDOUT
   }
 
-  /** 迟到事件可独立选择 Kafka、丢弃或调试输出。 */
+  /** 身份缺失的审计事件可独立选择 Kafka、丢弃或调试输出。 */
   public enum LateSinkMode {
     KAFKA,
     NONE,
@@ -65,6 +68,7 @@ public final class RumJobConfig {
   private final String lateKafkaBootstrapServers;
   private final String lateKafkaTopic;
   private final KafkaAuthConfig lateKafkaAuth;
+  private final VictoriaMetricsConfig victoriaMetrics;
   private final ShutdownConfig shutdown;
 
   private RumJobConfig(
@@ -81,6 +85,7 @@ public final class RumJobConfig {
       String lateKafkaBootstrapServers,
       String lateKafkaTopic,
       KafkaAuthConfig lateKafkaAuth,
+      VictoriaMetricsConfig victoriaMetrics,
       ShutdownConfig shutdown) {
     this.rawParameters = rawParameters;
     this.jobName = jobName;
@@ -95,6 +100,7 @@ public final class RumJobConfig {
     this.lateKafkaBootstrapServers = lateKafkaBootstrapServers;
     this.lateKafkaTopic = lateKafkaTopic;
     this.lateKafkaAuth = lateKafkaAuth;
+    this.victoriaMetrics = victoriaMetrics;
     this.shutdown = shutdown;
   }
 
@@ -141,13 +147,14 @@ public final class RumJobConfig {
                 DEFAULT_PARTITION_DISCOVERY_INTERVAL_MS),
             kafkaAuth);
 
-    // interval/timeout 必须为正；容忍次数和最小间隔允许显式设为 0。
+    // interval/timeout 必须为正；容忍次数、最小间隔和对齐超时允许显式设为 0。
     CheckpointConfig checkpoint =
         new CheckpointConfig(
             positiveLong(parameters, "checkpoint.interval.ms", TimeUtils.MINUTE_TO_MS),
             positiveLong(parameters, "checkpoint.timeout.ms", 600_000L),
             nonNegativeInt(parameters, "checkpoint.tolerable-failures", 3),
             nonNegativeLong(parameters, "checkpoint.min-pause.ms", 30_000L),
+            nonNegativeLong(parameters, "checkpoint.aligned-timeout.ms", 30_000L),
             parameters.has("checkpoint.storage.path")
                 ? requireNonBlank(parameters, "checkpoint.storage.path")
                 : null);
@@ -175,20 +182,84 @@ public final class RumJobConfig {
         checkpoint,
         kafka,
         new WatermarkConfig(
-            nonNegativeLong(parameters, "watermark.out-of-orderness.seconds", 120L),
-            positiveLong(parameters, "watermark.idle.minutes", 1L)),
+            nonNegativeLong(parameters, "watermark.out-of-orderness.seconds", 30L),
+            positiveLong(parameters, "watermark.idle.minutes", 1L),
+            parameters.has("metrics.watermark.out-of-orderness.seconds")
+                ? requireNonNegativeLong(parameters, "metrics.watermark.out-of-orderness.seconds")
+                : null),
         new WindowConfig(
             positiveLong(parameters, "session.max-duration.hours", 4L),
-            nonNegativeLong(parameters, "session.allowed-lateness.hours", 24L)),
+            nonNegativeLong(parameters, "session.allowed-lateness.hours", 2L)),
         maxStringChars,
         sinkMode(parameters.get("sink.type", "es")),
         lateSinkMode,
         lateBootstrapServers,
         lateTopic,
         lateKafkaAuth,
+        parseVictoriaMetricsConfig(parameters),
         new ShutdownConfig(
             positiveLong(parameters, "shutdown.timeout.seconds", 30L),
             trimToNull(parameters.get("shutdown.savepoint.path", null))));
+  }
+
+  private static VictoriaMetricsConfig parseVictoriaMetricsConfig(ParameterTool parameters) {
+    String url = nonBlank(parameters.get("sink.vm.url", DEFAULT_VM_URL), "sink.vm.url");
+    validateHttpUri("sink.vm.url", url);
+    String resultTableId = trimToNull(parameters.get("sink.vm.result-table-id", null));
+    String token = trimToNull(parameters.get("sink.vm.token", null));
+    String username = trimToNull(parameters.get("sink.vm.username", null));
+    String password = trimToNull(parameters.get("sink.vm.password", null));
+    String bearerToken = trimToNull(parameters.get("sink.vm.bearer-token", null));
+    if (bearerToken != null && (username != null || password != null)) {
+      throw new IllegalArgumentException(
+          "sink.vm.bearer-token cannot be combined with sink.vm.username/sink.vm.password");
+    }
+    if ((username == null) != (password == null)) {
+      throw new IllegalArgumentException(
+          "sink.vm.username and sink.vm.password must be provided together");
+    }
+    long retryDelayMs = positiveLong(parameters, "sink.vm.retry-delay-ms", 500L);
+    long maxRetryDelayMs = positiveLong(parameters, "sink.vm.max-retry-delay-ms", 10_000L);
+    if (retryDelayMs > maxRetryDelayMs) {
+      throw new IllegalArgumentException(
+          "sink.vm.retry-delay-ms ("
+              + retryDelayMs
+              + ") must not exceed sink.vm.max-retry-delay-ms ("
+              + maxRetryDelayMs
+              + ")");
+    }
+    return new VictoriaMetricsConfig(
+        url,
+        resultTableId,
+        token,
+        username,
+        password,
+        bearerToken,
+        positiveInt(parameters, "sink.vm.batch.max-size", 2000),
+        positiveInt(parameters, "sink.vm.batch.max-bytes", DEFAULT_VM_BATCH_MAX_BYTES),
+        positiveLong(parameters, "sink.vm.batch.flush-interval-ms", 2000L),
+        positiveLong(parameters, "sink.vm.timeout-ms", 15_000L),
+        nonNegativeInt(parameters, "sink.vm.max-retries", 3),
+        retryDelayMs,
+        maxRetryDelayMs,
+        positiveInt(parameters, "sink.vm.max-tag-length", 512),
+        parameters.getBoolean("sink.vm.timestamp-check.enabled", true));
+  }
+
+  private static void validateHttpUri(String key, String raw) {
+    URI uri;
+    try {
+      uri = URI.create(raw);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(key + " is not a valid URI: " + raw, e);
+    }
+    String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+    if ((!"http".equals(scheme) && !"https".equals(scheme))
+        || uri.getHost() == null
+        || uri.getHost().isEmpty()) {
+      throw new IllegalArgumentException(
+          key + " must be a valid http(s) URL with host: " + raw);
+    }
   }
 
   /** 严格解析启动模式，拼写错误不再静默退化为 latest。 */
@@ -429,6 +500,20 @@ public final class RumJobConfig {
     return value;
   }
 
+  private static long requireNonNegativeLong(ParameterTool parameters, String key) {
+    String raw = requireNonBlank(parameters, key);
+    long value;
+    try {
+      value = Long.parseLong(raw);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(key + " must be a non-negative integer: " + raw, e);
+    }
+    if (value < 0L) {
+      throw new IllegalArgumentException(key + " must not be negative: " + value);
+    }
+    return value;
+  }
+
   public ParameterTool rawParameters() {
     return rawParameters;
   }
@@ -483,6 +568,10 @@ public final class RumJobConfig {
     return lateKafkaAuth;
   }
 
+  public VictoriaMetricsConfig victoriaMetrics() {
+    return victoriaMetrics;
+  }
+
   public ShutdownConfig shutdown() {
     return shutdown;
   }
@@ -493,6 +582,7 @@ public final class RumJobConfig {
     private final long timeoutMs;
     private final int tolerableFailures;
     private final long minPauseMs;
+    private final long alignedTimeoutMs;
     @Nullable private final String storagePath;
 
     private CheckpointConfig(
@@ -500,11 +590,13 @@ public final class RumJobConfig {
         long timeoutMs,
         int tolerableFailures,
         long minPauseMs,
+        long alignedTimeoutMs,
         @Nullable String storagePath) {
       this.intervalMs = intervalMs;
       this.timeoutMs = timeoutMs;
       this.tolerableFailures = tolerableFailures;
       this.minPauseMs = minPauseMs;
+      this.alignedTimeoutMs = alignedTimeoutMs;
       this.storagePath = storagePath;
     }
 
@@ -522,6 +614,10 @@ public final class RumJobConfig {
 
     public long minPauseMs() {
       return minPauseMs;
+    }
+
+    public long alignedTimeoutMs() {
+      return alignedTimeoutMs;
     }
 
     /** 可选的 Checkpoint 目录 URI；为 {@code null} 时沿用 Flink 集群配置。 */
@@ -723,10 +819,15 @@ public final class RumJobConfig {
   public static final class WatermarkConfig {
     private final long outOfOrdernessSeconds;
     private final long idleMinutes;
+    @Nullable private final Long metricsOutOfOrdernessSeconds;
 
-    private WatermarkConfig(long outOfOrdernessSeconds, long idleMinutes) {
+    private WatermarkConfig(
+        long outOfOrdernessSeconds,
+        long idleMinutes,
+        @Nullable Long metricsOutOfOrdernessSeconds) {
       this.outOfOrdernessSeconds = outOfOrdernessSeconds;
       this.idleMinutes = idleMinutes;
+      this.metricsOutOfOrdernessSeconds = metricsOutOfOrdernessSeconds;
     }
 
     public long outOfOrdernessSeconds() {
@@ -735,6 +836,12 @@ public final class RumJobConfig {
 
     public long idleMinutes() {
       return idleMinutes;
+    }
+
+    /** 指标 1 分钟滚动窗口独立的乱序容忍秒数；为 {@code null} 时复用全局 {@link #outOfOrdernessSeconds()}。 */
+    @Nullable
+    public Long metricsOutOfOrdernessSeconds() {
+      return metricsOutOfOrdernessSeconds;
     }
   }
 
@@ -756,6 +863,124 @@ public final class RumJobConfig {
     @Nullable
     public String savepointPath() {
       return savepointPath;
+    }
+  }
+
+  /** SQL 指标分支写入 Prometheus Remote Write 1.0（Protobuf + Snappy）的配置。 */
+  public static final class VictoriaMetricsConfig {
+    private final String url;
+    @Nullable private final String resultTableId;
+    @Nullable private final String token;
+    @Nullable private final String username;
+    @Nullable private final String password;
+    @Nullable private final String bearerToken;
+    private final int batchMaxSize;
+    private final int batchMaxBytes;
+    private final long batchFlushIntervalMs;
+    private final long timeoutMs;
+    private final int maxRetries;
+    private final long retryDelayMs;
+    private final long maxRetryDelayMs;
+    private final int maxTagLength;
+    private final boolean timestampCheckEnabled;
+
+    private VictoriaMetricsConfig(
+        String url,
+        @Nullable String resultTableId,
+        @Nullable String token,
+        @Nullable String username,
+        @Nullable String password,
+        @Nullable String bearerToken,
+        int batchMaxSize,
+        int batchMaxBytes,
+        long batchFlushIntervalMs,
+        long timeoutMs,
+        int maxRetries,
+        long retryDelayMs,
+        long maxRetryDelayMs,
+        int maxTagLength,
+        boolean timestampCheckEnabled) {
+      this.url = url;
+      this.resultTableId = resultTableId;
+      this.token = token;
+      this.username = username;
+      this.password = password;
+      this.bearerToken = bearerToken;
+      this.batchMaxSize = batchMaxSize;
+      this.batchMaxBytes = batchMaxBytes;
+      this.batchFlushIntervalMs = batchFlushIntervalMs;
+      this.timeoutMs = timeoutMs;
+      this.maxRetries = maxRetries;
+      this.retryDelayMs = retryDelayMs;
+      this.maxRetryDelayMs = maxRetryDelayMs;
+      this.maxTagLength = maxTagLength;
+      this.timestampCheckEnabled = timestampCheckEnabled;
+    }
+
+    public String url() {
+      return url;
+    }
+
+    @Nullable
+    public String resultTableId() {
+      return resultTableId;
+    }
+
+    /** 可选的自定义鉴权 token；配置后通过 {@code X-BK-TOKEN} 请求头发送。 */
+    @Nullable
+    public String token() {
+      return token;
+    }
+
+    @Nullable
+    public String username() {
+      return username;
+    }
+
+    @Nullable
+    public String password() {
+      return password;
+    }
+
+    @Nullable
+    public String bearerToken() {
+      return bearerToken;
+    }
+
+    public int batchMaxSize() {
+      return batchMaxSize;
+    }
+
+    public int batchMaxBytes() {
+      return batchMaxBytes;
+    }
+
+    public long batchFlushIntervalMs() {
+      return batchFlushIntervalMs;
+    }
+
+    public long timeoutMs() {
+      return timeoutMs;
+    }
+
+    public int maxRetries() {
+      return maxRetries;
+    }
+
+    public long retryDelayMs() {
+      return retryDelayMs;
+    }
+
+    public long maxRetryDelayMs() {
+      return maxRetryDelayMs;
+    }
+
+    public int maxTagLength() {
+      return maxTagLength;
+    }
+
+    public boolean timestampCheckEnabled() {
+      return timestampCheckEnabled;
     }
   }
 }

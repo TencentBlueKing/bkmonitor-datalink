@@ -1,7 +1,5 @@
 # 预计算索引字段说明
 
-本文档描述 View 和 Session 预计算索引当前使用的字段、类型及含义，字段定义以对应的 Elasticsearch index template 为准。
-
 ## 索引概览
 
 | 数据类型 | Index pattern | Document ID | 说明 |
@@ -12,15 +10,19 @@
 ### 类型约定
 
 - 时间戳和耗时字段统一使用 `long`，数值单位为微秒（µs）；`date` 字段使用 `yyyy-MM-dd`。
-- 公共计数字段使用 View 的标准类型 `long`。
+- 公共计数映射为 `integer`，上限为 2,147,483,647。
 - `close_reason` 在空闲关闭时为 `idle_timeout`，活动快照为空。历史数据可能包含其他关闭原因。
 - `date` 在窗口首次事件创建状态时确定，后续乱序事件不会改变物理索引路由。
-- `window_id` 是创建窗口时生成的 UUID；随 keyed state 持久化，快照直接复用。清理后重开产生新 ID；同一业务 ID 可对应多个窗口文档，排查时结合时间范围和作业恢复记录，不能直接将多窗口计数视为去重后的总数。
+- 同一实体可有多个窗口文档，按时间范围和 `window_id` 区分。生成规则见[文档 ID](index-naming.md#文档-id)。
 - View 的 `end_reason` 保留 SDK 上报的原始 `view.end_reason`；Session 没有对应的原始字段，只写入 `close_reason`。
 
 ## View 和 Session 公共字段
 
 以下字段在两个索引中使用相同的字段名和类型。
+
+三个扩展维度独立取窗口内首个非空值，按接收顺序取值，去掉首尾空白并沿用展示字段长度限制。窗口合并时保留目标窗口已有值，缺失时从另一窗口补齐。扩展维度不参与窗口分组或文档 ID 计算。若开始事件缺值而后续事件补齐，快照可能比开始时的指标多出标签。
+
+两个模板均设置 `dynamic: false`。上线前需更新模板，并为已有写入索引补齐三个字段的 `keyword` 映射。更新模板不会回填历史文档。
 
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
@@ -30,6 +32,9 @@
 | `window_id` | `keyword` | 窗口实例 ID，参与 ES `_id`；从包含该窗口的 Checkpoint 恢复时保留原值。 |
 | `attributes.session.id` | `keyword` | Session ID，用于关联同一 Session 下的事件和 View。 |
 | `attributes.user.id` | `keyword` | 用户 ID。 |
+|`user_ext1`|`keyword`|预留扩展维度 1，优先取 `attributes.user.ext1`，空白或缺失时取 `attributes.user_ext1`。|
+|`user_ext2`|`keyword`|预留扩展维度 2，优先取 `attributes.user.ext2`，空白或缺失时取 `attributes.user_ext2`。|
+|`user_ext3`|`keyword`|预留扩展维度 3，优先取 `attributes.user.ext3`，空白或缺失时取 `attributes.user_ext3`。|
 | `attributes.session.has_replay` | `boolean` | Session 是否包含回放；当前协议固定为 `false`。 |
 | `resource.service.name` | `keyword` | 服务名称。 |
 | `resource.service.version` | `keyword` | 服务版本。 |
@@ -42,15 +47,15 @@
 | `resource.user_agent.os.name` | `keyword` | 操作系统名称。 |
 | `resource.device.type` | `keyword` | 设备类型，如 `desktop`、`mobile`、`tablet`。 |
 | `attributes.network.effective_type` | `keyword` | 有效网络质量，如 `slow-2g`、`2g`、`3g`、`4g`。 |
-| `action_count` | `long` | Action / Click 事件数量。 |
-| `resource_count` | `long` | Resource 事件总数。 |
-| `error_count` | `long` | 错误类事件数量。 |
-| `request_count` | `long` | XHR / Fetch 请求数量，即 `resource.type` 为 `xhr` 或 `fetch` 的数量。 |
+| `action_count` | `integer` | Action / Click 事件数量。 |
+| `resource_count` | `integer` | Resource 事件总数。 |
+| `error_count` | `integer` | 错误类事件数量。 |
+| `request_count` | `integer` | XHR / Fetch 请求数量，即 `resource.type` 为 `xhr` 或 `fetch` 的数量。 |
 | `request_error_count` | `integer` | XHR / Fetch 的错误或超时数量。 |
-| `long_task_count` | `long` | Long Task 事件数量。 |
-| `frustration_count` | `long` | 挫败行为数量。 |
+| `long_task_count` | `integer` | Long Task 事件数量。 |
+| `frustration_count` | `integer` | 挫败行为数量。 |
 | `trace_count` | `integer` | Span Link 数量，不去重。 |
-| `min_start_time` | `long` | 开始时间，单位 µs；View 取 SDK 上报的 `view.started_at`，Session 取会话内最早事件时间。 |
+| `min_start_time` | `long` | 开始时间，单位 µs；View 优先取 `view.started_at`，缺失时取 `view.phase=start` Span 时间；Session 取会话内最早事件时间。 |
 | `max_end_time` | `long` | 聚合对象内最晚事件时间，单位 µs。 |
 | `date` | `date` | 窗口首次事件确定的稳定 UTC 索引日期，格式 `yyyy-MM-dd`；乱序事件可以更新 `min_start_time`，但不会把已输出文档迁移到另一物理索引。 |
 | `duration` | `long` | `max(end_time) - min(start_time)`，单位 µs。 |

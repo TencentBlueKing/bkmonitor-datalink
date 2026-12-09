@@ -1,13 +1,12 @@
 # rum-compute
 
-基于 Apache Flink 的 RUM 计算作业。从 Kafka 读取浏览器事件，按 Session 和 View 聚合，将结果写入 Elasticsearch，供会话和页面查询使用。项目背景参考 [蓝鲸监控 bk-monitor](https://github.com/TencentBlueKing/bk-monitor)。
+`rum-compute` 是[蓝鲸监控](https://github.com/TencentBlueKing/bk-monitor)的 Flink 作业。从 Kafka 读取浏览器事件，生成访问快照和分钟指标。
 
-| 聚合对象 | 分组字段 | 输出内容 |
-| --- | --- | --- |
-| Session | `bk_biz_id`、`app_name`、`session.id` | 会话信息、页面数、动作数、请求数和错误数等 |
-| View | `bk_biz_id`、`app_name`、`view.id` | 页面信息、动作数、资源数和错误数等 |
-
-同一事件可以进入两条聚合链路。窗口按客户端实体 ID 和事件时间合并：连续事件间隔不超过 15 分钟算同一段，默认最长 4 小时。活动期间按处理时间输出累计结果；没有后续数据时水位仍会向前走并关闭窗口。关闭后 24 小时内，事件时间还落在原窗口里的迟到数据会更新同一份结果。具体规则见 [数据流与状态](docs/overview/architecture.md)。
+|输出|聚合粒度|存储|
+|---|---|---|
+|Session 快照|每个会话窗口的页面数、请求数和错误数等|Elasticsearch|
+|View 快照|每个页面窗口的动作、资源和性能数据|Elasticsearch|
+|分钟指标|按标签统计 PV、UV、访问结果、错误、页面体验、API 和静态资源|VictoriaMetrics|
 
 ## 构建
 
@@ -21,7 +20,7 @@ mvn clean package
 
 ## 运行
 
-准备 Kafka topic 和 Elasticsearch 后，通过 Flink CLI 提交：
+示例通过 Flink CLI 提交。先准备 Kafka、Elasticsearch 和 Remote Write 接收端，按需设置环境变量 `BK_TOKEN`。
 
 ```bash
 flink run \
@@ -31,7 +30,10 @@ flink run \
   --kafka.topic rum-events \
   --kafka.startup.mode earliest \
   --sink.type es \
-  --sink.es.hosts http://localhost:9200
+  --sink.es.hosts http://localhost:9200 \
+  --sink.vm.url http://localhost:4318/prometheus/write \
+  --sink.vm.token "${BK_TOKEN}" \
+  --sink.vm.result-table-id 2_rum_metrics
 ```
 
 默认还会向 `rum-events-late` 写入 Session 审计事件，需提前创建该 topic。完整配置和本地环境准备见 [构建与运行](docs/overview/source_compile.md)，集群提交方式见 [部署](docs/overview/operation.md)。
@@ -42,7 +44,8 @@ flink run \
 
 - [文档目录](docs/README.md)
 - [参数说明](docs/overview/parameters.md)
-- [数据流](docs/overview/architecture.md)
+- [数据流与状态](docs/overview/architecture.md)
+- [Flink SQL 指标扩展](docs/development.md)与[指标口径](docs/Precalculate-metrics.md)
 - [预计算字段](docs/Precalculate-index-fields.md)与[索引命名](docs/index-naming.md)
 - [贡献指南](CONTRIBUTING.md)
 

@@ -6,14 +6,19 @@
 | --- | --- |
 | `RumPrecomputeJob` | 读取 JSON 和命令行参数，配置 Flink 环境，提交及停止作业 |
 | `RumJobConfig` | 解析并校验运行参数 |
-| `RumJobTopology` | 装配 Source、Session/View 分支及 Sink |
+|`RumJobTopology`|装配 Kafka Source、Session、View、指标分支及 Sink|
 | `serde` | Kafka 消息与 `RumEvent` 的转换 |
-| `process` | 窗口聚合与快照 |
+|`eventtime`|生成水位线，处理空闲分区|
+|`window`|会话窗口、增量聚合与快照触发|
+|`metrics`|事件去重、访问判定、页面体验、[SQL 规则与结果映射](../development.md)|
 | `aggregation` | 事件分类及 Session/View 字段累计 |
 | `model` | 输入事件、聚合状态和输出对象 |
-| `precalculate` | 索引命名、分表选择及路由缓存 |
-| `sink` | 输出字段映射与 Elasticsearch 请求构造 |
-| `utils` | 身份编码、字段取值、时间转换等工具 |
+|`sink/elasticsearch/routing`|索引命名、分表选择及路由缓存|
+|`sink/elasticsearch`|Session 和 View 文档映射与写入|
+|`sink/victoriametrics`|通过 Remote Write 推送指标|
+|`identity`|事件身份和实体键编码|
+|`monitoring`|作业吞吐量、直方图和状态大小估算|
+|`util`|Span 属性读取和时间转换|
 
 源码位于 [src/main/java](../../src/main/java/com/tencent/bk/bkmonitor/rum)，测试位于 [src/test/java](../../src/test/java/com/tencent/bk/bkmonitor/rum)。
 

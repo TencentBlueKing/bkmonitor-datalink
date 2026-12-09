@@ -1,6 +1,6 @@
 # 更新日志规范
 
-用户可见的变化记录到 [CHANGELOG](../../CHANGELOG.md) 的 `Unreleased` 部分。
+用户可见的变化记录到 `CHANGELOG.md` 的 `Unreleased` 部分。
 
 - 按 `Added`、`Changed`、`Deprecated`、`Removed`、`Fixed`、`Security` 分类，只保留有内容的分类。
 - 每条说明具体变化，有关联 issue 或 PR 时附上编号。

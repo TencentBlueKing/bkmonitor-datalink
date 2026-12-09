@@ -8,83 +8,76 @@
 // specific language governing permissions and limitations under the License.
 package com.tencent.bk.bkmonitor.rum.aggregation;
 
+import com.tencent.bk.bkmonitor.rum.model.EventCounters;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import com.tencent.bk.bkmonitor.rum.model.SpanLink;
+import java.util.function.ObjIntConsumer;
+import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
-/**
- * Session / View 聚合器共用的分类计数与 Span Link 计数逻辑。
- *
- * <p>「事件分类 → 计数字段」的映射只在本类维护一份；两个聚合器各自提供 {@link Counters} 完成字段绑定，
- * 避免两份实现随业务演进发生漂移。所有计数均为饱和递增（达到类型上限后保持不变）。
- */
-final class EventCounting {
+/** 每个计数只绑定一次读写方法，窗口合并自动覆盖全部绑定。 */
+enum EventCounting {
+  ACTION(EventCounters::getActionCount, EventCounters::setActionCount),
+  RESOURCE(EventCounters::getResourceCount, EventCounters::setResourceCount),
+  REQUEST(EventCounters::getRequestCount, EventCounters::setRequestCount),
+  ERROR(EventCounters::getErrorCount, EventCounters::setErrorCount),
+  REQUEST_ERROR(EventCounters::getRequestErrorCount, EventCounters::setRequestErrorCount),
+  LONG_TASK(EventCounters::getLongTaskCount, EventCounters::setLongTaskCount),
+  FRUSTRATION(EventCounters::getFrustrationCount, EventCounters::setFrustrationCount),
+  TRACE(EventCounters::getTraceCount, EventCounters::setTraceCount);
 
-  private EventCounting() {}
+  private static final EventCounting[] COUNTERS = values();
+  private final ToIntFunction<EventCounters> get;
+  private final ObjIntConsumer<EventCounters> set;
 
-  /**
-   * 聚合状态上七个计数维度的写入口。实现方把每个方法绑定到目标字段的饱和递增；
-   * 调用频次为每条事件一次，实现不应引入额外对象分配。
-   */
-  interface Counters<T> {
-    void incrementAction(T target);
-
-    void incrementResource(T target);
-
-    void incrementRequest(T target);
-
-    void incrementError(T target);
-
-    void incrementRequestError(T target);
-
-    void incrementLongTask(T target);
-
-    void incrementFrustration(T target);
+  EventCounting(ToIntFunction<EventCounters> get, ObjIntConsumer<EventCounters> set) {
+    this.get = get;
+    this.set = set;
   }
 
-  /** 按分类结果递增对应计数；一个事件可同时命中多个维度（如失败的请求同时计入 error 与 requestError）。 */
-  static <T> void count(int classification, T target, Counters<T> counters) {
+  static void count(EventCounters target, int classification, @Nullable Span span) {
+    // 同一条失败请求可同时命中资源、请求、错误和请求错误。
     if (RumEventClassification.isAction(classification)) {
-      counters.incrementAction(target);
+      ACTION.add(target, 1);
     }
     if (RumEventClassification.isResource(classification)) {
-      counters.incrementResource(target);
+      RESOURCE.add(target, 1);
     }
     if (RumEventClassification.isRequest(classification)) {
-      counters.incrementRequest(target);
+      REQUEST.add(target, 1);
     }
     if (RumEventClassification.isError(classification)) {
-      counters.incrementError(target);
+      ERROR.add(target, 1);
     }
     if (RumEventClassification.isRequestError(classification)) {
-      counters.incrementRequestError(target);
+      REQUEST_ERROR.add(target, 1);
     }
     if (RumEventClassification.isLongTask(classification)) {
-      counters.incrementLongTask(target);
+      LONG_TASK.add(target, 1);
     }
     if (RumEventClassification.isFrustration(classification)) {
-      counters.incrementFrustration(target);
+      FRUSTRATION.add(target, 1);
     }
-  }
-
-  /** 统计 span 的非 null link 数量并饱和累加到 current，不去重。 */
-  static int countLinks(@Nullable Span span, int current) {
     if (span == null || span.getLinks() == null) {
-      return current;
+      return;
     }
+    int links = 0;
     for (SpanLink link : span.getLinks()) {
       if (link != null) {
-        current = saturatingIncrement(current);
+        links++;
       }
     }
-    return current;
+    TRACE.add(target, links);
   }
 
-  static int saturatingIncrement(int value) {
-    return value == Integer.MAX_VALUE ? value : value + 1;
+  static void merge(EventCounters target, EventCounters source) {
+    for (EventCounting counter : COUNTERS) {
+      counter.add(target, counter.get.applyAsInt(source));
+    }
   }
 
-  static long saturatingIncrement(long value) {
-    return value == Long.MAX_VALUE ? value : value + 1L;
+  private void add(EventCounters target, int delta) {
+    int current = get.applyAsInt(target);
+    set.accept(target, current >= Integer.MAX_VALUE - delta ? Integer.MAX_VALUE : current + delta);
   }
 }

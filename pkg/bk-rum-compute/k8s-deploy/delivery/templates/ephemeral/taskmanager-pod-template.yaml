@@ -7,6 +7,10 @@ spec:
     - operator: Exists
   containers:
     - name: flink-main-container
+      ports:
+        - name: metrics
+          containerPort: 9249
+          protocol: TCP
       volumeMounts:
         - name: bk-monitor-datalink-flink-state
           mountPath: /opt/flink/state

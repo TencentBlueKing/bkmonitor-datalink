@@ -1,4 +1,4 @@
-# RUM Span 字段参考（新版协议草稿）
+# RUM Span 字段参考
 
 本文按新版 [RUM 语义约定](https://bk-rum-wiki.vercel.app/reference/span-protocol)整理字段变化，取代原有 SDK 字段清单。旧版原文保存在[归档基线](archive/RUM-SDK-Fields-v1.md)，逐项对照见[新版协议对照](RUM-Span-Protocol-Comparison.md)。
 
@@ -57,6 +57,6 @@ SDK 线上仍使用 OTLP/HTTP JSON Trace。`traceId`、`spanId`、`parentSpanId`
 
 - [RUM 语义约定](https://bk-rum-wiki.vercel.app/reference/span-protocol)
 - [遥测字段字典](https://bk-rum-wiki.vercel.app/reference/telemetry)
-- [0.0.34 发布源码快照](../sdk-source/open-telemetry-0.0.34/README.md)
+- SDK 0.0.34 发布源码快照（本仓库未附带）
 - [v1 旧文档归档](archive/RUM-SDK-Fields-v1.md)
 - [新旧字段对照与待确认项](RUM-Span-Protocol-Comparison.md)

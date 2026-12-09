@@ -8,19 +8,19 @@
 // specific language governing permissions and limitations under the License.
 package com.tencent.bk.bkmonitor.rum.serde;
 
-import com.tencent.bk.bkmonitor.rum.model.RumEvent;
-import com.tencent.bk.bkmonitor.rum.model.Span;
-import com.tencent.bk.bkmonitor.rum.utils.QpsMetrics;
-import com.tencent.bk.bkmonitor.rum.utils.SpanAttributeUtils;
-import com.tencent.bk.bkmonitor.rum.utils.TimeUtils;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.JsonMappingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.tencent.bk.bkmonitor.rum.model.RumEvent;
+import com.tencent.bk.bkmonitor.rum.model.Span;
+import com.tencent.bk.bkmonitor.rum.monitoring.QpsMetrics;
+import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
+import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -324,7 +324,7 @@ public class RumEventDeserializationSchema
   /**
    * 从 envelope 的单个 span item 解析出一条 RumEvent。
    *
-   * <p>当前只绑定「span / resource / spanStatus / 事件时间 / sessionId / spanType」这 6 个字段;其它维度(env,
+   * <p>当前只绑定「span / resource / spanStatus / 事件时间 / sessionId / spanType / viewId」这 7 个字段;其它维度(env,
    * version, device, view.url, web vitals, error.* 等)保留在 {@link Span#getAttributes()} 内,供下游
    * {@code SessionAggregator} / {@code ViewAggregator} 等算子按需提取。
    *
@@ -345,11 +345,11 @@ public class RumEventDeserializationSchema
     long startTime = spanEventTime(span, rootFallbackTime);
     event.setEventTime(startTime);
     event.setEndTime(spanEndTime(span, startTime));
-    String sessionId = SpanAttributeUtils.getAttributeString(span.getAttributes(), SESSION_ID);
-    String spanType = SpanAttributeUtils.getAttributeString(span.getAttributes(), SPAN_TYPE);
+    String sessionId = SpanAttributes.getAttributeString(span.getAttributes(), SESSION_ID);
+    String spanType = SpanAttributes.getAttributeString(span.getAttributes(), SPAN_TYPE);
     event.setSpanType(spanType);
     event.setSessionId(sessionId);
-    return event;
+    return finishEvent(event);
   }
 
   /**
@@ -409,18 +409,24 @@ public class RumEventDeserializationSchema
               ? normalizeEpochMicros(spanEnd)
               : event.getEventTime());
     }
-    if (event.getSessionId() == null || event.getSessionId().trim().isEmpty()) {
+    if (event.sessionIdForKey().isEmpty()) {
       event.setSessionId(
           coalesce(
               text(root, "session_id", "sessionId"),
-              SpanAttributeUtils.getAttributeString(span.getAttributes(), SESSION_ID)));
+              SpanAttributes.getAttributeString(span.getAttributes(), SESSION_ID)));
     }
-    if (event.getSpanType() == null || event.getSpanType().trim().isEmpty()) {
+    if (event.getSpanType() == null || event.getSpanType().isEmpty()) {
       event.setSpanType(
           coalesce(
               text(root, "span_type", "spanType"),
-              SpanAttributeUtils.getAttributeString(span.getAttributes(), SPAN_TYPE)));
+              SpanAttributes.getAttributeString(span.getAttributes(), SPAN_TYPE)));
     }
+    return finishEvent(event);
+  }
+
+  /** 分流前固定页面身份，避免各分支重复读取属性。 */
+  private static RumEvent finishEvent(RumEvent event) {
+    event.setViewId(event.viewId());
     return event;
   }
 
@@ -432,7 +438,8 @@ public class RumEventDeserializationSchema
     long count = ++malformedRecordCount;
     if (shouldLogMalformed(count)) {
       LOG.warn(
-          "skip malformed rum record: topic={}, partition={}, offset={}, reason={}, messageBytes={}, error={}, occurrence={}",
+          "skip malformed rum record: topic={}, partition={}, offset={}, reason={}, "
+              + "messageBytes={}, error={}, occurrence={}",
           recordTopic, recordTopic == null ? null : recordPartition, recordTopic == null ? null : recordOffset,
           reason,
           messageBytes,
@@ -450,7 +457,8 @@ public class RumEventDeserializationSchema
     long count = ++malformedItemCount;
     if (shouldLogMalformed(count)) {
       LOG.warn(
-          "skip malformed rum envelope item: topic={}, partition={}, offset={}, itemIndex={}, reason={}, fieldPath={}, error={}, occurrence={}",
+          "skip malformed rum envelope item: topic={}, partition={}, offset={}, "
+              + "itemIndex={}, reason={}, fieldPath={}, error={}, occurrence={}",
           recordTopic, recordTopic == null ? null : recordPartition, recordTopic == null ? null : recordOffset,
           itemIndex,
           reason,

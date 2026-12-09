@@ -15,6 +15,10 @@ spec:
           mountPath: /jar-shared
   containers:
     - name: flink-main-container
+      ports:
+        - name: metrics
+          containerPort: 9249
+          protocol: TCP
       volumeMounts:
         - name: jar-shared
           mountPath: /jar-shared

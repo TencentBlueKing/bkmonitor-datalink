@@ -1068,6 +1068,9 @@ func queryTsWithPromEngine(ctx context.Context, query *structured.QueryTs) (any,
 	defer func() {
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)
+		if resp.Status != nil && resp.Status.Code == metadata.QueryTsPartial {
+			resp.IsPartial = true
+		}
 		span.End(&err)
 	}()
 

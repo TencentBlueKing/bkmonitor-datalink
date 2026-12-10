@@ -115,7 +115,7 @@ func (q *Querier) getQueryListWithFailures(matchers []*labels.Matcher) (string, 
 				metadata.MsgQueryTs,
 				"查询实例为空",
 			).Warn(ctx)
-			if metadata.GetQueryParams(ctx).IsReference || metadata.IsStrictQueryFailures(ctx) {
+			if metadata.GetQueryParams(ctx).IsReference || qry.Aggregates.TargetMethod() != "" || metadata.IsStrictQueryFailures(ctx) {
 				failedQueries = append(failedQueries, query)
 			}
 			return

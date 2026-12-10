@@ -15,6 +15,7 @@ require (
 	github.com/avast/retry-go v3.0.0+incompatible
 	github.com/bytedance/sonic v1.14.0
 	github.com/cespare/xxhash/v2 v2.2.0
+	github.com/clbanning/mxj/v2 v2.5.5
 	github.com/deckarep/golang-set v1.8.0
 	github.com/deckarep/golang-set/v2 v2.3.1
 	github.com/dgraph-io/ristretto v0.1.1

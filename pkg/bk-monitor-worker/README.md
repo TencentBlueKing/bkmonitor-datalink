@@ -195,3 +195,11 @@ curl --location --request POST 'http://127.0.0.1:10211/bmw/task/daemon/reload' \
 - HTTP 200 表示 BMW 刷新方法返回成功，日志详情批次仍沿用 BMW 的写入容错。参数错误返回 400，目标空间不存在返回 404，刷新方法返回错误时返回 500。
 
 部分刷新按实际存储关联、origin、历史分段和同名规则收集集群 ID，批量读取 ClusterInfo，并在请求内复用结果。周期全量刷新每租户预加载一次 ClusterInfo，共享 BCS 数据源集合和 BKCI 前缀表候选，详情仍按 500 表分批处理。DataLabel 重建命中标签的完整 RT 映射，其字符串/JSON 匹配的扫描量取决于数据库索引与候选数据规模。
+
+## 告警源拉取
+
+使用 `bk-monitor-worker worker --queues fta-pull --config ./bmw.yaml` 启动专用 worker。该 worker 自动登记常驻任务 `daemon:alarm:source-pull`，controller 将任务分配给监听 `fta-pull` 的一个 worker。清洗 worker 继续监听 `fta-clean`。
+
+拉取任务每 30 秒从 MySQL 发现已启用的 HTTP 拉取实例，按实例安装的插件版本区分拉取和推送。默认覆盖全部符合条件的实例。分批切换时，在拉取 worker 的配置文件中设置 `alert_source_pull.instance_ids: [12, 34]`，并先停止这些实例的旧拉取任务。同一队列的 worker 应使用相同的实例范围。
+
+每轮拉取前重新读取实例的接入配置和参数，支持 `{{field}}` 实例变量、时间窗口、分页和事件路径。事件按 DataID 投递到 Kafka 原始事件 topic。任务在投递成功后更新内存中的拉取时间，重启或重新分配后从当前周期及配置的重叠时间开始拉取。

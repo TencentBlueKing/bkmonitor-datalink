@@ -11,8 +11,6 @@ package ftaclean
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -23,7 +21,6 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
-	scram "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -59,44 +56,7 @@ func (e endpoint) brokers() []string {
 }
 
 func (e endpoint) settings() (*sarama.Config, error) {
-	c := sarama.NewConfig()
-	c.Version = sarama.V0_10_2_0
-	c.Producer.Return.Successes = true
-	c.Producer.RequiredAcks = sarama.WaitForAll
-	c.Producer.Partitioner = sarama.NewRandomPartitioner
-	if e.auth.Username != "" {
-		c.Net.SASL.Enable = true
-		c.Net.SASL.User = e.auth.Username
-		c.Net.SASL.Password = e.auth.Password
-		switch e.auth.SaslMechanisms {
-		case "SCRAM-SHA-512", "SCRAM-SHA-256":
-			c.Net.SASL.Mechanism = sarama.SASLMechanism(e.auth.SaslMechanisms)
-			hash := scram.SHA512
-			if e.auth.SaslMechanisms == "SCRAM-SHA-256" {
-				hash = scram.SHA256
-			}
-			c.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient { return &scram.XDGSCRAMClient{HashGeneratorFcn: hash} }
-		}
-	}
-	if e.cluster.IsSslVerify {
-		conf := &tls.Config{InsecureSkipVerify: e.cluster.SslInsecureSkipVerify}
-		if ca := e.cluster.RawSslCertificateAuthorities; ca != "" {
-			conf.RootCAs = x509.NewCertPool()
-			if !conf.RootCAs.AppendCertsFromPEM([]byte(ca)) {
-				return nil, fmt.Errorf("invalid Kafka CA for cluster %d", e.cluster.ClusterId)
-			}
-		}
-		if e.cluster.RawSslCertificate != "" || e.cluster.RawSslCertificateKey != "" {
-			cert, err := tls.X509KeyPair([]byte(e.cluster.RawSslCertificate), []byte(e.cluster.RawSslCertificateKey))
-			if err != nil {
-				return nil, err
-			}
-			conf.Certificates = []tls.Certificate{cert}
-		}
-		c.Net.TLS.Enable = true
-		c.Net.TLS.Config = conf
-	}
-	return c, nil
+	return service.KafkaProducerConfig(e.cluster, e.auth)
 }
 
 type batchSender func(context.Context, []*sarama.ProducerMessage) error

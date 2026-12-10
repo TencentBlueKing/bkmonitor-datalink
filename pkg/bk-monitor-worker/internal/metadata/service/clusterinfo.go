@@ -10,6 +10,8 @@
 package service
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 
@@ -164,4 +166,46 @@ type ClusterConfig struct {
 	LastModifyUser               string  `json:"last_modify_user"`
 	IsDefaultCluster             bool    `json:"is_default_cluster"`
 	InstanceClusterName          string  `json:"instance_cluster_name,omitempty"`
+}
+
+// KafkaProducerConfig builds the producer settings for a metadata Kafka cluster.
+func KafkaProducerConfig(cluster ClusterConfig, auth AuthInfo) (*sarama.Config, error) {
+	c := sarama.NewConfig()
+	c.Version = sarama.V0_10_2_0
+	c.Producer.Return.Successes = true
+	c.Producer.RequiredAcks = sarama.WaitForAll
+	c.Producer.Partitioner = sarama.NewRandomPartitioner
+	if auth.Username != "" {
+		c.Net.SASL.Enable = true
+		c.Net.SASL.User = auth.Username
+		c.Net.SASL.Password = auth.Password
+		switch auth.SaslMechanisms {
+		case "SCRAM-SHA-512", "SCRAM-SHA-256":
+			c.Net.SASL.Mechanism = sarama.SASLMechanism(auth.SaslMechanisms)
+			hash := utilsKafka.SHA512
+			if auth.SaslMechanisms == "SCRAM-SHA-256" {
+				hash = utilsKafka.SHA256
+			}
+			c.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient { return &utilsKafka.XDGSCRAMClient{HashGeneratorFcn: hash} }
+		}
+	}
+	if cluster.IsSslVerify {
+		conf := &tls.Config{InsecureSkipVerify: cluster.SslInsecureSkipVerify}
+		if ca := cluster.RawSslCertificateAuthorities; ca != "" {
+			conf.RootCAs = x509.NewCertPool()
+			if !conf.RootCAs.AppendCertsFromPEM([]byte(ca)) {
+				return nil, fmt.Errorf("invalid Kafka CA for cluster %d", cluster.ClusterId)
+			}
+		}
+		if cluster.RawSslCertificate != "" || cluster.RawSslCertificateKey != "" {
+			cert, err := tls.X509KeyPair([]byte(cluster.RawSslCertificate), []byte(cluster.RawSslCertificateKey))
+			if err != nil {
+				return nil, err
+			}
+			conf.Certificates = []tls.Certificate{cert}
+		}
+		c.Net.TLS.Enable = true
+		c.Net.TLS.Config = conf
+	}
+	return c, nil
 }

@@ -1014,6 +1014,7 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 	}
 	batches := make([][]storageQuery, 0, len(tsDBs))
 	var pendingQueries []*metadata.Query
+	var hasStorageSwitch bool
 	for _, tsDB := range tsDBs {
 		storageRanges := tsDB.GetStorageIDRangesWithDirectionalOverlap(routeBaseStart, routeBaseEnd, routeLookback, routeLookForward)
 		var batch []storageQuery
@@ -1031,10 +1032,12 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 			batch = append(batch, storageQuery{query: query, route: storageRange})
 			pendingQueries = append(pendingQueries, query)
 		}
+		hasStorageSwitch = hasStorageSwitch || len(batch) > 1
 		batches = append(batches, batch)
 	}
-	// reference 的事件聚合复用明细选出的物理目标；其他时序后端仍按路由分段。
-	if mode == timeSeriesQuery && qp.IsReference && q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
+	// 同一结果表命中多个历史路由时，下推的时序聚合与 reference 共用物理目标合并。
+	if mode == timeSeriesQuery && (qp.IsReference || (q.IsDomSampled && hasStorageSwitch)) &&
+		q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
 		canMergeEventAggregate(aggregates, pendingQueries) {
 		mode = eventAggregateQuery
 		for _, query := range pendingQueries {

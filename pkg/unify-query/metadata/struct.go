@@ -142,7 +142,7 @@ type TimeField struct {
 
 // Aggregate 聚合方法
 type Aggregate struct {
-	// MergeByTarget 标记日志和 APM reference 按物理存储合并的值聚合。
+	// MergeByTarget 标记日志和 APM 按物理存储合并的值聚合。
 	MergeByTarget bool `json:"-"`
 
 	Name  string `json:"name,omitempty"`

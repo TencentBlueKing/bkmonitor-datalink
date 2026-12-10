@@ -5,6 +5,7 @@ go 1.24.0
 toolchain go1.24.4
 
 require (
+	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/RedisBloom/redisbloom-go v1.0.0
 	github.com/Shopify/sarama v1.27.1
 	github.com/TencentBlueKing/bk-apigateway-sdks v0.1.16

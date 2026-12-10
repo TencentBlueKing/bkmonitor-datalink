@@ -38,6 +38,10 @@ type Instance struct {
 	Client goRedis.UniversalClient
 }
 
+func (r *Instance) WithContext(ctx context.Context) *Instance {
+	return &Instance{ctx: ctx, Client: r.Client}
+}
+
 var (
 	storageRedisInstance *Instance
 	storageRedisOnce     sync.Once

@@ -10,6 +10,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -60,6 +61,13 @@ func metricKey(fieldName, fieldScope string) string {
 
 // BulkRefreshTSMetrics 更新或创建时序指标数据
 func (s *TimeSeriesMetricSvc) BulkRefreshTSMetrics(bkTenantId string, groupId uint, tableId string, metricInfoList []map[string]any, isAutoDiscovery bool) (bool, error) {
+	return s.bulkRefreshTSMetrics(context.Background(), bkTenantId, groupId, tableId, metricInfoList, isAutoDiscovery)
+}
+
+func (s *TimeSeriesMetricSvc) bulkRefreshTSMetrics(ctx context.Context, bkTenantId string, groupId uint, tableId string, metricInfoList []map[string]any, isAutoDiscovery bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if !isAutoDiscovery {
 		logger.Infof("BulkRefreshTSMetrics: group_id [%v] table_id [%s] is whitelist mode, skip managing TimeSeriesMetric", groupId, tableId)
 		return false, nil
@@ -123,7 +131,7 @@ func (s *TimeSeriesMetricSvc) BulkRefreshTSMetrics(bkTenantId string, groupId ui
 				inactiveFieldIDs = append(inactiveFieldIDs, id)
 			}
 		}
-		if err := s.BulkMarkMetricsInactiveByFieldIDs(groupId, inactiveFieldIDs); err != nil {
+		if err := s.BulkMarkMetricsInactiveByFieldIDs(ctx, groupId, inactiveFieldIDs); err != nil {
 			logger.Errorf("BulkRefreshTSMetrics: mark inactive metrics for group_id [%v] failed, %v", groupId, err)
 		}
 	}
@@ -131,15 +139,15 @@ func (s *TimeSeriesMetricSvc) BulkRefreshTSMetrics(bkTenantId string, groupId ui
 	needPush := false
 	var err error
 	if len(needCreateKeys) != 0 {
-		needPush, err = s.BulkCreateMetricsByKeys(bkTenantId, metricsMap, needCreateKeys, groupId, tableId, isAutoDiscovery)
+		needPush, err = s.BulkCreateMetricsByKeys(ctx, bkTenantId, metricsMap, needCreateKeys, groupId, tableId, isAutoDiscovery)
 		if err != nil {
-			return false, errors.Wrapf(err, "bulk create metrics for group_id [%v] table_id [%s] failed", groupId, tableId)
+			return needPush, errors.Wrapf(err, "bulk create metrics for group_id [%v] table_id [%s] failed", groupId, tableId)
 		}
 	}
 	if len(needUpdateKeys) != 0 {
-		updatePush, err := s.BulkUpdateMetricsByKeys(bkTenantId, metricsMap, needUpdateKeys, groupId, isAutoDiscovery)
+		updatePush, err := s.BulkUpdateMetricsByKeys(ctx, bkTenantId, metricsMap, needUpdateKeys, groupId, isAutoDiscovery)
 		if err != nil {
-			return false, errors.Wrapf(err, "bulk update metrics for group_id [%v] failed", groupId)
+			return needPush || updatePush, errors.Wrapf(err, "bulk update metrics for group_id [%v] failed", groupId)
 		}
 		needPush = needPush || updatePush
 	}
@@ -147,12 +155,15 @@ func (s *TimeSeriesMetricSvc) BulkRefreshTSMetrics(bkTenantId string, groupId ui
 }
 
 // BulkMarkMetricsInactiveByFieldIDs 按 field_id 批量标记指标为不活跃
-func (s *TimeSeriesMetricSvc) BulkMarkMetricsInactiveByFieldIDs(groupId uint, fieldIDs []uint) error {
+func (s *TimeSeriesMetricSvc) BulkMarkMetricsInactiveByFieldIDs(ctx context.Context, groupId uint, fieldIDs []uint) error {
 	if len(fieldIDs) == 0 {
 		return nil
 	}
 	db := mysql.GetDBSession().DB
 	for _, chunk := range slicex.ChunkSlice(fieldIDs, 100) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		updater := customreport.NewTimeSeriesMetricQuerySet(db).
 			GroupIDEq(groupId).
 			FieldIDIn(chunk...).
@@ -167,9 +178,13 @@ func (s *TimeSeriesMetricSvc) BulkMarkMetricsInactiveByFieldIDs(groupId uint, fi
 }
 
 // BulkCreateMetricsByKeys 按 (field_name, field_scope) key 批量创建指标，并写入 scope_id
-func (s *TimeSeriesMetricSvc) BulkCreateMetricsByKeys(bkTenantId string, metricMap map[string]map[string]any, keys []string, groupId uint, tableId string, isAutoDiscovery bool) (bool, error) {
+func (s *TimeSeriesMetricSvc) BulkCreateMetricsByKeys(ctx context.Context, bkTenantId string, metricMap map[string]map[string]any, keys []string, groupId uint, tableId string, isAutoDiscovery bool) (bool, error) {
 	db := mysql.GetDBSession().DB
+	created := false
 	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return created, err
+		}
 		metricInfo, ok := metricMap[key]
 		if !ok {
 			continue
@@ -216,13 +231,14 @@ func (s *TimeSeriesMetricSvc) BulkCreateMetricsByKeys(bkTenantId string, metricM
 			logger.Errorf("create TimeSeriesMetric group_id [%v] field_name [%s] field_scope [%s] failed, %v", groupId, fieldName, fieldScope, err)
 			continue
 		}
+		created = true
 		logger.Infof("created TimeSeriesMetric group_id [%v] table_id [%s] field_name [%s] field_scope [%s]", tsm.GroupID, tsm.TableID, tsm.FieldName, tsm.FieldScope)
 	}
-	return true, nil
+	return created, nil
 }
 
 // BulkUpdateMetricsByKeys 按 (field_name, field_scope) key 批量更新指标
-func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(bkTenantId string, metricMap map[string]map[string]any, keys []string, groupId uint, isAutoDiscovery bool) (bool, error) {
+func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTenantId string, metricMap map[string]map[string]any, keys []string, groupId uint, isAutoDiscovery bool) (bool, error) {
 	db := mysql.GetDBSession().DB
 	keySet := mapset.NewSet(keys...)
 	var allTSMetricList []customreport.TimeSeriesMetric
@@ -250,6 +266,9 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(bkTenantId string, metricM
 	updated := false
 	whiteListDisabledMetricSet := mapset.NewSet[uint]()
 	for _, tsm := range tsmList {
+		if err := ctx.Err(); err != nil {
+			return updated && isAutoDiscovery, err
+		}
 		key := metricKey(tsm.FieldName, tsm.FieldScope)
 		metricInfo, ok := metricMap[key]
 		if !ok {

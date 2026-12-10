@@ -10,6 +10,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"regexp"
 
@@ -222,7 +223,7 @@ func buildNewDimensionConfig(dimension string) map[string]any {
 }
 
 // doBulkRefreshTSScopes : 批量刷新 TimeSeriesScope
-func doBulkRefreshTSScopes(groupID uint, scopeNameToDimensions map[string]*scopeDimensionInfo) error {
+func doBulkRefreshTSScopes(ctx context.Context, groupID uint, scopeNameToDimensions map[string]*scopeDimensionInfo) error {
 	db := mysql.GetDBSession().DB
 	var existingScopes []customreport.TimeSeriesScope
 	if err := customreport.NewTimeSeriesScopeQuerySet(db).GroupIDEq(groupID).All(&existingScopes); err != nil {
@@ -282,12 +283,16 @@ func doBulkRefreshTSScopes(groupID uint, scopeNameToDimensions map[string]*scope
 	}
 	if len(scopesToCreate) > 0 {
 		// 项目是 github.com/jinzhu/gorm v1.9.16，这个版本对 slice 批量创建并不稳定，容易触发你这个 panic：reflect.Value.Interface on zero Value
-		tx := db.Begin()
+		tx := db.BeginTx(ctx, nil)
 		if tx.Error != nil {
 			return errors.Wrap(tx.Error, "begin tx for create TimeSeriesScope")
 		}
 
 		for i := range scopesToCreate {
+			if err := ctx.Err(); err != nil {
+				tx.Rollback()
+				return err
+			}
 			if err := tx.Create(&scopesToCreate[i]).Error; err != nil {
 				tx.Rollback()
 				return errors.Wrap(err, "create TimeSeriesScope")
@@ -301,6 +306,9 @@ func doBulkRefreshTSScopes(groupID uint, scopeNameToDimensions map[string]*scope
 	logger.Infof("doBulkRefreshTSScopes: create TimeSeriesScope success: len(%d)", len(scopesToCreate))
 
 	for _, scope := range scopesToUpdate {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := scope.Update(db, customreport.TimeSeriesScopeDBSchema.DimensionConfig); err != nil {
 			logger.Warnf("doBulkRefreshTSScopes: update scope [%s] dimension_config failed: %v", scope.ScopeName, err)
 		}
@@ -310,7 +318,7 @@ func doBulkRefreshTSScopes(groupID uint, scopeNameToDimensions map[string]*scope
 }
 
 // BulkRefreshTSScopes ：批量刷新 scope 并返回包含 scope_id 的指标列表
-func BulkRefreshTSScopes(svc *TimeSeriesGroupSvc, metricInfoList []map[string]any) ([]map[string]any, error) {
+func BulkRefreshTSScopes(ctx context.Context, svc *TimeSeriesGroupSvc, metricInfoList []map[string]any) ([]map[string]any, error) {
 	if len(metricInfoList) == 0 {
 		return metricInfoList, nil
 	}
@@ -318,7 +326,7 @@ func BulkRefreshTSScopes(svc *TimeSeriesGroupSvc, metricInfoList []map[string]an
 	if err != nil {
 		return nil, err
 	}
-	if err := doBulkRefreshTSScopes(svc.TimeSeriesGroupID, scopeNameToDimensions); err != nil {
+	if err := doBulkRefreshTSScopes(ctx, svc.TimeSeriesGroupID, scopeNameToDimensions); err != nil {
 		return nil, err
 	}
 

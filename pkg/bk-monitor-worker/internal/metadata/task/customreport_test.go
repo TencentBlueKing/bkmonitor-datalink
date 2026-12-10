@@ -76,7 +76,7 @@ func TestRefreshTimeSeriesMetric_CreatedFromBkData(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Mock apiservice.Bkdata.QueryMetricAndDimension to prevent external API calls
-	bkdataPatch := gomonkey.ApplyMethod(reflect.TypeOf(apiservice.Bkdata), "QueryMetricAndDimension", func(_ apiservice.BkdataService, bkTenantId string, storage string, rt string, metricGroupDimensions string) ([]map[string]any, error) {
+	bkdataPatch := gomonkey.ApplyMethod(reflect.TypeOf(apiservice.Bkdata), "QueryMetricAndDimensionWithContext", func(_ apiservice.BkdataService, _ context.Context, bkTenantId string, storage string, rt string, metricGroupDimensions string) ([]map[string]any, error) {
 		return []map[string]any{
 			{
 				"field_name": "metric_a",
@@ -176,7 +176,7 @@ func TestRefreshTimeSeriesMetric_ZeroBkDataIDQueryFromBkData(t *testing.T) {
 	err = vmTable.Create(db)
 	assert.NoError(t, err)
 
-	bkdataPatch := gomonkey.ApplyMethod(reflect.TypeOf(apiservice.Bkdata), "QueryMetricAndDimension", func(_ apiservice.BkdataService, bkTenantId string, storage string, rt string, metricGroupDimensions string) ([]map[string]any, error) {
+	bkdataPatch := gomonkey.ApplyMethod(reflect.TypeOf(apiservice.Bkdata), "QueryMetricAndDimensionWithContext", func(_ apiservice.BkdataService, _ context.Context, bkTenantId string, storage string, rt string, metricGroupDimensions string) ([]map[string]any, error) {
 		if bkTenantId != bkTenantID || rt != vmTableName {
 			return nil, nil
 		}

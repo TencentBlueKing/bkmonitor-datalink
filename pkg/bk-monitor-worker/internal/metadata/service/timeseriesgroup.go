@@ -10,6 +10,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -35,6 +36,16 @@ import (
 )
 
 const metricNamePattern = `^[a-zA-Z0-9_]+$`
+
+var validMetricNameRegex = regexp.MustCompile(metricNamePattern)
+
+// TimeSeriesMetricRefreshOptions 批量预取的自定义指标刷新配置，避免逐表查询 ResultTableOption。
+type TimeSeriesMetricRefreshOptions struct {
+	HasAutoDiscovery  bool
+	IsAutoDiscovery   bool
+	HasFieldWhitelist bool
+	FieldWhitelist    []string
+}
 
 // TimeSeriesGroupSvc time series group service
 type TimeSeriesGroupSvc struct {
@@ -97,75 +108,114 @@ func GetScopeNamePrefix(scopeName string) string {
 
 // UpdateTimeSeriesMetrics 从远端存储中同步TS的指标和维度对应关系
 func (s *TimeSeriesGroupSvc) UpdateTimeSeriesMetrics(vmRt string, queryFromBkData bool) (bool, error) {
-	logger.Infof("UpdateTimeSeriesMetrics started, vm_rt: %s, query_from_bkdata: %v", vmRt, queryFromBkData)
+	return s.UpdateTimeSeriesMetricsWithContext(context.Background(), vmRt, queryFromBkData, nil)
+}
+
+// UpdateTimeSeriesMetricsWithContext 支持透传 context 取消与预取选项的指标同步。
+func (s *TimeSeriesGroupSvc) UpdateTimeSeriesMetricsWithContext(ctx context.Context, vmRt string, queryFromBkData bool, opts *TimeSeriesMetricRefreshOptions) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	logger.Debugf("UpdateTimeSeriesMetrics started, table_id: %s, vm_rt: %s, query_from_bkdata: %v", s.TableID, vmRt, queryFromBkData)
+
+	// 前置判断是否开启自动发现，白名单模式直接跳过远端 BKData / Redis 查询。
+	var isAutoDiscovery bool
+	if opts != nil && opts.HasAutoDiscovery {
+		isAutoDiscovery = opts.IsAutoDiscovery
+	} else {
+		var err error
+		isAutoDiscovery, err = s.IsAutoDiscovery()
+		if err != nil {
+			return false, errors.Wrapf(err, "query auto discovery mode for table id [%s] failed", s.TableID)
+		}
+	}
+	if !isAutoDiscovery {
+		logger.Debugf("UpdateTimeSeriesMetrics: table_id [%s] is whitelist mode, skip refreshing metrics", s.TableID)
+		return false, nil
+	}
+
 	// 如果在白名单中，则通过计算平台获取指标数据
 	if queryFromBkData {
 		// 获取 vm rt及metric
-		vmMetrics, err := s.QueryMetricAndDimension(vmRt)
+		vmMetrics, err := s.QueryMetricAndDimensionWithContext(ctx, vmRt)
 		if err != nil {
 			return false, err
 		}
-		return s.UpdateMetrics(*vmMetrics)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return s.updateMetricsWithDiscovery(*vmMetrics, isAutoDiscovery)
 	}
 	// 获取 redis 中数据，用于后续指标及tag的更新
-	logger.Infof("UpdateTimeSeriesMetrics get redis data for vm_rt: %s", vmRt)
+	logger.Debugf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s", vmRt)
 	metricInfo, err := s.GetRedisData(cfg.GlobalFetchTimeSeriesMetricIntervalSeconds)
-	logger.Infof("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, metric_info: %v", vmRt, metricInfo)
+	logger.Debugf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, count: %d", vmRt, len(metricInfo))
 	if err != nil {
 		logger.Errorf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, err: %v", vmRt, err)
 		return false, err
 	}
 	if len(metricInfo) == 0 {
-		logger.Infof("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, metric_info is empty", vmRt)
+		logger.Debugf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, metric_info is empty", vmRt)
 		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
 	// 检查是否配置了字段白名单
-	db := mysql.GetDBSession().DB
-	var whitelistOption resulttable.ResultTableOption
-	err = resulttable.NewResultTableOptionQuerySet(db).TableIDEq(s.TableID).BkTenantIdEq(s.BkTenantId).NameEq(models.OptionFieldWhitelist).One(&whitelistOption)
-	if err == nil {
-		// 存在白名单配置，解析白名单字段列表
-		var whitelistFields []string
-		logger.Infof("UpdateTimeSeriesMetrics: tableId->[%s],got whitelist option->[%v]", s.TableID, whitelistOption.Value)
-		if err := json.Unmarshal([]byte(whitelistOption.Value), &whitelistFields); err != nil {
-			logger.Errorf("UpdateTimeSeriesMetrics parse whitelist fields for table_id [%s] failed: %v", s.TableID, err)
-		} else if len(whitelistFields) > 0 {
-			logger.Infof("UpdateTimeSeriesMetrics applied whitelist filter for table_id [%s], whitelist_fields-> %v", s.TableID, whitelistFields)
-			// 将白名单字段列表转换为map，方便查找
-			whitelistMap := make(map[string]bool)
-			for _, field := range whitelistFields {
-				whitelistMap[field] = true
+	var whitelistFields []string
+	if opts != nil && opts.HasFieldWhitelist {
+		whitelistFields = opts.FieldWhitelist
+	} else {
+		db := mysql.GetDBSession().DB
+		var whitelistOption resulttable.ResultTableOption
+		err = resulttable.NewResultTableOptionQuerySet(db).TableIDEq(s.TableID).BkTenantIdEq(s.BkTenantId).NameEq(models.OptionFieldWhitelist).One(&whitelistOption)
+		if err == nil {
+			logger.Debugf("UpdateTimeSeriesMetrics: tableId->[%s],got whitelist option->[%v]", s.TableID, whitelistOption.Value)
+			if err := json.Unmarshal([]byte(whitelistOption.Value), &whitelistFields); err != nil {
+				logger.Errorf("UpdateTimeSeriesMetrics parse whitelist fields for table_id [%s] failed: %v", s.TableID, err)
 			}
-
-			// 过滤metricInfo，只保留白名单中的字段
-			var filteredMetricInfo []map[string]any
-			for _, metric := range metricInfo {
-				fieldName, ok := metric["field_name"].(string)
-				if !ok {
-					continue
-				}
-				if whitelistMap[fieldName] {
-					filteredMetricInfo = append(filteredMetricInfo, metric)
-				}
-			}
-
-			logger.Infof("UpdateTimeSeriesMetrics applied whitelist filter for table_id [%s], filtered metrics from %d to %d",
-				s.TableID, len(metricInfo), len(filteredMetricInfo))
-			metricInfo = filteredMetricInfo
 		}
+	}
+	if len(whitelistFields) > 0 {
+		logger.Debugf("UpdateTimeSeriesMetrics applied whitelist filter for table_id [%s], whitelist_fields-> %v", s.TableID, whitelistFields)
+		whitelistMap := make(map[string]struct{}, len(whitelistFields))
+		for _, field := range whitelistFields {
+			whitelistMap[field] = struct{}{}
+		}
+		filteredMetricInfo := make([]map[string]any, 0, len(metricInfo))
+		for _, metric := range metricInfo {
+			fieldName, ok := metric["field_name"].(string)
+			if !ok {
+				continue
+			}
+			if _, exists := whitelistMap[fieldName]; exists {
+				filteredMetricInfo = append(filteredMetricInfo, metric)
+			}
+		}
+		logger.Infof("UpdateTimeSeriesMetrics applied whitelist filter for table_id [%s], filtered metrics from %d to %d",
+			s.TableID, len(metricInfo), len(filteredMetricInfo))
+		metricInfo = filteredMetricInfo
 	}
 
 	// 记录是否有更新，然后推送redis并发布通知
-	return s.UpdateMetrics(metricInfo)
+	return s.updateMetricsWithDiscovery(metricInfo, isAutoDiscovery)
 }
 
 // QueryMetricAndDimension RefreshMetric 更新指标
 func (s *TimeSeriesGroupSvc) QueryMetricAndDimension(vmRt string) (vmRtMetrics *[]map[string]any, err error) {
+	return s.QueryMetricAndDimensionWithContext(context.Background(), vmRt)
+}
+
+// QueryMetricAndDimensionWithContext 支持 context 取消的 BKData 指标与维度查询。
+func (s *TimeSeriesGroupSvc) QueryMetricAndDimensionWithContext(ctx context.Context, vmRt string) (vmRtMetrics *[]map[string]any, err error) {
 	// NOTE: 现阶段仅支持 vm 存储
 	vmStorage := "vm"
 
-	metricAndDimension, err := apiservice.Bkdata.QueryMetricAndDimension(s.BkTenantId, vmStorage, vmRt, s.MetricGroupDimensions)
+	metricAndDimension, err := apiservice.Bkdata.QueryMetricAndDimensionWithContext(ctx, s.BkTenantId, vmStorage, vmRt, s.MetricGroupDimensions)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +240,7 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 		}]
 	*/
 	// 获取要处理的指标和维度的标识
-	logger.Infof("GetRedisData started, expired_time: %d,TimeSeriesGroupID: %v,TimeSeriesGroupName: %v", expiredTime, s.TimeSeriesGroupID, s.TimeSeriesGroupName)
+	logger.Debugf("GetRedisData started, expired_time: %d,TimeSeriesGroupID: %v,TimeSeriesGroupName: %v", expiredTime, s.TimeSeriesGroupID, s.TimeSeriesGroupName)
 	metricKey := fmt.Sprintf("%s%d", cfg.MetadataMetricDimensionMetricKeyPrefix, s.BkDataID)
 	metricDimensionsKey := fmt.Sprintf("%s%d", cfg.MetadataMetricDimensionKeyPrefix, s.BkDataID)
 	fetchStep := cfg.MetadataMetricDimensionMaxMetricFetchStep
@@ -201,10 +251,10 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 	validBeginTimeStamp := nowTime.Add(-time.Duration(expiredTime) * time.Second).Unix()
 	validBeginTimeStampStr := fmt.Sprintf("%d", validBeginTimeStamp)
 	redisClient := redisStore.GetCacheRedisInstance()
-	logger.Infof("GetRedisData:, metricKey: %s, metricDimensionsKey: %s, fetchStep: %d", metricKey, metricDimensionsKey, fetchStep)
+	logger.Debugf("GetRedisData:, metricKey: %s, metricDimensionsKey: %s, fetchStep: %d", metricKey, metricDimensionsKey, fetchStep)
 	// 根据过滤参数，获取总量
 	zcountVal, err := redisClient.ZCount(metricKey, validBeginTimeStampStr, nowTimeStampStr)
-	logger.Infof("GetRedisData:validBeginTimeStampStr: %s,nowTimeStampStr %s, zcountVal: %d", validBeginTimeStampStr, nowTimeStampStr, zcountVal)
+	logger.Debugf("GetRedisData:validBeginTimeStampStr: %s,nowTimeStampStr %s, zcountVal: %d", validBeginTimeStampStr, nowTimeStampStr, zcountVal)
 	if err != nil {
 		return nil, fmt.Errorf("redis zcount cmd error, %v", err)
 	}
@@ -219,7 +269,7 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 		}
 		// 0. 首先获取有效期内的所有 metrics
 		metricsWithScores, err := redisClient.ZRangeByScoreWithScores(metricKey, &opt)
-		logger.Infof("GetRedisData:metricKey: %v,metricsWithScores: %v", metricKey, metricsWithScores)
+		logger.Debugf("GetRedisData:metricKey: %v,metricsWithScores count: %d", metricKey, len(metricsWithScores))
 		// NOTE: 沿用python功能逻辑，容忍一步出错
 		if err != nil {
 			logger.Errorf(
@@ -273,15 +323,14 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 }
 
 func (s *TimeSeriesGroupSvc) filterInvalidMetrics(metricInfoList []map[string]any) []map[string]any {
-	validMetricInfoList := make([]map[string]any, 0)
-	compiledRegex := regexp.MustCompile(metricNamePattern)
+	validMetricInfoList := make([]map[string]any, 0, len(metricInfoList))
 	for _, metric := range metricInfoList {
 		metricName, ok := metric["field_name"].(string)
 		if !ok {
 			logger.Errorf("get metric field_name from [%v] failed", metric)
 			continue
 		}
-		if !compiledRegex.MatchString(metricName) {
+		if !validMetricNameRegex.MatchString(metricName) {
 			logger.Errorf("metric field_name [%s] is invalid, skip", metricName)
 			continue
 		}
@@ -300,7 +349,11 @@ func (s *TimeSeriesGroupSvc) UpdateMetrics(metricInfoList []map[string]any) (boo
 		logger.Infof("UpdateMetrics: table_id [%s] is whitelist mode, skip refreshing metrics", s.TableID)
 		return false, nil
 	}
-	logger.Infof("UpdateMetrics: TimeSeriesGroupId: %v,table_id: %v,isAutoDiscovery: %v,metricInfoList: %d", s.TimeSeriesGroupID, s.TableID, isAutoDiscovery, len(metricInfoList))
+	return s.updateMetricsWithDiscovery(metricInfoList, isAutoDiscovery)
+}
+
+func (s *TimeSeriesGroupSvc) updateMetricsWithDiscovery(metricInfoList []map[string]any, isAutoDiscovery bool) (bool, error) {
+	logger.Debugf("UpdateMetrics: TimeSeriesGroupId: %v,table_id: %v,isAutoDiscovery: %v,metricInfoList: %d", s.TimeSeriesGroupID, s.TableID, isAutoDiscovery, len(metricInfoList))
 
 	// 过滤非法的指标
 	metricInfoList = s.filterInvalidMetrics(metricInfoList)

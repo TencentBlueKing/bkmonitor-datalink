@@ -10,6 +10,7 @@
 package apiservice
 
 import (
+	"context"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -21,7 +22,11 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
-var Bkdata BkdataService
+var (
+	Bkdata               BkdataService
+	ErrNoMetricData      = errors.New("query metrics error, no data")
+	validMetricNameRegex = regexp.MustCompile(metricNamePattern)
+)
 
 type BkdataService struct{}
 
@@ -83,6 +88,17 @@ type QueryMetricAndDimensionOpts struct {
 
 // QueryMetricAndDimension 通过 bkdata 获取指标和维度数据，与 Python get_metric_from_bkdata 完全一致
 func (s BkdataService) QueryMetricAndDimension(bkTenantId string, storage string, rt string, metricGroupDimensions string) ([]map[string]any, error) {
+	return s.QueryMetricAndDimensionWithContext(context.Background(), bkTenantId, storage, rt, metricGroupDimensions)
+}
+
+// QueryMetricAndDimensionWithContext 支持透传 context 取消的 bkdata 指标与维度查询。
+func (s BkdataService) QueryMetricAndDimensionWithContext(ctx context.Context, bkTenantId string, storage string, rt string, metricGroupDimensions string) ([]map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	bkdataApi, err := api.GetBkdataApi(bkTenantId)
 	if err != nil {
 		return nil, errors.Wrap(err, "get bkdata api failed")
@@ -99,7 +115,7 @@ func (s BkdataService) QueryMetricAndDimension(bkTenantId string, storage string
 	}
 
 	var resp bkdata.CommonMapResp
-	if _, err = bkdataApi.QueryMetricAndDimension().SetQueryParams(params).SetResult(&resp).Request(); err != nil {
+	if _, err = bkdataApi.QueryMetricAndDimension().SetContext(ctx).SetQueryParams(params).SetResult(&resp).Request(); err != nil {
 		return nil, errors.Wrapf(err, "query metrics and dimension error by bkdata: storage=%s, table_id=%s", storage, rt)
 	}
 	if err := resp.Err(); err != nil {
@@ -109,14 +125,13 @@ func (s BkdataService) QueryMetricAndDimension(bkTenantId string, storage string
 	metrics := resp.Data["metrics"]
 	metricInfo, ok := metrics.([]any)
 	if !ok || len(metricInfo) == 0 {
-		logger.Errorf("query bkdata metrics error, params: %v, metrics: %v", params, metricInfo)
-		return []map[string]any{}, errors.New("query metrics error, no data")
+		logger.Debugf("query bkdata metrics empty, params: %v, metrics: %v", params, metricInfo)
+		return []map[string]any{}, ErrNoMetricData
 	}
-	logger.Infof("query bkdata metrics success for rt(%v), params: %v, metrics: %d", rt, params, len(metricInfo))
+	logger.Debugf("query bkdata metrics success for rt(%v), params: %v, metrics: %d", rt, params, len(metricInfo))
 
 	useV2 := metricGroupDimensions != "" && metricGroupDimensions != "[]"
 
-	validNameRegex := regexp.MustCompile(metricNamePattern)
 	var retData []map[string]any
 
 	for _, dataInfo := range metricInfo {
@@ -128,7 +143,7 @@ func (s BkdataService) QueryMetricAndDimension(bkTenantId string, storage string
 		if name == "" {
 			continue
 		}
-		if !validNameRegex.MatchString(name) {
+		if !validMetricNameRegex.MatchString(name) {
 			logger.Warnf("invalid metric name: %s", name)
 			continue
 		}

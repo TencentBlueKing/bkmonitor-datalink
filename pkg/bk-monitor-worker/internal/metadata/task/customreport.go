@@ -11,13 +11,18 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/jinzhu/gorm"
 	"github.com/pkg/errors"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/apiservice"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/customreport"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
@@ -30,6 +35,123 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
+type tenantDataIDKey struct {
+	tenantID string
+	dataID   uint
+}
+
+type tenantTableKey struct {
+	tenantID string
+	tableID  string
+}
+
+func loadEnabledTimeSeriesGroups(db *gorm.DB) ([]customreport.TimeSeriesGroup, error) {
+	var tsGroupList []customreport.TimeSeriesGroup
+	if err := customreport.NewTimeSeriesGroupQuerySet(db).IsEnableEq(true).IsDeleteEq(false).All(&tsGroupList); err != nil {
+		return nil, err
+	}
+	return tsGroupList, nil
+}
+
+func preFetchAccessVMRecords(db *gorm.DB, tenantTableIDs map[string][]string) map[tenantTableKey]string {
+	rtMapVmRt := make(map[tenantTableKey]string)
+	for tenantID, tableIDList := range tenantTableIDs {
+		for _, chunkTableIDs := range slicex.ChunkSlice(tableIDList, 0) {
+			var tempList []storage.AccessVMRecord
+			if err := storage.NewAccessVMRecordQuerySet(db).
+				Select(storage.AccessVMRecordDBSchema.BkTenantId, storage.AccessVMRecordDBSchema.ResultTableId, storage.AccessVMRecordDBSchema.VmResultTableId).
+				BkTenantIdEq(tenantID).
+				ResultTableIdIn(chunkTableIDs...).
+				All(&tempList); err != nil {
+				logger.Errorf("RefreshTimeSeriesMetric get vm table id by monitor table id error, %s", err)
+				continue
+			}
+			for _, rtInfo := range tempList {
+				rtMapVmRt[tenantTableKey{tenantID: rtInfo.BkTenantId, tableID: rtInfo.ResultTableId}] = rtInfo.VmResultTableId
+			}
+		}
+	}
+	return rtMapVmRt
+}
+
+func preFetchDataSourceCreatedFrom(db *gorm.DB, tenantDataIDs map[string][]uint) map[tenantDataIDKey]string {
+	createdFromMap := make(map[tenantDataIDKey]string)
+	for tenantID, dataIDList := range tenantDataIDs {
+		for _, chunkDataIDs := range slicex.ChunkSlice(dataIDList, 0) {
+			var dsList []resulttable.DataSource
+			if err := resulttable.NewDataSourceQuerySet(db).
+				Select(resulttable.DataSourceDBSchema.BkTenantId, resulttable.DataSourceDBSchema.BkDataId, resulttable.DataSourceDBSchema.CreatedFrom).
+				BkTenantIdEq(tenantID).
+				BkDataIdIn(chunkDataIDs...).
+				All(&dsList); err != nil {
+				logger.Errorf("RefreshTimeSeriesMetric batch get datasource created_from error, tenant [%s], err: %v", tenantID, err)
+				continue
+			}
+			for _, ds := range dsList {
+				createdFromMap[tenantDataIDKey{tenantID: ds.BkTenantId, dataID: ds.BkDataId}] = ds.CreatedFrom
+			}
+		}
+	}
+	return createdFromMap
+}
+
+func preFetchTimeSeriesRefreshOptions(db *gorm.DB, tenantTableIDs map[string][]string) map[tenantTableKey]service.TimeSeriesMetricRefreshOptions {
+	optionsMap := make(map[tenantTableKey]service.TimeSeriesMetricRefreshOptions)
+	for tenantID, tableIDList := range tenantTableIDs {
+		for _, chunkTableIDs := range slicex.ChunkSlice(tableIDList, 0) {
+			var optList []resulttable.ResultTableOption
+			if err := resulttable.NewResultTableOptionQuerySet(db).
+				Select(
+					resulttable.ResultTableOptionDBSchema.TableID,
+					resulttable.ResultTableOptionDBSchema.Name,
+					resulttable.ResultTableOptionDBSchema.Value,
+				).
+				BkTenantIdEq(tenantID).
+				TableIDIn(chunkTableIDs...).
+				NameIn(models.OptionEnableFieldBlackList, models.OptionFieldWhitelist).
+				All(&optList); err != nil {
+				logger.Errorf("RefreshTimeSeriesMetric batch get result_table_option error, tenant [%s], err: %v", tenantID, err)
+				continue
+			}
+			// 批次查询成功后，该批次内表默认开启自动发现且无字段白名单；若查询失败则不写入 map，交由单表兜底查询。
+			for _, tableID := range chunkTableIDs {
+				optionsMap[tenantTableKey{tenantID: tenantID, tableID: tableID}] = service.TimeSeriesMetricRefreshOptions{
+					HasAutoDiscovery:  true,
+					IsAutoDiscovery:   true,
+					HasFieldWhitelist: true,
+				}
+			}
+			for _, opt := range optList {
+				key := tenantTableKey{tenantID: tenantID, tableID: opt.TableID}
+				entry := optionsMap[key]
+				switch opt.Name {
+				case models.OptionEnableFieldBlackList:
+					if opt.Value == "false" {
+						entry.IsAutoDiscovery = false
+					}
+				case models.OptionFieldWhitelist:
+					var fields []string
+					if err := json.Unmarshal([]byte(opt.Value), &fields); err != nil {
+						logger.Errorf("RefreshTimeSeriesMetric parse whitelist fields for table_id [%s] failed: %v", opt.TableID, err)
+					} else {
+						entry.FieldWhitelist = fields
+					}
+				}
+				optionsMap[key] = entry
+			}
+		}
+	}
+	return optionsMap
+}
+
+func buildStringSet(items []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		set[item] = struct{}{}
+	}
+	return set
+}
+
 // RefreshTimeSeriesMetric : update ts metrics from redis or bkdata
 func RefreshTimeSeriesMetric(ctx context.Context, t *t.Task) error {
 	defer func() {
@@ -37,36 +159,47 @@ func RefreshTimeSeriesMetric(ctx context.Context, t *t.Task) error {
 			logger.Errorf("RefreshTimeSeriesMetric Runtime panic caught: %v", err)
 		}
 	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	startTime := time.Now() // 记录开始时间
 	logger.Info("RefreshTimeSeriesMetric started!")
 	db := mysql.GetDBSession().DB
-	var tsGroupList []customreport.TimeSeriesGroup
-	if err := customreport.NewTimeSeriesGroupQuerySet(db).IsEnableEq(true).IsDeleteEq(false).All(&tsGroupList); err != nil {
+	tsGroupList, err := loadEnabledTimeSeriesGroups(db)
+	if err != nil {
 		return errors.Wrap(err, "find ts group record error")
 	}
-
-	// 按租户分组
-	tenantTableIds := make(map[string][]string)
-	for _, tg := range tsGroupList {
-		tenantTableIds[tg.BkTenantId] = append(tenantTableIds[tg.BkTenantId], tg.TableID)
+	if len(tsGroupList) == 0 {
+		logger.Infof("RefreshTimeSeriesMetric finished with no enabled ts groups, took %s", time.Since(startTime))
+		return nil
 	}
 
-	// 获取结果表对应的计算平台结果表
-	rtMapVmRt := make(map[[2]string]string)
-	for tenantId, tableIdList := range tenantTableIds {
-		for _, chunkDataLabels := range slicex.ChunkSlice(tableIdList, 0) {
-			var tempList []storage.AccessVMRecord
-			if err := storage.NewAccessVMRecordQuerySet(db).Select(storage.AccessVMRecordDBSchema.BkTenantId, storage.AccessVMRecordDBSchema.ResultTableId, storage.AccessVMRecordDBSchema.VmResultTableId).BkTenantIdEq(tenantId).ResultTableIdIn(chunkDataLabels...).All(&tempList); err != nil {
-				logger.Errorf("RefreshTimeSeriesMetric get vm table id by monitor table id error, %s", err)
-				continue
-			}
-			for _, rtInfo := range tempList {
-				rtMapVmRt[[2]string{rtInfo.BkTenantId, rtInfo.ResultTableId}] = rtInfo.VmResultTableId
+	// 按租户分组收集 table_id 与 bk_data_id（去重）
+	tenantTableIDs := make(map[string][]string)
+	seenTenantTable := make(map[tenantTableKey]struct{}, len(tsGroupList))
+	tenantDataIDs := make(map[string][]uint)
+	seenTenantDataID := make(map[tenantDataIDKey]struct{}, len(tsGroupList))
+	for _, tg := range tsGroupList {
+		tKey := tenantTableKey{tenantID: tg.BkTenantId, tableID: tg.TableID}
+		if _, ok := seenTenantTable[tKey]; !ok {
+			seenTenantTable[tKey] = struct{}{}
+			tenantTableIDs[tg.BkTenantId] = append(tenantTableIDs[tg.BkTenantId], tg.TableID)
+		}
+		if tg.BkDataID != 0 {
+			dKey := tenantDataIDKey{tenantID: tg.BkTenantId, dataID: tg.BkDataID}
+			if _, ok := seenTenantDataID[dKey]; !ok {
+				seenTenantDataID[dKey] = struct{}{}
+				tenantDataIDs[tg.BkTenantId] = append(tenantDataIDs[tg.BkTenantId], tg.BkDataID)
 			}
 		}
 	}
 
-	// 获取redis中数据
+	// 批量预取 AccessVMRecord、DataSource.CreatedFrom 和 ResultTableOption，消除主循环内 N+1 查询
+	rtMapVmRt := preFetchAccessVMRecords(db, tenantTableIDs)
+	dsCreatedFromMap := preFetchDataSourceCreatedFrom(db, tenantDataIDs)
+	rtOptionsMap := preFetchTimeSeriesRefreshOptions(db, tenantTableIDs)
+
+	// 获取redis中白名单数据并构建 O(1) 集合
 	client := redis.GetStorageRedisInstance()
 	wlTableIdList := make([]string, 0)
 	if wlTableIdByte, err := client.Get(config.BkDataTableIdListRedisPath); err == nil && wlTableIdByte != nil {
@@ -74,85 +207,137 @@ func RefreshTimeSeriesMetric(ctx context.Context, t *t.Task) error {
 			logger.Errorf("RefreshTimeSeriesMetric get white list table id from redis failed, %v", err)
 		}
 	}
+	wlTableIDSet := buildStringSet(wlTableIdList)
 
 	// 收集需要更新推送redis的table_id
-	tableIdChan := make(chan [2]string, GetGoroutineLimit("refresh_time_series_metric"))
+	goroutineLimit := GetGoroutineLimit("refresh_time_series_metric")
+	if goroutineLimit <= 0 {
+		goroutineLimit = 10
+	}
+	tableIdChan := make(chan [2]string, goroutineLimit)
 	updatedTableIds := make(map[string][]string)
 	wgReceive := sync.WaitGroup{}
 	wgReceive.Add(1)
 	go func(wg *sync.WaitGroup) {
 		defer wg.Done()
-		for {
-			tableId, ok := <-tableIdChan
-			if !ok {
-				break
-			}
+		for tableId := range tableIdChan {
 			bkTenantId := tableId[0]
-			if _, ok := updatedTableIds[bkTenantId]; !ok {
-				updatedTableIds[bkTenantId] = make([]string, 0)
-			}
 			updatedTableIds[bkTenantId] = append(updatedTableIds[bkTenantId], tableId[1])
 		}
 	}(&wgReceive)
-	ch := make(chan struct{}, GetGoroutineLimit("refresh_time_series_metric"))
+
+	ch := make(chan struct{}, goroutineLimit)
 	wg := sync.WaitGroup{}
-	wg.Add(len(tsGroupList))
+	var skippedWhitelistCount int64
+	var noDataCount int64
+	var errCount int64
+	var canceled bool
+
 	for _, eg := range tsGroupList {
-		ch <- struct{}{}
+		if ctx.Err() != nil {
+			canceled = true
+			break
+		}
+
+		tKey := tenantTableKey{tenantID: eg.BkTenantId, tableID: eg.TableID}
+		var refreshOpts *service.TimeSeriesMetricRefreshOptions
+		if opts, ok := rtOptionsMap[tKey]; ok {
+			// 非自动发现（白名单模式）直接前置剪枝，避免无效 BKData/Redis 请求
+			if opts.HasAutoDiscovery && !opts.IsAutoDiscovery {
+				skippedWhitelistCount++
+				continue
+			}
+			optsCopy := opts
+			refreshOpts = &optsCopy
+		}
+
 		// 默认不在白名单中
 		queryFromBkdata := false
 		// 如果不存在 vm rt, 则不会通过bkbase查询
-		vmRt, ok := rtMapVmRt[[2]string{eg.BkTenantId, eg.TableID}]
+		vmRt, ok := rtMapVmRt[tKey]
 
 		createdFrom := ""
 		if eg.BkDataID == 0 {
 			// bk_data_id 为 0 表示没有 monitor 侧 DataSource，指标发现直接按 BKBase RT 处理。
 			createdFrom = common.DataIdFromBkData
 		} else {
-			var ds resulttable.DataSource
-			if err := resulttable.NewDataSourceQuerySet(db).BkDataIdEq(eg.BkDataID).BkTenantIdEq(eg.BkTenantId).One(&ds); err != nil {
-				logger.Errorf("RefreshTimeSeriesMetric:table_id %s found datasource record error, %v", eg.TableID, err)
-			}
-			createdFrom = ds.CreatedFrom
+			createdFrom = dsCreatedFromMap[tenantDataIDKey{tenantID: eg.BkTenantId, dataID: eg.BkDataID}]
 		}
 
 		if !ok {
 			logger.Errorf("RefreshTimeSeriesMetric:can not find vm result table id by monitor table id: %s", eg.TableID)
 			queryFromBkdata = false
-		} else if slicex.IsExistItem(wlTableIdList, eg.TableID) {
+		} else if _, inWhitelist := wlTableIDSet[eg.TableID]; inWhitelist {
 			// 判断是否在白名单中
-			logger.Infof("RefreshTimeSeriesMetric:table_id %s ,data_id %v in white list, will query metrics from bkdata", eg.TableID, eg.BkDataID)
+			logger.Debugf("RefreshTimeSeriesMetric:table_id %s ,data_id %v in white list, will query metrics from bkdata", eg.TableID, eg.BkDataID)
 			queryFromBkdata = true
 		} else if createdFrom == common.DataIdFromBkData {
-			logger.Infof("RefreshTimeSeriesMetric:table_id %s ,data_id %v created from bkbase, will query metrics from bkdata", eg.TableID, eg.BkDataID)
+			logger.Debugf("RefreshTimeSeriesMetric:table_id %s ,data_id %v created from bkbase, will query metrics from bkdata", eg.TableID, eg.BkDataID)
 			// 如果TSGroup的创建来源是计算平台，则需从计算平台获取相应的指标
 			queryFromBkdata = true
 		}
-		go func(ts customreport.TimeSeriesGroup, tableIdChan chan [2]string, wg *sync.WaitGroup, ch chan struct{}, vmRt string, queryFromBkdata bool) {
+
+		select {
+		case <-ctx.Done():
+			canceled = true
+		case ch <- struct{}{}:
+		}
+		if canceled {
+			break
+		}
+
+		wg.Add(1)
+		go func(ts customreport.TimeSeriesGroup, vmRt string, queryFromBkdata bool, opts *service.TimeSeriesMetricRefreshOptions) {
 			defer func() {
 				<-ch
 				wg.Done()
 			}()
+			if ctx.Err() != nil {
+				return
+			}
 
 			svc := service.NewTimeSeriesGroupSvc(&ts)
-			updated, err := svc.UpdateTimeSeriesMetrics(vmRt, queryFromBkdata)
+			updated, err := svc.UpdateTimeSeriesMetricsWithContext(ctx, vmRt, queryFromBkdata, opts)
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return
+				}
+				if errors.Is(err, apiservice.ErrNoMetricData) {
+					atomic.AddInt64(&noDataCount, 1)
+					logger.Debugf("RefreshTimeSeriesMetric: time_series_group: [%s] query metrics returned no data", ts.TableID)
+					return
+				}
+				atomic.AddInt64(&errCount, 1)
 				logger.Errorf("RefreshTimeSeriesMetric: time_series_group: [%s] try to update metrics from bkdata or redis failed, %v", ts.TableID, err)
 				return
 			}
-			logger.Infof("RefreshTimeSeriesMetric: time_series_group: [%s] metric update from bkdata or redis success, updated: %v", ts.TableID, updated)
 			if updated {
-				tableIdChan <- [2]string{ts.BkTenantId, svc.TableID}
+				logger.Infof("RefreshTimeSeriesMetric: time_series_group: [%s] metric update from bkdata or redis success, updated: true", ts.TableID)
+				select {
+				case tableIdChan <- [2]string{ts.BkTenantId, svc.TableID}:
+				case <-ctx.Done():
+				}
+			} else {
+				logger.Debugf("RefreshTimeSeriesMetric: time_series_group: [%s] metric update from bkdata or redis success, updated: false", ts.TableID)
 			}
-		}(eg, tableIdChan, &wg, ch, vmRt, queryFromBkdata)
+		}(eg, vmRt, queryFromBkdata, refreshOpts)
 	}
 
 	wg.Wait()
 	close(tableIdChan)
 	// 防止数据没有读完
 	wgReceive.Wait()
+
+	if err := ctx.Err(); err != nil {
+		logger.Warnf(
+			"RefreshTimeSeriesMetric stopped early due to context error: %v, total_groups: %d, skipped_whitelist: %d, no_data: %d, errors: %d, took: %s",
+			err, len(tsGroupList), skippedWhitelistCount, atomic.LoadInt64(&noDataCount), atomic.LoadInt64(&errCount), time.Since(startTime),
+		)
+		return err
+	}
+
 	if len(updatedTableIds) != 0 {
-		logger.Info("RefreshTimeSeriesMetric,start to push table id to redis, updatedTableIds %v", updatedTableIds)
+		logger.Infof("RefreshTimeSeriesMetric,start to push table id to redis, updatedTableIds %v", updatedTableIds)
 		pusher := service.NewSpacePusher()
 		for bkTenantId, tableIds := range updatedTableIds {
 			if len(tableIds) == 0 {
@@ -162,9 +347,12 @@ func RefreshTimeSeriesMetric(ctx context.Context, t *t.Task) error {
 				return errors.Wrapf(err, "RefreshTimeSeriesMetric,metric update to push table id detailed for tenant [%s] and tableIds [%v] failed", bkTenantId, tableIds)
 			}
 		}
-		logger.Infof("RefreshTimeSeriesMetric,metric updated of table_id  [%v]", updatedTableIds)
+		logger.Infof("RefreshTimeSeriesMetric,metric updated of table_id [%v]", updatedTableIds)
 	}
 	elapsedTime := time.Since(startTime) // 计算耗时
-	logger.Infof("RefreshTimeSeriesMetric finished succuessfully, took %s", elapsedTime)
+	logger.Infof(
+		"RefreshTimeSeriesMetric finished successfully, total_groups: %d, skipped_whitelist: %d, no_data: %d, errors: %d, took %s",
+		len(tsGroupList), skippedWhitelistCount, atomic.LoadInt64(&noDataCount), atomic.LoadInt64(&errCount), elapsedTime,
+	)
 	return nil
 }

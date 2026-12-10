@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	gomonkey "github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -58,6 +60,46 @@ func TestResourceWatchWithConfiguredAdmin(t *testing.T) {
 	defer watcher.redisClient.Close()
 	_, err = watcher.Watch(context.Background(), CmdbResourceTypeHost)
 	require.NoError(t, err)
+}
+
+func TestCmdbEventHandlerRefreshFailureUsesShortCooldownWithoutAdvancingLastRefresh(t *testing.T) {
+	opts := &redis.Options{Mode: "standalone", Addrs: []string{testRedisAddr}}
+	handler, err := NewCmdbEventHandler("tencent", "bk_monitorv3.ce.cache", opts, "service_instance", 2*time.Hour, 1)
+	require.NoError(t, err)
+	defer handler.redisClient.Close()
+	handler.retryCooldown = 40 * time.Millisecond
+
+	lastRefreshKey := buildRedisKey("tencent", "bk_monitorv3.ce.cache", RedisKeyPrefixCmdbLastRefreshAllTime, "service_instance")
+	handler.redisClient.Del(context.Background(), lastRefreshKey)
+
+	var attempts int
+	patches := gomonkey.ApplyFunc(RefreshAll, func(ctx context.Context, cacheManager Manager, concurrentLimit int) error {
+		attempts++
+		if attempts == 1 {
+			return fmt.Errorf("errorCode: 1642903, errorMessage: API rate limit exceeded")
+		}
+		return nil
+	})
+	defer patches.Reset()
+
+	// 1st Handle triggers RefreshAll and fails: must not write lastRefreshKey.
+	handler.Handle(context.Background())
+	require.Equal(t, 1, attempts)
+	exists, err := handler.redisClient.Exists(context.Background(), lastRefreshKey).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), exists)
+
+	// Immediate 2nd Handle is skipped while within retryCooldown.
+	handler.Handle(context.Background())
+	require.Equal(t, 1, attempts)
+
+	// After retryCooldown passes, Handle retries RefreshAll and succeeds, writing lastRefreshKey.
+	time.Sleep(50 * time.Millisecond)
+	handler.Handle(context.Background())
+	require.Equal(t, 2, attempts)
+	exists, err = handler.redisClient.Exists(context.Background(), lastRefreshKey).Result()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), exists)
 }
 
 // import (

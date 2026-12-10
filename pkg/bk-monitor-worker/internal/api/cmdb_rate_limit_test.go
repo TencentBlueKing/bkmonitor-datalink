@@ -14,9 +14,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/TencentBlueKing/bk-apigateway-sdks/core/define"
 	"github.com/stretchr/testify/require"
 
 	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
@@ -86,4 +88,53 @@ func TestCMDBClientsShareSendRateLimit(t *testing.T) {
 	require.NoError(t, second)
 	require.Contains(t, []string{"tenant-legacy /api/c/compapi/v2/cc/search_business", "tenant-gateway /api/v3/biz/search/0"}, <-received)
 	require.Empty(t, received)
+}
+
+func TestBatchApiRequestConcurrentPageErrorsNoRace(t *testing.T) {
+	qps, burst, timeout := cfg.CmdbApiRateLimitQPS, cfg.CmdbApiRateLimitBurst, cfg.CmdbApiRateLimitTimeout
+	gatewayURL, legacyURL := cfg.BkApiCmdbApiGatewayUrl, cfg.BkApiUrl
+	t.Cleanup(func() {
+		cfg.CmdbApiRateLimitQPS, cfg.CmdbApiRateLimitBurst, cfg.CmdbApiRateLimitTimeout = qps, burst, timeout
+		cfg.BkApiCmdbApiGatewayUrl, cfg.BkApiUrl = gatewayURL, legacyURL
+		delete(cmdbApiClients, "batch-err-tenant")
+	})
+	cfg.CmdbApiRateLimitQPS, cfg.CmdbApiRateLimitBurst, cfg.CmdbApiRateLimitTimeout = 100, 10, 1
+	t.Setenv("BK_ADMIN_USERNAME", "")
+
+	var callCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callCount.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": true,
+				"data": map[string]any{
+					"count": 15,
+					"info":  []any{},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	cfg.BkApiCmdbApiGatewayUrl = server.URL
+	client, err := GetCmdbApi("batch-err-tenant")
+	require.NoError(t, err)
+
+	_, err = BatchApiRequest(
+		5,
+		func(resp any) (int, error) {
+			m, _ := resp.(map[string]any)
+			data, _ := m["data"].(map[string]any)
+			count, _ := data["count"].(float64)
+			return int(count), nil
+		},
+		func(page int) define.Operation {
+			return client.ListServiceInstanceDetail().SetBody(map[string]any{"page": map[string]int{"start": page * 5, "limit": 5}})
+		},
+		3,
+	)
+	require.ErrorContains(t, err, "failed to send the rest requests")
 }

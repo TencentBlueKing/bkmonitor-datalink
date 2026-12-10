@@ -279,6 +279,10 @@ type CmdbEventHandler struct {
 
 	// full refresh interval
 	fullRefreshInterval time.Duration
+
+	// 失败后的短冷却重试截止时间（仅内存控制，避免污染 cmdb_last_refresh_all_time）
+	nextRetryAt   time.Time
+	retryCooldown time.Duration
 }
 
 // NewCmdbEventHandler 创建cmdb资源变更事件处理器
@@ -354,8 +358,25 @@ func (h *CmdbEventHandler) getBkEvents(ctx context.Context, resourceType CmdbRes
 	return events, nil
 }
 
+const defaultRefreshRetryCooldown = 5 * time.Minute
+
+func (h *CmdbEventHandler) refreshRetryCooldown() time.Duration {
+	cooldown := h.retryCooldown
+	if cooldown <= 0 {
+		cooldown = defaultRefreshRetryCooldown
+	}
+	if h.fullRefreshInterval > 0 && h.fullRefreshInterval < cooldown {
+		return h.fullRefreshInterval
+	}
+	return cooldown
+}
+
 // ifRunRefreshAll 判断是否执行全量刷新
 func (h *CmdbEventHandler) ifRunRefreshAll(ctx context.Context, cacheType string) bool {
+	if !h.nextRetryAt.IsZero() && time.Now().Before(h.nextRetryAt) {
+		return false
+	}
+
 	// 获取最后一次全量刷新时间
 	lastUpdateTimeKey := buildRedisKey(h.bkTenantId, h.prefix, RedisKeyPrefixCmdbLastRefreshAllTime, cacheType)
 	lastUpdateTime, err := h.redisClient.Get(ctx, lastUpdateTimeKey).Result()
@@ -365,12 +386,12 @@ func (h *CmdbEventHandler) ifRunRefreshAll(ctx context.Context, cacheType string
 			return false
 		}
 	}
-	var lastUpdateTimestamp int64
-	if lastUpdateTime != "" {
-		lastUpdateTimestamp, _ = strconv.ParseInt(lastUpdateTime, 10, 64)
-	} else {
-		lastUpdateTimestamp = 0
+	// key 不存在（首次启动或人工清理）时允许立即触发全量刷新
+	if lastUpdateTime == "" {
+		return true
 	}
+
+	lastUpdateTimestamp, _ := strconv.ParseInt(lastUpdateTime, 10, 64)
 
 	// 如果超过全量刷新间隔时间，执行全量刷新
 	if time.Now().Unix()-lastUpdateTimestamp > int64(h.fullRefreshInterval.Seconds()) {
@@ -388,11 +409,15 @@ func (h *CmdbEventHandler) Handle(ctx context.Context) {
 		err := RefreshAll(ctx, h.cacheManager, h.cacheManager.GetConcurrentLimit())
 		if err != nil {
 			logger.Errorf("refresh all cache failed: %v, bkTenantId: %s", err, h.bkTenantId)
+			// 失败时不推进 cmdb_last_refresh_all_time，避免被整周期锁定近 2 小时，改为短冷却后重试
+			h.nextRetryAt = time.Now().Add(h.refreshRetryCooldown())
+			return
 		}
 
+		h.nextRetryAt = time.Time{}
 		logger.Infof("refresh all cmdb resource(%s) cache, bkTenantId: %s", h.cacheManager.Type(), h.bkTenantId)
 
-		// 记录全量刷新时间
+		// 仅在全量刷新成功后记录全量刷新时间
 		lastUpdateTimeKey := buildRedisKey(h.bkTenantId, h.prefix, RedisKeyPrefixCmdbLastRefreshAllTime, h.cacheManager.Type())
 		_, err = h.redisClient.Set(ctx, lastUpdateTimeKey, strconv.FormatInt(time.Now().Unix(), 10), 24*time.Hour).Result()
 		if err != nil {

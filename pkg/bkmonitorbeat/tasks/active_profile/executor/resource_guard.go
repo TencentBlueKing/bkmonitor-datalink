@@ -337,6 +337,55 @@ func (g *ResourceGuard) withBeatReserve(policy ResourceGuardPolicy) ResourceGuar
 	return policy
 }
 
+// CheckAdmission 只做启动前的内存准入、不登记执行，供登记之前或注销之后还要在 Beat 进程里
+// 占用内存的步骤使用（Python 目标探测前释放 py-spy、上报前读回产物）。判据与 Register 相同：
+// 可用内存要高于低水位加 policy.StartHeadroomBytes。未开启内存保护时不检查。
+func (g *ResourceGuard) CheckAdmission(policy ResourceGuardPolicy) error {
+	if !policy.MemoryEnabled() {
+		return nil
+	}
+	if g == nil || g.probe == nil {
+		return newResourceCheckError(resourceMemory, errors.New("resource guard is unavailable"))
+	}
+	return g.checkAdmission(g.withBeatReserve(policy))
+}
+
+// DiskQuotaRemaining 返回已登记执行的磁盘配额还剩多少，供子进程写盘前限住单个文件的大小。
+// 未登记或未开启磁盘配额时 limited 为 false。
+func (g *ResourceGuard) DiskQuotaRemaining(runID string) (remaining uint64, limited bool, err error) {
+	g.mu.Lock()
+	run, ok := g.runs[runID]
+	g.mu.Unlock()
+	if !ok || !run.policy.diskEnabled() {
+		return 0, false, nil
+	}
+	used, err := g.probe.DirectoryUsageBytes(run.policy.RunDir)
+	if err != nil {
+		return 0, true, newResourceCheckError(resourceDisk, err)
+	}
+	if used >= run.policy.MaxDiskUsageBytes {
+		return 0, true, nil
+	}
+	return run.policy.MaxDiskUsageBytes - used, true, nil
+}
+
+// StopOnDiskQuota 以磁盘配额取消已登记的执行，与定时复查一样返回取消原因。子进程按配额分到的
+// 写入上限在写盘时就被内核拦下（RLIMIT_FSIZE），运行目录不会真的超出配额，这里按已触达配额
+// 上报。未登记或未开启磁盘配额时返回 nil。
+func (g *ResourceGuard) StopOnDiskQuota(runID string) error {
+	g.mu.Lock()
+	run, ok := g.runs[runID]
+	g.mu.Unlock()
+	if !ok || !run.policy.diskEnabled() {
+		return nil
+	}
+	guardErr := newResourceQuotaError(resourceDisk, run.policy.MaxDiskUsageBytes, run.policy.MaxDiskUsageBytes)
+	if g.cancelRun(runID, guardErr) {
+		logger.Warnf("[active_profile] run %s stopped by resource guard: %v", runID, guardErr)
+	}
+	return guardErr
+}
+
 // checkAdmission 只检查宿主可用内存。磁盘配额限制的是本次采集自身的产物占用，
 // 启动前必然为 0，因此没有启动前判据。
 func (g *ResourceGuard) checkAdmission(policy ResourceGuardPolicy) error {

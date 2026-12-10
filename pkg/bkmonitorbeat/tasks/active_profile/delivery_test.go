@@ -860,9 +860,41 @@ func TestRejectedTaskReportsFailedEveryOccurrence(t *testing.T) {
 	}
 }
 
+// reportMemoryProbe 只回答可用内存，供上报前的内存准入使用。
+type reportMemoryProbe struct {
+	mu        sync.Mutex
+	available uint64
+	calls     int
+}
+
+func (p *reportMemoryProbe) MemoryAvailableBytes() (uint64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	return p.available, nil
+}
+
+func (p *reportMemoryProbe) MemoryLimitBytes() uint64 { return 0 }
+
+func (p *reportMemoryProbe) DirectoryUsageBytes(string) (uint64, error) { return 0, nil }
+
+// withReportMemory 把资源保护换成可用内存固定的探针，测试结束后还原。
+func withReportMemory(t *testing.T, available uint64) *reportMemoryProbe {
+	t.Helper()
+	probe := &reportMemoryProbe{available: available}
+	original := executor.DefaultResourceGuard
+	executor.DefaultResourceGuard = executor.NewResourceGuardWithProbe(probe, time.Hour)
+	t.Cleanup(func() {
+		executor.DefaultResourceGuard.Close()
+		executor.DefaultResourceGuard = original
+	})
+	return probe
+}
+
 // pprof 载荷的五个字段与 Profiling 结果表的清洗规则一一对应：产物本身、产物归属
 // （app/biz_id/service_name）和 type。少一个键，整条记录都清洗不出来。
 func TestProfileReportCarriesProfileAndTarget(t *testing.T) {
+	withReportMemory(t, 1<<40)
 	sink := newReportChannel()
 	conf := newTestTaskConfig(t)
 	// perf 的产物在运行目录里，上报时从文件读出完整字节。
@@ -906,6 +938,7 @@ func TestProfileReportCarriesProfileAndTarget(t *testing.T) {
 
 // Golang 采集的产物不落盘，上报要能直接用内存里的那份。
 func TestProfileReportReadsInMemoryProfile(t *testing.T) {
+	withReportMemory(t, 1<<40)
 	profileData, err := os.ReadFile(writeTestProfile(t))
 	if err != nil {
 		t.Fatal(err)
@@ -932,6 +965,7 @@ func TestProfileReportReadsInMemoryProfile(t *testing.T) {
 
 // 缺 type 的产物不能发出去：清洗规则读不到该键，数据会停在 Kafka 里不落库。
 func TestProfileReportFailsWithoutPeriodType(t *testing.T) {
+	withReportMemory(t, 1<<40)
 	sink := newReportChannel()
 	conf := newTestTaskConfig(t)
 
@@ -942,6 +976,53 @@ func TestProfileReportFailsWithoutPeriodType(t *testing.T) {
 	}
 	if reports := captureReports(t, sink); len(reports.Profiles) != 0 {
 		t.Fatalf("a profile without type must not be sent: %+v", reports.Profiles)
+	}
+}
+
+// 上报时执行已经从资源保护注销：读回产物之前按 4 倍产物大小单独过一次内存准入，不够时以
+// memory_limit 失败，什么都不读、不发。未开启内存保护时不检查。
+func TestProfileReportChecksMemoryBeforeReadingBack(t *testing.T) {
+	const size = 8 * executor.BytesPerMB
+	const reserve = 64 * executor.BytesPerMB // Beat 自身保留余量的下限
+	path := filepath.Join(t.TempDir(), "profile.pprof")
+	if err := os.WriteFile(path, make([]byte, size), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := &executor.Result{ProfilePath: path, PeriodType: "cpu"}
+	conf := newTestTaskConfig(t)
+	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
+	conf.ResourceGuardConfig.MinMemLevel = 0
+
+	withReportMemory(t, reserve+4*size-executor.BytesPerMB)
+	sink := newReportChannel()
+	err := reportProfile(context.Background(), beatEventSink{events: sink}, conf, result)
+	if !errors.Is(err, executor.ErrMemoryLimit) || !strings.Contains(err.Error(), "needs about 32 MB") {
+		t.Fatalf("reportProfile() error = %v, want memory_limit for about 32 MB", err)
+	}
+	if reports := captureReports(t, sink); len(reports.Profiles) != 0 {
+		t.Fatalf("a profile that does not fit must not be sent: %d sent", len(reports.Profiles))
+	}
+
+	withReportMemory(t, reserve+4*size+executor.BytesPerMB)
+	sink = newReportChannel()
+	if err := reportProfile(context.Background(), beatEventSink{events: sink}, conf, result); err != nil {
+		t.Fatalf("reportProfile() error = %v", err)
+	}
+	if reports := captureReports(t, sink); len(reports.Profiles) != 1 || uint64(len(reports.Profiles[0].Profile)) != size {
+		t.Fatalf("profiles = %d, want the whole profile sent once", len(reports.Profiles))
+	}
+
+	conf.ResourceGuardConfig.AutoStopOnResourcePressure = false
+	probe := withReportMemory(t, executor.BytesPerMB)
+	sink = newReportChannel()
+	if err := reportProfile(context.Background(), beatEventSink{events: sink}, conf, result); err != nil {
+		t.Fatalf("reportProfile() without resource protection error = %v", err)
+	}
+	if probe.calls != 0 {
+		t.Fatalf("memory was probed %d times with resource protection off", probe.calls)
+	}
+	if reports := captureReports(t, sink); len(reports.Profiles) != 1 {
+		t.Fatalf("profiles = %d, want the profile sent", len(reports.Profiles))
 	}
 }
 

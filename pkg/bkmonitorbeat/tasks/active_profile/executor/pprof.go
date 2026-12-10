@@ -45,6 +45,29 @@ func WriteProfileAtomic(profile *pprofprofile.Profile, outputPath string) error 
 	return WriteProfileAtomicContext(context.Background(), profile, outputPath)
 }
 
+// 写出 pprof 时的内存估算系数，见 ProfileWriteEstimate。
+const (
+	profileWriteBaseBytes        = 1 << 20
+	profileWriteBytesPerSample   = 1536
+	profileWriteBytesPerFrameRef = 32
+	profileWriteBytesPerEntry    = 144
+)
+
+// ProfileWriteEstimate 估算把已构建的 profile 编码写出时还要额外占用的内存。pprof 库编码前给每个
+// 样本生成一份标签与 Location ID 列表，再把整份 protobuf 编码进一块会倍增扩容的缓冲，实测额外
+// 峰值与已构建的 profile 本身相当，在转换期间按样本或行数的定期复查之后，管不到，所以写出前按
+// 估算在进程级账本里占住。系数按 pprof 库写出时的累计分配拟合（累计分配不小于峰值）：每个唯一
+// 样本 1536 字节、每个帧引用 32 字节、每个 Location 与 Function 144 字节、函数名与文件名两份，
+// 另加 1 MiB；perf 与 Python 的单测按实际分配核对。
+func ProfileWriteEstimate(samples, frameRefs, entries int, stringBytes uint64) uint64 {
+	estimate := uint64(profileWriteBaseBytes)
+	estimate += uint64(samples) * profileWriteBytesPerSample
+	estimate += uint64(frameRefs) * profileWriteBytesPerFrameRef
+	estimate += uint64(entries) * profileWriteBytesPerEntry
+	estimate += 2 * stringBytes
+	return estimate
+}
+
 func WriteProfileAtomicContext(ctx context.Context, profile *pprofprofile.Profile, outputPath string) error {
 	if err := ContextCause(ctx); err != nil {
 		return err

@@ -79,12 +79,13 @@ func readBundle(tarball []byte, root string) (Bundle, error) {
 		default:
 			continue
 		}
-		content, err := io.ReadAll(io.LimitReader(archive, asyncProfilerMemberLimit+1))
-		if err != nil {
-			return Bundle{}, fmt.Errorf("read %s from bundled async-profiler: %w", header.Name, err)
-		}
-		if len(content) > asyncProfilerMemberLimit {
+		// 按头部记录的大小一次分配，不走 io.ReadAll 的倍增扩容。
+		if header.Size < 0 || header.Size > asyncProfilerMemberLimit {
 			return Bundle{}, fmt.Errorf("%s in bundled async-profiler is too large", header.Name)
+		}
+		content := make([]byte, header.Size)
+		if _, err := io.ReadFull(archive, content); err != nil {
+			return Bundle{}, fmt.Errorf("read %s from bundled async-profiler: %w", header.Name, err)
 		}
 		*target = content
 	}

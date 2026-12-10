@@ -6,7 +6,6 @@
 package executor
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -120,11 +119,27 @@ type Result struct {
 	PythonTargets int
 }
 
-// ProfileReader 打开待发送的产物，屏蔽两种采集方式载体不同这件事：perf 的产物在运行
-// 目录里，Golang 采集的产物在内存里。调用方负责 Close。
-func (r *Result) ProfileReader() (io.ReadCloser, error) {
+// ProfileSize 返回待发送产物的字节数与它是否已经在内存里，上报前据此估算读回与编码的内存。
+// 产物的载体随采集方式不同：perf、Java、Python 的在运行目录里，Golang 采集的在内存里。
+func (r *Result) ProfileSize() (size int64, inMemory bool, err error) {
 	if r.ProfileData != nil {
-		return io.NopCloser(bytes.NewReader(r.ProfileData)), nil
+		return int64(len(r.ProfileData)), true, nil
+	}
+	if r.ProfilePath == "" {
+		return 0, false, fmt.Errorf("execution produced no profile")
+	}
+	info, err := os.Stat(r.ProfilePath)
+	if err != nil {
+		return 0, false, fmt.Errorf("stat profile %s: %w", r.ProfilePath, err)
+	}
+	return info.Size(), false, nil
+}
+
+// ReadProfile 返回待发送产物的完整字节。内存里的产物直接返回、不再复制；文件按大小一次分配
+// 读出，不走 io.ReadAll 的倍增扩容。文件在读的过程中变大说明不是执行器写完的产物，报错。
+func (r *Result) ReadProfile() ([]byte, error) {
+	if r.ProfileData != nil {
+		return r.ProfileData, nil
 	}
 	if r.ProfilePath == "" {
 		return nil, fmt.Errorf("execution produced no profile")
@@ -133,7 +148,19 @@ func (r *Result) ProfileReader() (io.ReadCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open profile %s: %w", r.ProfilePath, err)
 	}
-	return file, nil
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat profile %s: %w", r.ProfilePath, err)
+	}
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(file, data); err != nil {
+		return nil, fmt.Errorf("read profile %s: %w", r.ProfilePath, err)
+	}
+	if n, _ := file.Read(make([]byte, 1)); n > 0 {
+		return nil, fmt.Errorf("profile %s grew while being read", r.ProfilePath)
+	}
+	return data, nil
 }
 
 type DSOCount struct {

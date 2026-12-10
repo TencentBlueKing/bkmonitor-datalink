@@ -99,14 +99,6 @@ type javaSession struct {
 // 它不上报 Event、不发指标，也不区分常驻 Beat 与轻量 CLI。
 func RunJava(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req executor.Request) (result *executor.Result, returnErr error) {
 	result = &executor.Result{PeriodType: javaPeriodType(conf), JavaTargets: len(req.JavaProcesses)}
-	bundle, err := asyncprofiler.Load()
-	if err != nil {
-		return result, executor.MarkError(executor.ErrJavaAttach, err)
-	}
-	asprof, err := asyncprofiler.EnsureAsprof(conf.OutputDir, bundle)
-	if err != nil {
-		return result, executor.MarkError(executor.ErrJavaAttach, err)
-	}
 
 	runCtx, cancel := context.WithTimeout(ctx, conf.ExecutionTimeout())
 	defer cancel()
@@ -136,6 +128,16 @@ func RunJava(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req exe
 		result.Message = guardErr.Error()
 		returnErr = guardErr
 	}()
+
+	// 内嵌包在资源保护的准入之后才解出：asprof 与库文件要在 Beat 进程里占约 0.7 MB。
+	bundle, err := asyncprofiler.Load()
+	if err != nil {
+		return result, executor.MarkError(executor.ErrJavaAttach, err)
+	}
+	asprof, err := asyncprofiler.EnsureAsprof(conf.OutputDir, bundle)
+	if err != nil {
+		return result, executor.MarkError(executor.ErrJavaAttach, err)
+	}
 
 	session := &javaSession{
 		ctx:      guardedCtx,

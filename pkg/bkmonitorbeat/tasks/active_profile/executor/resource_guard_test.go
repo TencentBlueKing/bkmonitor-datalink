@@ -427,3 +427,58 @@ func TestResourceGuardPolicyFromConfigProtectsBeat(t *testing.T) {
 		t.Fatalf("java policy = %+v", policy)
 	}
 }
+
+// CheckAdmission 与 Register 的准入判据相同，但不登记执行；未开启内存保护时不读内存。
+func TestResourceGuardCheckAdmissionWithoutRegistering(t *testing.T) {
+	const mb = BytesPerMB
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 64*mb + 8*mb}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
+	defer guard.Close()
+
+	if err := guard.CheckAdmission(ResourceGuardPolicy{}); err != nil || probe.MemoryCalls != 0 {
+		t.Fatalf("CheckAdmission() of a disabled policy = %v after %d probes", err, probe.MemoryCalls)
+	}
+	policy := ResourceGuardPolicy{ProtectBeat: true, StartHeadroomBytes: 8 * mb}
+	if err := guard.CheckAdmission(policy); !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("CheckAdmission() = %v, want memory_limit at reserve + headroom", err)
+	}
+	probe.Set(64*mb+8*mb+1, 0)
+	if err := guard.CheckAdmission(policy); err != nil {
+		t.Fatalf("CheckAdmission() = %v", err)
+	}
+	if len(guard.runs) != 0 {
+		t.Fatalf("CheckAdmission() registered %d runs", len(guard.runs))
+	}
+}
+
+// 子进程写盘前按剩余配额限住文件大小；触达时与定时复查一样以磁盘配额取消执行。
+func TestResourceGuardDiskQuotaRemainingAndStop(t *testing.T) {
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1 << 40, DiskUsage: 1000}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
+	defer guard.Close()
+
+	if _, limited, err := guard.DiskQuotaRemaining("unknown"); limited || err != nil {
+		t.Fatalf("DiskQuotaRemaining() of an unregistered run = %t, %v", limited, err)
+	}
+	if err := guard.StopOnDiskQuota("unknown"); err != nil {
+		t.Fatalf("StopOnDiskQuota() of an unregistered run = %v", err)
+	}
+
+	var cause error
+	policy := testGuardPolicy(t)
+	unregister, err := guard.Register(policy.RunDir, time.Now(), policy, func(err error) { cause = err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregister()
+	if remaining, limited, err := guard.DiskQuotaRemaining(policy.RunDir); remaining != 3096 || !limited || err != nil {
+		t.Fatalf("DiskQuotaRemaining() = %d, %t, %v; want 3096 bytes left", remaining, limited, err)
+	}
+	probe.Set(1<<40, 5000)
+	if remaining, limited, err := guard.DiskQuotaRemaining(policy.RunDir); remaining != 0 || !limited || err != nil {
+		t.Fatalf("DiskQuotaRemaining() over quota = %d, %t, %v; want nothing left", remaining, limited, err)
+	}
+	if err := guard.StopOnDiskQuota(policy.RunDir); !errors.Is(err, ErrDiskLimit) || !errors.Is(cause, ErrDiskLimit) {
+		t.Fatalf("StopOnDiskQuota() = %v, cancel cause = %v; want disk_limit for both", err, cause)
+	}
+}

@@ -47,10 +47,6 @@ const (
 // 它不上报 Event、不发指标，也不区分常驻 Beat 与轻量 CLI。
 func RunPython(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req executor.Request) (result *executor.Result, returnErr error) {
 	result = &executor.Result{PeriodType: periodType(conf.CollectionType), PythonTargets: len(req.PythonProcesses)}
-	spy, err := ensurePySpy(conf.OutputDir)
-	if err != nil {
-		return result, err
-	}
 
 	// 执行预算从目标解析开始算，目标解析里的探测已经用掉了一部分。
 	var runCtx context.Context
@@ -87,6 +83,13 @@ func RunPython(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req e
 		returnErr = guardErr
 	}()
 
+	// py-spy 在资源保护的准入之后才准备。
+	spy, err := ensurePySpy(conf.OutputDir)
+	if err != nil {
+		return result, err
+	}
+	limit := rawOutputLimit(conf, req)
+
 	// 资源保护打开时 py-spy 与 Beat 同在 resource_limit cgroup 里，采样前后各读一次限流统计。
 	var throttledBefore, throttled executor.CPUThrottling
 	throttleKnown := false
@@ -94,7 +97,7 @@ func RunPython(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req e
 		throttledBefore, throttleKnown = executor.ResourceLimitCPUThrottling()
 	}
 	windowStart := time.Now()
-	outcomes := record(guardedCtx, conf, req, spy)
+	outcomes := record(guardedCtx, conf, req, spy, limit)
 	if throttleKnown {
 		if after, ok := executor.ResourceLimitCPUThrottling(); ok {
 			throttled = after.Since(throttledBefore)
@@ -112,32 +115,101 @@ func RunPython(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req e
 	return finish(outcomes, result, conf, throttled)
 }
 
+// ensurePySpy 释放或复用工具目录里的 py-spy。释放是流式的，不在 Beat 进程里占整份可执行文件。
 func ensurePySpy(outputDir string) (string, error) {
-	bin, err := pyspy.Load()
-	if err != nil {
-		return "", executor.MarkError(executor.ErrPythonAttach, err)
-	}
-	path, err := pyspy.Ensure(outputDir, bin)
+	path, err := pyspy.Ensure(outputDir)
 	if err != nil {
 		return "", executor.MarkError(executor.ErrPythonAttach, err)
 	}
 	return path, nil
 }
 
+// outputLimit 是 py-spy 写 raw 时单个文件的大小上限，启动后用 RLIMIT_FSIZE 设给它：超出时内核
+// 拒绝写入并以 SIGXFSZ 结束 py-spy，不会先写满共享的文件系统再发现。
+type outputLimit struct {
+	bytes uint64
+	// quota 表示上限是剩余的磁盘配额（比单文件上限小）：单个文件写到它，整次执行必然超额，
+	// 按磁盘配额收敛；否则是单文件上限，只算该进程失败。
+	quota bool
+	// required 表示资源保护开启：上限装不上时停掉 py-spy，不在没有限制的情况下写盘。
+	required bool
+}
+
+// rawOutputLimit 取单文件上限与剩余磁盘配额中较小的一个。配额限制的是整次执行的总量，不按目标
+// 数均分：均分会把开始前就退出的目标也算进去，让活跃目标在总量远没超时就被卡住。几个 py-spy
+// 同时写盘时总量可能短暂超出配额，由写出后的同步检查按实际用量收敛。读不到占用时只用单文件
+// 上限，同样交给写出后的检查与定时复查。
+func rawOutputLimit(conf *configs.ActiveProfileTaskConfig, req executor.Request) outputLimit {
+	limit := outputLimit{bytes: maxRawFileBytes, required: conf.ResourceGuardConfig.AutoStopOnResourcePressure}
+	remaining, limited, err := executor.DefaultResourceGuard.DiskQuotaRemaining(req.RunDir)
+	if err != nil || !limited {
+		return limit
+	}
+	if remaining < limit.bytes {
+		limit.bytes, limit.quota = remaining, true
+	}
+	return limit
+}
+
+// setOutputLimit 是给 py-spy 设写入上限的外部依赖，测试里替换。
+var setOutputLimit = limitOutput
+
+// limitOutput 给 py-spy 设单个文件的大小上限（RLIMIT_FSIZE），并尽量关掉 core 转储，返回实际
+// 生效的文件大小上限。py-spy 只在结束时一次写出 raw，启动后立刻设置来得及。
+//
+// 两项互相独立、都只往低调：调低不需要 CAP_SYS_RESOURCE，服务继承下来的硬上限更低时沿用它。
+// 返回的错误只来自文件大小上限；core 只影响 SIGXFSZ 结束 py-spy 时是否转储，设不上只记告警。
+func limitOutput(pid int, bytes uint64) (uint64, error) {
+	applied, err := lowerLimit(pid, unix.RLIMIT_FSIZE, bytes)
+	if err != nil {
+		return 0, fmt.Errorf("set RLIMIT_FSIZE: %w", err)
+	}
+	// SIGXFSZ 默认转储 core。core 上限 1 字节既让文件型 core 写不出来，也让管道型 core_pattern
+	// （如 systemd-coredump）直接跳过；继承下来的硬上限已经是 0 时保持 0，文件型同样写不出。
+	if _, err := lowerLimit(pid, unix.RLIMIT_CORE, 1); err != nil {
+		logger.Warnf("[active_profile] py-spy pid=%d keeps its core dump limit: %v", pid, err)
+	}
+	return applied, nil
+}
+
+// lowerLimit 把 pid 的 resource 软硬上限都设为 value 与当前硬上限中较小的一个，返回设置的值。
+func lowerLimit(pid, resource int, value uint64) (uint64, error) {
+	var current unix.Rlimit
+	if err := unix.Prlimit(pid, resource, nil, &current); err != nil {
+		return 0, err
+	}
+	value = min(value, current.Max)
+	if err := unix.Prlimit(pid, resource, &unix.Rlimit{Cur: value, Max: value}, nil); err != nil {
+		return 0, err
+	}
+	return value, nil
+}
+
+// killedBy 判断子进程是否被 signal 结束。
+func killedBy(err error, signal syscall.Signal) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == signal
+}
+
 // record 为每个目标同时起一个 py-spy：采样窗口要对齐，不能排队。
-func record(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req executor.Request, spy string) []targetOutcome {
+func record(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req executor.Request, spy string, limit outputLimit) []targetOutcome {
 	outcomes := make([]targetOutcome, len(req.PythonProcesses))
 	var wg sync.WaitGroup
 	for i, process := range req.PythonProcesses {
 		wg.Add(1)
 		go func(i int, process executor.PythonProcess) {
 			defer wg.Done()
-			outcomes[i] = recordTarget(ctx, conf, req.RunDir, spy, process)
+			outcomes[i] = recordTarget(ctx, conf, req.RunDir, spy, process, limit)
 			outcome := outcomes[i]
 			logger.Infof("[active_profile] python pid=%d state=%s elapsed=%s samples=%d errors=%d lag_lines=%d max_lag=%s "+
-				"stopped_at_deadline=%t reason=%s",
+				"stopped_at_deadline=%t cpu_known=%t cpu=%s reason=%s",
 				process.PID, outcome.state, outcome.elapsed.Round(time.Millisecond), outcome.report.samples, outcome.report.errors,
-				outcome.report.lagLines, outcome.report.maxLag, outcome.stoppedAtDeadline, outcome.reason)
+				outcome.report.lagLines, outcome.report.maxLag, outcome.stoppedAtDeadline, outcome.usage.known,
+				outcome.usage.cpu.Round(time.Millisecond), outcome.reason)
 		}(i, process)
 	}
 	wg.Wait()
@@ -171,6 +243,7 @@ func recordTarget(
 	conf *configs.ActiveProfileTaskConfig,
 	runDir, spy string,
 	process executor.PythonProcess,
+	limit outputLimit,
 ) targetOutcome {
 	outcome := targetOutcome{process: process}
 	if ctx.Err() != nil {
@@ -191,6 +264,18 @@ func recordTarget(
 		outcome.state = stateExitedBeforeStart
 		return outcome
 	}
+	// python_cpu 在 py-spy 启动前后各读一次目标的 CPU 用量，核对 GIL 样本与实际 CPU。读的同时复核
+	// 身份：目标已经退出或 PID 被复用就不再启动 py-spy；其他读错只跳过核对。
+	checkCPU := conf.CollectionType == configs.ActiveProfileTypePythonCPU
+	var usageBefore procfs.CPUUsage
+	var usageErr error
+	if checkCPU {
+		usageBefore, usageErr = procfs.ReadCPUUsage(process.PID, identity)
+		if errors.Is(usageErr, procfs.ErrExited) {
+			outcome.state = stateExitedBeforeStart
+			return outcome
+		}
+	}
 	outcome.output = filepath.Join(runDir, "py-spy-"+strconv.FormatInt(int64(process.PID), 10)+".txt")
 
 	cmd := exec.Command(spy, recordArgs(conf, process.PID, outcome.output)...)
@@ -202,6 +287,7 @@ func recordTarget(
 		outcome.state, outcome.reason = stateAttachFailed, err.Error()
 		return outcome
 	}
+	// 取消检查紧挨着启动，中间不再读 /proc。
 	if ctx.Err() != nil {
 		outcome.state = stateCancelled
 		return outcome
@@ -216,6 +302,22 @@ func recordTarget(
 	executor.PreferChildOOMKill(ctx, pid)
 	if err := unix.Setpriority(unix.PRIO_PROCESS, pid, spyNice); err != nil {
 		logger.Warnf("[active_profile] py-spy pid=%d keeps its scheduling priority: %v", pid, err)
+	}
+	applied, err := setOutputLimit(pid, limit.bytes)
+	if err != nil {
+		if limit.required {
+			// 资源保护开着，不能让 py-spy 在没有写入上限的情况下继续采：停掉它，按设置失败如实上报。
+			_ = executor.SignalProcessGroup(pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+			_ = os.Remove(outcome.output)
+			outcome.elapsed = time.Since(started)
+			outcome.state, outcome.reason = stateAttachFailed, fmt.Sprintf(
+				"resource protection requires a %d MB limit on the py-spy output but it could not be applied: %v",
+				limit.bytes>>20, err)
+			return outcome
+		}
+		// 资源保护关闭时只记告警，写出后仍检查单文件上限。
+		logger.Warnf("[active_profile] py-spy pid=%d runs without the %d byte output limit: %v", pid, limit.bytes, err)
 	}
 
 	// stdout 只有提示与汇总，逐行解析；读完 stdout 之后才能 Wait。
@@ -282,8 +384,28 @@ wait:
 	case killed:
 		outcome.state = stateAttachFailed
 		outcome.reason = fmt.Sprintf("py-spy did not exit within %s after being stopped at the end of the sampling window", exitGrace)
+	case killedBy(waitErr, syscall.SIGXFSZ):
+		// 写 raw 时触达 RLIMIT_FSIZE：内核已经拦下超出的部分，写了一半的文件不转换。
+		_ = os.Remove(outcome.output)
+		switch {
+		case applied < limit.bytes:
+			// 上限没设上，或者服务继承下来的上限更低：触达的是 Beat 运行环境自带的限制。
+			outcome.state, outcome.reason = stateAttachFailed,
+				"the py-spy output reached the file size limit (RLIMIT_FSIZE) bkmonitorbeat runs with"
+		case limit.quota:
+			outcome.state, outcome.reason = stateAttachFailed, "the py-spy output reached the remaining disk quota"
+			if err := executor.DefaultResourceGuard.StopOnDiskQuota(runDir); err != nil {
+				outcome.state, outcome.reason = stateCancelled, err.Error()
+			}
+		default:
+			outcome.state, outcome.reason = stateAttachFailed, fmt.Sprintf(
+				"the py-spy output reached the %d MB per-process limit", limit.bytes>>20)
+		}
 	case waitErr == nil:
 		outcome.state = stateRecorded
+		if checkCPU && usageErr == nil {
+			outcome.usage = usageSince(process.PID, identity, usageBefore)
+		}
 		checkOutput(&outcome, runDir)
 	case strings.Contains(diagnostics, notPythonMessage), strings.Contains(diagnostics, processGoneMessage),
 		!procfs.Same(process.PID, identity):
@@ -294,6 +416,16 @@ wait:
 		outcome.reason = executor.ErrWithOutput(waitErr, diagnostics).Error()
 	}
 	return outcome
+}
+
+// usageSince 读取 py-spy 退出后目标的 CPU 用量，减去启动前的读数。目标已经退出或 PID 被复用时
+// 不核对。
+func usageSince(pid int32, identity procfs.Identity, before procfs.CPUUsage) cpuUsage {
+	after, err := procfs.ReadCPUUsage(pid, identity)
+	if err != nil {
+		return cpuUsage{}
+	}
+	return cpuUsage{known: true, cpu: max(after.CPU-before.CPU, 0)}
 }
 
 // convert 把各个进程的 raw 输出合成一份 pprof。单个进程没有产出文件时记为 attach 失败；触达
@@ -347,7 +479,14 @@ func convert(
 		return nil
 	}
 	profilePath := filepath.Join(req.RunDir, "profile.pprof")
+	// 写出前按估算占住内存：编码整份 pprof 的峰值在读 raw 时的定期复查之后，管不到。
+	estimate := builder.writeEstimate()
+	release, err := executor.DefaultResourceGuard.ReserveMemory(req.RunDir, estimate)
+	if err != nil {
+		return fmt.Errorf("writing the python profile needs about %d MB: %w", estimate/executor.BytesPerMB, err)
+	}
 	size, err := builder.write(ctx, profilePath)
+	release()
 	if err != nil {
 		return err
 	}

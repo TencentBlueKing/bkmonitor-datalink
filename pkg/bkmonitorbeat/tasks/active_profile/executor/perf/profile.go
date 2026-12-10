@@ -131,10 +131,38 @@ func convertPerfScriptReaderContext(
 	if err := executor.ContextCause(ctx); err != nil {
 		return stats, err
 	}
-	if err := executor.WriteProfileAtomicContext(ctx, builder.profile, outputPath); err != nil {
+	if err := builder.write(ctx, outputPath); err != nil {
 		return stats, err
 	}
 	return stats, nil
+}
+
+// write 把产物写到 outputPath。开启内存保护时先按估算占住编码所需的内存：编码整份 pprof 的额外
+// 峰值与已构建的 profile 本身相当（实测 5 万唯一样本约 93 MB），按唯一样本的定期复查管不到，
+// 放不下以 memory_limit 失败、不写产物。
+func (b *profileBuilder) write(ctx context.Context, outputPath string) error {
+	if b.reserveMemory != nil {
+		estimate := b.writeEstimate()
+		release, err := b.reserveMemory(estimate)
+		if err != nil {
+			return fmt.Errorf("writing the perf profile needs about %d MB: %w", estimate/executor.BytesPerMB, err)
+		}
+		defer release()
+	}
+	return executor.WriteProfileAtomicContext(ctx, b.profile, outputPath)
+}
+
+// writeEstimate 估算写出产物时还要额外占用的内存，见 executor.ProfileWriteEstimate。
+func (b *profileBuilder) writeEstimate() uint64 {
+	var stringBytes uint64
+	for _, function := range b.profile.Function {
+		stringBytes += uint64(len(function.Name) + len(function.Filename))
+	}
+	for _, mapping := range b.profile.Mapping {
+		stringBytes += uint64(len(mapping.File))
+	}
+	entries := len(b.profile.Location) + len(b.profile.Function) + len(b.profile.Mapping)
+	return executor.ProfileWriteEstimate(len(b.profile.Sample), b.uniqueSampleFrameRefs, entries, stringBytes)
 }
 
 func convertPerfScriptReaderSafely(
@@ -455,6 +483,8 @@ type profileBuilder struct {
 	uniqueSampleFrameRefs int
 	// checkMemory 在开启内存保护时按新增唯一样本同步复查内存，未开启时为 nil。
 	checkMemory func() error
+	// reserveMemory 在开启内存保护时于写出前占住估算的内存，未开启时为 nil。
+	reserveMemory func(bytes uint64) (func(), error)
 
 	symbolizer               inlineSymbolizer
 	locator                  dsoLocator
@@ -523,6 +553,7 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 	if conf.ResourceGuard != nil && conf.ResourceGuardPolicy.MemoryEnabled() {
 		guard, runID := conf.ResourceGuard, conf.OutputDir
 		builder.checkMemory = func() error { return guard.CheckMemory(runID) }
+		builder.reserveMemory = func(bytes uint64) (func(), error) { return guard.ReserveMemory(runID, bytes) }
 	}
 	return builder
 }

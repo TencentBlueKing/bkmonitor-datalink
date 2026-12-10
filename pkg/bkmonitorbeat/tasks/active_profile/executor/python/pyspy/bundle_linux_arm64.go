@@ -13,3 +13,6 @@ import _ "embed"
 //
 //go:embed py_spy-0.4.4-py2.py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
 var wheel []byte
+
+// binaryDigest 是这份 wheel 里 py-spy 可执行文件的 sha256。
+const binaryDigest = binaryDigestARM64

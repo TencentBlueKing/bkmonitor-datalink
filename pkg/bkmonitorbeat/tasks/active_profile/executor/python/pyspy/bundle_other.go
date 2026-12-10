@@ -9,3 +9,5 @@ package pyspy
 
 // 只内嵌 linux x86_64 / aarch64 的官方构建，其他平台 Python 采集直接失败。
 var wheel []byte
+
+const binaryDigest = ""

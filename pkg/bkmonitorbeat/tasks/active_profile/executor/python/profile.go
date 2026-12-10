@@ -77,6 +77,8 @@ type profileBuilder struct {
 
 	uniqueSampleFrameRefs int
 	sampleCount           int64
+	// stringBytes 是函数名与文件名的总字节数，用于估算写出时的字符串表。
+	stringBytes uint64
 }
 
 func newProfileBuilder(collectionType string, labels executor.SampleLabels, windowStart time.Time, duration time.Duration) *profileBuilder {
@@ -260,6 +262,7 @@ func (b *profileBuilder) location(frame rawFrame) (*pprofprofile.Location, error
 			Filename:   frame.File,
 		}
 		b.functions[functionKey] = function
+		b.stringBytes += uint64(len(frame.Name) + len(frame.File))
 	}
 	location := &pprofprofile.Location{
 		ID:   uint64(len(b.locations) + 1),
@@ -306,6 +309,12 @@ func (b *profileBuilder) profile() *pprofprofile.Profile {
 		})
 	}
 	return result
+}
+
+// writeEstimate 估算写出产物时还要额外占用的内存，见 executor.ProfileWriteEstimate。Python 的
+// 估算还要覆盖写出前由内部结构组装 pprof 的那一份。
+func (b *profileBuilder) writeEstimate() uint64 {
+	return executor.ProfileWriteEstimate(len(b.order), b.uniqueSampleFrameRefs, len(b.locations)+len(b.functions), b.stringBytes)
 }
 
 // write 校验产物结构后以未压缩 protobuf 写到运行目录，与 perf、Java 的落盘形态一致。

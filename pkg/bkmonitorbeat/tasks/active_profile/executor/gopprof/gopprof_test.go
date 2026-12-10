@@ -10,7 +10,6 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -225,16 +224,15 @@ func TestRunGoPprofKeepsProfileInMemory(t *testing.T) {
 	})
 }
 
-// ProfileReader 要屏蔽两种载体的差异：内存产物直接读，落盘产物从文件读。
-func TestResultProfileReader(t *testing.T) {
+// ReadProfile 要屏蔽两种载体的差异：内存产物直接返回，落盘产物按大小读出。
+func TestResultReadProfile(t *testing.T) {
 	t.Run("in-memory profile", func(t *testing.T) {
 		result := &executor.Result{ProfileData: []byte("in-memory")}
-		reader, err := result.ProfileReader()
-		if err != nil {
-			t.Fatalf("ProfileReader() error = %v", err)
+		size, inMemory, err := result.ProfileSize()
+		if err != nil || size != 9 || !inMemory {
+			t.Fatalf("ProfileSize() = %d, %t, %v", size, inMemory, err)
 		}
-		defer reader.Close()
-		raw, err := io.ReadAll(reader)
+		raw, err := result.ReadProfile()
 		if err != nil || string(raw) != "in-memory" {
 			t.Fatalf("read = %q, err = %v", raw, err)
 		}
@@ -246,20 +244,22 @@ func TestResultProfileReader(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := &executor.Result{ProfilePath: path}
-		reader, err := result.ProfileReader()
-		if err != nil {
-			t.Fatalf("ProfileReader() error = %v", err)
+		size, inMemory, err := result.ProfileSize()
+		if err != nil || size != 7 || inMemory {
+			t.Fatalf("ProfileSize() = %d, %t, %v", size, inMemory, err)
 		}
-		defer reader.Close()
-		raw, err := io.ReadAll(reader)
+		raw, err := result.ReadProfile()
 		if err != nil || string(raw) != "on-disk" {
 			t.Fatalf("read = %q, err = %v", raw, err)
 		}
 	})
 
 	t.Run("no profile at all", func(t *testing.T) {
-		if _, err := (&executor.Result{}).ProfileReader(); err == nil {
-			t.Fatal("ProfileReader() error = nil, want a missing-profile error")
+		if _, _, err := (&executor.Result{}).ProfileSize(); err == nil {
+			t.Fatal("ProfileSize() error = nil, want a missing-profile error")
+		}
+		if _, err := (&executor.Result{}).ReadProfile(); err == nil {
+			t.Fatal("ReadProfile() error = nil, want a missing-profile error")
 		}
 	})
 }

@@ -36,7 +36,9 @@ func stubPythonTargets(t *testing.T, keep func(executor.PythonProcess) bool) {
 	t.Helper()
 	euid, resolve := currentEUID, resolvePythonTargets
 	currentEUID = func() int { return 0 }
-	resolvePythonTargets = func(_ context.Context, _ string, candidates []executor.PythonProcess) ([]executor.PythonProcess, error) {
+	resolvePythonTargets = func(
+		_ context.Context, _ string, _ executor.ResourceGuardPolicy, candidates []executor.PythonProcess,
+	) ([]executor.PythonProcess, error) {
 		var kept []executor.PythonProcess
 		for _, candidate := range candidates {
 			if keep(candidate) {

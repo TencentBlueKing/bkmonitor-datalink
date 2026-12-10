@@ -101,6 +101,84 @@ func TestFinishWithoutLagHasNoNotice(t *testing.T) {
 	}
 }
 
+// 读数取自测试机端到端实测（各采 10 秒）：持锁计算、C 调用持锁睡眠、目标被限制在 20% CPU。
+func TestFinishComparesGILTimeWithRealCPU(t *testing.T) {
+	sampled := func(pid int32, cpu time.Duration) targetOutcome {
+		outcome := collectedOutcome(pid)
+		outcome.samples, outcome.elapsed = 999, 10*time.Second
+		outcome.usage = cpuUsage{known: true, cpu: cpu}
+		return outcome
+	}
+	busy := sampled(1, 9640*time.Millisecond)
+	blocked := sampled(2, 10*time.Millisecond)
+	throttled := sampled(3, 2150*time.Millisecond)
+	unmeasured := collectedOutcome(4)
+	unmeasured.samples = 999
+
+	notice := func(collectionType string, outcomes ...targetOutcome) string {
+		t.Helper()
+		conf := testConf(collectionType)
+		conf.CollectorConfig.DurationSec = 10
+		result, err := finish(outcomes, &executor.Result{SampleCount: 999}, conf, executor.CPUThrottling{})
+		if err != nil {
+			t.Fatalf("finish() error = %v", err)
+		}
+		return result.Notice
+	}
+
+	if got := notice(configs.ActiveProfileTypePythonCPU, busy, unmeasured); got != "" {
+		t.Fatalf("GIL time that matches CPU or was not measured must not add notices, got %q", got)
+	}
+	if got := notice(configs.ActiveProfileTypePythonWall, blocked); got != "" {
+		t.Fatalf("python_wall samples idle threads on purpose and must not be compared, got %q", got)
+	}
+
+	got := notice(configs.ActiveProfileTypePythonCPU, busy, blocked, throttled)
+	want := "part of these GIL samples is not CPU time (pid 2 (python3) 10s of GIL samples vs 0s of CPU, " +
+		"pid 3 (python3) 10s of GIL samples vs 2.2s of CPU)"
+	if !strings.Contains(got, want) {
+		t.Errorf("notice %q lacks %q", got, want)
+	}
+	if strings.Contains(got, "pid 1 ") {
+		t.Errorf("notice %q must not report the process whose GIL time matches its CPU", got)
+	}
+	// 只说明 GIL 样本不等于 CPU 时间：不推断差额来自排队还是持锁阻塞，也不承诺函数占比。
+	for _, inferred := range []string{"waiting", "blocked", "CPU limit", "share"} {
+		if strings.Contains(got, inferred) {
+			t.Errorf("notice %q must not infer the cause (%q)", got, inferred)
+		}
+	}
+}
+
+func TestGILExcessThresholds(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		samples int64
+		elapsed time.Duration
+		cpu     time.Duration
+		want    bool
+	}{
+		{name: "under one second", samples: 1090, cpu: 10 * time.Second, want: false},
+		{name: "under 20 percent", samples: 5500, cpu: 50 * time.Second, want: false},
+		{name: "both exceeded", samples: 6100, cpu: 50 * time.Second, want: true},
+		// py-spy 启动、写盘慢不影响折算：1000 个样本按标称周期是 10 秒，比 9.5 秒的 CPU 只多 0.5 秒。
+		{name: "slow start and write", samples: 1000, elapsed: 15 * time.Second, cpu: 9500 * time.Millisecond, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			outcome := collectedOutcome(1)
+			outcome.samples, outcome.elapsed = test.samples, test.elapsed
+			outcome.usage = cpuUsage{known: true, cpu: test.cpu}
+			gil, ok := gilExcess(outcome)
+			if ok != test.want {
+				t.Fatalf("gilExcess() ok = %t, want %t", ok, test.want)
+			}
+			if ok && gil != time.Duration(test.samples)*samplePeriod {
+				t.Fatalf("gilExcess() = %s, want %d samples of %s", gil, test.samples, samplePeriod)
+			}
+		})
+	}
+}
+
 func TestFinishWithoutSamples(t *testing.T) {
 	for _, test := range []struct {
 		name     string

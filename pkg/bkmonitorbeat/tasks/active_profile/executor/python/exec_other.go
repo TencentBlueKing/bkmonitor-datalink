@@ -22,7 +22,7 @@ func errUnsupportedPlatform() error {
 }
 
 // ResolveTargets 在非 Linux 平台上不可用。
-func ResolveTargets(context.Context, string, []executor.PythonProcess) ([]executor.PythonProcess, error) {
+func ResolveTargets(context.Context, string, executor.ResourceGuardPolicy, []executor.PythonProcess) ([]executor.PythonProcess, error) {
 	return nil, errUnsupportedPlatform()
 }
 

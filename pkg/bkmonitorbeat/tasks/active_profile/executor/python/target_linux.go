@@ -40,8 +40,15 @@ var (
 // libpython：Debian/Ubuntu 的 python3 静态链接 libpython。读不到或探测出其他错误的进程仍算
 // 目标，由执行阶段归类，否则会被误报成"都不是 Python"。
 //
-// ctx 带着本次执行的预算与取消：被取消或预算用尽时立即返回，不再拉起任何探测。
-func ResolveTargets(ctx context.Context, outputDir string, candidates []executor.PythonProcess) ([]executor.PythonProcess, error) {
+// ctx 带着本次执行的预算与取消：被取消或预算用尽时立即返回，不再拉起任何探测。第一次探测前按
+// policy 做一次资源保护的内存准入：释放 py-spy 与探测子进程都在执行登记之前，可用内存不够时
+// 以 memory_limit 失败，不再往下走。
+func ResolveTargets(
+	ctx context.Context,
+	outputDir string,
+	policy executor.ResourceGuardPolicy,
+	candidates []executor.PythonProcess,
+) ([]executor.PythonProcess, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, probeBudget)
 	defer cancel()
 	var spy string
@@ -64,6 +71,9 @@ func ResolveTargets(ctx context.Context, outputDir string, candidates []executor
 			continue
 		}
 		if spy == "" {
+			if err := executor.DefaultResourceGuard.CheckAdmission(policy); err != nil {
+				return nil, err
+			}
 			path, err := ensurePySpy(outputDir)
 			if err != nil {
 				return nil, err

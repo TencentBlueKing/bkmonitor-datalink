@@ -38,7 +38,18 @@ const (
 	minReportedErrors     = 10
 	// 采样期间被限流的调度周期达到 minReportedThrottlePercent% 才写进提醒。
 	minReportedThrottlePercent = 10
+	// python_cpu 的 GIL 样本折合时长比目标实际用掉的 CPU 多出 minGILExcess 以上、且多出
+	// gilExcessPercent% 以上才提醒。
+	minGILExcess     = time.Second
+	gilExcessPercent = 20
 )
+
+// cpuUsage 是目标在 py-spy 启动前到退出后之间用掉的 CPU，只在 python_cpu 时读取，用来核对
+// GIL 样本与实际 CPU。
+type cpuUsage struct {
+	known bool
+	cpu   time.Duration
+}
 
 type targetOutcome struct {
 	process executor.PythonProcess
@@ -53,6 +64,7 @@ type targetOutcome struct {
 	stoppedAtDeadline bool
 	samples           int64
 	malformed         int64
+	usage             cpuUsage
 }
 
 func processLabel(process executor.PythonProcess) string {
@@ -125,7 +137,7 @@ func finish(
 func buildNotices(outcomes []targetOutcome, conf *configs.ActiveProfileTaskConfig, throttled executor.CPUThrottling) []string {
 	durationSec := conf.CollectorConfig.DurationSec
 	window := time.Duration(durationSec) * time.Second
-	var exited, stopped, lagged, readErrors []string
+	var exited, stopped, lagged, readErrors, offCPU []string
 	for _, outcome := range outcomes {
 		if outcome.state != stateCollected {
 			continue
@@ -146,6 +158,13 @@ func buildNotices(outcomes []targetOutcome, conf *configs.ActiveProfileTaskConfi
 		if total := report.samples + report.errors; report.errors >= minReportedErrors &&
 			report.errors*100 >= total*errorPercentThreshold {
 			readErrors = append(readErrors, fmt.Sprintf("%s %d of %d", label, report.errors, total))
+		}
+		if conf.CollectionType != configs.ActiveProfileTypePythonCPU {
+			continue
+		}
+		if gil, ok := gilExcess(outcome); ok {
+			offCPU = append(offCPU, fmt.Sprintf("%s %s of GIL samples vs %s of CPU",
+				label, gil.Round(100*time.Millisecond), outcome.usage.cpu.Round(100*time.Millisecond)))
 		}
 	}
 
@@ -181,7 +200,32 @@ func buildNotices(outcomes []targetOutcome, conf *configs.ActiveProfileTaskConfi
 		notices = append(notices, fmt.Sprintf(
 			"py-spy could not read some stack samples because the stacks changed while being read (%s)", listProcesses(readErrors)))
 	}
+	if len(offCPU) > 0 {
+		notices = append(notices, fmt.Sprintf(
+			"python_cpu samples the thread holding the GIL whether or not it is running on a CPU, "+
+				"so part of these GIL samples is not CPU time (%s)", listProcesses(offCPU)))
+	}
 	return notices
+}
+
+// gilExcess 比较 GIL 样本折合的时长与目标实际用掉的 CPU，GIL 时长明显更多时返回折合时长。
+// 只判断 GIL 样本不等于 CPU 时间，不推断差额的来源：排队等 CPU 的时间只能按全部线程累计，
+// 分不出是不是持锁线程在排队。
+//
+// 样本按标称周期折算，与 pprof 里的时长一致，也不受 py-spy 启动、写盘耗时的影响。py-spy 实测
+// 比标称频率快 4%～10%，折算会略偏多，由 gilExcessPercent 吸收；读 CPU 的区间包含 py-spy 启动
+// 与写盘，实际 CPU 还包括释放 GIL 的 C 代码、其他线程与内核态，py-spy 落后时样本更少，这些
+// 偏差都只会让实际 CPU 显得更多。
+func gilExcess(outcome targetOutcome) (time.Duration, bool) {
+	if !outcome.usage.known {
+		return 0, false
+	}
+	gil := time.Duration(outcome.samples) * samplePeriod
+	excess := gil - outcome.usage.cpu
+	if excess < minGILExcess || excess*100 < outcome.usage.cpu*gilExcessPercent {
+		return 0, false
+	}
+	return gil, true
 }
 
 func listProcesses(items []string) string {

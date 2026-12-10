@@ -29,7 +29,8 @@ func resolvePythonProcesses(ctx context.Context, conf *configs.ActiveProfileTask
 	if err != nil {
 		return nil, err
 	}
-	targets, err := resolvePythonTargets(ctx, conf.OutputDir, pythonProcesses(processes))
+	policy := executor.ResourceGuardPolicyFromConfig(conf, "")
+	targets, err := resolvePythonTargets(ctx, conf.OutputDir, policy, pythonProcesses(processes))
 	if err != nil {
 		return nil, err
 	}

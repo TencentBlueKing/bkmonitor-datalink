@@ -194,6 +194,38 @@ taskConfig:
       flowClusterGroup: "default_inland"
       projectMaintainer: "admin"
       isAllowAllCmdbLevel: false
+    # metricMeta: 指标元信息消费与写入配置
+    metricMeta:
+      # 全局写入开关，需与数据源级 enable_metric_metadata 同时为真才写入。
+      enabled: false
+      # Consul 中 Kafka 配置路径：默认相对路径 metricmetadata/kafka（拼接 store.consul.pathPrefix）；以 "/" 开头时直接作为完整 Consul key。
+      consulKey: metricmetadata/kafka
+      # Kafka 消费组名。
+      consumerGroup: bkmonitor_metric_meta
+      # 单个消费窗口触发写入的最大记录数与原始字节上限。
+      batchSize: 30000
+      batchMaxBytes: 16777216
+      # 消费聚合窗口时长上限，从窗口首条消息开始计时。
+      batchWait: 30s
+      # 单数据源最大 scope / value 数量上限，0 表示不限制。
+      maxReportScopesPerGroup: 2000
+      maxReportValuesPerGroup: 60000
+      # 进程内 LRU 缓存最大数据源数与强制刷新周期，0 表示不限制/不启用。
+      maxCachedGroups: 512
+      cacheTTL: 30m
+      # ConsumeClaim 到消费循环 msgCh 的缓冲消息数。
+      queueMaxMessages: 128
+      # 数据库操作超时与退出排空超时（drainTimeout 必须大于 databaseTimeout）。
+      databaseTimeout: 20s
+      drainTimeout: 25s
+      # 数据库或 Kafka 超时/1146 缺表降级后重建消费实例前的等待时长。
+      retryInterval: 5s
+      # DataID -> group_id 路由与开关快照刷新周期。
+      routeRefreshInterval: 5m
+      # 活跃 scope 刷新 last_seen 的最小间隔。
+      touchInterval: 24h
+      # 消费组无已提交位点时的起始位点：newest（默认）或 oldest。
+      kafkaOffsetReset: newest
   # apmPreCalculate: apm预计算配置
   apmPreCalculate:
     notifier:

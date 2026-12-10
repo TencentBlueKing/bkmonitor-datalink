@@ -10,6 +10,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/customreport"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metricmetadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/mapx"
@@ -249,6 +251,7 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(bkTenantId string, metricM
 	}
 	updated := false
 	whiteListDisabledMetricSet := mapset.NewSet[uint]()
+	whiteListDisabledFieldSet := mapset.NewSet[string]()
 	for _, tsm := range tsmList {
 		key := metricKey(tsm.FieldName, tsm.FieldScope)
 		metricInfo, ok := metricMap[key]
@@ -270,6 +273,7 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(bkTenantId string, metricM
 				lastTime = time.Unix(0, 0).UTC()
 			} else {
 				whiteListDisabledMetricSet.Add(tsm.FieldID)
+				whiteListDisabledFieldSet.Add(tsm.FieldName)
 			}
 		}
 		// 标识是否需要更新
@@ -343,6 +347,9 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(bkTenantId string, metricM
 	if len(disabledList) > 0 {
 		_ = customreport.NewTimeSeriesMetricQuerySet(db).GroupIDEq(groupId).FieldIDIn(disabledList...).Delete()
 		logger.Infof("BulkUpdateMetrics:delete TimeSeriesMetric group_id [%v] [%v] metrics", groupId, len(disabledList))
+		if err := metricmetadata.PurgeDeletedMetrics(context.Background(), db.DB(), groupId, whiteListDisabledFieldSet.ToSlice()); err != nil {
+			logger.Warnf("BulkUpdateMetrics:purge metric metadata group_id [%v] failed: %v", groupId, err)
+		}
 	}
 	return updated && isAutoDiscovery, nil
 }

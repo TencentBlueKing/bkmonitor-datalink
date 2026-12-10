@@ -147,11 +147,11 @@ func (s *TimeSeriesGroupSvc) UpdateTimeSeriesMetricsWithContext(ctx context.Cont
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		return s.updateMetricsWithDiscovery(*vmMetrics, isAutoDiscovery)
+		return s.updateMetrics(ctx, *vmMetrics)
 	}
 	// 获取 redis 中数据，用于后续指标及tag的更新
 	logger.Debugf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s", vmRt)
-	metricInfo, err := s.GetRedisData(cfg.GlobalFetchTimeSeriesMetricIntervalSeconds)
+	metricInfo, err := s.getRedisData(ctx, cfg.GlobalFetchTimeSeriesMetricIntervalSeconds)
 	logger.Debugf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, count: %d", vmRt, len(metricInfo))
 	if err != nil {
 		logger.Errorf("UpdateTimeSeriesMetrics get redis data for vm_rt: %s, err: %v", vmRt, err)
@@ -202,7 +202,7 @@ func (s *TimeSeriesGroupSvc) UpdateTimeSeriesMetricsWithContext(ctx context.Cont
 	}
 
 	// 记录是否有更新，然后推送redis并发布通知
-	return s.updateMetricsWithDiscovery(metricInfo, isAutoDiscovery)
+	return s.updateMetrics(ctx, metricInfo)
 }
 
 // QueryMetricAndDimension RefreshMetric 更新指标
@@ -225,6 +225,10 @@ func (s *TimeSeriesGroupSvc) QueryMetricAndDimensionWithContext(ctx context.Cont
 
 // GetRedisData get data from redis
 func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, error) {
+	return s.getRedisData(context.Background(), expiredTime)
+}
+
+func (s *TimeSeriesGroupSvc) getRedisData(ctx context.Context, expiredTime int) ([]map[string]any, error) {
 	/*
 		[{
 			'field_name': 'test',
@@ -250,7 +254,7 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 	// NOTE: 使用ADD，参数为负值
 	validBeginTimeStamp := nowTime.Add(-time.Duration(expiredTime) * time.Second).Unix()
 	validBeginTimeStampStr := fmt.Sprintf("%d", validBeginTimeStamp)
-	redisClient := redisStore.GetCacheRedisInstance()
+	redisClient := redisStore.GetCacheRedisInstance().WithContext(ctx)
 	logger.Debugf("GetRedisData:, metricKey: %s, metricDimensionsKey: %s, fetchStep: %d", metricKey, metricDimensionsKey, fetchStep)
 	// 根据过滤参数，获取总量
 	zcountVal, err := redisClient.ZCount(metricKey, validBeginTimeStampStr, nowTimeStampStr)
@@ -261,6 +265,9 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 	var metricInfo []map[string]any
 	ceilCount := math.Ceil(float64(zcountVal) / float64(fetchStep))
 	for i := 0; float64(i) < ceilCount; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		opt := goRedis.ZRangeBy{
 			Min:    validBeginTimeStampStr,
 			Max:    nowTimeStampStr,
@@ -319,7 +326,7 @@ func (s *TimeSeriesGroupSvc) GetRedisData(expiredTime int) ([]map[string]any, er
 			)
 		}
 	}
-	return metricInfo, nil
+	return metricInfo, ctx.Err()
 }
 
 func (s *TimeSeriesGroupSvc) filterInvalidMetrics(metricInfoList []map[string]any) []map[string]any {
@@ -341,6 +348,13 @@ func (s *TimeSeriesGroupSvc) filterInvalidMetrics(metricInfoList []map[string]an
 
 // UpdateMetrics update ts metrics
 func (s *TimeSeriesGroupSvc) UpdateMetrics(metricInfoList []map[string]any) (bool, error) {
+	return s.updateMetrics(context.Background(), metricInfoList)
+}
+
+func (s *TimeSeriesGroupSvc) updateMetrics(ctx context.Context, metricInfoList []map[string]any) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	isAutoDiscovery, err := s.IsAutoDiscovery()
 	if err != nil {
 		return false, errors.Wrapf(err, "query auto discovery mode for table id [%s] failed", s.TableID)
@@ -349,17 +363,13 @@ func (s *TimeSeriesGroupSvc) UpdateMetrics(metricInfoList []map[string]any) (boo
 		logger.Infof("UpdateMetrics: table_id [%s] is whitelist mode, skip refreshing metrics", s.TableID)
 		return false, nil
 	}
-	return s.updateMetricsWithDiscovery(metricInfoList, isAutoDiscovery)
-}
-
-func (s *TimeSeriesGroupSvc) updateMetricsWithDiscovery(metricInfoList []map[string]any, isAutoDiscovery bool) (bool, error) {
 	logger.Debugf("UpdateMetrics: TimeSeriesGroupId: %v,table_id: %v,isAutoDiscovery: %v,metricInfoList: %d", s.TimeSeriesGroupID, s.TableID, isAutoDiscovery, len(metricInfoList))
 
 	// 过滤非法的指标
 	metricInfoList = s.filterInvalidMetrics(metricInfoList)
 
 	// 1. 刷新 tsScope，得到带 scope_id 的指标列表
-	newMetricInfoList, err := BulkRefreshTSScopes(s, metricInfoList)
+	newMetricInfoList, err := BulkRefreshTSScopes(ctx, s, metricInfoList)
 	if err != nil {
 		return false, errors.Wrapf(err, "BulkRefreshTSScopes for table id [%s] failed", s.TableID)
 	}
@@ -367,16 +377,19 @@ func (s *TimeSeriesGroupSvc) updateMetricsWithDiscovery(metricInfoList []map[str
 
 	// 2. 刷新 ts 表中的指标和维度（使用带 scope_id 的列表）
 	tsmSvc := NewTimeSeriesMetricSvcSvc(nil)
-	updated, err := tsmSvc.BulkRefreshTSMetrics(s.BkTenantId, s.TimeSeriesGroupID, s.TableID, newMetricInfoList, isAutoDiscovery)
+	updated, err := tsmSvc.bulkRefreshTSMetrics(ctx, s.BkTenantId, s.TimeSeriesGroupID, s.TableID, newMetricInfoList, isAutoDiscovery)
 	if err != nil {
-		return false, errors.Wrapf(err, "BulkRefreshTSMetrics for table id [%s] with metric info failed", s.TableID)
+		return updated, errors.Wrapf(err, "BulkRefreshTSMetrics for table id [%s] with metric info failed", s.TableID)
 	}
 	logger.Infof("UpdateMetrics: BulkRefreshTSMetrics for table id: %v, updated: %v", s.TableID, updated)
 
 	// 3. 刷新 rt 表中的指标和维度
-	err = s.BulkRefreshRtFields(s.TableID, metricInfoList)
+	if err := ctx.Err(); err != nil {
+		return updated, err
+	}
+	err = s.BulkRefreshRtFields(ctx, s.TableID, metricInfoList)
 	if err != nil {
-		return false, errors.Wrapf(err, "refresh rt fields for [%s] failed", s.TableID)
+		return updated, errors.Wrapf(err, "refresh rt fields for [%s] failed", s.TableID)
 	}
 	return updated, nil
 }
@@ -464,7 +477,7 @@ func (s *TimeSeriesGroupSvc) aggregateMetricInfoByFieldName(metricInfoList []map
 }
 
 // BulkRefreshRtFields 批量刷新结果表打平的指标和维度
-func (s *TimeSeriesGroupSvc) BulkRefreshRtFields(tableId string, metricInfoList []map[string]any) error {
+func (s *TimeSeriesGroupSvc) BulkRefreshRtFields(ctx context.Context, tableId string, metricInfoList []map[string]any) error {
 	// 根据 field_name 聚合 metric_info，合并 tag_value_list
 	aggregatedList := s.aggregateMetricInfoByFieldName(metricInfoList)
 	metricTagInfo, err := s.refineMetricTags(aggregatedList)
@@ -492,7 +505,7 @@ func (s *TimeSeriesGroupSvc) BulkRefreshRtFields(tableId string, metricInfoList 
 	metricSet := mapset.NewSet(mapx.GetMapKeys(metricMap)...)
 	needCreateMetricSet := metricSet.Difference(existFields)
 	needUpdateMetricSet := metricSet.Difference(needCreateMetricSet)
-	if err := s.BulkCreateOrUpdateMetrics(tableId, metricMap, needCreateMetricSet.ToSlice(), needUpdateMetricSet.ToSlice()); err != nil {
+	if err := s.BulkCreateOrUpdateMetrics(ctx, tableId, metricMap, needCreateMetricSet.ToSlice(), needUpdateMetricSet.ToSlice()); err != nil {
 		return errors.Wrapf(err, "BulkCreateOrUpdateMetrics for table_id [%s] failed", tableId)
 	}
 
@@ -508,7 +521,7 @@ func (s *TimeSeriesGroupSvc) BulkRefreshRtFields(tableId string, metricInfoList 
 	if !ok {
 		return errors.New("parse is_update_description failed")
 	}
-	if err := s.BulkCreateOrUpdateTags(tableId, tagMap, needCreateTagSet.ToSlice(), needUpdateTagSet.ToSlice(), isUpdateDescription); err != nil {
+	if err := s.BulkCreateOrUpdateTags(ctx, tableId, tagMap, needCreateTagSet.ToSlice(), needUpdateTagSet.ToSlice(), isUpdateDescription); err != nil {
 		return errors.Wrapf(err, "BulkCreateOrUpdateMetrics for table_id [%s] failed", tableId)
 	}
 	logger.Infof("bulk refresh rt fields for table_id [%s] successfully", tableId)
@@ -567,10 +580,13 @@ func (s *TimeSeriesGroupSvc) IsAutoDiscovery() (bool, error) {
 }
 
 // BulkCreateOrUpdateMetrics 批量创建或更新字段
-func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateMetrics(tableId string, metricMap map[string]bool, needCreateMetrics, needUpdateMetrics []string) error {
+func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateMetrics(ctx context.Context, tableId string, metricMap map[string]bool, needCreateMetrics, needUpdateMetrics []string) error {
 	logger.Infof("bulk create or update rt metrics for table_id [%s]", tableId)
 	db := mysql.GetDBSession().DB
 	for _, metric := range needCreateMetrics {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		defaultValue := "0"
 		var isDisabled, ok bool
 		isDisabled, ok = metricMap[metric]
@@ -601,6 +617,9 @@ func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateMetrics(tableId string, metricMap
 	var updateRecords []resulttable.ResultTableField
 	var updateRTFs []resulttable.ResultTableField
 	for _, chunkMetrics := range slicex.ChunkSlice(needUpdateMetrics, 0) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var tempList []resulttable.ResultTableField
 		if err := resulttable.NewResultTableFieldQuerySet(db).BkTenantIdEq(s.BkTenantId).TableIDEq(tableId).TagEq(models.ResultTableFieldTagMetric).FieldNameIn(chunkMetrics...).All(&tempList); err != nil {
 			return errors.Wrapf(err, "query ResultTableField with table_id [%s] field_name [%v] tag [%s] failed", tableId, chunkMetrics, models.ResultTableFieldTagMetric)
@@ -608,6 +627,9 @@ func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateMetrics(tableId string, metricMap
 		updateRTFs = append(updateRTFs, tempList...)
 	}
 	for _, rtf := range updateRTFs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		expectMetricStatus, ok := metricMap[rtf.FieldName]
 		if !ok {
 			expectMetricStatus = false
@@ -629,10 +651,13 @@ func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateMetrics(tableId string, metricMap
 }
 
 // BulkCreateOrUpdateTags 批量创建或更新tag
-func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateTags(tableId string, tagMap map[string]string, needCreateTags, needUpdateTags []string, isUpdateDescription bool) error {
+func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateTags(ctx context.Context, tableId string, tagMap map[string]string, needCreateTags, needUpdateTags []string, isUpdateDescription bool) error {
 	logger.Infof("bulk create or update rt tag for table_id [%s]", tableId)
 	db := mysql.GetDBSession().DB
 	for _, tag := range needCreateTags {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		defaultValue := ""
 		description, _ := tagMap[tag]
 		rtf := resulttable.ResultTableField{
@@ -659,6 +684,9 @@ func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateTags(tableId string, tagMap map[s
 	// 开始批量更新
 	var updateRTFs []resulttable.ResultTableField
 	for _, chunkMetrics := range slicex.ChunkSlice(needUpdateTags, 0) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var tempList []resulttable.ResultTableField
 		if err := resulttable.NewResultTableFieldQuerySet(db).BkTenantIdEq(s.BkTenantId).TableIDEq(tableId).TagIn(models.ResultTableFieldTagDimension, models.ResultTableFieldTagTimestamp, models.ResultTableFieldTagGroup).FieldNameIn(chunkMetrics...).All(&tempList); err != nil {
 			return errors.Wrapf(err, "query ResultTableField with table_id [%s] field_name [%v] tag [%s,%s,%s] failed", tableId, chunkMetrics, models.ResultTableFieldTagDimension, models.ResultTableFieldTagTimestamp, models.ResultTableFieldTagGroup)
@@ -669,6 +697,9 @@ func (s *TimeSeriesGroupSvc) BulkCreateOrUpdateTags(tableId string, tagMap map[s
 		return nil
 	}
 	for _, rtf := range updateRTFs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		expectTagDescription, _ := tagMap[rtf.FieldName]
 		if rtf.Description != expectTagDescription {
 			rtf.Description = expectTagDescription

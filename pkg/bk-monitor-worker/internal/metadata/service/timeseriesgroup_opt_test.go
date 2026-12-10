@@ -50,8 +50,8 @@ func TestUpdateTimeSeriesMetricsWithContext_EarlyCancelAndWhitelistSkip(t *testi
 				return nil, nil
 			},
 		)
-		patches.ApplyMethod(reflect.TypeOf(&TimeSeriesGroupSvc{}), "GetRedisData",
-			func(_ *TimeSeriesGroupSvc, _ int) ([]map[string]any, error) {
+		patches.ApplyPrivateMethod(reflect.TypeOf(&TimeSeriesGroupSvc{}), "getRedisData",
+			func(_ *TimeSeriesGroupSvc, _ context.Context, _ int) ([]map[string]any, error) {
 				redisCalled = true
 				return nil, nil
 			},
@@ -68,12 +68,32 @@ func TestUpdateTimeSeriesMetricsWithContext_EarlyCancelAndWhitelistSkip(t *testi
 		assert.False(t, redisCalled)
 	})
 
+	t.Run("auto discovery disabled after remote read", func(t *testing.T) {
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		fetched := false
+		patches.ApplyMethodFunc(&TimeSeriesGroupSvc{}, "QueryMetricAndDimensionWithContext", func(context.Context, string) (*[]map[string]any, error) {
+			fetched = true
+			return &[]map[string]any{{"field_name": "m"}}, nil
+		})
+		checked := false
+		patches.ApplyMethodFunc(&TimeSeriesGroupSvc{}, "IsAutoDiscovery", func() (bool, error) {
+			require.True(t, fetched)
+			checked = true
+			return false, nil
+		})
+		updated, err := svc.UpdateTimeSeriesMetricsWithContext(context.Background(), "vm", true, &TimeSeriesMetricRefreshOptions{HasAutoDiscovery: true, IsAutoDiscovery: true})
+		require.NoError(t, err)
+		require.True(t, checked)
+		require.False(t, updated)
+	})
+
 	t.Run("prefetched field whitelist filters redis metrics without db query", func(t *testing.T) {
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
 
-		patches.ApplyMethod(reflect.TypeOf(&TimeSeriesGroupSvc{}), "GetRedisData",
-			func(_ *TimeSeriesGroupSvc, _ int) ([]map[string]any, error) {
+		patches.ApplyPrivateMethod(reflect.TypeOf(&TimeSeriesGroupSvc{}), "getRedisData",
+			func(_ *TimeSeriesGroupSvc, _ context.Context, _ int) ([]map[string]any, error) {
 				return []map[string]any{
 					{"field_name": "metric_keep"},
 					{"field_name": "metric_drop"},
@@ -82,9 +102,9 @@ func TestUpdateTimeSeriesMetricsWithContext_EarlyCancelAndWhitelistSkip(t *testi
 		)
 
 		var captured []map[string]any
-		patches.ApplyPrivateMethod(reflect.TypeOf(&TimeSeriesGroupSvc{}), "updateMetricsWithDiscovery",
-			func(_ *TimeSeriesGroupSvc, metricInfoList []map[string]any, isAutoDiscovery bool) (bool, error) {
-				assert.True(t, isAutoDiscovery)
+		patches.ApplyPrivateMethod(reflect.TypeOf(&TimeSeriesGroupSvc{}), "updateMetrics",
+			func(_ *TimeSeriesGroupSvc, _ context.Context, metricInfoList []map[string]any) (bool, error) {
+
 				captured = metricInfoList
 				return true, nil
 			},

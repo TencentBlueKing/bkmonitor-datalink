@@ -19,12 +19,14 @@ import (
 	goRedis "github.com/go-redis/redis/v8"
 	"github.com/jinzhu/gorm"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/apiservice"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/customreport"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	ta "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
@@ -142,6 +144,33 @@ func TestRefreshTimeSeriesMetric_CreatedFromBkData(t *testing.T) {
 
 	err = customreport.NewTimeSeriesMetricQuerySet(db).GroupIDEq(tsGroup.TimeSeriesGroupID).FieldNameEq("metric_expired").One(&metricExpired)
 	assert.ErrorIs(t, gorm.ErrRecordNotFound, err)
+
+	t.Run("push committed table after cancellation in next Redis scan", func(t *testing.T) {
+		require.NoError(t, db.Delete(&customreport.TimeSeriesMetric{}, "group_id = ?", tsGroup.TimeSeriesGroupID).Error)
+		next := customreport.TimeSeriesGroup{BkTenantId: bkTenantID, CustomGroupBase: customreport.CustomGroupBase{TableID: "next.base"}}
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFuncReturn(loadEnabledTimeSeriesGroups, []customreport.TimeSeriesGroup{tsGroup, next}, nil)
+		patches.ApplyFuncReturn(GetGoroutineLimit, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		patches.ApplyMethodFunc(mockerClient, "ZCount", func(callCtx context.Context, _, _, _ string) *goRedis.IntCmd {
+			cancel()
+			return goRedis.NewIntResult(0, callCtx.Err())
+		})
+		mockMetricRouteQueue(t, patches)
+		var pushed []string
+		patches.ApplyMethodFunc(&service.SpacePusher{}, "PushTableIdDetail", func(_ string, ids []string, _ bool) error {
+			pushed = append(pushed, ids...)
+			return nil
+		})
+		require.ErrorIs(t, RefreshTimeSeriesMetric(ctx, nil), context.Canceled)
+		var count int
+		require.NoError(t, db.Model(&customreport.TimeSeriesMetric{}).Where("group_id = ?", tsGroup.TimeSeriesGroupID).Count(&count).Error)
+		require.Equal(t, 2, count)
+		require.Equal(t, []string{tsGroup.TableID}, pushed)
+	})
+
 }
 
 func TestRefreshTimeSeriesMetric_ZeroBkDataIDQueryFromBkData(t *testing.T) {

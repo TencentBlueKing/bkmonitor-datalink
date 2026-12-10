@@ -58,6 +58,26 @@ KAC 在保存和预览候选阶段校验操作者及模型全部实例权限；L
 
 ## 路径和请求
 
+### 批量正则校验
+
+`POST /api/v1/regex/validate` 使用管理 JWT。请求是 JSON 对象 `{"patterns":["^CPU\\d+","("]}`。接口接收 1 到 64 个字符串，每项最多 256 个 Unicode 字符和 1024 个 UTF-8 字节。模式按原值由正式策略编译器 `textregexp.Compile` 校验。相同输入在各自位置返回结果。接口只编译表达式，无需租户字段。
+
+有效请求均返回 HTTP 200。`results` 按请求顺序排列，`index` 从 0 开始。`valid` 表示所有项均通过。语法非法项返回 `invalid_regex` 和固定提示。
+
+```json
+{
+  "valid": false,
+  "results": [
+    {"index": 0, "valid": true},
+    {"index": 1, "valid": false, "code": "invalid_regex", "message": "正则语法无效"}
+  ]
+}
+```
+
+缺字段、重复对象键、未知字段、非法 JSON、空数组、类型不符或超限返回 HTTP 400 `invalid_request`。内部编译失败返回 HTTP 500 `regex_validation_failed`。服务预算耗尽返回 HTTP 503 `regex_validation_unavailable`。
+
+### 策略配置
+
 | 接口 | 请求 | 结果 |
 | --- | --- | --- |
 | `GET /api/v1/policies` | query：`bk_tenant_id`、`type`；可选 `after`、`limit`、`is_enable` | `{items: PolicyRecord[], next: string}` |

@@ -97,6 +97,38 @@ func TestGetBkDataTableIDCheck(t *testing.T) {
 	assert.Equal(t, false, actual)
 }
 
+func TestGetQueryGuardrailBypassFeatureFlag(t *testing.T) {
+	ctx := metadata.InitHashID(context.Background())
+	metadata.InitMetadata()
+
+	assert.NoError(t, MockFeatureFlag(ctx, `{
+		"query-guardrail-bypass": {
+			"variations": {
+				"enabled": true,
+				"disabled": false
+			},
+			"targeting": [
+				{
+					"query": "spaceUid eq \"bkcc__2\" and source eq \"strategy\"",
+					"variation": "enabled"
+				}
+			],
+			"defaultRule": {
+				"variation": "disabled"
+			}
+		}
+	}`))
+
+	metadata.SetUser(ctx, &metadata.User{Key: "strategy:101", SpaceUID: "bkcc__2"})
+	assert.True(t, GetQueryGuardrailBypassFeatureFlag(ctx))
+
+	metadata.SetUser(ctx, &metadata.User{Key: "username:alice", SpaceUID: "bkcc__2"})
+	assert.False(t, GetQueryGuardrailBypassFeatureFlag(ctx))
+
+	metadata.SetUser(ctx, &metadata.User{Key: "strategy:101", SpaceUID: "bkcc__3"})
+	assert.False(t, GetQueryGuardrailBypassFeatureFlag(ctx))
+}
+
 func TestGetMustVmQueryFeatureFlag(t *testing.T) {
 	ctx := context.Background()
 

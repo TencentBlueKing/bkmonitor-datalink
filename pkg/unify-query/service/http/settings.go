@@ -138,6 +138,7 @@ var (
 
 	queryRawESBatchSettingsSnapshot atomic.Pointer[queryRawESBatchSettings]
 	namedOutputSettingsSnapshot     atomic.Pointer[namedOutputSettings]
+	queryGuardrailSettingsSnapshot  atomic.Pointer[queryGuardrailSettings]
 )
 
 func defaultQueryRawESBatchSettings() *queryRawESBatchSettings {

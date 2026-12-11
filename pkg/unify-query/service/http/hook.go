@@ -97,6 +97,9 @@ func setDefaultConfig() {
 	viper.SetDefault(SegmentedMinInterval, "5m")
 
 	viper.SetDefault(QueryMaxRoutingConfigPath, 4)
+	viper.SetDefault(QueryGuardrailMaxBodyBytesConfigPath, DefaultQueryGuardrailMaxBodyBytes)
+	viper.SetDefault(QueryGuardrailMaxConditionValuesConfigPath, DefaultQueryGuardrailMaxConditionValues)
+	viper.SetDefault(QueryGuardrailMaxLogBytesConfigPath, DefaultQueryGuardrailMaxLogBytes)
 	viper.SetDefault(NamedOutputsMaxOutputsConfigPath, 4)
 	viper.SetDefault(NamedOutputsTimeoutConfigPath, "30s")
 	viper.SetDefault(NamedOutputsMaxSeriesConfigPath, 10000)
@@ -217,6 +220,20 @@ func loadNamedOutputSettings() {
 	namedOutputSettingsSnapshot.Store(&settings)
 }
 
+func loadQueryGuardrailSettings() {
+	settings := defaultQueryGuardrailSettings()
+	if value := viper.GetInt(QueryGuardrailMaxBodyBytesConfigPath); value >= 0 {
+		settings.maxBodyBytes = value
+	}
+	if value := viper.GetInt(QueryGuardrailMaxConditionValuesConfigPath); value >= 0 {
+		settings.maxConditionValues = value
+	}
+	if value := viper.GetInt(QueryGuardrailMaxLogBytesConfigPath); value >= 0 {
+		settings.maxLogBytes = value
+	}
+	queryGuardrailSettingsSnapshot.Store(settings)
+}
+
 // LoadConfig
 func LoadConfig() {
 	TestV = viper.GetBool(AlignInfluxdbResultConfigPath)
@@ -247,6 +264,7 @@ func LoadConfig() {
 
 	loadQueryRawESBatchSettings()
 	loadNamedOutputSettings()
+	loadQueryGuardrailSettings()
 }
 
 // init
@@ -254,6 +272,7 @@ func init() {
 	queryRawESBatchSettingsSnapshot.Store(defaultQueryRawESBatchSettings())
 	settings := defaultNamedOutputSettings()
 	namedOutputSettingsSnapshot.Store(&settings)
+	queryGuardrailSettingsSnapshot.Store(defaultQueryGuardrailSettings())
 
 	if err := eventbus.EventBus.Subscribe(eventbus.EventSignalConfigPreParse, setDefaultConfig); err != nil {
 		fmt.Printf(

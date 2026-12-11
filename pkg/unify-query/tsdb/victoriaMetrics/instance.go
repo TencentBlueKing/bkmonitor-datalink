@@ -26,6 +26,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/credential"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/curl"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/featureFlag"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb/decoder"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
@@ -100,6 +101,68 @@ func (i *Instance) getVMClusterName(clusterName string) string {
 	}
 
 	return clusterName
+}
+
+// countVmExpandConditions 统计 VmExpand 中所有标签匹配条件条目总数（忽略双引号字面量内的分隔符），
+// 保持 metadata.VmExpand 结构体不变以兼容全部既有测试与序列化契约。
+func countVmExpandConditions(vmExpand *metadata.VmExpand) int {
+	if vmExpand == nil {
+		return 0
+	}
+	total := 0
+	for _, cond := range vmExpand.MetricFilterCondition {
+		if strings.TrimSpace(cond) == "" {
+			continue
+		}
+		inQuote := false
+		escaped := false
+		// 每个非空分支至少 1 个条件，引号外每遇到 ',' 或 " or " 计数 +1
+		total++
+		for idx := 0; idx < len(cond); idx++ {
+			ch := cond[idx]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if inQuote {
+				if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inQuote = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inQuote = true
+			case ',':
+				total++
+			case ' ':
+				if idx+4 <= len(cond) && cond[idx:idx+4] == " or " {
+					total++
+					idx += 3
+				}
+			}
+		}
+	}
+	return total
+}
+
+var checkVMGuardrailBypass = featureFlag.GetQueryGuardrailBypassFeatureFlag
+
+func (i *Instance) checkConditionNumLimit(ctx context.Context, conditionNum int) error {
+	if i.maxConditionNum <= 0 || conditionNum <= i.maxConditionNum {
+		return nil
+	}
+	if checkVMGuardrailBypass(ctx) {
+		return nil
+	}
+	user := metadata.GetUser(ctx)
+	metric.QueryGuardrailRejectInc(ctx, "vm", user.Source, "vm_max_condition_num")
+	return metadata.NewQueryLimitError(
+		"vm_max_condition_num",
+		fmt.Sprintf("victoria metrics condition count %d exceeds limit %d", conditionNum, i.maxConditionNum),
+	)
 }
 
 var _ tsdb.Instance = (*Instance)(nil)
@@ -728,6 +791,9 @@ func (i *Instance) DirectQueryRange(
 	if vmExpand == nil || len(vmExpand.ResultTableList) == 0 {
 		return promql.Matrix{}, false, nil
 	}
+	if err = i.checkConditionNumLimit(ctx, countVmExpandConditions(vmExpand)); err != nil {
+		return promql.Matrix{}, false, err
+	}
 
 	span.Set("vm-expand-cluster-name", vmExpand.ClusterName)
 
@@ -844,6 +910,9 @@ func (i *Instance) DirectQueryWithPartial(
 	if vmExpand == nil || len(vmExpand.ResultTableList) == 0 {
 		return promql.Vector{}, false, nil
 	}
+	if err = i.checkConditionNumLimit(ctx, countVmExpandConditions(vmExpand)); err != nil {
+		return promql.Vector{}, false, err
+	}
 
 	span.Set("vm-expand-cluster-name", vmExpand.ClusterName)
 
@@ -914,6 +983,9 @@ func (i *Instance) QuerySeries(ctx context.Context, query *metadata.Query, start
 	if query.VmRt == "" {
 		return series, err
 	}
+	if err = i.checkConditionNumLimit(ctx, query.VmConditionNum); err != nil {
+		return nil, err
+	}
 
 	paramsQuery := &ParamsSeries{
 		BkBizID:          metadata.GetBkBizID(ctx),
@@ -976,6 +1048,9 @@ func (i *Instance) QueryLabelNames(ctx context.Context, query *metadata.Query, s
 
 	if query.VmRt == "" {
 		return nil, nil
+	}
+	if err = i.checkConditionNumLimit(ctx, query.VmConditionNum); err != nil {
+		return nil, err
 	}
 
 	paramsQuery := &ParamsSeries{
@@ -1049,6 +1124,9 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 
 	if query.VmRt == "" {
 		return nil, nil
+	}
+	if err = i.checkConditionNumLimit(ctx, query.VmConditionNum); err != nil {
+		return nil, err
 	}
 
 	// 如果使用 end - start 作为 step，查询的时候会多查一个step的数据量，所以这里需要减少点数
@@ -1150,6 +1228,9 @@ func (i *Instance) DirectLabelValues(ctx context.Context, name string, start, en
 	vmExpand = metadata.GetExpand(ctx)
 	if vmExpand == nil {
 		return list, err
+	}
+	if err = i.checkConditionNumLimit(ctx, countVmExpandConditions(vmExpand)); err != nil {
+		return nil, err
 	}
 
 	metricName := function.MatcherToMetricName(matchers...)

@@ -36,10 +36,14 @@ func (r *response) failed(ctx context.Context, err error) {
 		return
 	}
 
-	r.c.JSON(metadata.FailureStatus(err), ErrResponse{
+	errResp := ErrResponse{
 		TraceID: trace.TraceIDFromContext(ctx),
 		Err:     err.Error(),
-	})
+	}
+	if limitErr, ok := metadata.IsQueryLimitError(err); ok {
+		errResp.Code = limitErr.Code
+	}
+	r.c.JSON(metadata.FailureStatus(err), errResp)
 }
 
 func (r *response) success(ctx context.Context, data any) {
@@ -97,5 +101,6 @@ type DataResponse struct {
 
 type ErrResponse struct {
 	TraceID string `json:"trace_id,omitempty"`
+	Code    string `json:"code,omitempty"`
 	Err     string `json:"error"`
 }

@@ -166,7 +166,7 @@ func HandlerQueryExemplar(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
+	query, err := readBoundedQueryTs(ctx, c, rejectTsDBMap, false)
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryExemplar,
@@ -180,13 +180,20 @@ func HandlerQueryExemplar(c *gin.Context) {
 		query.SpaceUid = user.SpaceUID
 	}
 	queryStr, _ := json.Marshal(query)
-	span.Set("query-body", string(queryStr))
+	queryLogStr := truncateForLog(string(queryStr))
+	span.Set("query-body", queryLogStr)
+	span.Set("query-body-size", len(queryStr))
 
 	metadata.NewMessage(
 		metadata.MsgQueryExemplar,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
+
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
+		resp.failed(ctx, err)
+		return
+	}
 
 	if err = validateQueryTsDataSource(query); err != nil {
 		resp.failed(ctx, metadata.NewMessage(
@@ -244,9 +251,7 @@ func HandlerQueryRaw(c *gin.Context) {
 	span.Set("query-space-uid", user.SpaceUID)
 
 	// 解析请求 body
-	decoder := json.NewDecoder(c.Request.Body)
-	decoder.UseNumber()
-	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
+	queryTs, err := readBoundedQueryTs(ctx, c, rejectTsDBMap, true)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -258,9 +263,15 @@ func HandlerQueryRaw(c *gin.Context) {
 	}
 
 	queryStr, _ := json.Marshal(queryTs)
-	span.Set("query-body", string(queryStr))
+	span.Set("query-body", truncateForLog(string(queryStr)))
+	span.Set("query-body-size", len(queryStr))
 
 	listData.TraceID = span.TraceID()
+
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), queryTs); err != nil {
+		resp.failed(ctx, err)
+		return
+	}
 
 	if err = validateQueryTsDataSource(queryTs); err != nil {
 		resp.failed(ctx, metadata.NewMessage(
@@ -387,15 +398,17 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
-	decoder := json.NewDecoder(c.Request.Body)
-	decoder.UseNumber()
-	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
+	queryTs, err := readBoundedQueryTs(ctx, c, rejectTsDBMap, true)
 	if err != nil {
 		return
 	}
 
 	if user.SpaceUID != "" {
 		queryTs.SpaceUid = user.SpaceUID
+	}
+
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), queryTs); err != nil {
+		return
 	}
 
 	if err = validateQueryTsDataSource(queryTs); err != nil {
@@ -441,7 +454,8 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 		return
 	}
 
-	span.Set("query-body", queryStr)
+	span.Set("query-body", truncateForLog(queryStr))
+	span.Set("query-body-size", len(queryStr))
 
 	if clearCache {
 		span.Set("clear-cache", "true")
@@ -509,7 +523,7 @@ func HandlerQueryTs(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
+	query, err := readBoundedQueryTs(ctx, c, rejectTsDBMap, false)
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
@@ -523,14 +537,20 @@ func HandlerQueryTs(c *gin.Context) {
 		query.SpaceUid = user.SpaceUID
 	}
 	queryStr, _ := json.Marshal(query)
-	span.Set("query-body", string(queryStr))
+	queryLogStr := truncateForLog(string(queryStr))
+	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 
 	metadata.NewMessage(
 		metadata.MsgQueryTs,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
+
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
+		resp.failed(ctx, err)
+		return
+	}
 
 	settings := getNamedOutputSettings()
 	namedOutputValidationStart := time.Now()
@@ -627,8 +647,7 @@ func HandlerQueryPromQL(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	queryPromQL := &structured.QueryPromQL{}
-	err = json.NewDecoder(c.Request.Body).Decode(queryPromQL)
+	queryPromQL, err := readBoundedQueryPromQL(ctx, c)
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgParserPromQL,
@@ -638,13 +657,15 @@ func HandlerQueryPromQL(c *gin.Context) {
 	}
 
 	queryStr, _ := json.Marshal(queryPromQL)
-	span.Set("query-body", string(queryStr))
-	span.Set("query-promql", queryPromQL.PromQL)
+	queryLogStr := truncateForLog(string(queryStr))
+	span.Set("query-body", queryLogStr)
+	span.Set("query-body-size", len(queryStr))
+	span.Set("query-promql", truncateForLog(queryPromQL.PromQL))
 
 	metadata.NewMessage(
 		metadata.MsgParserPromQL,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
 
 	if queryPromQL.PromQL == "" {
@@ -671,6 +692,11 @@ func HandlerQueryPromQL(c *gin.Context) {
 			metadata.MsgParserPromQL,
 			"PromQL 语法解析异常",
 		).Error(ctx, err))
+		return
+	}
+
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
+		resp.failed(ctx, err)
 		return
 	}
 
@@ -716,7 +742,7 @@ func HandlerQueryReference(c *gin.Context) {
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
+	query, err := readBoundedQueryTs(ctx, c, rejectTsDBMap, false)
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryReference,
@@ -731,14 +757,20 @@ func HandlerQueryReference(c *gin.Context) {
 	}
 
 	queryStr, _ := json.Marshal(query)
-	span.Set("query-body", string(queryStr))
+	queryLogStr := truncateForLog(string(queryStr))
+	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 
 	metadata.NewMessage(
 		metadata.MsgQueryReference,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
+
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
+		resp.failed(ctx, err)
+		return
+	}
 
 	if err = validateQueryTsDataSource(query); err != nil {
 		resp.failed(ctx, metadata.NewMessage(

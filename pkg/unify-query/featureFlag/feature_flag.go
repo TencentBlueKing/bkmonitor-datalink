@@ -82,3 +82,17 @@ func GetIsK8sFeatureFlag(ctx context.Context) bool {
 	status := BoolVariation(ctx, ffUser, "is-k8s", false)
 	return status
 }
+
+// GetQueryGuardrailBypassFeatureFlag 判断当前请求是否豁免查询保护护栏。
+// 仅向规则引擎暴露已授权/已认证身份属性（spaceUid、authVerified、authAppCode、authUsername），
+// 不信任调用方可自行伪造的 Bk-Query-Source（user.Source / user.Name）请求头。
+func GetQueryGuardrailBypassFeatureFlag(ctx context.Context) bool {
+	user := metadata.GetUser(ctx)
+	ffUser := FFUser(user.HashID, map[string]any{
+		"spaceUid":     user.SpaceUID,
+		"authVerified": user.AuthVerified,
+		"authAppCode":  user.AuthAppCode,
+		"authUsername": user.AuthUsername,
+	})
+	return BoolVariation(ctx, ffUser, "query-guardrail-bypass", false)
+}

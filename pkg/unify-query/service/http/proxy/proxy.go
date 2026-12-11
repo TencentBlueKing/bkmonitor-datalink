@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 
@@ -22,6 +23,31 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
+
+const defaultProxyMaxLogBytes = 16 * 1024
+
+var proxyMaxLogBytes atomic.Int64
+
+func init() {
+	proxyMaxLogBytes.Store(defaultProxyMaxLogBytes)
+}
+
+// SetMaxLogBytes 由 service/http 同步代理入口调试日志截断上限；
+// 代理层不设统一外层请求体硬限，以保持关系查询等子路由各自的请求体规格契约（如 16 MiB）。
+func SetMaxLogBytes(maxLogBytes int) {
+	proxyMaxLogBytes.Store(int64(maxLogBytes))
+}
+
+func getProxyMaxLogBytes() int {
+	return int(proxyMaxLogBytes.Load())
+}
+
+func truncateProxyLog(raw []byte, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return string(raw)
+	}
+	return fmt.Sprintf("%s...(truncated, total=%d bytes)", string(raw[:maxBytes]), len(raw))
+}
 
 type apiGwRequest struct {
 	Path string          `json:"path"`
@@ -41,16 +67,21 @@ type apiGwResponse struct {
 	c       *gin.Context `json:"-"`
 	Result  bool         `json:"result"`
 	Data    any          `json:"data"`
+	Code    string       `json:"code,omitempty"`
 	Message string       `json:"message"`
 }
 
 func (a *apiGwResponse) failed(msg error) {
 	metadata.RecordRequestFailure(a.c.Request.Context(), msg)
-	WriteJSON(a.c.Request.Context(), a.c, metadata.FailureStatus(msg), &apiGwResponse{
+	respBody := &apiGwResponse{
 		Result:  false,
 		Data:    nil,
 		Message: msg.Error(),
-	})
+	}
+	if limitErr, ok := metadata.IsQueryLimitError(msg); ok {
+		respBody.Code = limitErr.Code
+	}
+	WriteJSON(a.c.Request.Context(), a.c, metadata.FailureStatus(msg), respBody)
 }
 
 func (a *apiGwResponse) success(data any) {
@@ -102,7 +133,7 @@ func HandleProxy(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, query.Data)
+	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, truncateProxyLog(query.Data, getProxyMaxLogBytes()))
 	c.Set(ContextKeyProxiedPath, query.Path)
 	c.Request.Body = io.NopCloser(bytes.NewReader(query.Data))
 	for _, h := range handlers {

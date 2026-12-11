@@ -1442,7 +1442,13 @@ func (q *Query) BuildMetadataQuery(
 	}
 
 	jsonString, _ := json.Marshal(query)
-	span.Set("query-json", jsonString)
+	const maxSpanQueryJSONBytes = 16 * 1024
+	span.Set("query-json-size", len(jsonString))
+	if len(jsonString) > maxSpanQueryJSONBytes {
+		span.Set("query-json", fmt.Sprintf("%s...(truncated, total=%d bytes)", string(jsonString[:maxSpanQueryJSONBytes]), len(jsonString)))
+	} else {
+		span.Set("query-json", jsonString)
+	}
 
 	return query, renderErrs
 }

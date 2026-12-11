@@ -92,17 +92,18 @@ func HandlerFieldKeys(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := truncateForLog(string(paramsStr))
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRef(ctx, params)
+	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -112,8 +113,10 @@ func HandlerFieldKeys(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg  sync.WaitGroup
-		lbl = set.New[string]()
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		limitErr error
+		lbl      = set.New[string]()
 	)
 
 	qb := metadata.GetQueryParams(ctx)
@@ -126,8 +129,9 @@ func HandlerFieldKeys(c *gin.Context) {
 				return
 			}
 
-			res, err := instance.QueryLabelValues(ctx, qry, labels.MetricName, qb.Start, qb.End)
-			if err != nil {
+			res, qErr := instance.QueryLabelValues(ctx, qry, labels.MetricName, qb.Start, qb.End)
+			if qErr != nil {
+				captureQueryLimitError(&errMu, &limitErr, qErr)
 				return
 			}
 			lbl.Add(res...)
@@ -135,6 +139,11 @@ func HandlerFieldKeys(c *gin.Context) {
 	})
 
 	wg.Wait()
+	if limitErr != nil {
+		err = limitErr
+		resp.failed(ctx, limitErr)
+		return
+	}
 
 	data := lbl.ToArray()
 	sort.Strings(data)
@@ -173,17 +182,18 @@ func HandlerTagKeys(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := truncateForLog(string(paramsStr))
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRef(ctx, params)
+	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -193,8 +203,10 @@ func HandlerTagKeys(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg  sync.WaitGroup
-		lbl = set.New[string]()
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		limitErr error
+		lbl      = set.New[string]()
 	)
 
 	qb := metadata.GetQueryParams(ctx)
@@ -207,14 +219,20 @@ func HandlerTagKeys(c *gin.Context) {
 				return
 			}
 
-			res, err := instance.QueryLabelNames(ctx, qry, qb.Start, qb.End)
-			if err != nil {
+			res, qErr := instance.QueryLabelNames(ctx, qry, qb.Start, qb.End)
+			if qErr != nil {
+				captureQueryLimitError(&errMu, &limitErr, qErr)
 				return
 			}
 			lbl.Add(res...)
 		})
 	})
 	wg.Wait()
+	if limitErr != nil {
+		err = limitErr
+		resp.failed(ctx, limitErr)
+		return
+	}
 
 	data := lbl.ToArray()
 	sort.Strings(data)
@@ -256,18 +274,19 @@ func HandlerTagValues(c *gin.Context) {
 	params.Limit = effectiveLimit
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := truncateForLog(string(paramsStr))
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 	span.Set("effective-limit", effectiveLimit)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(paramsStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRef(ctx, params)
+	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -277,8 +296,10 @@ func HandlerTagValues(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg   sync.WaitGroup
-		data = TagValuesData{
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		limitErr error
+		data     = TagValuesData{
 			Values: make(map[string][]string),
 		}
 
@@ -306,6 +327,7 @@ func HandlerTagValues(c *gin.Context) {
 
 				res, queryErr := instance.QueryLabelValues(ctx, qry, name, qb.Start, qb.End)
 				if queryErr != nil {
+					captureQueryLimitError(&errMu, &limitErr, queryErr)
 					return
 				}
 
@@ -315,6 +337,11 @@ func HandlerTagValues(c *gin.Context) {
 		})
 	}
 	wg.Wait()
+	if limitErr != nil {
+		err = limitErr
+		resp.failed(ctx, limitErr)
+		return
+	}
 
 	lblMap.Range(func(key, value any) bool {
 		name := key.(string)
@@ -360,14 +387,15 @@ func HandlerTimeSeries(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := truncateForLog(string(paramsStr))
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	data := &InfoData{}
@@ -407,17 +435,18 @@ func HandlerSeries(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := truncateForLog(string(paramsStr))
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRef(ctx, params)
+	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -427,9 +456,11 @@ func HandlerSeries(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		data = &SeriesData{
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		errMu    sync.Mutex
+		limitErr error
+		data     = &SeriesData{
 			Measurement: "",
 			Keys:        make([]string, 0),
 			Series:      make([][]string, 0),
@@ -476,8 +507,9 @@ func HandlerSeries(c *gin.Context) {
 				return
 			}
 
-			res, err := instance.QuerySeries(ctx, &seriesQuery, qb.Start, qb.End)
-			if err != nil {
+			res, qErr := instance.QuerySeries(ctx, &seriesQuery, qb.Start, qb.End)
+			if qErr != nil {
+				captureQueryLimitError(&errMu, &limitErr, qErr)
 				return
 			}
 
@@ -528,6 +560,11 @@ func HandlerSeries(c *gin.Context) {
 	})
 
 	wg.Wait()
+	if limitErr != nil {
+		err = limitErr
+		resp.failed(ctx, limitErr)
+		return
+	}
 	if paramsSet.Size() > 0 {
 		keep := make([]bool, len(data.Keys))
 		for i, k := range data.Keys {
@@ -632,6 +669,9 @@ func HandlerLabelValues(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
+		return
+	}
 
 	instance, stmt, _, err := queryTsToInstanceAndStmt(ctx, query)
 	if err != nil {
@@ -692,17 +732,18 @@ func HandlerFieldMap(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := truncateForLog(string(paramsStr))
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(paramsStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRef(ctx, params)
+	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
 	if err != nil {
 		return
 	}
@@ -711,10 +752,12 @@ func HandlerFieldMap(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg      sync.WaitGroup
-		lock    sync.Mutex
-		dataMap = make(metadata.FieldsMap)
-		keys    []string
+		wg       sync.WaitGroup
+		lock     sync.Mutex
+		errMu    sync.Mutex
+		limitErr error
+		dataMap  = make(metadata.FieldsMap)
+		keys     []string
 	)
 
 	qb := metadata.GetQueryParams(ctx)
@@ -730,6 +773,7 @@ func HandlerFieldMap(c *gin.Context) {
 
 			res, qErr := instance.QueryFieldMap(ctx, qry, qb.Start, qb.End)
 			if qErr != nil {
+				captureQueryLimitError(&errMu, &limitErr, qErr)
 				_ = metadata.NewMessage(
 					metadata.MsgQueryInfo,
 					"查询字段列表接口报错",
@@ -754,6 +798,10 @@ func HandlerFieldMap(c *gin.Context) {
 		}
 	})
 	wg.Wait()
+	if limitErr != nil {
+		err = limitErr
+		return
+	}
 
 	sort.Strings(keys)
 
@@ -772,7 +820,22 @@ func HandlerFieldMap(c *gin.Context) {
 	})
 }
 
-func infoParamsToQueryRef(ctx context.Context, params *Params) (queryRef metadata.QueryReference, err error) {
+func captureQueryLimitError(mu *sync.Mutex, dst *error, qErr error) {
+	if _, ok := metadata.IsQueryLimitError(qErr); !ok {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if *dst == nil {
+		*dst = qErr
+	}
+}
+
+func infoParamsToQueryRef(ctx context.Context, params *Params) (metadata.QueryReference, error) {
+	return infoParamsToQueryRefWithAPI(ctx, "/query/ts/info", params)
+}
+
+func infoParamsToQueryRefWithAPI(ctx context.Context, apiPath string, params *Params) (queryRef metadata.QueryReference, err error) {
 	user := metadata.GetUser(ctx)
 
 	queryTs := &structured.QueryTs{
@@ -797,10 +860,15 @@ func infoParamsToQueryRef(ctx context.Context, params *Params) (queryRef metadat
 		Timezone:    params.Timezone,
 	}
 
+	if err = validateQueryTsGuardrail(ctx, apiPath, queryTs); err != nil {
+		return nil, err
+	}
+
 	queryRef, err = queryTs.ToQueryReference(ctx)
 	if err != nil {
 		return queryRef, err
 	}
+	metric.QueryRequestRTFanoutObserve(ctx, apiPath, user.Source, queryRef.Count())
 	// 与 query/raw、raw_with_scroll 一致：db/dbs 都为空的 ES 结果表没有可读的索引，跳过并告警，
 	// 不让同一 data_label 下的其他结果表因它报错。
 	return excludeElasticsearchIndexPrefixMissingQueries(ctx, queryRef, metadata.MsgQueryInfo, nil), nil

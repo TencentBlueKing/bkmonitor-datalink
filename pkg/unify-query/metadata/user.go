@@ -24,6 +24,24 @@ type User struct {
 	Source string
 	Name   string
 	HashID string
+
+	// AuthVerified / AuthAppCode / AuthUsername 由认证中间件（如 JWT 验签）写入，
+	// 不从可伪造的普通请求头（如 Bk-Query-Source）读取，用于安全敏感决策（如护栏豁免）。
+	AuthVerified bool
+	AuthAppCode  string
+	AuthUsername string
+}
+
+// SetAuthIdentity 记录经认证中间件验签通过后的可信身份。
+func SetAuthIdentity(ctx context.Context, appCode, username string) {
+	if md == nil {
+		return
+	}
+	user := GetUser(ctx)
+	user.AuthVerified = true
+	user.AuthAppCode = appCode
+	user.AuthUsername = username
+	md.set(ctx, UserKey, user)
 }
 
 // SetUser

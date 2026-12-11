@@ -10,6 +10,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	stdjson "encoding/json"
 	"errors"
@@ -45,14 +46,18 @@ func readQueryTs(ctx context.Context, c *gin.Context, policy tsDBMapPolicy, deco
 }
 
 func readInfoParams(ctx context.Context, c *gin.Context, policy tsDBMapPolicy) (*Params, error) {
+	raw, err := readBoundedRequestBody(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 	var body struct {
 		Params
 		RequestMap stdjson.RawMessage `json:"tsdb_map"`
 	}
-	if err := json.NewDecoder(c.Request.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&body); err != nil {
 		return nil, err
 	}
-	err := applyRequestTsDBMap(ctx, c, policy, body.RequestMap, &body.Params.TsDBMap)
+	err = applyRequestTsDBMap(ctx, c, policy, body.RequestMap, &body.Params.TsDBMap)
 	return &body.Params, err
 }
 

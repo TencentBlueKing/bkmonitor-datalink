@@ -149,6 +149,10 @@ func (b *profileBuilder) addFile(ctx context.Context, path string, process execu
 			stats.malformed++
 			continue
 		}
+		if len(frames) == 0 {
+			// 没有 Python 帧的样本画不出调用栈，不进产物，也不计入样本数。
+			continue
+		}
 		if err := b.add(process, labels, frames, count); err != nil {
 			return stats, err
 		}

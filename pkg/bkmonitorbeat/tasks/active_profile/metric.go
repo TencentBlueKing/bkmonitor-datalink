@@ -60,20 +60,16 @@ func newExecutionMetricEvent(dataID int32, event *FinishedEvent) *ExecutionMetri
 }
 
 // reportExecutionMetric 尽力上报终态指标。发送失败只记日志，不改变 Event 或采集
-// 结果。sink 为 nil 时说明当前执行入口还没有接通内置指标链路。
+// 结果。sink 为 nil 的是轻量 CLI：一次性进程按设计不上报指标，静默跳过。
 func reportExecutionMetric(sink chan<- define.Event, dataID int32, event *FinishedEvent) {
+	if sink == nil {
+		return
+	}
 	if dataID <= 0 {
 		logger.Warnf("[active_profile] skip execution metric: gather up dataid is not configured")
 		return
 	}
 	metric := newExecutionMetricEvent(dataID, event)
-	if sink == nil {
-		logger.Warnf(
-			"[active_profile] execution metric is not delivered: no built-in metric link on this entrypoint, dimensions=%v",
-			metric.Dimensions,
-		)
-		return
-	}
 	select {
 	case sink <- metric:
 	default:

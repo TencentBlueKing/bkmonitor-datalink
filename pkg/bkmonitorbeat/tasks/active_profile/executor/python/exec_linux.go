@@ -29,9 +29,6 @@ import (
 )
 
 const (
-	// stopGrace 是采样窗口结束后还等 py-spy 自己结束的时间。py-spy 的 --duration 按采样次数计，
-	// 落后时会补采、把录制拖长，超过这个时间就截止。
-	stopGrace = 2 * time.Second
 	// exitGrace 是截止（SIGINT）之后等 py-spy 写出已采部分并退出的时间，超时 SIGKILL。
 	exitGrace = 5 * time.Second
 	// spyNice 让 py-spy 在宿主 CPU 紧张时让给业务进程，代价是自己落后，由截止与提醒兜住。
@@ -345,7 +342,7 @@ func recordTarget(
 		done <- cmd.Wait()
 	}()
 
-	deadline := time.NewTimer(time.Duration(conf.CollectorConfig.DurationSec)*time.Second + stopGrace)
+	deadline := time.NewTimer(stopAfter(conf.CollectorConfig.DurationSec))
 	defer deadline.Stop()
 	var kill <-chan time.Time
 	var killed bool

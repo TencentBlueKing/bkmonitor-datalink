@@ -27,10 +27,13 @@ type rawFrame struct {
 // 次数取最后一个空格之后，所以文件路径里的空格不影响解析。文件路径里的 `;` 会把一帧切成
 // 几段：Python 的函数名（含 `<module>`、`Class.method` 这类限定名）不含空格与括号，所以
 // 切出来的片段还不是完整的一帧时（有 ` (` 却不以 `)` 结尾），就与下一段拼回去。
+//
+// 采到的线程当时没有 Python 帧时，py-spy 照样记一行，调用栈为空、只有次数（` 1`），实测
+// python_cpu 与 python_wall 每个进程每次录制都会出现。这一行返回空的帧序列，不算畸形。
 func parseRawLine(line string, frames []rawFrame) ([]rawFrame, int64, error) {
 	frames = frames[:0]
 	split := strings.LastIndexByte(line, ' ')
-	if split <= 0 {
+	if split < 0 {
 		return frames, 0, errMalformedRawLine
 	}
 	count, err := strconv.ParseInt(line[split+1:], 10, 64)
@@ -38,6 +41,9 @@ func parseRawLine(line string, frames []rawFrame) ([]rawFrame, int64, error) {
 		return frames, 0, errMalformedRawLine
 	}
 	stack := line[:split]
+	if stack == "" {
+		return frames, count, nil
+	}
 	start := 0
 	for i := 0; i <= len(stack); i++ {
 		if i < len(stack) && stack[i] != ';' {

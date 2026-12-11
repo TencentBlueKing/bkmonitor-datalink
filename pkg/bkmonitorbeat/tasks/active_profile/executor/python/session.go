@@ -8,6 +8,7 @@ package python
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -27,6 +28,27 @@ const (
 	stateAttachFailed       = "attach_failed"
 	stateCancelled          = "cancelled"
 )
+
+// 落后截止。py-spy 的 --duration 按采样次数计，落后时不跳过采样点而是连续补采、把录制拖长，
+// 拖过 stopAfter 就截止。
+const (
+	// stopGrace 是采样窗口之外给 py-spy 启动与写出留的固定余量。
+	stopGrace = 2 * time.Second
+	// stopJitterSigmas 是再给录制时长随机波动留的余量，按标准差计。py-spy 的采样间隔服从均值
+	// 1/rate 的指数分布（避免与业务的周期性节奏混叠），没有落后时录制时长也围绕窗口波动，标准差约
+	// √(duration/rate)：60 秒约 0.8 秒、600 秒约 2.4 秒。只留固定余量时 600 秒的任务约五分之一会在
+	// 没有落后的情况下被截止；留 4 个标准差，误截止的概率在万分之一以下。
+	stopJitterSigmas = 4
+)
+
+// stopAfter 返回 py-spy 启动后多久仍未结束就截止。
+func stopAfter(durationSec int) time.Duration {
+	if durationSec <= 0 {
+		return stopGrace
+	}
+	jitter := stopJitterSigmas * math.Sqrt(float64(durationSec)/SampleRate) * float64(time.Second)
+	return time.Duration(durationSec)*time.Second + stopGrace + time.Duration(jitter)
+}
 
 const (
 	// maxReasonBytes 限制每个进程写进 message 的原因长度。

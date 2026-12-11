@@ -57,6 +57,12 @@ func TestParseRawLine(t *testing.T) {
 			count: 3,
 		},
 		{
+			// 实测：线程当时没有 Python 帧时 py-spy 输出只有次数的一行。
+			name:  "empty stack",
+			line:  " 5",
+			count: 5,
+		},
+		{
 			name: "colon in a windows-like path keeps the line",
 			line: "main (C:/app/main.py:5) 1",
 			frames: []rawFrame{

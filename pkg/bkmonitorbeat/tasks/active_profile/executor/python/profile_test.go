@@ -40,6 +40,7 @@ func TestProfileBuilderMergesProcesses(t *testing.T) {
 		"<module> (/srv/app.py:30);handle (/srv/app.py:12);hot (/srv/app.py:5) 7",
 		"<module> (/srv/app.py:30);handle (/srv/app.py:12);hot (/srv/app.py:6) 3",
 		"garbage line",
+		" 4",
 		"",
 	}, "\n"))
 	second := writeRaw(t, "<module> (/srv/app.py:30);handle (/srv/app.py:12);hot (/srv/app.py:5) 2")
@@ -49,7 +50,7 @@ func TestProfileBuilderMergesProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stats.samples != 10 || stats.malformed != 1 {
-		t.Fatalf("stats = %+v, want 10 samples and 1 malformed line", stats)
+		t.Fatalf("stats = %+v, want 10 samples and 1 malformed line, the empty stack is neither", stats)
 	}
 	if _, err := builder.addFile(context.Background(), second, executor.PythonProcess{PID: 101, Comm: "gunicorn"}); err != nil {
 		t.Fatal(err)

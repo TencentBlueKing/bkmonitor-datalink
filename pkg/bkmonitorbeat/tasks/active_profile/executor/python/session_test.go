@@ -15,6 +15,28 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
+func TestStopAfter(t *testing.T) {
+	for _, test := range []struct {
+		durationSec int
+		want        time.Duration
+	}{
+		{durationSec: 0, want: stopGrace},
+		// 2 秒固定余量 + 4 × √(duration/100) 秒。
+		{durationSec: 25, want: 25*time.Second + stopGrace + 2*time.Second},
+		{durationSec: 60, want: 60*time.Second + stopGrace + 3098*time.Millisecond},
+		{durationSec: 600, want: 600*time.Second + stopGrace + 9798*time.Millisecond},
+	} {
+		got := stopAfter(test.durationSec)
+		if diff := got - test.want; diff < -time.Millisecond || diff > time.Millisecond {
+			t.Errorf("stopAfter(%d) = %s, want %s", test.durationSec, got, test.want)
+		}
+	}
+	// 600 秒时录制时长的标准差约 2.45 秒，旧的固定 2 秒余量不到 1 个标准差。
+	if extra := stopAfter(600) - 600*time.Second; extra < 4*2450*time.Millisecond {
+		t.Errorf("stopAfter(600) leaves %s over the window, want at least 4 standard deviations", extra)
+	}
+}
+
 func TestSpyReportObserve(t *testing.T) {
 	var report spyReport
 	for i, line := range []string{

@@ -1,0 +1,84 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: @@SUBMIT_JOB@@
+  namespace: blueking
+spec:
+  ttlSecondsAfterFinished: 7200
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: bk-monitor-datalink-flink-sa
+      restartPolicy: Never
+      tolerations:
+        - operator: Exists
+      initContainers:
+        - name: jar-loader
+          image: @@APP_IMAGE@@
+          command: ["cp", "/opt/app/app.jar", "/jar-shared/app.jar"]
+          volumeMounts:
+            - name: jar-shared
+              mountPath: /jar-shared
+      containers:
+        - name: flink-start
+          image: @@FLINK_IMAGE@@
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              test -r /jar-shared/app.jar
+              RESTORE_ARGS=""
+              if [ -n "@@RESTORE_URI@@" ]; then RESTORE_ARGS="-s @@RESTORE_URI@@"; fi
+              exec /opt/flink/bin/flink run \
+                -t kubernetes-application \
+                -Dkubernetes.cluster-id=bk-monitor-datalink-rum-precompute-local \
+                -Dkubernetes.namespace=blueking \
+                -Dkubernetes.service-account=bk-monitor-datalink-flink-sa \
+                -Dkubernetes.container.image.ref=@@FLINK_IMAGE@@ \
+                -Dkubernetes.container.image.pull-policy=IfNotPresent \
+                -Dkubernetes.jobmanager.replicas=1 \
+                -Dkubernetes.rest-service.exposed.type=ClusterIP \
+                -Dkubernetes.pod-template-file.jobmanager=/etc/flink/pod-template/jobmanager-pod-template.yaml \
+                -Dkubernetes.pod-template-file.taskmanager=/etc/flink/pod-template/taskmanager-pod-template.yaml \
+                -Dhigh-availability.type=NONE \
+                -Dstate.backend.type=rocksdb \
+                -Dstate.backend.rocksdb.timer-service.factory=ROCKSDB \
+                -Dexecution.checkpointing.storage=filesystem \
+                -Dexecution.checkpointing.dir=file:///opt/flink/state/checkpoints/bk-monitor-datalink-rum-precompute-local \
+                -Dexecution.checkpointing.savepoint-dir=file:///opt/flink/state/savepoints/bk-monitor-datalink-rum-precompute-local \
+                -Dexecution.checkpointing.incremental=true \
+                -Djobmanager.memory.process.size=2048m \
+                -Dtaskmanager.memory.process.size=4096m \
+                -Dtaskmanager.numberOfTaskSlots=2 \
+                -Dparallelism.default=2 \
+                -Dkubernetes.jobmanager.cpu.amount=0.5 \
+                -Dkubernetes.taskmanager.cpu.amount=1.0 \
+                -Dexecution.checkpointing.num-retained=2 \
+                $RESTORE_ARGS \
+                -c com.tencent.bk.bkmonitor.rum.RumPrecomputeJob \
+                local:///jar-shared/app.jar \
+                --config /etc/rum-config/task.json
+          resources:
+            requests:
+              cpu: 800m
+              memory: 2Gi
+            limits:
+              cpu: 800m
+              memory: 2Gi
+          volumeMounts:
+            - name: jar-shared
+              mountPath: /jar-shared
+              readOnly: true
+            - name: flink-pod-template
+              mountPath: /etc/flink/pod-template
+              readOnly: true
+            - name: bk-monitor-datalink-flink-state
+              mountPath: /opt/flink/state
+      volumes:
+        - name: jar-shared
+          emptyDir: {}
+        - name: flink-pod-template
+          configMap:
+            name: bk-monitor-datalink-rum-precompute-pod-template-local
+        - name: bk-monitor-datalink-flink-state
+          persistentVolumeClaim:
+            claimName: bk-monitor-datalink-rum-precompute-state

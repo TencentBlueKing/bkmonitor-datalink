@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: bk-monitor-datalink-rum-precompute-local
+spec:
+  capacity:
+    storage: @@PV_SIZE@@
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: bk-monitor-datalink-rum-precompute-local
+  local:
+    path: @@PV_PATH@@
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - @@PV_NODE@@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bk-monitor-datalink-rum-precompute-state
+  namespace: blueking
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: bk-monitor-datalink-rum-precompute-local
+  volumeName: bk-monitor-datalink-rum-precompute-local
+  resources:
+    requests:
+      storage: @@PV_SIZE@@

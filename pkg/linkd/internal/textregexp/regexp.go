@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dlclark/regexp2/v2"
+	"github.com/dlclark/regexp2/v2/syntax"
 )
 
 // ErrTimeout 表示本次匹配超时，不携带原始告警文本。
@@ -53,6 +54,12 @@ func Compile(pattern string) (*Expression, error) {
 	}
 	re.MatchTimeout = 100 * time.Millisecond
 	return &Expression{compiled: re}, nil
+}
+
+// IsSyntaxError 判断 Compile 是否因表达式语法非法而拒绝输入。
+func IsSyntaxError(err error) bool {
+	var parseError *syntax.Error
+	return errors.As(err, &parseError) && parseError.Code != syntax.ErrInternalError
 }
 
 // NumSubexp 返回不含整段匹配的捕获组数量。

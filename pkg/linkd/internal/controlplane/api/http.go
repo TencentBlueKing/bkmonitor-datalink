@@ -134,6 +134,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/event-sources/{id}", a.delete)
 	mux.HandleFunc("GET /api/v1/event-sources/{id}/releases/{version}", a.release)
 	mux.HandleFunc("POST /api/v1/event-sources/{id}/tasks/{task}/resume", a.resumeTask)
+	mux.HandleFunc("POST /api/v1/regex/validate", regexValidationHandler)
 	mux.HandleFunc("POST /api/v1/policies/preview", a.previewPolicy)
 	mux.HandleFunc("POST /api/v1/policies/preview-batch", a.previewPolicyBatch)
 	mux.HandleFunc("POST /api/v1/policies/simulate", a.simulatePolicy)

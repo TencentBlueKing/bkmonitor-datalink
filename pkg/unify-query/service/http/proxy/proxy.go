@@ -11,10 +11,12 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 
@@ -22,6 +24,58 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
+
+const (
+	defaultProxyMaxBodyBytes = 4*1024*1024 + 64*1024
+	defaultProxyMaxLogBytes  = 16 * 1024
+)
+
+type proxyGuardrailConfig struct {
+	maxBodyBytes int
+	maxLogBytes  int
+	bypassFn     func(context.Context) bool
+}
+
+var proxyGuardrailSnapshot atomic.Pointer[proxyGuardrailConfig]
+
+func init() {
+	proxyGuardrailSnapshot.Store(&proxyGuardrailConfig{
+		maxBodyBytes: defaultProxyMaxBodyBytes,
+		maxLogBytes:  defaultProxyMaxLogBytes,
+	})
+}
+
+// SetGuardrailConfig 由 service/http 同步代理入口的请求体/日志上限与豁免判定，避免循环依赖。
+func SetGuardrailConfig(maxBodyBytes, maxLogBytes int, bypassFn func(context.Context) bool) {
+	outerMax := maxBodyBytes
+	if outerMax > 0 {
+		// 给外层 {"path":...,"data":...} 封包预留 64 KiB 缓冲，内层 handler 仍按精确 maxBodyBytes 校验。
+		outerMax += 64 * 1024
+	}
+	proxyGuardrailSnapshot.Store(&proxyGuardrailConfig{
+		maxBodyBytes: outerMax,
+		maxLogBytes:  maxLogBytes,
+		bypassFn:     bypassFn,
+	})
+}
+
+func getProxyGuardrailConfig() proxyGuardrailConfig {
+	cfg := proxyGuardrailSnapshot.Load()
+	if cfg == nil {
+		return proxyGuardrailConfig{
+			maxBodyBytes: defaultProxyMaxBodyBytes,
+			maxLogBytes:  defaultProxyMaxLogBytes,
+		}
+	}
+	return *cfg
+}
+
+func truncateProxyLog(raw []byte, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return string(raw)
+	}
+	return fmt.Sprintf("%s...(truncated, total=%d bytes)", string(raw[:maxBytes]), len(raw))
+}
 
 type apiGwRequest struct {
 	Path string          `json:"path"`
@@ -41,16 +95,21 @@ type apiGwResponse struct {
 	c       *gin.Context `json:"-"`
 	Result  bool         `json:"result"`
 	Data    any          `json:"data"`
+	Code    string       `json:"code,omitempty"`
 	Message string       `json:"message"`
 }
 
 func (a *apiGwResponse) failed(msg error) {
 	metadata.RecordRequestFailure(a.c.Request.Context(), msg)
-	WriteJSON(a.c.Request.Context(), a.c, metadata.FailureStatus(msg), &apiGwResponse{
+	respBody := &apiGwResponse{
 		Result:  false,
 		Data:    nil,
 		Message: msg.Error(),
-	})
+	}
+	if limitErr, ok := metadata.IsQueryLimitError(msg); ok {
+		respBody.Code = limitErr.Code
+	}
+	WriteJSON(a.c.Request.Context(), a.c, metadata.FailureStatus(msg), respBody)
 }
 
 func (a *apiGwResponse) success(data any) {
@@ -91,7 +150,31 @@ func HandleProxy(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 	query := &apiGwRequest{}
 	_, decodeSpan := trace.NewSpan(ctx, "proxy-decode-request")
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	cfg := getProxyGuardrailConfig()
+	var rawBody []byte
+	if cfg.maxBodyBytes > 0 {
+		limit := int64(cfg.maxBodyBytes)
+		rawBody, err = io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
+		if err == nil && int64(len(rawBody)) > limit {
+			if cfg.bypassFn != nil && cfg.bypassFn(ctx) {
+				var rest []byte
+				rest, err = io.ReadAll(c.Request.Body)
+				if err == nil {
+					rawBody = append(rawBody, rest...)
+				}
+			} else {
+				err = metadata.NewQueryLimitError(
+					"max_body_bytes",
+					fmt.Sprintf("proxy request body exceeds limit of %d bytes", cfg.maxBodyBytes),
+				)
+			}
+		}
+	} else {
+		rawBody, err = io.ReadAll(c.Request.Body)
+	}
+	if err == nil {
+		err = json.NewDecoder(bytes.NewReader(rawBody)).Decode(query)
+	}
 	decodeSpan.End(&err)
 	if err != nil {
 		return
@@ -102,7 +185,7 @@ func HandleProxy(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, query.Data)
+	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, truncateProxyLog(query.Data, cfg.maxLogBytes))
 	c.Set(ContextKeyProxiedPath, query.Path)
 	c.Request.Body = io.NopCloser(bytes.NewReader(query.Data))
 	for _, h := range handlers {

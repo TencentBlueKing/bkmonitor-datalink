@@ -19,6 +19,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/eventbus"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/proxy"
 )
 
 var warnQueryRawESBatchConfig = func(field, reason string) {
@@ -232,6 +233,9 @@ func loadQueryGuardrailSettings() {
 		settings.maxLogBytes = value
 	}
 	queryGuardrailSettingsSnapshot.Store(settings)
+	proxy.SetGuardrailConfig(settings.maxBodyBytes, settings.maxLogBytes, func(ctx context.Context) bool {
+		return checkQueryGuardrailBypass(ctx)
+	})
 }
 
 // LoadConfig
@@ -273,6 +277,13 @@ func init() {
 	settings := defaultNamedOutputSettings()
 	namedOutputSettingsSnapshot.Store(&settings)
 	queryGuardrailSettingsSnapshot.Store(defaultQueryGuardrailSettings())
+	proxy.SetGuardrailConfig(
+		DefaultQueryGuardrailMaxBodyBytes,
+		DefaultQueryGuardrailMaxLogBytes,
+		func(ctx context.Context) bool {
+			return checkQueryGuardrailBypass(ctx)
+		},
+	)
 
 	if err := eventbus.EventBus.Subscribe(eventbus.EventSignalConfigPreParse, setDefaultConfig); err != nil {
 		fmt.Printf(

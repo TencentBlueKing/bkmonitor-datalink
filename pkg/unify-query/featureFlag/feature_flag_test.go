@@ -109,7 +109,7 @@ func TestGetQueryGuardrailBypassFeatureFlag(t *testing.T) {
 			},
 			"targeting": [
 				{
-					"query": "spaceUid eq \"bkcc__2\" and source eq \"strategy\"",
+					"query": "authVerified eq true and authAppCode eq \"bk_monitorv3\" and spaceUid eq \"bkcc__2\"",
 					"variation": "enabled"
 				}
 			],
@@ -119,13 +119,21 @@ func TestGetQueryGuardrailBypassFeatureFlag(t *testing.T) {
 		}
 	}`))
 
+	// 伪造 Bk-Query-Source 请求头但未经认证（AuthVerified=false），不得命中豁免。
 	metadata.SetUser(ctx, &metadata.User{Key: "strategy:101", SpaceUID: "bkcc__2"})
+	assert.False(t, GetQueryGuardrailBypassFeatureFlag(ctx))
+
+	// 经 JWT 验签写入可信应用身份后，命中对应空间与 appCode 的规则可放行。
+	metadata.SetAuthIdentity(ctx, "bk_monitorv3", "alice")
 	assert.True(t, GetQueryGuardrailBypassFeatureFlag(ctx))
 
-	metadata.SetUser(ctx, &metadata.User{Key: "username:alice", SpaceUID: "bkcc__2"})
+	// 非授权应用或不同空间不可豁免。
+	metadata.SetUser(ctx, &metadata.User{Key: "strategy:101", SpaceUID: "bkcc__2"})
+	metadata.SetAuthIdentity(ctx, "other_app", "alice")
 	assert.False(t, GetQueryGuardrailBypassFeatureFlag(ctx))
 
 	metadata.SetUser(ctx, &metadata.User{Key: "strategy:101", SpaceUID: "bkcc__3"})
+	metadata.SetAuthIdentity(ctx, "bk_monitorv3", "alice")
 	assert.False(t, GetQueryGuardrailBypassFeatureFlag(ctx))
 }
 

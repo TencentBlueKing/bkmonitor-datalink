@@ -13,9 +13,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -147,4 +149,71 @@ func TestErrResponseOmitsCodeForRegularErrors(t *testing.T) {
 	(&response{c: c}).failed(ctx, ErrPromParse)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.NotContains(t, w.Body.String(), `"code"`)
+}
+
+func TestInfoAndLabelHandlersRejectQueryLimitInsteadOfEmptySuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metadata.InitMetadata()
+	withGuardrailSettings(t, queryGuardrailSettings{
+		maxBodyBytes:       1024 * 1024,
+		maxConditionValues: 3,
+		maxLogBytes:        256,
+	})
+
+	infoBody := map[string]any{
+		"table_id": "system.cpu_summary",
+		"metric":   "usage",
+		"keys":     []string{"bk_target_ip"},
+		"start":    "1700000000",
+		"end":      "1700000300",
+		"conditions": map[string]any{
+			"field_list": []map[string]any{
+				{
+					"field_name": "bk_target_ip",
+					"op":         structured.ConditionRegEqual,
+					"value":      []string{"192.0.2.1|192.0.2.2|192.0.2.3|192.0.2.4"},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(infoBody)
+	require.NoError(t, err)
+
+	infoHandlers := []struct {
+		name    string
+		path    string
+		handler gin.HandlerFunc
+	}{
+		{name: "field_keys", path: "/query/ts/info/field_keys", handler: HandlerFieldKeys},
+		{name: "tag_keys", path: "/query/ts/info/tag_keys", handler: HandlerTagKeys},
+		{name: "tag_values", path: "/query/ts/info/tag_values", handler: HandlerTagValues},
+		{name: "series", path: "/query/ts/info/series", handler: HandlerSeries},
+		{name: "field_map", path: "/query/ts/info/field_map", handler: HandlerFieldMap},
+	}
+
+	for _, tc := range infoHandlers {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			ctx := metadata.InitHashID(context.Background())
+			metadata.SetUser(ctx, &metadata.User{Key: "username:tester", SpaceUID: "bkcc__2"})
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(raw)).WithContext(ctx)
+
+			tc.handler(c)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var errResp ErrResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &errResp))
+			require.Equal(t, metadata.CodeQueryLimitExceeded, errResp.Code)
+		})
+	}
+
+	// 验证 captureQueryLimitError 只捕获 QueryLimitError，不影响普通多路局部容错。
+	var mu sync.Mutex
+	var captured error
+	captureQueryLimitError(&mu, &captured, errors.New("transient backend error"))
+	require.Nil(t, captured)
+	limitErr := metadata.NewQueryLimitError("vm_max_condition_num", "too many vm conditions")
+	captureQueryLimitError(&mu, &captured, limitErr)
+	require.Equal(t, limitErr, captured)
 }

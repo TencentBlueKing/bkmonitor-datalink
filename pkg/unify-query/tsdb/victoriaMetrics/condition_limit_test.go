@@ -84,6 +84,13 @@ func TestInstanceMaxConditionNumGuardrail(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 0, fakeCurl.calls)
 
+	// DirectLabelValues 也受 VmConditionNum 保护
+	_, err = inst.DirectLabelValues(ctx, "bk_target_ip", time.Unix(0, 0), time.Unix(60, 0), 100)
+	require.Error(t, err)
+	_, ok = metadata.IsQueryLimitError(err)
+	require.True(t, ok)
+	require.Equal(t, 0, fakeCurl.calls)
+
 	// 通过 featureFlag 豁免指定空间后应放行
 	prevBypass := checkVMGuardrailBypass
 	checkVMGuardrailBypass = func(context.Context) bool { return true }

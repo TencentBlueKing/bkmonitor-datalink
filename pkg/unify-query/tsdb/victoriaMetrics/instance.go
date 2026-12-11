@@ -1229,6 +1229,9 @@ func (i *Instance) DirectLabelValues(ctx context.Context, name string, start, en
 	if vmExpand == nil {
 		return list, err
 	}
+	if err = i.checkConditionNumLimit(ctx, countVmExpandConditions(vmExpand)); err != nil {
+		return nil, err
+	}
 
 	metricName := function.MatcherToMetricName(matchers...)
 	if metricName == "" {

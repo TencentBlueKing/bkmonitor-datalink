@@ -392,6 +392,88 @@ func TestFinishedEventConfigMatchesCollectionMethodSchema(t *testing.T) {
 	}
 }
 
+// Java 的 collector_config 只有 duration_sec，perf 专有参数不出现；Java 按进程定位，
+// process_selector 照常写入。
+func TestFinishedEventConfigForJava(t *testing.T) {
+	for _, collectionType := range []string{configs.ActiveProfileTypeJavaCPU, configs.ActiveProfileTypeJavaAllocation} {
+		t.Run(collectionType, func(t *testing.T) {
+			conf := newTestJavaTaskConfig(t, collectionType)
+			startedAt := time.Unix(1786521405, 0)
+			event := newFinishedEvent(conf, "127.0.0.1", startedAt, startedAt, startedAt.Add(time.Second),
+				ExecutionOutcome{Status: StatusSucceed})
+
+			var content struct {
+				Config struct {
+					CollectorConfig map[string]any `json:"collector_config"`
+					ProcessSelector map[string]any `json:"process_selector"`
+				} `json:"config"`
+			}
+			if err := json.Unmarshal([]byte(eventContentOf(t, event)), &content); err != nil {
+				t.Fatalf("event.content is not valid JSON: %v", err)
+			}
+			collector := content.Config.CollectorConfig
+			if len(collector) != 1 || collector["duration_sec"] != float64(configs.ActiveProfileDefaultDurationSec) {
+				t.Errorf("collector_config = %+v, want only duration_sec", collector)
+			}
+			if content.Config.ProcessSelector["type"] != configs.ActiveProfileSelectorPID {
+				t.Errorf("process_selector = %+v, want the pid selector kept", content.Config.ProcessSelector)
+			}
+		})
+	}
+}
+
+// 部分 JVM 没有采集到时，其中有 attach 失败就归为 java_attach_failed，否则只是进程退出；
+// 两种情况都保留执行器写的逐 PID 原因。
+func TestJavaPartialOutcomeErrorType(t *testing.T) {
+	collected := []ProcessResult{{PID: 2341, ProcessName: "java"}}
+	for _, test := range []struct {
+		attachFailed bool
+		want         string
+	}{
+		{attachFailed: true, want: ErrorTypeJavaAttachFailed},
+		{attachFailed: false, want: ErrorTypeProcessesExited},
+	} {
+		result := &executor.Result{JavaAttachFailed: test.attachFailed, Message: "pid 2342 (java): reason"}
+		outcome := javaPartialOutcome(collected, result)
+		if outcome.Status != StatusPartialSucceed || outcome.ErrorType != test.want ||
+			outcome.ErrorMessage != result.Message || len(outcome.Processes) != 1 {
+			t.Errorf("attach failed=%t: outcome = %+v, want error_type %s", test.attachFailed, outcome, test.want)
+		}
+	}
+}
+
+// Python 的部分成功与 Java 同规则，Message 里带着执行器写的逐 PID 原因与 py-spy 落后等提醒。
+func TestPythonPartialOutcomeErrorType(t *testing.T) {
+	collected := []ProcessResult{{PID: 2341, ProcessName: "python3"}}
+	for _, test := range []struct {
+		attachFailed bool
+		want         string
+	}{
+		{attachFailed: true, want: ErrorTypePythonAttachFailed},
+		{attachFailed: false, want: ErrorTypeProcessesExited},
+	} {
+		result := &executor.Result{PythonAttachFailed: test.attachFailed, Message: "pid 2342 (python3): reason"}
+		outcome := pythonPartialOutcome(collected, result)
+		if outcome.Status != StatusPartialSucceed || outcome.ErrorType != test.want ||
+			outcome.ErrorMessage != result.Message || len(outcome.Processes) != 1 {
+			t.Errorf("attach failed=%t: outcome = %+v, want error_type %s", test.attachFailed, outcome, test.want)
+		}
+	}
+}
+
+// Python 的 Event 配置快照与 Java 一样只有 duration_sec。
+func TestPythonCollectorContentHasOnlyDuration(t *testing.T) {
+	conf := newTestTaskConfig(t)
+	conf.CollectionMethod = configs.ActiveProfileMethodPython
+	conf.CollectionType = configs.ActiveProfileTypePythonWall
+	if err := conf.Clean(); err != nil {
+		t.Fatal(err)
+	}
+	if got := newCollectorContent(conf); got != (collectorContent{DurationSec: conf.CollectorConfig.DurationSec}) {
+		t.Fatalf("collector content = %+v, want duration_sec only", got)
+	}
+}
+
 // TestProcessDimensionsAlignNamesWithPIDs 覆盖进程维度的两个约束：进程名与 PID 按位置
 // 一一对应；进程名里的分隔符必须归一化，否则 split 后两边的位置会错开。
 func TestProcessDimensionsAlignNamesWithPIDs(t *testing.T) {
@@ -716,7 +798,7 @@ func TestRejectedTaskReportsFailedEveryOccurrence(t *testing.T) {
 		{
 			name: "collection method from a newer protocol",
 			mutate: func(c *configs.ActiveProfileTaskConfig) {
-				c.CollectionMethod, c.CollectionType = "java", "java_cpu"
+				c.CollectionMethod, c.CollectionType = "ruby", "ruby_cpu"
 			},
 			errorType:      ErrorTypeVersionUnsupported,
 			message:        "current bkmonitorbeat version is 3.9.0-test",
@@ -778,9 +860,41 @@ func TestRejectedTaskReportsFailedEveryOccurrence(t *testing.T) {
 	}
 }
 
+// reportMemoryProbe 只回答可用内存，供上报前的内存准入使用。
+type reportMemoryProbe struct {
+	mu        sync.Mutex
+	available uint64
+	calls     int
+}
+
+func (p *reportMemoryProbe) MemoryAvailableBytes() (uint64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	return p.available, nil
+}
+
+func (p *reportMemoryProbe) MemoryLimitBytes() uint64 { return 0 }
+
+func (p *reportMemoryProbe) DirectoryUsageBytes(string) (uint64, error) { return 0, nil }
+
+// withReportMemory 把资源保护换成可用内存固定的探针，测试结束后还原。
+func withReportMemory(t *testing.T, available uint64) *reportMemoryProbe {
+	t.Helper()
+	probe := &reportMemoryProbe{available: available}
+	original := executor.DefaultResourceGuard
+	executor.DefaultResourceGuard = executor.NewResourceGuardWithProbe(probe, time.Hour)
+	t.Cleanup(func() {
+		executor.DefaultResourceGuard.Close()
+		executor.DefaultResourceGuard = original
+	})
+	return probe
+}
+
 // pprof 载荷的五个字段与 Profiling 结果表的清洗规则一一对应：产物本身、产物归属
 // （app/biz_id/service_name）和 type。少一个键，整条记录都清洗不出来。
 func TestProfileReportCarriesProfileAndTarget(t *testing.T) {
+	withReportMemory(t, 1<<40)
 	sink := newReportChannel()
 	conf := newTestTaskConfig(t)
 	// perf 的产物在运行目录里，上报时从文件读出完整字节。
@@ -824,6 +938,7 @@ func TestProfileReportCarriesProfileAndTarget(t *testing.T) {
 
 // Golang 采集的产物不落盘，上报要能直接用内存里的那份。
 func TestProfileReportReadsInMemoryProfile(t *testing.T) {
+	withReportMemory(t, 1<<40)
 	profileData, err := os.ReadFile(writeTestProfile(t))
 	if err != nil {
 		t.Fatal(err)
@@ -850,6 +965,7 @@ func TestProfileReportReadsInMemoryProfile(t *testing.T) {
 
 // 缺 type 的产物不能发出去：清洗规则读不到该键，数据会停在 Kafka 里不落库。
 func TestProfileReportFailsWithoutPeriodType(t *testing.T) {
+	withReportMemory(t, 1<<40)
 	sink := newReportChannel()
 	conf := newTestTaskConfig(t)
 
@@ -860,6 +976,53 @@ func TestProfileReportFailsWithoutPeriodType(t *testing.T) {
 	}
 	if reports := captureReports(t, sink); len(reports.Profiles) != 0 {
 		t.Fatalf("a profile without type must not be sent: %+v", reports.Profiles)
+	}
+}
+
+// 上报时执行已经从资源保护注销：读回产物之前按 4 倍产物大小单独过一次内存准入，不够时以
+// memory_limit 失败，什么都不读、不发。未开启内存保护时不检查。
+func TestProfileReportChecksMemoryBeforeReadingBack(t *testing.T) {
+	const size = 8 * executor.BytesPerMB
+	const reserve = 64 * executor.BytesPerMB // Beat 自身保留余量的下限
+	path := filepath.Join(t.TempDir(), "profile.pprof")
+	if err := os.WriteFile(path, make([]byte, size), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := &executor.Result{ProfilePath: path, PeriodType: "cpu"}
+	conf := newTestTaskConfig(t)
+	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
+	conf.ResourceGuardConfig.MinMemLevel = 0
+
+	withReportMemory(t, reserve+4*size-executor.BytesPerMB)
+	sink := newReportChannel()
+	err := reportProfile(context.Background(), beatEventSink{events: sink}, conf, result)
+	if !errors.Is(err, executor.ErrMemoryLimit) || !strings.Contains(err.Error(), "needs about 32 MB") {
+		t.Fatalf("reportProfile() error = %v, want memory_limit for about 32 MB", err)
+	}
+	if reports := captureReports(t, sink); len(reports.Profiles) != 0 {
+		t.Fatalf("a profile that does not fit must not be sent: %d sent", len(reports.Profiles))
+	}
+
+	withReportMemory(t, reserve+4*size+executor.BytesPerMB)
+	sink = newReportChannel()
+	if err := reportProfile(context.Background(), beatEventSink{events: sink}, conf, result); err != nil {
+		t.Fatalf("reportProfile() error = %v", err)
+	}
+	if reports := captureReports(t, sink); len(reports.Profiles) != 1 || uint64(len(reports.Profiles[0].Profile)) != size {
+		t.Fatalf("profiles = %d, want the whole profile sent once", len(reports.Profiles))
+	}
+
+	conf.ResourceGuardConfig.AutoStopOnResourcePressure = false
+	probe := withReportMemory(t, executor.BytesPerMB)
+	sink = newReportChannel()
+	if err := reportProfile(context.Background(), beatEventSink{events: sink}, conf, result); err != nil {
+		t.Fatalf("reportProfile() without resource protection error = %v", err)
+	}
+	if probe.calls != 0 {
+		t.Fatalf("memory was probed %d times with resource protection off", probe.calls)
+	}
+	if reports := captureReports(t, sink); len(reports.Profiles) != 1 {
+		t.Fatalf("profiles = %d, want the profile sent", len(reports.Profiles))
 	}
 }
 
@@ -971,6 +1134,14 @@ func TestFailedOutcomeClassifiesErrorType(t *testing.T) {
 		"go endpoint": {
 			executor.MarkError(executor.ErrGoEndpoint, errors.New("connection refused")),
 			ErrorTypeGoEndpointFailed,
+		},
+		"java attach": {
+			executor.MarkError(executor.ErrJavaAttach, errors.New("the target /tmp is read-only")),
+			ErrorTypeJavaAttachFailed,
+		},
+		"python attach": {
+			executor.MarkError(executor.ErrPythonAttach, errors.New("Permission denied (os error 13)")),
+			ErrorTypePythonAttachFailed,
 		},
 		"memory limit": {executor.MarkError(executor.ErrMemoryLimit, errors.New("memory")), ErrorTypeMemoryLimit},
 		"disk limit":   {executor.MarkError(executor.ErrDiskLimit, errors.New("disk")), ErrorTypeDiskLimit},
@@ -1345,7 +1516,7 @@ func TestExecuteReturnsFinishedDeliveryError(t *testing.T) {
 	}
 
 	rejected := newTestTaskConfig(t)
-	rejected.CollectionMethod, rejected.CollectionType = "java", "java_cpu"
+	rejected.CollectionMethod, rejected.CollectionType = "ruby", "ruby_cpu"
 	if err := rejected.Clean(); err == nil || rejected.Rejection() == nil {
 		t.Fatal("expected reportable rejection")
 	}

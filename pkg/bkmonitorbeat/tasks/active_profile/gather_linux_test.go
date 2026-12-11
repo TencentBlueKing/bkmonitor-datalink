@@ -12,8 +12,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,6 +113,48 @@ func TestGatherFailsWhenProcessSelectorMatchesNothing(t *testing.T) {
 	}
 	if content.ErrorType != ErrorTypeProcessNotFound {
 		t.Fatalf("error_type = %q, want %s", content.ErrorType, ErrorTypeProcessNotFound)
+	}
+}
+
+// 目标在采样窗口内全部退出时 perf 提前结束并以 SIGTERM 退出；已经采到的样本仍要出产物，终态为
+// succeed，message 说明目标提前退出。
+func TestGatherSucceedsWhenAllTargetsExitDuringSampling(t *testing.T) {
+	target := exec.Command("sleep", "30")
+	if err := target.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = target.Process.Kill()
+		_ = target.Wait()
+	})
+	pid := target.Process.Pid
+
+	sink := newReportChannel()
+	conf := newGatherTestConfig(t, 1107)
+	conf.ProcessSelector = configs.ActiveProfileProcessSelector{
+		Type: configs.ActiveProfileSelectorPID,
+		PIDs: strconv.Itoa(pid),
+	}
+	conf.PerfPath = writeExitingTargetFakePerf(t, pid)
+	if err := conf.Clean(); err != nil {
+		t.Fatal(err)
+	}
+	newTestGather(conf).Run(context.Background(), sink)
+
+	reports := captureReports(t, sink)
+	if len(reports.Profiles) != 1 {
+		t.Fatalf("profile reports = %d, want the samples taken before the targets exited", len(reports.Profiles))
+	}
+	finished := reports.Events[len(reports.Events)-1]
+	if got, _ := finished.Dimension["status"].(string); got != StatusSucceed {
+		t.Fatalf("finished status = %q, want %s", got, StatusSucceed)
+	}
+	var content finishedContent
+	if err := json.Unmarshal([]byte(finished.Event.Content), &content); err != nil {
+		t.Fatal(err)
+	}
+	if content.ErrorType != "" || !strings.Contains(content.ErrorMessage, "exited") {
+		t.Fatalf("content error = (%q, %q), want no error type and an exit notice", content.ErrorType, content.ErrorMessage)
 	}
 }
 
@@ -243,6 +287,50 @@ func TestSweepStaleRunDirsRemovesOnlyExpiredDirectories(t *testing.T) {
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("fresh run directory must be kept: %v", err)
 	}
+}
+
+// writeExitingTargetFakePerf 模拟目标在采样窗口内全部退出：正式录制写完数据后杀掉目标，再像真实
+// perf 那样以 SIGTERM 结束自己；preflight 的探测录制（sleep 0.05）照常返回。
+func writeExitingTargetFakePerf(t *testing.T, pid int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "perf")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+case "$1" in
+  version)
+    echo "perf version fake"
+    ;;
+  record)
+    shift
+    output=""
+    last=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-o" ]; then output="$2"; fi
+      last="$1"
+      shift
+    done
+    printf 'fake perf data' >"$output"
+    if [ "$last" != "0.05" ]; then
+      kill -KILL %d
+      kill -TERM $$
+    fi
+    ;;
+  script)
+    cat <<'EOF'
+sleep %d 1.000: 10101010 cpu-clock:
+  40040f busy3+0xf (/tmp/perf-busy+0x40f)
+
+EOF
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`, pid, pid)
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func writeGatherFakePerf(t *testing.T) string {

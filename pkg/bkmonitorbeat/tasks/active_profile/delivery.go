@@ -16,7 +16,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/elastic/beats/libbeat/common"
@@ -130,20 +129,37 @@ func (e *ProfileEvent) GetType() string { return define.ModuleActiveProfile }
 
 func (e *ProfileEvent) IgnoreCMDBLevel() bool { return true }
 
-// reportProfile 上报本次产物。产物载体由 Result 决定：perf 的在运行目录里，Golang
-// 采集的在内存里；上报要求完整字节，因此两种载体都读成一份内存副本。
+// reportMemoryFactor 估算上报一份产物时 Beat 进程里的内存峰值是产物大小的几倍：读回的原始字节，
+// 加上编码成 JSON 时的 base64 副本（约 1.34 倍）与发送缓冲里的再一份副本，取 4 倍。产物已经在
+// 内存里（Golang 采集）时少读回的那一份。
+const reportMemoryFactor = 4
+
+// reportProfile 上报本次产物。产物载体由 Result 决定：perf、Java、Python 的在运行目录里，
+// Golang 采集的在内存里；上报要求完整字节，文件载体要读成一份内存副本。
+//
+// 这时执行已经从资源保护注销，读回之前按 reportMemoryFactor 估算峰值，单独过一次内存准入：
+// 可用内存不够时以 memory_limit 失败，不读回、不上报。未开启内存保护时不检查。
 func reportProfile(
 	ctx context.Context,
 	sink reportSink,
 	conf *configs.ActiveProfileTaskConfig,
 	result *executor.Result,
 ) error {
-	reader, err := result.ProfileReader()
+	size, inMemory, err := result.ProfileSize()
 	if err != nil {
 		return fmt.Errorf("read profile for reporting: %w", err)
 	}
-	defer reader.Close()
-	profile, err := io.ReadAll(reader)
+	factor := uint64(reportMemoryFactor)
+	if inMemory {
+		factor--
+	}
+	policy := executor.ResourceGuardPolicyFromConfig(conf, "")
+	policy.StartHeadroomBytes = uint64(size) * factor
+	if err := executor.DefaultResourceGuard.CheckAdmission(policy); err != nil {
+		return fmt.Errorf("reporting the %d MB profile needs about %d MB: %w",
+			uint64(size)/executor.BytesPerMB, policy.StartHeadroomBytes/executor.BytesPerMB, err)
+	}
+	profile, err := result.ReadProfile()
 	if err != nil {
 		return fmt.Errorf("read profile for reporting: %w", err)
 	}

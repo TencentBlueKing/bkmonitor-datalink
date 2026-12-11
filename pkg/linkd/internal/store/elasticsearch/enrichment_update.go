@@ -25,6 +25,8 @@ type eventWithoutEnrichment struct {
 	Enrich              json.RawMessage       `json:"enrich,omitempty"`
 	EnrichedAt          *time.Time            `json:"enriched_at,omitempty"`
 	EnrichConfigDigest  string                `json:"enrich_config_digest,omitempty"`
+	EnrichPolicyID      string                `json:"enrich_policy_id,omitempty"`
+	EnrichPolicyVersion int64                 `json:"enrich_policy_version,omitempty"`
 	EnrichSourceVersion int64                 `json:"enrich_source_version,omitempty"`
 	Processing          store.EventProcessing `json:"processing"`
 }

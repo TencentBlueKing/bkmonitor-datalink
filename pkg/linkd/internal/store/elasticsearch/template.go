@@ -20,10 +20,13 @@ import (
 
 const (
 	// currentSchemaVersion 只在需要删除重建索引的不兼容 mapping 变化时递增。
-	currentSchemaVersion = 3
+	currentSchemaVersion = 4
 	// flattenedIgnoreAbove 为最长四字节 UTF-8 字符预留 Lucene 单 term 上限，超长值仍保留在 _source。
 	flattenedIgnoreAbove = 8191
-	managedByLinkd       = "linkd"
+	// whitespaceAnalyzerName 是 Linkd 2.0 中英文模糊与短语检索统一使用的分词器名称。
+	whitespaceAnalyzerName = "split_by_whitespace_analyzer"
+	totalFieldsLimit       = 1000
+	managedByLinkd         = "linkd"
 
 	entityEvent        = "event"
 	entityAlert        = "alert"
@@ -167,9 +170,17 @@ func (r *Repository) putTemplate(
 	if err := validateTemplateSpec(spec); err != nil {
 		return err
 	}
-	settings := spec.Settings
-	if settings == nil {
-		settings = map[string]any{}
+	settings := make(map[string]any, len(spec.Settings)+2)
+	for k, v := range spec.Settings {
+		settings[k] = v
+	}
+	if spec.Entity == entityEvent || spec.Entity == entityAlert || spec.Entity == entityAlertHistory {
+		if _, exists := settings["index.mapping.total_fields.limit"]; !exists {
+			settings["index.mapping.total_fields.limit"] = totalFieldsLimit
+		}
+		if _, exists := settings["analysis"]; !exists {
+			settings["analysis"] = splitByWhitespaceAnalysis()
+		}
 	}
 	metadata := schemaMetadata{
 		ManagedBy: managedByLinkd, Entity: spec.Entity, Role: spec.Role,
@@ -233,21 +244,36 @@ func validateEntity(entity string) error {
 func eventProperties() map[string]any {
 	properties := map[string]any{
 		"bk_tenant_id":         keywordProperty(),
+		"bk_biz_id":            map[string]any{"type": "long"},
 		"event_source_version": map[string]any{"type": "long"},
 		"event_source_id":      keywordProperty(),
+		"source_name":          keywordProperty(),
 		"related_alert_ids":    keywordProperty(),
 		"event_id":             keywordProperty(),
 		"fingerprint":          keywordProperty(),
-		"title":                storedStringProperty(),
-		"content":              storedStringProperty(),
+		"source_fact_digest":   keywordProperty(),
+		"severity":             keywordProperty(),
+		"action":               keywordProperty(),
+		"title":                searchableTextProperty(),
+		"content":              searchableTextProperty(),
+		"object":               searchableTextProperty(),
 		"evaluations": map[string]any{"type": "nested", "dynamic": "strict", "properties": map[string]any{
 			"severity": keywordProperty(), "action": keywordProperty(), "action_reason": storedStringProperty(),
 		}},
 		"dimensions":      flattenedProperty(),
+		"dimension_info":  searchableTextProperty(),
 		"subject_system":  keywordProperty(),
 		"subject_type":    keywordProperty(),
 		"subject_id":      keywordProperty(),
-		"subject_name":    storedStringProperty(),
+		"subject_name":    searchableTextProperty(),
+		"model_id":        keywordProperty(),
+		"model_inst_id":   keywordProperty(),
+		"model_name":      searchableTextProperty(),
+		"strategy_id":     keywordProperty(),
+		"strategy_name":   searchableTextProperty(),
+		"item_id":         keywordProperty(),
+		"item":            searchableTextProperty(),
+		"metric_id":       searchableTextProperty(),
 		"occurred_at":     dateNanosProperty(),
 		"produced_at":     dateNanosProperty(),
 		"received_at":     dateNanosProperty(),
@@ -258,7 +284,9 @@ func eventProperties() map[string]any {
 		"merge_origin":    opaqueObjectProperty(),
 		"values":          opaqueObjectProperty(),
 		"labels":          flattenedProperty(),
-		"extra_data":      opaqueObjectProperty(),
+		"extra_data":      flattenedProperty(),
+		"raw_overrides":   opaqueObjectProperty(),
+		"enrich_trace":    opaqueObjectProperty(),
 		"processing": strictObjectProperty(map[string]any{
 			"policy_decision":    opaqueObjectProperty(),
 			"active_alert_limit": opaqueObjectProperty(),
@@ -279,33 +307,48 @@ func alertProperties() map[string]any {
 	properties := map[string]any{
 		"alert_id":             keywordProperty(),
 		"bk_tenant_id":         keywordProperty(),
+		"bk_biz_id":            map[string]any{"type": "long"},
 		"event_source_version": map[string]any{"type": "long"},
 		"event_source_id":      keywordProperty(),
+		"source_name":          keywordProperty(),
 		"fingerprint":          keywordProperty(),
-		"title":                storedStringProperty(),
-		"content":              storedStringProperty(),
+		"title":                searchableTextProperty(),
+		"content":              searchableTextProperty(),
+		"object":               searchableTextProperty(),
 		"severity":             keywordProperty(),
 		"dimensions":           flattenedProperty(),
+		"dimension_info":       searchableTextProperty(),
 		"subject_system":       keywordProperty(),
 		"subject_type":         keywordProperty(),
 		"subject_id":           keywordProperty(),
-		"subject_name":         storedStringProperty(),
+		"subject_name":         searchableTextProperty(),
+		"model_id":             keywordProperty(),
+		"model_inst_id":        keywordProperty(),
+		"model_name":           searchableTextProperty(),
+		"strategy_id":          keywordProperty(),
+		"strategy_name":        searchableTextProperty(),
+		"item_id":              keywordProperty(),
+		"item":                 searchableTextProperty(),
+		"metric_id":            searchableTextProperty(),
 		"source_event_id":      keywordProperty(),
 		"source_alert_id":      keywordProperty(),
 		"labels":               flattenedProperty(),
-		"extra_data":           opaqueObjectProperty(),
+		"extra_data":           flattenedProperty(),
 		"status":               keywordProperty(),
 		"latest_event_id":      keywordProperty(),
 		"last_occurred_at":     dateNanosProperty(),
+		"ingested_at":          dateNanosProperty(),
 		"update_at":            dateNanosProperty(),
 		"trigger_event_id":     keywordProperty(),
 		"begin_at":             dateNanosProperty(),
 		"create_at":            dateNanosProperty(),
 		"end_at":               dateNanosProperty(),
 		"end_type":             keywordProperty(),
-		"end_reason":           storedStringProperty(),
+		"end_reason":           searchableTextProperty(),
 		"enrich_status":        keywordProperty(),
 		"enrich":               opaqueObjectProperty(),
+		"raw_overrides":        opaqueObjectProperty(),
+		"enrich_trace":         opaqueObjectProperty(),
 	}
 	for k, v := range alertPolicyProperties() {
 		properties[k] = v
@@ -322,6 +365,40 @@ func alertLogProperties() map[string]any {
 		"operation_kind": keywordProperty(),
 		"params":         opaqueObjectProperty(),
 		"created_time":   dateNanosProperty(),
+	}
+}
+
+func searchableTextProperty() map[string]any {
+	return map[string]any{
+		"type":     "text",
+		"analyzer": whitespaceAnalyzerName,
+		"norms":    false,
+		"fields": map[string]any{
+			"keyword": map[string]any{
+				"type":         "keyword",
+				"ignore_above": flattenedIgnoreAbove,
+			},
+		},
+	}
+}
+
+func splitByWhitespaceAnalysis() map[string]any {
+	return map[string]any{
+		"char_filter": map[string]any{
+			whitespaceAnalyzerName: map[string]any{
+				"type":        "pattern_replace",
+				"pattern":     "(.+?)",
+				"replacement": "$1 ",
+			},
+		},
+		"analyzer": map[string]any{
+			whitespaceAnalyzerName: map[string]any{
+				"type":        "custom",
+				"char_filter": []string{whitespaceAnalyzerName},
+				"tokenizer":   "whitespace",
+				"filter":      []string{"lowercase"},
+			},
+		},
 	}
 }
 
@@ -393,6 +470,8 @@ func eventEnrichmentProperties() map[string]map[string]any {
 		"enrich":                opaqueObjectProperty(),
 		"enriched_at":           dateNanosProperty(),
 		"enrich_config_digest":  keywordProperty(),
+		"enrich_policy_id":      keywordProperty(),
+		"enrich_policy_version": {"type": "long"},
 		"enrich_source_version": {"type": "long"},
 	}
 }

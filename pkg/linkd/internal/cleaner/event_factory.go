@@ -210,15 +210,43 @@ func (f *EventFactory) build(message RawEventMessage, draft EventDraft, payloadV
 	}
 	event := domain.Event{
 		EventSourceVersion: f.source.Version,
-		BKTenantID:         tenantID, EventSourceID: f.source.EventSourceID,
-		EventID: eventID,
-		Title:   draft.Title, Content: draft.Content, Evaluations: evaluations,
-		Dimensions: draft.Dimensions.Clone(), SubjectSystem: draft.SubjectSystem,
-		SubjectType: draft.SubjectType, SubjectID: draft.SubjectID, SubjectName: draft.SubjectName,
-		OccurredAt: occurredAt, ProducedAt: producedAt, ReceivedAt: receivedAt, CreateAt: receivedAt,
-		SourceEventID: draft.SourceEventID, SourceAlertID: draft.SourceAlertID,
-		SourceRawData: sourceRawData, Labels: draft.Labels.Clone(), ExtraData: draft.ExtraData.Clone(),
-		Values: draft.Values.Clone(),
+		BKTenantID:         tenantID,
+		BKBizID:            draft.BKBizID,
+		EventSourceID:      f.source.EventSourceID,
+		SourceName:         draft.SourceName,
+		EventID:            eventID,
+		Title:              draft.Title,
+		Content:            draft.Content,
+		Object:             draft.Object,
+		Evaluations:        evaluations,
+		Dimensions:         draft.Dimensions.Clone(),
+		DimensionInfo:      draft.DimensionInfo,
+		SubjectSystem:      draft.SubjectSystem,
+		SubjectType:        draft.SubjectType,
+		SubjectID:          draft.SubjectID,
+		SubjectName:        draft.SubjectName,
+		ModelID:            draft.ModelID,
+		ModelInstID:        draft.ModelInstID,
+		ModelName:          draft.ModelName,
+		StrategyID:         draft.StrategyID,
+		StrategyName:       draft.StrategyName,
+		ItemID:             draft.ItemID,
+		Item:               draft.Item,
+		MetricID:           draft.MetricID,
+		OccurredAt:         occurredAt,
+		ProducedAt:         producedAt,
+		ReceivedAt:         receivedAt,
+		CreateAt:           receivedAt,
+		SourceEventID:      draft.SourceEventID,
+		SourceAlertID:      draft.SourceAlertID,
+		SourceRawData:      sourceRawData,
+		Labels:             draft.Labels.Clone(),
+		ExtraData:          draft.ExtraData.Clone(),
+		Values:             draft.Values.Clone(),
+	}
+	if primary, ok := domain.SelectPrimaryEvaluation(evaluations, severityPriorityMap(severityConfig)); ok {
+		event.Severity = primary.Severity
+		event.Action = primary.Action
 	}
 	if draft.Fingerprint != nil {
 		event.Fingerprint = *draft.Fingerprint
@@ -232,8 +260,21 @@ func (f *EventFactory) build(message RawEventMessage, draft EventDraft, payloadV
 	if err != nil {
 		return domain.Event{}, fmt.Errorf("normalize Event: %w", err)
 	}
+	// 仅在 Cleaner 初建时固化原始来源事实摘要，后续 Enrich 覆写本体字段时严禁重算覆盖。
+	normalized.SourceFactDigest = normalized.ComputeSourceFactDigest()
 	if err := domain.ValidateNormalizedNewEvent(normalized); err != nil {
 		return domain.Event{}, fmt.Errorf("validate new Event: %w", err)
 	}
 	return normalized, nil
+}
+
+func severityPriorityMap(cfg config.SeverityConfig) map[string]int {
+	if len(cfg.Levels) == 0 {
+		return nil
+	}
+	priorities := make(map[string]int, len(cfg.Levels))
+	for _, level := range cfg.Levels {
+		priorities[level.Name] = level.Priority
+	}
+	return priorities
 }

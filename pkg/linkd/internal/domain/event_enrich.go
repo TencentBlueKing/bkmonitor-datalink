@@ -38,6 +38,9 @@ type EventEnrichment struct {
 	Enrich             EventEnrichData `json:"enrich"`
 	EnrichedAt         *time.Time      `json:"enriched_at,omitempty"`
 	EnrichConfigDigest string          `json:"enrich_config_digest,omitempty"`
+	// EnrichPolicyID 与 EnrichPolicyVersion 记录 Linkd 2.0 AlertEnrichPolicy 的命中版本溯源。
+	EnrichPolicyID      string `json:"enrich_policy_id,omitempty"`
+	EnrichPolicyVersion int64  `json:"enrich_policy_version,omitempty"`
 	// EnrichSourceVersion 记录实际执行丰富的来源版本，供展示已保存结果时读取对应配置。
 	EnrichSourceVersion int64 `json:"enrich_source_version,omitempty"`
 }
@@ -65,6 +68,10 @@ func (e EventEnrichment) Clone() EventEnrichment {
 
 // Normalize 规范化构造阶段的 pending 零值，并验证所有等级均有且仅有一个完成结果。
 func (e EventEnrichment) Normalize(evaluations []EventEvaluation) (EventEnrichment, error) {
+	return e.normalizeWithMode(evaluations, false)
+}
+
+func (e EventEnrichment) normalizeWithMode(evaluations []EventEvaluation, allowV2WithoutLegacy bool) (EventEnrichment, error) {
 	if len(e.Enrich.Evaluations) > MaxEventEvaluations {
 		return EventEnrichment{}, fmt.Errorf("event enrich exceeds evaluation limit")
 	}
@@ -84,23 +91,29 @@ func (e EventEnrichment) Normalize(evaluations []EventEvaluation) (EventEnrichme
 		}
 		e.Enrich.Evaluations[i].Data = data
 	}
-	return e, e.validate(evaluations, false)
+	return e, e.validate(evaluations, false, allowV2WithoutLegacy)
 }
 
 // Validate 校验完成性、聚合状态和整条 Event 的载荷预算。
 func (e EventEnrichment) Validate(evaluations []EventEvaluation) error {
-	return e.validate(evaluations, true)
+	return e.validate(evaluations, true, false)
 }
 
-func (e EventEnrichment) validate(evaluations []EventEvaluation, validateJSON bool) error {
+func (e EventEnrichment) validate(evaluations []EventEvaluation, validateJSON bool, allowV2WithoutLegacy bool) error {
 	if e.EnrichStatus == "" || e.EnrichStatus == EnrichStatusPending {
-		if len(e.Enrich.Evaluations) != 0 || e.EnrichedAt != nil || e.EnrichConfigDigest != "" || e.EnrichSourceVersion != 0 {
+		if len(e.Enrich.Evaluations) != 0 || e.EnrichedAt != nil || e.EnrichConfigDigest != "" || e.EnrichSourceVersion != 0 || e.EnrichPolicyID != "" || e.EnrichPolicyVersion != 0 {
 			return fmt.Errorf("pending event enrich must be empty")
 		}
 		return nil
 	}
 	if !e.EnrichStatus.Valid() || e.EnrichedAt == nil || e.EnrichedAt.IsZero() || len(e.EnrichConfigDigest) == 0 || len(e.EnrichConfigDigest) > 128 {
 		return fmt.Errorf("completed event enrich requires valid status, enriched_at and config digest")
+	}
+	if len(e.EnrichPolicyID) > 128 || e.EnrichPolicyVersion < 0 {
+		return fmt.Errorf("completed event enrich policy metadata is invalid")
+	}
+	if allowV2WithoutLegacy && len(e.Enrich.Evaluations) == 0 {
+		return nil
 	}
 	if len(e.Enrich.Evaluations) != len(evaluations) || len(evaluations) == 0 || len(evaluations) > MaxEventEvaluations {
 		return fmt.Errorf("event enrich must cover every evaluation")

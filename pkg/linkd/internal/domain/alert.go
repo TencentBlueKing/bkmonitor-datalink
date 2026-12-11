@@ -22,23 +22,36 @@ type Alert struct {
 	// Revision 是业务快照的单调版本，首次为 1；与仓储 CAS token 及输出确认元数据无关。
 	Revision int64 `json:"revision"`
 	// EventSourceVersion 是创建时实际使用的不可变来源发布版本。
-	EventSourceVersion int64        `json:"event_source_version"`
-	AlertID            string       `json:"alert_id"`
-	BKTenantID         string       `json:"bk_tenant_id"`
-	EventSourceID      string       `json:"event_source_id"`
-	Fingerprint        string       `json:"fingerprint"`
-	Title              string       `json:"title"`
-	Content            string       `json:"content"` // Content 创建时生成，后续同级触发或原地升级时直接采用该 Event.content。
-	Severity           string       `json:"severity"`
-	Dimensions         DimensionMap `json:"dimensions"`
-	SubjectSystem      string       `json:"subject_system"`
-	SubjectType        string       `json:"subject_type"`
-	SubjectID          string       `json:"subject_id"`
-	SubjectName        string       `json:"subject_name"`
-	SourceEventID      string       `json:"source_event_id"`
-	SourceAlertID      string       `json:"source_alert_id"`
-	Labels             DimensionMap `json:"labels"`
-	ExtraData          JSONObject   `json:"extra_data,omitempty"`
+	EventSourceVersion int64  `json:"event_source_version"`
+	AlertID            string `json:"alert_id"`
+	BKTenantID         string `json:"bk_tenant_id"`
+	// BKBizID 是业务/空间归属 ID，全局或未归属为 0。
+	BKBizID       int64        `json:"bk_biz_id"`
+	EventSourceID string       `json:"event_source_id"`
+	SourceName    string       `json:"source_name,omitempty"`
+	Fingerprint   string       `json:"fingerprint"`
+	Title         string       `json:"title"`
+	Content       string       `json:"content"` // Content 创建时生成，后续同级触发或原地升级时直接采用该 Event.content。
+	Object        string       `json:"object,omitempty"`
+	Severity      string       `json:"severity"`
+	Dimensions    DimensionMap `json:"dimensions"`
+	DimensionInfo string       `json:"dimension_info,omitempty"`
+	SubjectSystem string       `json:"subject_system"`
+	SubjectType   string       `json:"subject_type"`
+	SubjectID     string       `json:"subject_id"`
+	SubjectName   string       `json:"subject_name"`
+	ModelID       string       `json:"model_id,omitempty"`
+	ModelInstID   string       `json:"model_inst_id,omitempty"`
+	ModelName     string       `json:"model_name,omitempty"`
+	StrategyID    string       `json:"strategy_id,omitempty"`
+	StrategyName  string       `json:"strategy_name,omitempty"`
+	ItemID        string       `json:"item_id,omitempty"`
+	Item          string       `json:"item,omitempty"`
+	MetricID      string       `json:"metric_id,omitempty"`
+	SourceEventID string       `json:"source_event_id"`
+	SourceAlertID string       `json:"source_alert_id"`
+	Labels        DimensionMap `json:"labels"`
+	ExtraData     JSONObject   `json:"extra_data,omitempty"`
 
 	// LastShieldOperation 保留快捷屏蔽命令身份，不因解除绑定而清除。
 	LastShieldOperation *AlertShieldOperation `json:"last_shield_operation,omitempty"`
@@ -47,6 +60,10 @@ type Alert struct {
 	Shield AlertShield `json:"shield"`
 	// Merge 保存独立的合并角色、窗口等待和关系摘要；nil 表示原始告警未参与合并。
 	Merge *AlertMerge `json:"merge,omitempty"`
+	// Convergence 记录 Linkd 2.0 告警收敛主子关系与统计计数。
+	Convergence *AlertConvergence `json:"convergence,omitempty"`
+	// Disposal 记录 Linkd 2.0 告警处置状态（由 handle 进程按字段所有权独占写回）。
+	Disposal *AlertDisposal `json:"disposal,omitempty"`
 	// PolicyChange 保存控制面状态变更尚待补齐的输出意图，完成时仅清除此元数据。
 	PolicyChange *AlertPolicyChange `json:"policy_change,omitempty"`
 	// MergeChange 保存合并状态变更后的待完成流水与输出意图。
@@ -54,17 +71,21 @@ type Alert struct {
 	// Admission 记录已发生的处置放行，解除屏蔽不会自动设置它。
 	Admission AlertAdmission `json:"admission"`
 	// PolicyTags 是策略明确追加的 KAC 标签 ID，与 opening Event 的普通标签分开。
-	PolicyTags     []int64      `json:"policy_tags,omitempty"`
-	Status         AlertStatus  `json:"status"`
-	LatestEventID  string       `json:"latest_event_id"`
-	LastOccurredAt time.Time    `json:"last_occurred_at"`
-	UpdateAt       time.Time    `json:"update_at"`
-	TriggerEventID string       `json:"trigger_event_id"`
-	BeginAt        time.Time    `json:"begin_at"`
-	CreateAt       time.Time    `json:"create_at"`
-	EndAt          *time.Time   `json:"end_at,omitempty"`
-	EndType        AlertEndType `json:"end_type,omitempty"`
-	EndReason      string       `json:"end_reason,omitempty"`
+	PolicyTags []int64 `json:"policy_tags,omitempty"`
+	// PolicyTagKeys 是 Linkd 2.0 策略追加的字符串标签键，映射至 ES keyword 字段。
+	PolicyTagKeys  []string           `json:"policy_tag_keys,omitempty"`
+	Status         AlertStatus        `json:"status"`
+	ResponseState  AlertResponseState `json:"response_state,omitempty"`
+	LatestEventID  string             `json:"latest_event_id"`
+	LastOccurredAt time.Time          `json:"last_occurred_at"`
+	IngestedAt     time.Time          `json:"ingested_at,omitzero"`
+	UpdateAt       time.Time          `json:"update_at"`
+	TriggerEventID string             `json:"trigger_event_id"`
+	BeginAt        time.Time          `json:"begin_at"`
+	CreateAt       time.Time          `json:"create_at"`
+	EndAt          *time.Time         `json:"end_at,omitempty"`
+	EndType        AlertEndType       `json:"end_type,omitempty"`
+	EndReason      string             `json:"end_reason,omitempty"`
 
 	// EndOperation 保存主动关闭身份，供重试和跨系统操作追踪。
 	EndOperation *AlertEndOperation `json:"end_operation,omitempty"`
@@ -74,6 +95,9 @@ type Alert struct {
 	// EnrichSeverity 是 opening Event 被选中快照的等级，原地升级不改变它。
 	// 空值表示没有可识别的快照等级，不用于跨 Event 丰富复用。
 	EnrichSeverity string `json:"enrich_severity,omitempty"`
+	// RawOverrides 与 EnrichTrace 继承自 opening Event 并随丰富更新同步刷新。
+	RawOverrides []RawFieldOverride `json:"raw_overrides,omitempty"`
+	EnrichTrace  *EnrichTrace       `json:"enrich_trace,omitempty"`
 }
 
 // Normalize 用于新建或外部写入，规范动态 JSON 并检查完整载荷。
@@ -96,8 +120,10 @@ func (a Alert) normalizePayload() (Alert, error) {
 	if err != nil {
 		return Alert{}, fmt.Errorf("alert enrich: %w", err)
 	}
-	if err := ValidateEnrichPayload(a.EnrichStatus, a.Enrich); err != nil {
-		return Alert{}, err
+	if a.EnrichTrace == nil || len(a.Enrich) > 0 {
+		if err := ValidateEnrichPayload(a.EnrichStatus, a.Enrich); err != nil {
+			return Alert{}, err
+		}
 	}
 	return a, nil
 }
@@ -112,6 +138,25 @@ func (a Alert) normalizeState() (Alert, error) {
 	a.SubjectName = TruncateDisplayText(a.SubjectName)
 	slices.Sort(a.PolicyTags)
 	a.PolicyTags = slices.Compact(a.PolicyTags)
+	if len(a.PolicyTagKeys) > 0 {
+		slices.Sort(a.PolicyTagKeys)
+		a.PolicyTagKeys = slices.Compact(a.PolicyTagKeys)
+	} else {
+		a.PolicyTagKeys = nil
+	}
+	var err error
+	if a.Convergence != nil {
+		a.Convergence, err = a.Convergence.Normalize()
+		if err != nil {
+			return Alert{}, err
+		}
+	}
+	if a.Disposal != nil {
+		a.Disposal, err = a.Disposal.Normalize()
+		if err != nil {
+			return Alert{}, err
+		}
+	}
 	a.Dimensions = a.Dimensions.Normalize()
 	a.Labels = a.Labels.Normalize()
 	if a.ExtraData == nil {
@@ -121,6 +166,9 @@ func (a Alert) normalizeState() (Alert, error) {
 		a.Enrich = JSONObject{}
 	}
 	a.LastOccurredAt = normalizeTime(a.LastOccurredAt)
+	if !a.IngestedAt.IsZero() {
+		a.IngestedAt = normalizeTime(a.IngestedAt)
+	}
 	a.UpdateAt = normalizeTime(a.UpdateAt)
 	a.BeginAt = normalizeTime(a.BeginAt)
 	a.CreateAt = normalizeTime(a.CreateAt)
@@ -133,6 +181,8 @@ func (a Alert) Clone() Alert {
 	a = a.cloneState()
 	a.ExtraData = a.ExtraData.Clone()
 	a.Enrich = a.Enrich.Clone()
+	a.RawOverrides = CloneRawOverrides(a.RawOverrides)
+	a.EnrichTrace = a.EnrichTrace.Clone()
 	return a
 }
 
@@ -143,8 +193,11 @@ func (a Alert) cloneState() Alert {
 	a.Shield = a.Shield.Clone()
 	a.LastShieldOperation = a.LastShieldOperation.clone()
 	a.Merge = a.Merge.Clone()
+	a.Convergence = a.Convergence.Clone()
+	a.Disposal = a.Disposal.Clone()
 	a.Admission = a.Admission.Clone()
 	a.PolicyTags = slices.Clone(a.PolicyTags)
+	a.PolicyTagKeys = slices.Clone(a.PolicyTagKeys)
 	a.Dimensions = a.Dimensions.Clone()
 	a.Labels = a.Labels.Clone()
 	a.EndAt = normalizeOptionalTime(a.EndAt)
@@ -163,7 +216,10 @@ func (a Alert) Validate() error {
 	if _, err := a.Enrich.Normalize(); err != nil {
 		return fmt.Errorf("alert enrich: %w", err)
 	}
-	return ValidateEnrichPayload(a.EnrichStatus, a.Enrich)
+	if a.EnrichTrace == nil || len(a.Enrich) > 0 {
+		return ValidateEnrichPayload(a.EnrichStatus, a.Enrich)
+	}
+	return nil
 }
 
 // ValidateState 检查身份、生命周期、投影及动作状态，不重解析已冻结的丰富和扩展数据。
@@ -189,8 +245,29 @@ func (a Alert) ValidateState() error {
 	if err := a.Merge.Validate(a.Status); err != nil {
 		return err
 	}
+	if err := a.Convergence.Validate(); err != nil {
+		return err
+	}
+	if err := a.Disposal.Validate(); err != nil {
+		return err
+	}
 	if err := a.Admission.Validate(); err != nil {
 		return err
+	}
+	if a.ResponseState != "" && !a.ResponseState.Valid() {
+		return fmt.Errorf("alert response_state is invalid: %q", a.ResponseState)
+	}
+	if err := validateV2CommonFields(
+		a.BKBizID, a.SourceName, a.Object, a.ModelID, a.ModelInstID, a.ModelName,
+		a.StrategyID, a.StrategyName, a.ItemID, a.Item, a.MetricID, a.DimensionInfo,
+	); err != nil {
+		return fmt.Errorf("alert: %w", err)
+	}
+	if err := ValidateRawOverrides(a.RawOverrides); err != nil {
+		return fmt.Errorf("alert: %w", err)
+	}
+	if err := a.EnrichTrace.Validate(); err != nil {
+		return fmt.Errorf("alert: %w", err)
 	}
 	if len(a.PolicyTags) > 256 {
 		return fmt.Errorf("policy tags exceed budget")
@@ -198,6 +275,17 @@ func (a Alert) ValidateState() error {
 	for i, id := range a.PolicyTags {
 		if id < 1 || id >= 1<<53 || (i > 0 && a.PolicyTags[i-1] >= id) {
 			return fmt.Errorf("invalid or unordered policy tags")
+		}
+	}
+	if len(a.PolicyTagKeys) > 256 {
+		return fmt.Errorf("policy tag keys exceed budget")
+	}
+	for i, key := range a.PolicyTagKeys {
+		if err := validateTextLength("policy_tag_key", key, 1, 128); err != nil {
+			return err
+		}
+		if i > 0 && a.PolicyTagKeys[i-1] >= key {
+			return fmt.Errorf("invalid or unordered policy tag keys")
 		}
 	}
 	if a.EventSourceVersion <= 0 {
@@ -411,10 +499,14 @@ func validateAlertReplacementTransition(current, replacement Alert) error {
 		alert.Shield = AlertShield{}
 		alert.LastShieldOperation = nil
 		alert.Merge = nil
+		alert.Convergence = nil
+		alert.Disposal = nil
 		alert.Admission = AlertAdmission{}
 		alert.PolicyTags = nil
+		alert.PolicyTagKeys = nil
 		alert.Severity = ""
 		alert.Status = ""
+		alert.ResponseState = ""
 		alert.LatestEventID = ""
 		alert.LastOccurredAt = time.Time{}
 		alert.UpdateAt = time.Time{}

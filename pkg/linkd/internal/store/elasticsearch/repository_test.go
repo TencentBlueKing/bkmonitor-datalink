@@ -188,37 +188,56 @@ func TestMappings(t *testing.T) {
 	assertPropertyTypes(t, alerts, "boolean", "merge_work")
 	assertMappingFields(t, logs, reflect.TypeFor[domain.AlertLog]())
 
-	assertPropertyTypes(t, events, "keyword", "bk_tenant_id", "event_source_id", "related_alert_ids", "event_id", "fingerprint", "title", "content", "subject_system", "subject_type", "subject_id", "subject_name", "source_event_id", "source_alert_id")
-	assertPropertyTypes(t, events, "date_nanos", "occurred_at", "produced_at", "received_at", "create_at")
-	assertPropertyTypes(t, events, "flattened", "dimensions", "labels")
-	assertPropertyTypes(t, events, "object", "source_raw_data", "extra_data", "processing", "values")
+	assertPropertyTypes(t, events, "keyword", "bk_tenant_id", "event_source_id", "source_name", "related_alert_ids", "event_id", "fingerprint", "source_fact_digest", "severity", "action", "subject_system", "subject_type", "subject_id", "model_id", "model_inst_id", "strategy_id", "item_id", "source_event_id", "source_alert_id", "enrich_policy_id")
+	assertPropertyTypes(t, events, "text", "title", "content", "object", "subject_name", "model_name", "strategy_name", "item", "metric_id", "dimension_info")
+	assertPropertyTypes(t, events, "long", "bk_biz_id", "event_source_version", "enrich_policy_version", "enrich_source_version")
+	assertPropertyTypes(t, events, "date_nanos", "occurred_at", "produced_at", "received_at", "create_at", "enriched_at")
+	assertPropertyTypes(t, events, "flattened", "dimensions", "labels", "extra_data")
+	assertPropertyTypes(t, events, "object", "source_raw_data", "processing", "values", "raw_overrides", "enrich_trace")
 	assertPropertyTypes(t, processing, "keyword", "state", "outcome", "reason_code")
 	assertPropertyTypes(t, processing, "date_nanos", "processed_at")
 
-	assertPropertyTypes(t, alerts, "keyword", "alert_id", "bk_tenant_id", "event_source_id", "fingerprint", "title", "content", "severity", "subject_system", "subject_type", "subject_id", "subject_name", "source_event_id", "source_alert_id", "status", "latest_event_id", "trigger_event_id", "end_type", "end_reason", "enrich_status")
-	assertPropertyTypes(t, alerts, "date_nanos", "last_occurred_at", "update_at", "begin_at", "create_at", "end_at")
-	assertPropertyTypes(t, alerts, "flattened", "dimensions", "labels")
-	assertPropertyTypes(t, alerts, "object", "extra_data", "enrich")
+	assertPropertyTypes(t, alerts, "keyword", "alert_id", "bk_tenant_id", "event_source_id", "source_name", "fingerprint", "severity", "subject_system", "subject_type", "subject_id", "model_id", "model_inst_id", "strategy_id", "item_id", "source_event_id", "source_alert_id", "status", "response_state", "policy_tag_keys", "latest_event_id", "trigger_event_id", "end_type", "enrich_status")
+	assertPropertyTypes(t, alerts, "text", "title", "content", "object", "subject_name", "model_name", "strategy_name", "item", "metric_id", "dimension_info", "end_reason")
+	assertPropertyTypes(t, alerts, "long", "bk_biz_id", "event_source_version", "revision")
+	assertPropertyTypes(t, alerts, "date_nanos", "last_occurred_at", "ingested_at", "update_at", "begin_at", "create_at", "end_at")
+	assertPropertyTypes(t, alerts, "flattened", "dimensions", "labels", "extra_data")
+	assertPropertyTypes(t, alerts, "object", "enrich", "raw_overrides", "enrich_trace")
 
 	assertPropertyTypes(t, logs, "keyword", "log_id", "bk_tenant_id", "alert_id", "operator_kind", "operation_kind")
 	assertPropertyTypes(t, logs, "object", "params")
 	assertPropertyTypes(t, logs, "date_nanos", "created_time")
 
-	for _, property := range []map[string]any{events["dimensions"].(map[string]any), events["labels"].(map[string]any), alerts["dimensions"].(map[string]any), alerts["labels"].(map[string]any)} {
+	for _, property := range []map[string]any{
+		events["dimensions"].(map[string]any), events["labels"].(map[string]any), events["extra_data"].(map[string]any),
+		alerts["dimensions"].(map[string]any), alerts["labels"].(map[string]any), alerts["extra_data"].(map[string]any),
+	} {
 		if property["type"] != "flattened" || property["ignore_above"] != flattenedIgnoreAbove {
 			t.Fatalf("flattened property=%#v", property)
 		}
 	}
-	for _, property := range []map[string]any{events["source_raw_data"].(map[string]any), events["extra_data"].(map[string]any), alerts["extra_data"].(map[string]any), alerts["enrich"].(map[string]any), logs["params"].(map[string]any)} {
+	for _, property := range []map[string]any{
+		events["source_raw_data"].(map[string]any), events["raw_overrides"].(map[string]any), events["enrich_trace"].(map[string]any),
+		alerts["enrich"].(map[string]any), alerts["raw_overrides"].(map[string]any), alerts["enrich_trace"].(map[string]any),
+		logs["params"].(map[string]any),
+	} {
 		if property["type"] != "object" || property["enabled"] != false {
 			t.Fatalf("opaque property=%#v", property)
 		}
 	}
-	for _, field := range []string{"title", "content", "subject_name"} {
-		property := events[field].(map[string]any)
-		if property["type"] != "keyword" || property["index"] != false || property["doc_values"] != false {
-			t.Fatalf("stored-only event field %q=%#v", field, property)
+	for _, field := range []string{"title", "content", "object", "subject_name", "model_name", "strategy_name", "item", "metric_id", "dimension_info"} {
+		for _, target := range []map[string]any{events, alerts} {
+			property := target[field].(map[string]any)
+			kw := property["fields"].(map[string]any)["keyword"].(map[string]any)
+			if property["type"] != "text" || property["analyzer"] != whitespaceAnalyzerName || property["norms"] != false ||
+				kw["type"] != "keyword" || kw["ignore_above"] != flattenedIgnoreAbove {
+				t.Fatalf("searchable text field %q=%#v", field, property)
+			}
 		}
+	}
+	endReason := alerts["end_reason"].(map[string]any)
+	if endReason["type"] != "text" || endReason["analyzer"] != whitespaceAnalyzerName || endReason["norms"] != false {
+		t.Fatalf("alert end_reason=%#v", endReason)
 	}
 	if _, exists := events["payload"]; exists {
 		t.Fatal("event payload mapping still exists")
@@ -305,7 +324,7 @@ func TestEnsureIndexAcceptsCurrentSchema(t *testing.T) {
 		case request.Method == http.MethodPut && request.URL.Path == "/linkd-test-events":
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"acknowledged":true}`))}, nil
 		case request.Method == http.MethodGet && request.URL.Path == "/linkd-test-events/_mapping":
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"linkd-test-events":{"mappings":{"_meta":{"managed_by":"linkd","entity":"event","schema_version":3}}}}`))}, nil
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"linkd-test-events":{"mappings":{"_meta":{"managed_by":"linkd","entity":"event","schema_version":4}}}}`))}, nil
 		case request.Method == http.MethodPut && request.URL.Path == "/linkd-test-events/_mapping":
 			return managerJSONResponse(http.StatusOK, `{"acknowledged":true}`), nil
 		default:

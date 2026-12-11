@@ -606,7 +606,16 @@ func TestElasticsearchAddsEnrichmentMappingPreservingExistingEvent(t *testing.T)
 	for name := range eventEnrichmentProperties() {
 		delete(properties, name)
 	}
-	body, err := json.Marshal(map[string]any{"mappings": map[string]any{"dynamic": "strict", "_meta": schemaMetadata{ManagedBy: managedByLinkd, Entity: entityEvent, SchemaVersion: currentSchemaVersion}, "properties": properties}})
+	body, err := json.Marshal(map[string]any{
+		"settings": map[string]any{
+			"analysis": splitByWhitespaceAnalysis(),
+		},
+		"mappings": map[string]any{
+			"dynamic":    "strict",
+			"_meta":      schemaMetadata{ManagedBy: managedByLinkd, Entity: entityEvent, SchemaVersion: currentSchemaVersion},
+			"properties": properties,
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

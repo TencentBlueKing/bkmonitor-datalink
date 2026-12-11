@@ -39,15 +39,27 @@ type RawEventMessage struct {
 type EventDraft struct {
 	Fingerprint   *string
 	BKTenantID    string
+	BKBizID       int64
+	SourceName    string
 	Title         string
 	Content       string
+	Object        string
 	Evaluations   []domain.EventEvaluation
 	Dimensions    domain.DimensionMap
+	DimensionInfo string
 	Values        domain.EventValues
 	SubjectSystem string
 	SubjectType   string
 	SubjectID     string
 	SubjectName   string
+	ModelID       string
+	ModelInstID   string
+	ModelName     string
+	StrategyID    string
+	StrategyName  string
+	ItemID        string
+	Item          string
+	MetricID      string
 	OccurredAt    time.Time
 	ProducedAt    time.Time
 	SourceEventID string
@@ -69,20 +81,34 @@ type standardSubject struct {
 }
 
 type standardPayload struct {
-	Fingerprint *string                  `json:"fingerprint"`
-	BKTenantID  string                   `json:"bk_tenant_id"`
-	EventID     string                   `json:"event_id"`
-	AlertID     string                   `json:"alert_id"`
-	Title       string                   `json:"title"`
-	Content     string                   `json:"content"`
-	Evaluations []domain.EventEvaluation `json:"evaluations"`
-	Dimensions  domain.DimensionMap      `json:"dimensions"`
-	Values      domain.EventValues       `json:"values"`
-	Subject     standardSubject          `json:"subject"`
-	OccurredAt  time.Time                `json:"occurred_at"`
-	ProducedAt  time.Time                `json:"produced_at"`
-	Labels      domain.DimensionMap      `json:"labels"`
-	ExtraData   domain.JSONObject        `json:"extra_data"`
+	Fingerprint   *string                  `json:"fingerprint"`
+	BKTenantID    string                   `json:"bk_tenant_id"`
+	BKBizID       int64                    `json:"bk_biz_id"`
+	SourceName    string                   `json:"source_name"`
+	EventID       string                   `json:"event_id"`
+	AlertID       string                   `json:"alert_id"`
+	SourceEventID string                   `json:"source_event_id"`
+	SourceAlertID string                   `json:"source_alert_id"`
+	Title         string                   `json:"title"`
+	Content       string                   `json:"content"`
+	Object        string                   `json:"object"`
+	Evaluations   []domain.EventEvaluation `json:"evaluations"`
+	Dimensions    domain.DimensionMap      `json:"dimensions"`
+	DimensionInfo string                   `json:"dimension_info"`
+	Values        domain.EventValues       `json:"values"`
+	Subject       standardSubject          `json:"subject"`
+	ModelID       string                   `json:"model_id"`
+	ModelInstID   string                   `json:"model_inst_id"`
+	ModelName     string                   `json:"model_name"`
+	StrategyID    string                   `json:"strategy_id"`
+	StrategyName  string                   `json:"strategy_name"`
+	ItemID        string                   `json:"item_id"`
+	Item          string                   `json:"item"`
+	MetricID      string                   `json:"metric_id"`
+	OccurredAt    time.Time                `json:"occurred_at"`
+	ProducedAt    time.Time                `json:"produced_at"`
+	Labels        domain.DimensionMap      `json:"labels"`
+	ExtraData     domain.JSONObject        `json:"extra_data"`
 }
 
 // StandardCleaner 解析 Linkd 标准事件 payload，并把来源字段投影为 EventDraft。
@@ -138,17 +164,44 @@ func (c StandardCleaner) Clean(ctx context.Context, message RawEventMessage) (Ev
 	if err := validateAdditionalDimensions(payload.Dimensions, payload.ExtraData); err != nil {
 		return EventDraft{}, err
 	}
+	sourceEventID := payload.SourceEventID
+	if sourceEventID == "" {
+		sourceEventID = payload.EventID
+	}
+	sourceAlertID := payload.SourceAlertID
+	if sourceAlertID == "" {
+		sourceAlertID = payload.AlertID
+	}
 	return EventDraft{
-		Fingerprint: payload.Fingerprint,
-		BKTenantID:  payload.BKTenantID,
-		Title:       payload.Title, Content: payload.Content,
-		Evaluations: append([]domain.EventEvaluation(nil), payload.Evaluations...),
-		Dimensions:  payload.Dimensions.Clone(), SubjectSystem: payload.Subject.System,
-		SubjectType: payload.Subject.Type, SubjectID: payload.Subject.ID, SubjectName: payload.Subject.Name,
-		OccurredAt: payload.OccurredAt, ProducedAt: payload.ProducedAt,
-		SourceEventID: payload.EventID, SourceAlertID: payload.AlertID,
-		Labels: payload.Labels.Clone(), ExtraData: payload.ExtraData.Clone(),
-		Values: payload.Values.Clone(),
+		Fingerprint:   payload.Fingerprint,
+		BKTenantID:    payload.BKTenantID,
+		BKBizID:       payload.BKBizID,
+		SourceName:    payload.SourceName,
+		Title:         payload.Title,
+		Content:       payload.Content,
+		Object:        payload.Object,
+		Evaluations:   append([]domain.EventEvaluation(nil), payload.Evaluations...),
+		Dimensions:    payload.Dimensions.Clone(),
+		DimensionInfo: payload.DimensionInfo,
+		SubjectSystem: payload.Subject.System,
+		SubjectType:   payload.Subject.Type,
+		SubjectID:     payload.Subject.ID,
+		SubjectName:   payload.Subject.Name,
+		ModelID:       payload.ModelID,
+		ModelInstID:   payload.ModelInstID,
+		ModelName:     payload.ModelName,
+		StrategyID:    payload.StrategyID,
+		StrategyName:  payload.StrategyName,
+		ItemID:        payload.ItemID,
+		Item:          payload.Item,
+		MetricID:      payload.MetricID,
+		OccurredAt:    payload.OccurredAt,
+		ProducedAt:    payload.ProducedAt,
+		SourceEventID: sourceEventID,
+		SourceAlertID: sourceAlertID,
+		Labels:        payload.Labels.Clone(),
+		ExtraData:     payload.ExtraData.Clone(),
+		Values:        payload.Values.Clone(),
 	}, nil
 }
 

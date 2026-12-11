@@ -73,10 +73,14 @@ type ShieldBinding struct {
 }
 
 // AlertShield 与生命周期及放行记录独立。NextCheckAt 是持久化的首次/最近安排时间，后台扫描无需新 Event。
+// Linkd 2.0 补充 State / PolicyID / Reason 供告警中心直查与屏蔽终态（masked）展示。
 type AlertShield struct {
+	State       string          `json:"state,omitempty"`
 	Active      bool            `json:"active"`
 	Bindings    []ShieldBinding `json:"bindings,omitempty"`
 	NextCheckAt *time.Time      `json:"next_check_at,omitempty"`
+	PolicyID    string          `json:"policy_id,omitempty"`
+	Reason      string          `json:"reason,omitempty"`
 }
 
 func (s AlertShield) Clone() AlertShield {
@@ -124,8 +128,31 @@ func (a AlertAdmission) Validate() error {
 }
 
 func (s AlertShield) Validate(alertID string, status AlertStatus) error {
-	if s.Active != (len(s.Bindings) > 0) || len(s.Bindings) > 16 || (s.NextCheckAt != nil) != s.Active {
+	if err := validateOptionalTextLength("shield.policy_id", s.PolicyID, 128); err != nil {
+		return err
+	}
+	if err := validateOptionalTextLength("shield.reason", s.Reason, 4096); err != nil {
+		return err
+	}
+	if len(s.Bindings) > 16 {
 		return fmt.Errorf("inconsistent shield state")
+	}
+	if s.State != "" {
+		switch s.State {
+		case "active", "masking", "masked", "none":
+		default:
+			return fmt.Errorf("invalid shield state: %q", s.State)
+		}
+		if s.State == "masked" && (s.Active || s.NextCheckAt != nil) {
+			return fmt.Errorf("masked shield must not remain active")
+		}
+		if s.State == "masking" && !s.Active {
+			return fmt.Errorf("masking shield must be active")
+		}
+	} else {
+		if s.Active != (len(s.Bindings) > 0) || (s.NextCheckAt != nil) != s.Active {
+			return fmt.Errorf("inconsistent shield state")
+		}
 	}
 	if status.Terminal() && s.Active {
 		return fmt.Errorf("terminal alert cannot remain shielded")

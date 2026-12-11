@@ -60,6 +60,58 @@ func (s AlertStatus) Valid() bool {
 
 func (s AlertStatus) Terminal() bool { return s == AlertStatusRecovered || s == AlertStatusClosed }
 
+// AlertResponseState 表示 Linkd 2.0 告警在屏蔽与收敛维度的响应分类。
+type AlertResponseState string
+
+const (
+	AlertResponseStateActive     AlertResponseState = "active"
+	AlertResponseStateMasking    AlertResponseState = "masking"
+	AlertResponseStateMasked     AlertResponseState = "masked"
+	AlertResponseStateConverging AlertResponseState = "converging"
+	AlertResponseStateSuppressed AlertResponseState = "suppressed"
+)
+
+// Valid 报告响应分类是否属于已定义的 Linkd 2.0 枚举值。
+func (s AlertResponseState) Valid() bool {
+	switch s {
+	case AlertResponseStateActive, AlertResponseStateMasking, AlertResponseStateMasked,
+		AlertResponseStateConverging, AlertResponseStateSuppressed:
+		return true
+	default:
+		return false
+	}
+}
+
+// AlertDisposalStatus 表示 Linkd 2.0 告警处置编排的当前状态（由 handle 进程独占写回）。
+type AlertDisposalStatus string
+
+const (
+	AlertDisposalStatusUnassigned   AlertDisposalStatus = "unassigned"
+	AlertDisposalStatusWaiting      AlertDisposalStatus = "waiting"
+	AlertDisposalStatusManual       AlertDisposalStatus = "manual"
+	AlertDisposalStatusApproval     AlertDisposalStatus = "approval"
+	AlertDisposalStatusHealing      AlertDisposalStatus = "healing"
+	AlertDisposalStatusHealFailed   AlertDisposalStatus = "heal_failed"
+	AlertDisposalStatusTicket       AlertDisposalStatus = "ticket"
+	AlertDisposalStatusAutoClosed   AlertDisposalStatus = "auto_closed"
+	AlertDisposalStatusManualClosed AlertDisposalStatus = "manual_closed"
+	AlertDisposalStatusTicketClosed AlertDisposalStatus = "ticket_closed"
+	AlertDisposalStatusHealClosed   AlertDisposalStatus = "heal_closed"
+)
+
+// Valid 报告处置状态是否属于已定义的 Linkd 2.0 枚举值。
+func (s AlertDisposalStatus) Valid() bool {
+	switch s {
+	case AlertDisposalStatusUnassigned, AlertDisposalStatusWaiting, AlertDisposalStatusManual,
+		AlertDisposalStatusApproval, AlertDisposalStatusHealing, AlertDisposalStatusHealFailed,
+		AlertDisposalStatusTicket, AlertDisposalStatusAutoClosed, AlertDisposalStatusManualClosed,
+		AlertDisposalStatusTicketClosed, AlertDisposalStatusHealClosed:
+		return true
+	default:
+		return false
+	}
+}
+
 // AlertEndType 区分 Alert 进入终态的推动方。
 type AlertEndType string
 

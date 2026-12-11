@@ -26,23 +26,42 @@ type Event struct {
 	// MergeOrigin 只属于内置合并来源；外部来源即使提交相同字段也不能成为系统合并事件。
 	MergeOrigin *MergeOrigin `json:"merge_origin,omitempty"`
 	// EventSourceVersion 是创建时实际使用的不可变来源发布版本。
-	EventSourceVersion int64    `json:"event_source_version"`
-	BKTenantID         string   `json:"bk_tenant_id"`
-	EventSourceID      string   `json:"event_source_id"`
-	RelatedAlertIDs    []string `json:"related_alert_ids,omitempty"`
-	EventID            string   `json:"event_id"`
-	Fingerprint        string   `json:"fingerprint"`
-	Title              string   `json:"title"`
-	Content            string   `json:"content"`
+	EventSourceVersion int64  `json:"event_source_version"`
+	BKTenantID         string `json:"bk_tenant_id"`
+	// BKBizID 是业务/空间归属 ID，全局或未归属为 0。
+	BKBizID         int64    `json:"bk_biz_id"`
+	EventSourceID   string   `json:"event_source_id"`
+	SourceName      string   `json:"source_name,omitempty"`
+	RelatedAlertIDs []string `json:"related_alert_ids,omitempty"`
+	EventID         string   `json:"event_id"`
+	Fingerprint     string   `json:"fingerprint"`
+	// SourceFactDigest 是 Cleaner 对原始来源事实计算的不可变 SHA-256 摘要，供重投幂等核验。
+	SourceFactDigest string `json:"source_fact_digest,omitempty"`
+	// Severity 与 Action 记录本条事件的主展示判定，供列表直查与排序。
+	Severity string      `json:"severity,omitempty"`
+	Action   EventAction `json:"action,omitempty"`
+	Title    string      `json:"title"`
+	Content  string      `json:"content"`
+	Object   string      `json:"object,omitempty"`
 	// Evaluations 记录各级别的来源判定；数组顺序不携带处理顺序。
 	Evaluations []EventEvaluation `json:"evaluations"`
 	Dimensions  DimensionMap      `json:"dimensions"`
+	// DimensionInfo 是面向全文检索与展示的维度文本摘要。
+	DimensionInfo string `json:"dimension_info,omitempty"`
 	// Values 是本次事件的观测数值，创建后不可覆盖，也不参与 fingerprint。
 	Values        EventValues  `json:"values"`
 	SubjectSystem string       `json:"subject_system"`
 	SubjectType   string       `json:"subject_type"`
 	SubjectID     string       `json:"subject_id"`
 	SubjectName   string       `json:"subject_name"`
+	ModelID       string       `json:"model_id,omitempty"`
+	ModelInstID   string       `json:"model_inst_id,omitempty"`
+	ModelName     string       `json:"model_name,omitempty"`
+	StrategyID    string       `json:"strategy_id,omitempty"`
+	StrategyName  string       `json:"strategy_name,omitempty"`
+	ItemID        string       `json:"item_id,omitempty"`
+	Item          string       `json:"item,omitempty"`
+	MetricID      string       `json:"metric_id,omitempty"`
 	OccurredAt    time.Time    `json:"occurred_at"`
 	ProducedAt    time.Time    `json:"produced_at"`
 	ReceivedAt    time.Time    `json:"received_at"`
@@ -52,6 +71,10 @@ type Event struct {
 	SourceRawData JSONObject   `json:"source_raw_data,omitempty"`
 	Labels        DimensionMap `json:"labels"`
 	ExtraData     JSONObject   `json:"extra_data,omitempty"`
+	// RawOverrides 记录 2.0 丰富覆写本体前的差分原值，仅存 _source 供无损还原与审计对比。
+	RawOverrides []RawFieldOverride `json:"raw_overrides,omitempty"`
+	// EnrichTrace 记录 2.0 丰富阶段处理器、规则与步骤的诊断轨迹，仅存 _source。
+	EnrichTrace *EnrichTrace `json:"enrich_trace,omitempty"`
 }
 
 // Normalize 深拷贝动态字段、规范 UTC 时间并校验 Event。
@@ -75,10 +98,12 @@ func (e Event) Normalize() (Event, error) {
 	if err != nil {
 		return Event{}, fmt.Errorf("event extra_data: %w", err)
 	}
-	e.EventEnrichment, err = e.EventEnrichment.Normalize(e.Evaluations)
+	e.EventEnrichment, err = e.normalizeWithMode(e.Evaluations, e.EnrichTrace != nil || e.EnrichPolicyID != "")
 	if err != nil {
 		return Event{}, err
 	}
+	e.RawOverrides = CloneRawOverrides(e.RawOverrides)
+	e.EnrichTrace = e.EnrichTrace.Clone()
 	e.OccurredAt = normalizeTime(e.OccurredAt)
 	e.ProducedAt = normalizeTime(e.ProducedAt)
 	e.ReceivedAt = normalizeTime(e.ReceivedAt)
@@ -100,6 +125,8 @@ func (e Event) Clone() Event {
 	e.Labels = e.Labels.Clone()
 	e.SourceRawData = e.SourceRawData.Clone()
 	e.ExtraData = e.ExtraData.Clone()
+	e.RawOverrides = CloneRawOverrides(e.RawOverrides)
+	e.EnrichTrace = e.EnrichTrace.Clone()
 	return e
 }
 
@@ -177,8 +204,29 @@ func (e Event) validate(validateJSON bool) error {
 	if err := e.MergeOrigin.Validate(e.EventSourceID); err != nil {
 		return err
 	}
-	if err := e.EventEnrichment.Validate(e.Evaluations); err != nil {
+	if err := e.EventEnrichment.validate(e.Evaluations, validateJSON, e.EnrichTrace != nil || e.EnrichPolicyID != ""); err != nil {
 		return err
+	}
+	if err := validateV2CommonFields(
+		e.BKBizID, e.SourceName, e.Object, e.ModelID, e.ModelInstID, e.ModelName,
+		e.StrategyID, e.StrategyName, e.ItemID, e.Item, e.MetricID, e.DimensionInfo,
+	); err != nil {
+		return fmt.Errorf("event: %w", err)
+	}
+	if err := validateOptionalTextLength("severity", e.Severity, 32); err != nil {
+		return err
+	}
+	if e.Action != "" && !e.Action.Valid() {
+		return fmt.Errorf("event action is invalid: %q", e.Action)
+	}
+	if err := validateOptionalTextLength("source_fact_digest", e.SourceFactDigest, 128); err != nil {
+		return err
+	}
+	if err := ValidateRawOverrides(e.RawOverrides); err != nil {
+		return fmt.Errorf("event: %w", err)
+	}
+	if err := e.EnrichTrace.Validate(); err != nil {
+		return fmt.Errorf("event: %w", err)
 	}
 	if e.EventSourceVersion <= 0 {
 		return fmt.Errorf("event_source_version must be positive")
@@ -284,6 +332,9 @@ func validateNewEventState(event Event) error {
 	if len(event.RelatedAlertIDs) != 0 {
 		return fmt.Errorf("new event related_alert_ids must be empty")
 	}
+	if len(event.RawOverrides) != 0 || event.EnrichTrace != nil {
+		return fmt.Errorf("new event must not contain enrichment overrides or trace")
+	}
 	return nil
 }
 
@@ -363,37 +414,60 @@ func validateOptionalTextLength(name, value string, maxLength int) error {
 	return nil
 }
 
-// ValidateEventRedelivery 允许跨发布或动态等级重映射的重投复用已保存 Event，不覆盖原始事实。
-// 这只用于 create 冲突核对；生命周期 CAS 仍使用 ValidateEventReplacement。
+// ValidateEventRedelivery 允许跨发布、动态等级重映射或已丰富覆写的重投复用已保存 Event，不覆盖原始事实。
+// Linkd 2.0 优先核验 SourceFactDigest 与不可变系统锚点，使其彻底免疫 Enrich 覆盖本体可检索字段。
+// 这只用于 create 冲突核对；生命周期 CAS 仍使用 ValidateEventReplacement 或 ValidateEventEnrichAndProcessTransition。
 func ValidateEventRedelivery(incoming, stored Event) error {
 	if err := validateNewEventState(incoming); err != nil {
 		return err
 	}
+	if incoming.SourceFactDigest != "" && stored.SourceFactDigest != "" {
+		if incoming.BKTenantID != stored.BKTenantID ||
+			incoming.EventID != stored.EventID ||
+			incoming.EventSourceID != stored.EventSourceID ||
+			incoming.Fingerprint != stored.Fingerprint ||
+			!incoming.OccurredAt.Equal(stored.OccurredAt) ||
+			!incoming.ReceivedAt.Equal(stored.ReceivedAt) ||
+			incoming.SourceEventID != stored.SourceEventID ||
+			incoming.SourceAlertID != stored.SourceAlertID {
+			return fmt.Errorf("event redelivery immutable anchor mismatch")
+		}
+		if incoming.SourceFactDigest == stored.SourceFactDigest {
+			return nil
+		}
+		if len(incoming.SourceRawData) > 0 && reflect.DeepEqual(incoming.SourceRawData, stored.SourceRawData) {
+			if incoming.EventSourceVersion != stored.EventSourceVersion {
+				return nil
+			}
+			if sameEvaluationActionCounts(incoming.Evaluations, stored.Evaluations) {
+				candidate := incoming.Clone()
+				candidate.Evaluations = slices.Clone(stored.Evaluations)
+				candidate.Severity = stored.Severity
+				candidate.Action = stored.Action
+				if candidate.ComputeSourceFactDigest() == stored.SourceFactDigest {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("event redelivery source_fact_digest mismatch")
+	}
+	// 无 SourceFactDigest 的既有文档若存在 RawOverrides，先无损还原后再比对原始事实。
+	if len(stored.RawOverrides) > 0 {
+		restored, err := stored.RestoreOriginal()
+		if err == nil {
+			restored.EventEnrichment = stored.EventEnrichment.Clone()
+			restored.RelatedAlertIDs = slices.Clone(stored.RelatedAlertIDs)
+			stored = restored
+		}
+	}
 	incoming.EventEnrichment = stored.EventEnrichment.Clone()
+	incoming.EnrichTrace = stored.EnrichTrace.Clone()
 	if incoming.EventID == stored.EventID && incoming.BKTenantID == stored.BKTenantID && incoming.EventSourceID == stored.EventSourceID && incoming.ReceivedAt.Equal(stored.ReceivedAt) && incoming.SourceEventID == stored.SourceEventID && incoming.SourceAlertID == stored.SourceAlertID && len(incoming.SourceRawData) > 0 && reflect.DeepEqual(incoming.SourceRawData, stored.SourceRawData) {
 		if incoming.EventSourceVersion != stored.EventSourceVersion {
 			return nil
 		}
 		// 同一来源版本只允许等级映射差异；动作、原因及其数量不能随重投变化。
-		type actionFact struct {
-			action EventAction
-			reason string
-		}
-		counts := map[actionFact]int{}
-		for _, e := range incoming.Evaluations {
-			counts[actionFact{e.Action, e.ActionReason}]++
-		}
-		for _, e := range stored.Evaluations {
-			counts[actionFact{e.Action, e.ActionReason}]--
-		}
-		same := true
-		for _, count := range counts {
-			if count != 0 {
-				same = false
-				break
-			}
-		}
-		if same {
+		if sameEvaluationActionCounts(incoming.Evaluations, stored.Evaluations) {
 			candidate := incoming.Clone()
 			candidate.Evaluations = slices.Clone(stored.Evaluations)
 			if err := ValidateEventReplacement(candidate, stored); err == nil {
@@ -402,4 +476,24 @@ func ValidateEventRedelivery(incoming, stored Event) error {
 		}
 	}
 	return ValidateEventReplacement(incoming, stored)
+}
+
+func sameEvaluationActionCounts(incoming, stored []EventEvaluation) bool {
+	type actionFact struct {
+		action EventAction
+		reason string
+	}
+	counts := map[actionFact]int{}
+	for _, e := range incoming {
+		counts[actionFact{e.Action, e.ActionReason}]++
+	}
+	for _, e := range stored {
+		counts[actionFact{e.Action, e.ActionReason}]--
+	}
+	for _, count := range counts {
+		if count != 0 {
+			return false
+		}
+	}
+	return true
 }

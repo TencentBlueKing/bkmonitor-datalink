@@ -1322,3 +1322,24 @@ func TestDorisSQLExpr_ParserAggregatesAndOrders_ShardKeyTimeBucketFallback(t *te
 		assert.Contains(t, sql, "FLOOR(dtEventTimeStamp + 0)")
 	})
 }
+
+func TestDorisSQLExpr_ParserRangeTimeByUnit(t *testing.T) {
+	start := time.Unix(1796608790, 0).UTC()
+	end := time.Unix(1796608870, 0).UTC()
+	for _, tc := range []struct {
+		name string
+		unit string
+		want string
+	}{
+		{name: "default millisecond", unit: "", want: "`end_time` >= 1796608790000 AND `end_time` <= 1796608870000"},
+		{name: "explicit millisecond", unit: "millisecond", want: "`end_time` >= 1796608790000 AND `end_time` <= 1796608870000"},
+		{name: "second", unit: "second", want: "`end_time` >= 1796608790 AND `end_time` <= 1796608870"},
+		{name: "microsecond", unit: "microsecond", want: "`end_time` >= 1796608790000000 AND `end_time` <= 1796608870000000"},
+		{name: "nanosecond", unit: "nanosecond", want: "`end_time` >= 1796608790000000000 AND `end_time` <= 1796608870000000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := NewSQLExpr(Doris).(*DorisSQLExpr).WithTimeFieldUnit(tc.unit)
+			assert.Equal(t, tc.want, expr.ParserRangeTime("end_time", start, end))
+		})
+	}
+}

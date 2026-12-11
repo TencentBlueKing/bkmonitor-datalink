@@ -10,6 +10,7 @@
 package influxdb
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -113,6 +114,24 @@ type Record struct {
 	EnableTime int64 `json:"enable_time,omitempty"`
 }
 
+type TraceHistoryLink struct {
+	TableID     string `json:"table_id"`
+	RouteTenant string `json:"route_tenant"`
+	IsShared    bool   `json:"is_shared"`
+	SwitchedAt  int64  `json:"switched_at"`
+	Retention   int    `json:"retention"`
+}
+
+type TraceSource struct {
+	BkTenantID      string             `json:"bk_tenant_id"`
+	BkBizID         int                `json:"bk_biz_id"`
+	AppName         string             `json:"app_name"`
+	IsActive        bool               `json:"is_active"`
+	Retention       int                `json:"retention"`
+	UpdatedAt       int64              `json:"updated_at"`
+	HistoryLinkInfo []TraceHistoryLink `json:"history_link_info"`
+}
+
 // SaltSwitchover 是 result_table_detail.salt_switchovers 的一条：一次开盐（enable）、关盐（disable）或换盐值键（rekey）
 // 的切换区间，由 metadata 按表记录并随路由下发。From、To 是 Unix 秒；To 在这次切换收尾前为 nil。Applied 表示这次切换
 // 是否已生效；没生效的尝试也可能已经写了一部分带盐的数据，查询侧照样算。
@@ -153,6 +172,29 @@ type ResultTableDetail struct {
 		// db 是否拼接时间格式
 		NeedAddTime bool `json:"need_add_time"`
 	} `json:"options"`
+	IsShared        bool          `json:"is_shared,omitempty"`
+	HasTraceSources bool          `json:"-"`
+	TraceSources    []TraceSource `json:"trace_sources,omitempty"`
+}
+
+func (rt *ResultTableDetail) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	type resultTableDetailAlias ResultTableDetail
+	var alias resultTableDetailAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if traceSourcesRaw, ok := raw["trace_sources"]; ok && !bytes.Equal(bytes.TrimSpace(traceSourcesRaw), []byte("null")) {
+		alias.HasTraceSources = true
+	}
+	*rt = ResultTableDetail(alias)
+	return nil
 }
 
 func (ss StableSpace) Len() int {

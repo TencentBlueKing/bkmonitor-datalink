@@ -82,6 +82,24 @@ func HandlerAPIRelationV1Beta3TopologyRange(c *gin.Context) {
 	handleAPIRelationV1Beta3Topology(c, true)
 }
 
+func validateTopologyDynamic(query cmdb.SharedTopologyQuery, rangeQuery bool) (bool, error) {
+	if len(query.Dynamic) == 0 {
+		return false, nil
+	}
+	for _, kind := range query.Dynamic {
+		if kind != "trace" {
+			return false, fmt.Errorf("unsupported topology dynamic type %q", kind)
+		}
+	}
+	if rangeQuery {
+		return false, fmt.Errorf("topology_range does not support dynamic trace")
+	}
+	if query.ResponseFormat != "" && query.ResponseFormat != "snapshots" {
+		return false, fmt.Errorf("dynamic trace requires the snapshots response format")
+	}
+	return true, nil
+}
+
 func handleAPIRelationV1Beta3Topology(c *gin.Context, rangeQuery bool) {
 	// A batch can outlive the global metadata TTL. Keep its identity and routing
 	// metadata request-owned through every item and the final response write.
@@ -269,6 +287,7 @@ func handleAPIRelationV1Beta3Topology(c *gin.Context, rangeQuery bool) {
 		}
 		finish(failure)
 	}
+	traceBudget := newTraceQueryBudget(defaultTraceBudgetConfig())
 	for index, query := range request.QueryList {
 		if err := ctx.Err(); err != nil {
 			abort(index, err)
@@ -293,22 +312,40 @@ func handleAPIRelationV1Beta3Topology(c *gin.Context, rangeQuery bool) {
 		querySpan.Set("requested-start", query.StartTime)
 		querySpan.Set("requested-end", query.EndTime)
 		querySpan.Set("requested-step", query.Step)
-		var queryErr error
-		if rangeQuery {
-			if query.Timestamp != 0 {
-				queryErr = fmt.Errorf("range topology query does not accept timestamp")
-			} else if query.StartTime == 0 || query.EndTime == 0 {
-				queryErr = fmt.Errorf("range topology query requires start_time and end_time")
+		wantTrace, queryErr := validateTopologyDynamic(query, rangeQuery)
+		if queryErr == nil {
+			if rangeQuery {
+				if query.Timestamp != 0 {
+					queryErr = fmt.Errorf("range topology query does not accept timestamp")
+				} else if query.StartTime == 0 || query.EndTime == 0 {
+					queryErr = fmt.Errorf("range topology query requires start_time and end_time")
+				}
+			} else if query.StartTime != 0 || query.EndTime != 0 {
+				queryErr = fmt.Errorf("instant topology query does not accept start_time or end_time")
+			} else if query.Timestamp == 0 {
+				queryErr = fmt.Errorf("instant topology query requires timestamp")
 			}
-		} else if query.StartTime != 0 || query.EndTime != 0 {
-			queryErr = fmt.Errorf("instant topology query does not accept start_time or end_time")
-		} else if query.Timestamp == 0 {
-			queryErr = fmt.Errorf("instant topology query requires timestamp")
 		}
 		var encoded topologyEncodedItem
 		if queryErr == nil {
 			// snapshots 在模型内逐帧构造并立即编码，不同时物化本项的全部帧。
 			queryErr = model.QuerySharedTopologyFrames(queryCtx, query, func(header cmdb.SharedTopologyResult, frames v1beta3.TopologyFrames) error {
+				if wantTrace {
+					traceCtx := queryCtx
+					if claims, ok := c.Get(metadata.JwtPayLoadKey); ok && traceCtx.Value(metadata.JwtPayLoadKey) == nil {
+						traceCtx = context.WithValue(traceCtx, metadata.JwtPayLoadKey, claims)
+					}
+					if frames == nil {
+						frames = v1beta3.TopologyFrames(topologySnapshotSlice(header.Snapshots))
+					}
+					source := frames
+					frames = func(yield func(cmdb.SharedTopologySnapshot) error) error {
+						return source(func(snapshot cmdb.SharedTopologySnapshot) error {
+							enrichSnapshotDynamicTrace(traceCtx, query, &snapshot, traceBudget, defaultTraceEnricher)
+							return yield(snapshot)
+						})
+					}
+				}
 				encoded = encodeTopologyItem(queryCtx, query.ResponseFormat, header, frames, "")
 				return encoded.err
 			})
@@ -316,7 +353,7 @@ func handleAPIRelationV1Beta3Topology(c *gin.Context, rangeQuery bool) {
 				queryErr = nil
 			}
 		} else {
-			// HTTP 时间模式校验未进入模型，单独记录该子查询，避免遗漏或重复计数。
+			// HTTP 参数校验未进入模型，单独记录该子查询，避免遗漏或重复计数。
 			metric.CMDBTopologyObserve(queryCtx, metric.CMDBTopologyScopeQuery, queryMode, metric.CMDBRelationResultRejected, time.Since(queryStarted))
 			metric.CMDBTopologyRejectInc(queryCtx, queryMode, topologyInvalidRequestReason)
 		}

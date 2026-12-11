@@ -40,6 +40,9 @@ type commandOptions struct {
 	lifecycleValidate    ProcessValidator
 	controlPlaneRunner   ControlPlaneRunner
 	controlPlaneValidate ProcessValidator
+	handleRunner         HandleRunner
+	handleValidate       ProcessValidator
+	handleListenAddress  string
 	prepareDataPlane     func(context.Context, config.Config) error
 	migrationRunner      MigrationRunner
 }
@@ -82,6 +85,8 @@ type Dependencies struct {
 	LifecycleRunner LifecycleRunner
 	// ControlPlaneRunner 可在嵌入或测试场景替换控制面进程；nil 使用正式任务装配。
 	ControlPlaneRunner ControlPlaneRunner
+	// HandleRunner 可在嵌入或测试场景替换 Linkd 2.0 告警处理进程；nil 使用正式实现。
+	HandleRunner HandleRunner
 	// MigrationRunner 替换一次性初始化；nil 使用正式控制面初始化逻辑。
 	MigrationRunner MigrationRunner
 }
@@ -127,8 +132,15 @@ func NewRootCommand(version, gitCommit string, dependencies Dependencies) *cobra
 		lifecycleValidate:    lifecycleValidate,
 		controlPlaneRunner:   controlPlaneRunner,
 		controlPlaneValidate: controlPlaneValidate,
+		handleRunner:         dependencies.HandleRunner,
 		prepareDataPlane:     prepareDataPlane,
 		migrationRunner:      dependencies.MigrationRunner,
+	}
+	if options.handleRunner == nil {
+		options.handleRunner = func(ctx context.Context, cfg config.Config, logger *slog.Logger, rt *telemetry.Runtime) error {
+			return runHandleProcess(ctx, cfg, logger, rt, options.handleListenAddress)
+		}
+		options.handleValidate = validateHandleConfig
 	}
 	if options.migrationRunner == nil {
 		options.migrationRunner = controlplaneprocess.Migrate
@@ -173,6 +185,7 @@ func newRunCommand(options *commandOptions) *cobra.Command {
 		newCleanerCommand(options),
 		newLifecycleCommand(options),
 		newControlPlaneCommand(options),
+		newHandleCommand(options),
 	)
 	return command
 }

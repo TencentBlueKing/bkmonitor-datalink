@@ -27,10 +27,11 @@ const (
 	defaultRedisStreamTrimBatchesPerCycle                       = 10
 )
 
-// ControlPlaneConfig 描述控制面管理任务及共享的合并执行预算。
+// ControlPlaneConfig 描述控制面管理任务及共享的合并/收敛执行预算。
 type ControlPlaneConfig struct {
 	Close         *CloseControlConfig              `yaml:"close,omitempty"`
 	Merge         *MergeControlConfig              `yaml:"merge,omitempty"`
+	Convergence   ConvergenceControlConfig         `yaml:"convergence,omitempty"`
 	ActiveIndex   *ActiveIndexConfig               `yaml:"active_index,omitempty"`
 	DynamicConfig *DynamicConfigConfig             `yaml:"dynamic_config,omitempty"`
 	Elasticsearch *ElasticsearchControlPlaneConfig `yaml:"elasticsearch,omitempty"`
@@ -86,12 +87,23 @@ func (c Config) RedisStreamSettings() *RedisStreamManagerConfig {
 	return &settings
 }
 
+// ConvergenceControlSettings 返回省略配置时也可用于控制面收敛巡检与收尾的有效预算。
+func (c Config) ConvergenceControlSettings() ConvergenceControlConfig {
+	if c.ControlPlane != nil && c.ControlPlane.Convergence != (ConvergenceControlConfig{}) {
+		return c.ControlPlane.Convergence.WithDefaults()
+	}
+	return (ConvergenceControlConfig{}).WithDefaults()
+}
+
 // WithDefaults 返回补齐控制面管理任务默认值且不共享嵌套配置的副本。
 func (c ControlPlaneConfig) WithDefaults() ControlPlaneConfig {
 	normalized := c
 	if c.Merge != nil {
 		v := c.Merge.WithDefaults()
 		normalized.Merge = &v
+	}
+	if c.Convergence != (ConvergenceControlConfig{}) {
+		normalized.Convergence = c.Convergence.WithDefaults()
 	}
 	if c.ActiveIndex != nil {
 		v := c.ActiveIndex.WithDefaults()
@@ -156,7 +168,8 @@ func (c RedisStreamManagerConfig) WithDefaults() RedisStreamManagerConfig {
 
 // Validate 校验已声明的控制面任务。
 func (c ControlPlaneConfig) Validate() error {
-	if c.Elasticsearch == nil && c.RedisStream == nil && c.DynamicConfig == nil && c.ActiveIndex == nil && c.Merge == nil && c.Close == nil {
+	hasConvergence := c.Convergence != (ConvergenceControlConfig{})
+	if c.Elasticsearch == nil && c.RedisStream == nil && c.DynamicConfig == nil && c.ActiveIndex == nil && c.Merge == nil && c.Close == nil && !hasConvergence {
 		return fmt.Errorf("control_plane must configure at least one management task")
 	}
 	if c.Close != nil {
@@ -166,6 +179,11 @@ func (c ControlPlaneConfig) Validate() error {
 	}
 	if c.Merge != nil {
 		if err := c.Merge.Validate(); err != nil {
+			return err
+		}
+	}
+	if hasConvergence {
+		if err := c.Convergence.Validate(); err != nil {
 			return err
 		}
 	}

@@ -34,7 +34,9 @@ type Config struct {
 	Telemetry    *TelemetryConfig     `yaml:"telemetry,omitempty"`
 	Cleaner      CleanerRuntimeConfig `yaml:"cleaner"`
 	Severity     SeverityConfig       `yaml:"severity"`
-	EventSources []EventSource        `yaml:"event_sources"`
+	// Handle 是 Linkd 2.0 独立告警处理进程（linkd run handle）的静态启动配置。
+	Handle       HandleConfig  `yaml:"handle,omitempty"`
+	EventSources []EventSource `yaml:"event_sources"`
 }
 
 // Overrides 描述用户在命令行中显式设置的配置覆盖。
@@ -52,6 +54,25 @@ func Default() Config {
 		Severity:     DefaultSeverityConfig(),
 		EventSources: []EventSource{},
 	}
+}
+
+// HandleConfigured 报告配置中是否显式声明了 handle 段。
+func (c Config) HandleConfigured() bool {
+	return !isZeroHandleConfig(c.Handle)
+}
+
+// HandleEnabled 报告 handle 进程配置是否已声明且处于启用状态。
+func (c Config) HandleEnabled() bool {
+	return c.HandleConfigured() && c.Handle.IsEnabled()
+}
+
+func isZeroHandleConfig(c HandleConfig) bool {
+	return c.Enabled == nil &&
+		c.Database == (HandleDatabaseConfig{}) &&
+		c.Queue == (HandleQueueConfig{}) &&
+		c.Workers == (HandleWorkersConfig{}) &&
+		c.Assets == (HandleAssetsConfig{}) &&
+		c.ActionExecutor == (HandleActionExecutorConfig{})
 }
 
 // Validate 校验完整的 Linkd 本地进程配置。
@@ -117,6 +138,11 @@ func (c Config) Validate() error {
 	if err := c.Severity.Validate(); err != nil {
 		return err
 	}
+	if !isZeroHandleConfig(c.Handle) {
+		if err := c.Handle.Validate(); err != nil {
+			return err
+		}
+	}
 	if err := ValidateEventSources(c.EventSources, c.Severity); err != nil {
 		return err
 	}
@@ -156,6 +182,9 @@ func (c Config) Redacted() Config {
 	if c.Telemetry != nil {
 		telemetryConfig := *c.Telemetry
 		redacted.Telemetry = &telemetryConfig
+	}
+	if !isZeroHandleConfig(c.Handle) {
+		redacted.Handle = c.Handle.Redacted()
 	}
 	redacted.EventSources = make([]EventSource, len(c.EventSources))
 	redacted.Severity = c.Severity.WithDefaults()

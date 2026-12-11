@@ -27,19 +27,30 @@ const (
 )
 
 type fileConfig struct {
-	Plugins      PluginsConfig        `yaml:"plugins,omitempty"`
-	Blueking     BluekingConfig       `yaml:"blueking"`
-	Resources    ResourcesConfig      `yaml:"resources,omitempty"`
-	Dispatch     DispatchConfig       `yaml:"dispatch"`
-	Worker       WorkerConfig         `yaml:"worker"`
-	Logging      logging.Config       `yaml:"logging"`
-	Storage      *StorageConfig       `yaml:"storage"`
-	Lifecycle    *LifecycleConfig     `yaml:"lifecycle"`
-	ControlPlane *ControlPlaneConfig  `yaml:"control_plane"`
-	Telemetry    *TelemetryConfig     `yaml:"telemetry"`
-	Cleaner      CleanerRuntimeConfig `yaml:"cleaner"`
-	Severity     SeverityConfig       `yaml:"severity"`
-	EventSources []fileEventSource    `yaml:"event_sources"`
+	Plugins      PluginsConfig           `yaml:"plugins,omitempty"`
+	Blueking     BluekingConfig          `yaml:"blueking"`
+	Resources    ResourcesConfig         `yaml:"resources,omitempty"`
+	Dispatch     DispatchConfig          `yaml:"dispatch"`
+	Worker       WorkerConfig            `yaml:"worker"`
+	Logging      logging.Config          `yaml:"logging"`
+	Storage      *StorageConfig          `yaml:"storage"`
+	Lifecycle    *LifecycleConfig        `yaml:"lifecycle"`
+	ControlPlane *fileControlPlaneConfig `yaml:"control_plane"`
+	Telemetry    *TelemetryConfig        `yaml:"telemetry"`
+	Cleaner      CleanerRuntimeConfig    `yaml:"cleaner"`
+	Severity     SeverityConfig          `yaml:"severity"`
+	Handle       *HandleConfig           `yaml:"handle"`
+	EventSources []fileEventSource       `yaml:"event_sources"`
+}
+
+type fileControlPlaneConfig struct {
+	Close         *CloseControlConfig              `yaml:"close"`
+	Merge         *MergeControlConfig              `yaml:"merge"`
+	Convergence   *ConvergenceControlConfig        `yaml:"convergence"`
+	ActiveIndex   *ActiveIndexConfig               `yaml:"active_index"`
+	DynamicConfig *DynamicConfigConfig             `yaml:"dynamic_config"`
+	Elasticsearch *ElasticsearchControlPlaneConfig `yaml:"elasticsearch"`
+	RedisStream   *RedisStreamManagerConfig        `yaml:"redis_stream"`
 }
 
 type fileEventSource struct {
@@ -126,8 +137,24 @@ func load(path string, overrides Overrides, lookupEnv func(string) (string, bool
 	}
 	var controlPlane *ControlPlaneConfig
 	if decoded.ControlPlane != nil {
-		normalized := decoded.ControlPlane.WithDefaults()
+		cp := ControlPlaneConfig{
+			Close:         decoded.ControlPlane.Close,
+			Merge:         decoded.ControlPlane.Merge,
+			ActiveIndex:   decoded.ControlPlane.ActiveIndex,
+			DynamicConfig: decoded.ControlPlane.DynamicConfig,
+			Elasticsearch: decoded.ControlPlane.Elasticsearch,
+			RedisStream:   decoded.ControlPlane.RedisStream,
+		}
+		if decoded.ControlPlane.Convergence != nil {
+			// 显式声明 convergence: {} 时补齐默认值，保留配置存在语义。
+			cp.Convergence = decoded.ControlPlane.Convergence.WithDefaults()
+		}
+		normalized := cp.WithDefaults()
 		controlPlane = &normalized
+	}
+	var handleCfg HandleConfig
+	if decoded.Handle != nil {
+		handleCfg = decoded.Handle.WithDefaults()
 	}
 	cfg := Config{
 		Plugins:   decoded.Plugins,
@@ -141,6 +168,7 @@ func load(path string, overrides Overrides, lookupEnv func(string) (string, bool
 		Telemetry:    decoded.Telemetry,
 		Cleaner:      decoded.Cleaner.WithDefaults(),
 		Severity:     decoded.Severity.WithDefaults(),
+		Handle:       handleCfg,
 		EventSources: eventSources,
 	}
 	if settings := cfg.RedisStreamSettings(); settings != nil {

@@ -30,11 +30,15 @@ import (
 	"linkd/internal/enrich/preview"
 	"linkd/internal/eventgen"
 	"linkd/internal/eventsource"
+	"linkd/internal/handle"
+	"linkd/internal/ingest"
 	"linkd/internal/ingestpreview"
 	"linkd/internal/internaltoken"
 	"linkd/internal/onemodel/queryservice"
 	"linkd/internal/policy"
 	"linkd/internal/policy/simulation"
+	"linkd/internal/policyv2"
+	"linkd/internal/store"
 	"linkd/internal/taskdispatch"
 )
 
@@ -94,6 +98,16 @@ type API struct {
 	MergeRetries        *MergeRetries
 	Controller          Controller
 	Config              config.DispatchConfig
+	// PolicyV2Handler 挂载 Linkd 2.0 统一策略管理、校验、预览与内部热目录端点。
+	PolicyV2Handler *policyv2.Handler
+	// IngestHandler 挂载 Linkd 2.0 统一标准告警 REST/HTTP 接收端，使用来源自身鉴权边界。
+	IngestHandler *ingest.Handler
+	// HandleHandler 挂载 Linkd 2.0 Handle 人工处置操作与外部系统回调端点。
+	HandleHandler *handle.HTTPHandler
+	// Repository 可选仓储实例；实现 store.V2Store 时自动启用 Event/Alert v2 直查端点。
+	Repository store.Repository
+	// V2Store 显式注入的 Linkd 2.0 直查仓储，优先于 Repository 使用。
+	V2Store store.V2Store
 }
 
 // Handler 创建有身份校验的正式接口。
@@ -178,17 +192,33 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/settings/severity", a.workerSeverity)
 	mux.HandleFunc("POST /internal/heartbeat", a.beat)
 	mux.HandleFunc("GET /internal/releases/{id}/{version}", a.workerRelease)
+	a.registerV2Routes(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, route := mux.Handler(r)
 		kacRequest := (r.Method == http.MethodPost && route == kacCloseRoute) || (r.Method == http.MethodGet && route == kacGetRoute)
-		if strings.HasPrefix(r.URL.Path, "/internal/") {
+		authMode := v2RouteAuthMode(r.Method, route)
+		switch {
+		case authMode == v2AuthBypass || kacRequest:
+			// 由目标子处理器（KAC 集成、标准告警 Ingest 或外部 Handle 回调）执行各自独立的身份校验。
+		case authMode == v2AuthManageJWT:
+			if verifierErr != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			username, err := verifier.VerifyHeader(r.Header)
+			if err != nil {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			r = r.WithContext(internaltoken.WithUsername(r.Context(), username))
+		case strings.HasPrefix(r.URL.Path, "/internal/"):
 			// 调度接口不能因共享管理 JWT 而绕过 Worker 的独立身份边界。
 			provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if a.Config.WorkerToken == "" || subtle.ConstantTimeCompare([]byte(a.Config.WorkerToken), []byte(provided)) != 1 {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-		} else if !kacRequest {
+		default:
 			if verifierErr != nil {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
@@ -203,6 +233,8 @@ func (a *API) Handler() http.Handler {
 		budget := 10 * time.Second
 		if r.Method == http.MethodPost && route == "POST /api/v1/alerts/close" {
 			budget = 20 * time.Second
+		} else if customBudget := v2RouteBudget(r.Method, route); customBudget > 0 {
+			budget = customBudget
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), budget)
 		defer cancel()

@@ -53,6 +53,50 @@ func TestTruncateForLog(t *testing.T) {
 	require.Equal(t, "0123456789...(truncated, total=16 bytes)", got)
 }
 
+func TestGuardrailDisabledByDefaultAllowsLargeBodyAndConditions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metadata.InitMetadata()
+
+	defaults := defaultQueryGuardrailSettings()
+	require.Equal(t, 0, defaults.maxBodyBytes)
+	require.Equal(t, 0, defaults.maxConditionValues)
+	require.Equal(t, 16*1024, defaults.maxLogBytes)
+	withGuardrailSettings(t, *defaults)
+
+	// 默认关闭时不拦截大请求体（例如超 4 MiB 空白常量请求）
+	largePayload := strings.Repeat(" ", 5*1024*1024)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/query/ts", strings.NewReader(largePayload))
+	ctx := metadata.InitHashID(context.Background())
+	metadata.SetUser(ctx, &metadata.User{Key: "username:tester", SpaceUID: "bkcc__2"})
+
+	raw, err := readBoundedRequestBody(ctx, c)
+	require.NoError(t, err)
+	require.Len(t, raw, len(largePayload))
+
+	// 默认关闭时不拦截大条件值数，仅记录画像指标
+	values := make([]string, 12000)
+	for i := range values {
+		values[i] = "192.0.2.1"
+	}
+	queryTs := &structured.QueryTs{
+		QueryList: []*structured.Query{
+			{
+				Conditions: structured.Conditions{
+					FieldList: []structured.ConditionField{
+						{
+							DimensionName: "bk_target_ip",
+							Operator:      structured.ConditionEqual,
+							Value:         values,
+						},
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, validateQueryTsGuardrail(ctx, "/query/ts", queryTs))
+}
+
 func TestReadBoundedRequestBodyAndFeatureFlagBypass(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	metadata.InitMetadata()

@@ -29,9 +29,10 @@ const (
 	QueryGuardrailMaxConditionValuesConfigPath = "http.query.max_condition_values"
 	QueryGuardrailMaxLogBytesConfigPath        = "http.query.max_log_bytes"
 
-	// 保守的物理保命底线：4 MB 请求体、单条件 10000 值/正则分支、16 KB 日志/Span 摘要。
-	DefaultQueryGuardrailMaxBodyBytes       = 4 * 1024 * 1024
-	DefaultQueryGuardrailMaxConditionValues = 10000
+	// 请求体与单条件值数护栏默认关闭（0 表示仅采集成本画像、不硬拒绝），避免在缺乏历史分布依据前误伤存量查询；
+	// 完成历史分布校准或应急止血时可通过配置热开。日志/Span 截断（16 KB）不影响查询语义，默认开启。
+	DefaultQueryGuardrailMaxBodyBytes       = 0
+	DefaultQueryGuardrailMaxConditionValues = 0
 	DefaultQueryGuardrailMaxLogBytes        = 16 * 1024
 )
 

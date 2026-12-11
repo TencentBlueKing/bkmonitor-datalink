@@ -11,7 +11,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,49 +24,22 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
 
-const (
-	defaultProxyMaxBodyBytes = 4*1024*1024 + 64*1024
-	defaultProxyMaxLogBytes  = 16 * 1024
-)
+const defaultProxyMaxLogBytes = 16 * 1024
 
-type proxyGuardrailConfig struct {
-	maxBodyBytes int
-	maxLogBytes  int
-	bypassFn     func(context.Context) bool
-}
-
-var proxyGuardrailSnapshot atomic.Pointer[proxyGuardrailConfig]
+var proxyMaxLogBytes atomic.Int64
 
 func init() {
-	proxyGuardrailSnapshot.Store(&proxyGuardrailConfig{
-		maxBodyBytes: defaultProxyMaxBodyBytes,
-		maxLogBytes:  defaultProxyMaxLogBytes,
-	})
+	proxyMaxLogBytes.Store(defaultProxyMaxLogBytes)
 }
 
-// SetGuardrailConfig 由 service/http 同步代理入口的请求体/日志上限与豁免判定，避免循环依赖。
-func SetGuardrailConfig(maxBodyBytes, maxLogBytes int, bypassFn func(context.Context) bool) {
-	outerMax := maxBodyBytes
-	if outerMax > 0 {
-		// 给外层 {"path":...,"data":...} 封包预留 64 KiB 缓冲，内层 handler 仍按精确 maxBodyBytes 校验。
-		outerMax += 64 * 1024
-	}
-	proxyGuardrailSnapshot.Store(&proxyGuardrailConfig{
-		maxBodyBytes: outerMax,
-		maxLogBytes:  maxLogBytes,
-		bypassFn:     bypassFn,
-	})
+// SetMaxLogBytes 由 service/http 同步代理入口调试日志截断上限；
+// 代理层不设统一外层请求体硬限，以保持关系查询等子路由各自的请求体规格契约（如 16 MiB）。
+func SetMaxLogBytes(maxLogBytes int) {
+	proxyMaxLogBytes.Store(int64(maxLogBytes))
 }
 
-func getProxyGuardrailConfig() proxyGuardrailConfig {
-	cfg := proxyGuardrailSnapshot.Load()
-	if cfg == nil {
-		return proxyGuardrailConfig{
-			maxBodyBytes: defaultProxyMaxBodyBytes,
-			maxLogBytes:  defaultProxyMaxLogBytes,
-		}
-	}
-	return *cfg
+func getProxyMaxLogBytes() int {
+	return int(proxyMaxLogBytes.Load())
 }
 
 func truncateProxyLog(raw []byte, maxBytes int) string {
@@ -150,31 +122,7 @@ func HandleProxy(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 	query := &apiGwRequest{}
 	_, decodeSpan := trace.NewSpan(ctx, "proxy-decode-request")
-	cfg := getProxyGuardrailConfig()
-	var rawBody []byte
-	if cfg.maxBodyBytes > 0 {
-		limit := int64(cfg.maxBodyBytes)
-		rawBody, err = io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
-		if err == nil && int64(len(rawBody)) > limit {
-			if cfg.bypassFn != nil && cfg.bypassFn(ctx) {
-				var rest []byte
-				rest, err = io.ReadAll(c.Request.Body)
-				if err == nil {
-					rawBody = append(rawBody, rest...)
-				}
-			} else {
-				err = metadata.NewQueryLimitError(
-					"max_body_bytes",
-					fmt.Sprintf("proxy request body exceeds limit of %d bytes", cfg.maxBodyBytes),
-				)
-			}
-		}
-	} else {
-		rawBody, err = io.ReadAll(c.Request.Body)
-	}
-	if err == nil {
-		err = json.NewDecoder(bytes.NewReader(rawBody)).Decode(query)
-	}
+	err = json.NewDecoder(c.Request.Body).Decode(query)
 	decodeSpan.End(&err)
 	if err != nil {
 		return
@@ -185,7 +133,7 @@ func HandleProxy(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, truncateProxyLog(query.Data, cfg.maxLogBytes))
+	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, truncateProxyLog(query.Data, getProxyMaxLogBytes()))
 	c.Set(ContextKeyProxiedPath, query.Path)
 	c.Request.Body = io.NopCloser(bytes.NewReader(query.Data))
 	for _, h := range handlers {

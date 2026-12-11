@@ -10,9 +10,9 @@
 package proxy
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -62,30 +62,31 @@ func TestHandleProxyPreservesQueryLimitCode(t *testing.T) {
 	require.NotContains(t, w2.Body.String(), `"code"`)
 }
 
-func TestHandleProxyEnforcesOuterBodyLimit(t *testing.T) {
+func TestHandleProxyPreservesLargePayloadAndTruncatesLog(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	prev := getProxyGuardrailConfig()
-	proxyGuardrailSnapshot.Store(&proxyGuardrailConfig{
-		maxBodyBytes: 32,
-		maxLogBytes:  16,
-		bypassFn:     func(context.Context) bool { return false },
+
+	// 超过 4 MiB 的代理载荷（如关系查询 16 MiB 契约范围）不应被外层代理拦截。
+	largePath := "/test/proxy-large-payload"
+	var receivedLen int
+	metadata.AddHandler(largePath, func(c *gin.Context) {
+		raw, err := io.ReadAll(c.Request.Body)
+		require.NoError(t, err)
+		receivedLen = len(raw)
+		c.Set(ContextKeyResponseData, map[string]int{"bytes": receivedLen})
 	})
-	t.Cleanup(func() {
-		restore := prev
-		proxyGuardrailSnapshot.Store(&restore)
-	})
+
+	largeInner := `{"blob":"` + strings.Repeat("a", 5*1024*1024) + `"}`
+	reqBody := `{"path":"` + largePath + `","data":` + largeInner + `}`
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/proxy", strings.NewReader(`{"path":"/query/ts","data":"`+strings.Repeat("x", 64)+`"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/proxy", strings.NewReader(reqBody))
 	HandleProxy(c)
 
-	require.Equal(t, http.StatusBadRequest, w.Code)
-	var body struct {
-		Result bool   `json:"result"`
-		Code   string `json:"code"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-	require.False(t, body.Result)
-	require.Equal(t, metadata.CodeQueryLimitExceeded, body.Code)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, len(largeInner), receivedLen)
+
+	// 代理调试日志仍受截断上限保护。
+	truncated := truncateProxyLog([]byte("0123456789abcdef"), 8)
+	require.Equal(t, "01234567...(truncated, total=16 bytes)", truncated)
 }

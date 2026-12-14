@@ -32,7 +32,7 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 	const child = "UQ_TEST_BKDATA_IDENTITY"
 	scenario := os.Getenv(child)
 	if scenario == "" {
-		for _, name := range []string{"configured", "token", "unconfigured", "legacy-multitenant", "multitenant-without-user-api"} {
+		for _, name := range []string{"configured", "single-tenant-system", "token", "unconfigured", "legacy-multitenant", "multitenant-without-user-api"} {
 			t.Run(name, func(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestBKDataQueryBackendIdentity$")
 				cmd.Env = append(os.Environ(), child+"="+name)
@@ -91,6 +91,10 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 				assert.Equal(t, "resource-"+storage, tenant)
 				return
 			}
+			if scenario == "single-tenant-system" {
+				assert.Equal(t, "default", tenant)
+				return
+			}
 			assert.Equal(t, "resource-tenant", tenant)
 		}
 		assert.Equal(t, "ui:request-user", r.Header.Get(metadata.BkQuerySourceHeader))
@@ -147,6 +151,8 @@ func TestBKDataQueryBackendIdentity(t *testing.T) {
 		tenant := "resource-tenant"
 		if multiTenant {
 			tenant = "resource-" + storage
+		} else if scenario == "single-tenant-system" {
+			tenant = "system"
 		}
 		metadata.SetUser(ctx, &metadata.User{Key: "ui:request-user", TenantID: tenant, SpaceUID: "bkcc__sample"})
 	}

@@ -141,6 +141,17 @@ func QueryAuthForUser(ctx context.Context, api *BkDataAPI, user metadata.User, h
 	return auth, api.headersForAuth(headers, auth), nil
 }
 
+// QueryHeadersForUser returns request headers for BKData/BKBase queries.
+// In single-tenant mode, callers that default to the "system" tenant are
+// normalized to "default" so single-tenant BKBase backends resolve default
+// tenant storage metadata consistently.
+func QueryHeadersForUser(user metadata.User, headers map[string]string) map[string]string {
+	if !currentSettings.Load().multiTenant && user.TenantID == "system" {
+		user.TenantID = "default"
+	}
+	return user.Headers(maps.Clone(headers))
+}
+
 func (i *BkDataAPI) url(path string) string {
 	var url string
 	// 如果配置了 baseAddress，则直接使用，否则使用原来的组装方式

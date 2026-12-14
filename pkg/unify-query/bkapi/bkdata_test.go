@@ -16,6 +16,8 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
 )
 
@@ -113,4 +115,48 @@ func TestBkDataDirectAddress(t *testing.T) {
 	url = bkDataAPI.QueryUrl("")
 	expected = "http://127.0.0.1:12001/bk_data/query_sync/"
 	assert.Equal(t, expected, url, "应该使用 bk_api.address + bk_data.uri_path 组装")
+}
+
+func TestQueryHeadersForUser(t *testing.T) {
+	mock.Init()
+
+	oldMode := viper.GetBool(config.MultiTenantModeConfigPath)
+	t.Cleanup(func() {
+		viper.Set(config.MultiTenantModeConfigPath, oldMode)
+		LoadConfig()
+	})
+
+	baseHeaders := map[string]string{"Content-Type": "application/json"}
+	cases := []struct {
+		name        string
+		multiTenant bool
+		tenantID    string
+		wantTenant  string
+	}{
+		{name: "single-tenant normalizes system to default", multiTenant: false, tenantID: "system", wantTenant: "default"},
+		{name: "single-tenant keeps default", multiTenant: false, tenantID: "default", wantTenant: "default"},
+		{name: "single-tenant keeps empty", multiTenant: false, tenantID: "", wantTenant: ""},
+		{name: "single-tenant preserves non-system tenant", multiTenant: false, tenantID: "custom-tenant", wantTenant: "custom-tenant"},
+		{name: "multi-tenant preserves system", multiTenant: true, tenantID: "system", wantTenant: "system"},
+		{name: "multi-tenant preserves custom tenant", multiTenant: true, tenantID: "tenant-a", wantTenant: "tenant-a"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Set(config.MultiTenantModeConfigPath, tc.multiTenant)
+			LoadConfig()
+
+			user := metadata.User{
+				Key:      "alarmd:trigger",
+				TenantID: tc.tenantID,
+				SpaceUID: "bkcc__2",
+			}
+			got := QueryHeadersForUser(user, baseHeaders)
+			assert.Equal(t, tc.wantTenant, got[metadata.TenantIDHeader])
+			assert.Equal(t, "alarmd:trigger", got[metadata.BkQuerySourceHeader])
+			assert.Equal(t, "bkcc__2", got[metadata.SpaceUIDHeader])
+			assert.Equal(t, "application/json", got["Content-Type"])
+			assert.Len(t, baseHeaders, 1, "input headers must not be mutated")
+		})
+	}
 }

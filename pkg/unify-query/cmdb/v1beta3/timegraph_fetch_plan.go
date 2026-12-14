@@ -76,7 +76,7 @@ func (q *TimeGraph) topologyProjectionCompatible(relations []cmdb.Relation, visi
 		sourcePrefix, targetPrefix := q.relationEndpointPrefixes(r, r.V[0], r.V[1])
 		dynamic := r.Category == string(RelationCategoryDynamic)
 		// 与 MakeQueryTsWithWindow 实际输出的维度保持一致。
-		fields, _ := q.relationQueryFields(nil, r.V[0], r.V[1], sourcePrefix, targetPrefix, dynamic)
+		fields, _, _ := q.relationQueryFields(nil, r.V[0], r.V[1], sourcePrefix, targetPrefix, dynamic)
 		projected := make(map[string]bool, len(fields))
 		for _, field := range fields {
 			projected[field] = true

@@ -80,7 +80,10 @@ func wideFrontierMatches(t *testing.T, conditions structured.Conditions, labels 
 				}
 				matched = matched && found
 			case structured.ConditionNotEqual:
-				matched = matched && value != field.Value[0]
+				// 多值不等于按存储的锚定反向正则匹配：不等于其中任何一个。
+				for _, unwanted := range field.Value {
+					matched = matched && value != unwanted
+				}
 			default:
 				t.Fatalf("unexpected operator %s", field.Operator)
 			}

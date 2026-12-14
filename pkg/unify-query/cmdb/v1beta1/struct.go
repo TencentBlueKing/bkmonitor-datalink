@@ -15,6 +15,8 @@ type ResourceConf struct {
 	Name  cmdb.Resource `json:"name"`
 	Index cmdb.Index    `json:"index"`
 	Info  cmdb.Index    `json:"info"`
+	// Exclude 是主键字段表示缺失的取值（relation.FieldDefinition.ExcludeValues），关系查询排除它们。
+	Exclude map[string][]string `json:"exclude,omitempty"`
 }
 
 type RelationConf struct {

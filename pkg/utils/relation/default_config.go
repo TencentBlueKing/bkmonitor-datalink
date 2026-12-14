@@ -9,6 +9,9 @@
 
 package relation
 
+// PodOwnerNone 是 kube-state-metrics 给没有 owner 的 Pod 写的 created_by_kind、created_by_name。
+const PodOwnerNone = "<none>"
+
 // defaultResourceDefinitions 默认资源定义，覆盖 CMDB、K8s、APM、应用版本等资源。
 // Required=true 的字段为索引字段（主键），Required=false 的字段为扩展信息字段。
 var defaultResourceDefinitions = []*ResourceDefinition{
@@ -52,6 +55,19 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 			{Name: "bcs_cluster_id", Required: true},
 			{Name: "namespace", Required: true},
 			{Name: "pod", Required: true},
+		},
+	},
+	{
+		// pod_owner 是 Pod 的直接 owner（kube_pod_info 的 created_by_kind、created_by_name），覆盖
+		// ReplicaSet、StatefulSet、DaemonSet、Job 以外的 owner，例如直接管理 Pod 的 Deployment 和各类 CRD。
+		// kube-state-metrics 给没有 owner 的 Pod 写 "<none>"，它不是实体。
+		Namespace: NamespaceAll,
+		Name:      "pod_owner",
+		Fields: []FieldDefinition{
+			{Name: "bcs_cluster_id", Required: true},
+			{Name: "namespace", Required: true},
+			{Name: "created_by_kind", Required: true, ExcludeValues: []string{PodOwnerNone}},
+			{Name: "created_by_name", Required: true, ExcludeValues: []string{PodOwnerNone}},
 		},
 	},
 	{
@@ -258,6 +274,8 @@ var defaultRelationDefinitions = []*RelationDefinition{
 	{Namespace: NamespaceAll, Name: "pod_with_replicaset", FromResource: "pod", ToResource: "replicaset", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "pod_with_statefulset", FromResource: "pod", ToResource: "statefulset", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "daemonset_with_pod", FromResource: "pod", ToResource: "daemonset", IsBelongsTo: true},
+	// Pod 的直接 owner，取自 kube-state-metrics 的 kube_pod_info，不需要单独写关系指标。
+	{Namespace: NamespaceAll, Name: "pod_with_pod_owner", FromResource: "pod", ToResource: "pod_owner", IsBelongsTo: true, Labels: map[string]string{"metric_name": "kube_pod_info"}},
 	{Namespace: NamespaceAll, Name: "deployment_with_replicaset", FromResource: "replicaset", ToResource: "deployment", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "pod_with_service", FromResource: "pod", ToResource: "service", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "datasource_with_pod", FromResource: "datasource", ToResource: "pod"},

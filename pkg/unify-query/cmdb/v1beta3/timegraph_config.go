@@ -12,6 +12,9 @@ type TimeGraphResourceConfig struct {
 	Name  cmdb.Resource
 	Index cmdb.Index
 	Info  cmdb.Index
+	// Exclude 是主键字段表示缺失的取值（relation.FieldDefinition.ExcludeValues）：以该资源为端点的
+	// 关系查询在条件里排除它们，这些序列不形成节点。
+	Exclude map[string][]string
 }
 
 // TimeGraphRelationConfig 描述生成一条图边所需的指标和关系身份。
@@ -36,6 +39,7 @@ func (m *Model) timeGraphConfig(namespace string) *TimeGraphConfig {
 
 func buildTimeGraphConfig(provider SchemaProvider, namespace string) *TimeGraphConfig {
 	config := &TimeGraphConfig{}
+	excludes, _ := provider.(ResourceFieldExcludeValuesProvider)
 
 	for _, resourceType := range provider.ListResourceTypes(namespace) {
 		primaryKeys := provider.GetResourcePrimaryKeys(namespace, resourceType)
@@ -50,10 +54,24 @@ func buildTimeGraphConfig(provider SchemaProvider, namespace string) *TimeGraphC
 				info = append(info, field)
 			}
 		}
+		var exclude map[string][]string
+		if excludes != nil {
+			for field, values := range excludes.GetResourceFieldExcludeValues(namespace, resourceType) {
+				// 只有主键字段参与关系查询的条件。
+				if _, ok := primarySet[field]; !ok || len(values) == 0 {
+					continue
+				}
+				if exclude == nil {
+					exclude = make(map[string][]string)
+				}
+				exclude[field] = values
+			}
+		}
 		config.Resource = append(config.Resource, TimeGraphResourceConfig{
-			Name:  cmdb.Resource(resourceType),
-			Index: append(cmdb.Index(nil), primaryKeys...),
-			Info:  info,
+			Name:    cmdb.Resource(resourceType),
+			Index:   append(cmdb.Index(nil), primaryKeys...),
+			Info:    info,
+			Exclude: exclude,
 		})
 	}
 

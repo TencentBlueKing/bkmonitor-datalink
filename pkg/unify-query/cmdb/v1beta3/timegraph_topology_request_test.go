@@ -279,7 +279,8 @@ func TestTopologyRelationGroups(t *testing.T) {
 	serviceCall := builtinRelationNames(func(d *relation.RelationDefinition) bool {
 		return d.Category == string(relation.RelationCategoryDynamic)
 	})
-	require.Len(t, belongTo, 17)
+	// 含 pod_with_pod_owner（Pod 的直接 owner，取自 kube_pod_info）。
+	require.Len(t, belongTo, 18)
 	require.Len(t, serviceCall, 6)
 	for _, tc := range []struct {
 		name    string

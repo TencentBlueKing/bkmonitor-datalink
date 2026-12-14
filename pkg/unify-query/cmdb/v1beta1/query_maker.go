@@ -11,7 +11,7 @@ package v1beta1
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/cmdb"
@@ -114,7 +114,8 @@ func (q *QueryFactory) MakeQueryTs() (*structured.QueryTs, error) {
 	}, nil
 }
 
-func (q *QueryFactory) buildConditionFields(allIndex []string, indexMatcher, expandMatcher cmdb.Matcher) structured.Conditions {
+// buildConditionFields 给出主键的等于条件，未给值的主键要求非空，并排除 resources 中该字段表示缺失的取值。
+func (q *QueryFactory) buildConditionFields(allIndex []string, indexMatcher, expandMatcher cmdb.Matcher, resources ...cmdb.Resource) structured.Conditions {
 	eqMatcher := make(cmdb.Matcher)
 	neMatcher := make(cmdb.Matcher)
 	for _, i := range allIndex {
@@ -131,7 +132,16 @@ func (q *QueryFactory) buildConditionFields(allIndex []string, indexMatcher, exp
 
 	fieldList := make([]structured.ConditionField, 0, len(eqMatcher)+len(neMatcher))
 	fieldList = append(fieldList, q.matcherToConditionFields(eqMatcher, structured.ConditionEqual)...)
-	fieldList = append(fieldList, q.matcherToConditionFields(neMatcher, structured.ConditionNotEqual)...)
+	for _, field := range q.matcherToConditionFields(neMatcher, structured.ConditionNotEqual) {
+		for _, resource := range resources {
+			for _, value := range ResourcesExcludeValues(resource, field.DimensionName) {
+				if !slices.Contains(field.Value, value) {
+					field.Value = append(field.Value, value)
+				}
+			}
+		}
+		fieldList = append(fieldList, field)
+	}
 
 	if len(fieldList) == 0 {
 		return structured.Conditions{}
@@ -199,7 +209,7 @@ func (q *QueryFactory) buildInfoQuery(resource cmdb.Resource, indexMatcher, expa
 		}
 	}
 
-	query.Conditions = q.buildConditionFields(allIndex, indexMatcher, expandMatcher)
+	query.Conditions = q.buildConditionFields(allIndex, indexMatcher, expandMatcher, resource)
 	q.index++
 	return query, err
 }
@@ -211,9 +221,7 @@ func (q *QueryFactory) buildRelationQueries(path cmdb.Relation) (queries []*stru
 
 	source, target := path.V[0], path.V[1]
 
-	resources := []string{string(source), string(target)}
-	sort.Strings(resources)
-	field := fmt.Sprintf("%s_relation", strings.Join(resources, "_with_"))
+	field := RelationMetric(source, target)
 
 	ref := string(rune(ascii + q.index))
 
@@ -229,7 +237,7 @@ func (q *QueryFactory) buildRelationQueries(path cmdb.Relation) (queries []*stru
 		}
 	}
 
-	query.Conditions = q.buildConditionFields(ResourcesIndex(source, target), q.IndexMatcher, nil)
+	query.Conditions = q.buildConditionFields(ResourcesIndex(source, target), q.IndexMatcher, nil, source, target)
 	queries = append(queries, query)
 	q.index++
 

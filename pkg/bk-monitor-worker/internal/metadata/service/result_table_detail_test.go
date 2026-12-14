@@ -23,6 +23,7 @@ import (
 
 	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/redis"
@@ -85,6 +86,18 @@ func setupResultTableDetailMySQL(t *testing.T) *gorm.DB {
 func execResultTableDetailSQL(t *testing.T, db *gorm.DB, query string, args ...any) {
 	t.Helper()
 	require.NoError(t, db.Exec(query, args...).Error)
+}
+
+func TestResultTableRouteMetaVirtualLabels(t *testing.T) {
+	originLabel := "origin"
+	origin := resulttable.ResultTable{DataLabel: &originLabel, Labels: []byte(`{"scene":"log"}`)}
+	for _, raw := range []string{"", "null", "{}"} {
+		dataLabel, labels := resultTableRouteMeta(resulttable.ResultTable{Labels: []byte(raw)}, origin)
+		assert.Equal(t, originLabel, dataLabel)
+		assert.Equal(t, map[string]any{}, labels, "labels=%q", raw)
+	}
+	_, labels := resultTableRouteMeta(origin, origin)
+	assert.Equal(t, map[string]any{"scene": "log"}, labels)
 }
 
 func TestLogTableIDDetailWriteResults(t *testing.T) {

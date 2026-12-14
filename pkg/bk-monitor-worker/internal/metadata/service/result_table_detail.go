@@ -794,21 +794,14 @@ func loadResultTableDetailClusterMap(
 	return result, nil
 }
 
-// resultTableRouteMeta 优先保留当前（可能是虚拟）RT 的元数据，仅在空值时回退 origin，
-// 并保证返回的 labels 始终是非 nil map。
+// resultTableRouteMeta 仅允许 data_label 回退到实体表。场景检索按 labels 选表，
+// 虚拟表继承实体表的 labels 会导致同一物理表重复命中。
 func resultTableRouteMeta(current, origin resulttable.ResultTable) (string, map[string]any) {
 	dataLabel := resultTableDataLabel(current.DataLabel)
 	if dataLabel == "" {
 		dataLabel = resultTableDataLabel(origin.DataLabel)
 	}
-	labels := normalizeResultTableLabels(current.TableId, current.Labels)
-	if len(labels) == 0 {
-		labels = normalizeResultTableLabels(origin.TableId, origin.Labels)
-	}
-	if labels == nil {
-		labels = map[string]any{}
-	}
-	return dataLabel, labels
+	return dataLabel, normalizeResultTableLabels(current.TableId, current.Labels)
 }
 
 // storageRecordEnableTimestamp 将历史兼容的空启用时间统一映射为 Unix 0。

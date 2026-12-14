@@ -75,6 +75,7 @@ func (source *Source) PlannedExecution(ctx context.Context, contract execution.F
 	if err != nil {
 		return execution.InternalExecutionHeader{}, nil, fmt.Errorf("alarmd access: resolve frozen plan: %w", err)
 	}
+	frozen.Skips = source.planSkips(ctx, contract, frozen, false)
 	prepared, err := prepare(contract, frozen, source.config.MinReadyDelay, false, source.config.LiveReserve)
 	if err != nil {
 		return execution.InternalExecutionHeader{}, nil, err
@@ -101,6 +102,10 @@ func (source *Source) executeSupplement(
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, fmt.Errorf("alarmd access: resolve frozen plan: %w", err)
 	}
+	// The Plans the Slot's read skipped for a table's salt switchover are skipped here too: a late series of one is not
+	// evaluated at the Slot's time on a read reaching across the switchover (016 section 5.7). The Slot's attempt
+	// counted the decision; this takes it uncounted.
+	frozen.Skips = source.planSkips(ctx, request.Contract, frozen, false)
 	prepared, err := prepare(request.Contract, frozen, source.config.MinReadyDelay, false, source.config.LiveReserve)
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, err

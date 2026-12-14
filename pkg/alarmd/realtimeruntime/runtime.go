@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/detect"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 )
@@ -87,6 +89,38 @@ const (
 // RefreshResults is the closed set of refresh results.
 func RefreshResults() []string { return []string{RefreshOK, RefreshFailed} }
 
+// Why a piece of a group split by salt reads more partitions than its own for a window (016 section 4), and what the
+// first refresh of one reading its whole topic found, the closed set SaltWidenReasons lists: whole_topic, the process
+// knew no P of the topic before - started since, or the topic's first group split by salt - and reads every partition;
+// previous_partitions, it knew another P, and reads that P's partitions of the piece beside its own; partitions_mismatch,
+// reading the whole topic, its shared reader listed another number of partitions than the piece's P.
+const (
+	SaltWidenWholeTopic         = "whole_topic"
+	SaltWidenPreviousPartitions = "previous_partitions"
+	SaltWidenPartitionsMismatch = "partitions_mismatch"
+)
+
+// SaltWidenReasons is the closed set of why a piece of a group split by salt reads more than its own partitions.
+func SaltWidenReasons() []string {
+	return []string{SaltWidenWholeTopic, SaltWidenPreviousPartitions, SaltWidenPartitionsMismatch}
+}
+
+// saltWidenWindow is how long past the moment a piece of a group split by salt was put on its topic it reads more than
+// its own partitions, the rows its salts were written to before the topic's P was what it is still to read: the larger
+// of L and the 61 s a writer takes to move to the new P, its periods up to then committed.
+const saltWidenWindow = 61 * time.Second
+
+// saltWiden is a piece's window of reading more than its own partitions: from since, every partition when whole,
+// otherwise extra beside its own; ended once its group committed past since and the window. checked is whether the
+// partitions its shared reader lists were compared with its P.
+type saltWiden struct {
+	since   time.Time
+	whole   bool
+	extra   []int32
+	ended   bool
+	checked bool
+}
+
 // ErrClusterUnconfigured is a group's holding refused for the cluster its channel names: not one the worker is
 // configured with, so no reader of it can be opened, and retrying opens none.
 var ErrClusterUnconfigured = errors.New("alarmd realtimeruntime: the realtime input cluster is not configured")
@@ -102,6 +136,9 @@ const (
 	// PointNotOwned: the point's series is another piece's of a split group (016 B9 section 5), a piece this worker
 	// does not hold; counted once a split group.
 	PointNotOwned = "not_owned"
+	// PointSaltInvalid: the point of a group split by salt (016 section 4) has no salt, or one outside 0 to 127: no
+	// piece of the split holds it. Counted once a split group.
+	PointSaltInvalid = "salt_invalid"
 	// PointTargetRejected: the admission chain the point stream runs turns its series away - every filter of it: the
 	// group's monitoring target where facts the point has decide it, and its host's status (monitoring disabled).
 	PointTargetRejected = "target_rejected"
@@ -113,12 +150,12 @@ const (
 
 // PointOutcomes is the closed set of point outcomes: the buckets' (realtimeperiod.AddResults) and the runtime's.
 func PointOutcomes() []string {
-	outcomes := make([]string, 0, len(realtimeperiod.AddResults())+5)
+	outcomes := make([]string, 0, len(realtimeperiod.AddResults())+6)
 	for _, result := range realtimeperiod.AddResults() {
 		outcomes = append(outcomes, string(result))
 	}
-	return append(outcomes, PointNotReferenced, PointNotOwned, PointTargetRejected, PointConditionRejected,
-		PointDimensionsConflict)
+	return append(outcomes, PointNotReferenced, PointNotOwned, PointSaltInvalid, PointTargetRejected,
+		PointConditionRejected, PointDimensionsConflict)
 }
 
 // The steps a holding waits at (Waiting.Step).
@@ -168,7 +205,25 @@ type TopicReader interface {
 	Progress(now time.Time, freshness time.Duration) map[int32]realtimeinput.PartitionProgress
 	// RefreshPartitions lists the topic's partitions, reads any new one, and confirms each read partition's end.
 	RefreshPartitions() error
+	// SetPartitions has the reader read only want's partitions from its next refresh, nil for every one
+	// (realtimeinput.Reader.SetPartitions).
+	SetPartitions(want map[int32]bool)
+	// ListedPartitions is how many partitions the topic listed at the last refresh, zero before one.
+	ListedPartitions() int32
+	// ForgetDecodeGaps lets go of the partitions' decode gaps that ended at or before before.
+	ForgetDecodeGaps(before time.Time)
+	// DecodeFailing is how the topic has failed to decode since a message of it last did, and whether that is past the
+	// bounds at now (realtimeinput.Reader.DecodeFailing).
+	DecodeFailing(now time.Time) (realtimeinput.DecodeFailing, bool)
 	Close() error
+}
+
+// TopicDecodeFailing is a topic of the runtime whose shared reader has failed to decode every message since one last
+// did, past the bounds (realtimeinput.DecodeFailing).
+type TopicDecodeFailing struct {
+	Cluster string
+	Topic   string
+	realtimeinput.DecodeFailing
 }
 
 // CatchUpReader is a catch-up of a topic's partitions for a group taken over while the topic's shared reader reads
@@ -185,7 +240,7 @@ type CatchUpReader interface {
 // OpenCatchUp opens a catch-up of cluster's topic for one group: each partition of stops read from from up to its
 // position, each message handed to handle.
 type OpenCatchUp func(cluster, topic string, from time.Time, stops map[int32]realtimeinput.Position,
-	handle func(realtimeinput.Message)) (CatchUpReader, error)
+	decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (CatchUpReader, error)
 
 // The results a catch-up comes to (alarmd_realtime_catchups_total). The set is closed.
 const (
@@ -211,7 +266,7 @@ type CoverageGapLine struct {
 
 // OpenReader opens a reader of cluster's topic, its partitions placed by from as it reads them, handing each message to
 // handle from one goroutine per partition.
-type OpenReader func(cluster, topic string, from func() time.Time, handle func(realtimeinput.Message)) (TopicReader, error)
+type OpenReader func(cluster, topic string, from func() time.Time, decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (TopicReader, error)
 
 // Admission is the worker's admission chain (admission.Chain): the CMDB facts a point's series is enriched with and the
 // filters its group's target is judged by.
@@ -291,6 +346,9 @@ type Config struct {
 	ObserveCatchUp func(result string)
 	ObserveGap     func(CoverageGapLine)
 	ObserveRefresh func(result string)
+	// ObserveSaltWiden counts a piece of a group split by salt reading more than its own partitions, by why
+	// (SaltWidenReasons).
+	ObserveSaltWiden func(reason string)
 	// Now is the clock; zero is time.Now.
 	Now func() time.Time
 }
@@ -359,6 +417,167 @@ type topic struct {
 	// Under the runtime's lock.
 	running int
 	waiting []*catchUp
+	// partitions is the P of the last group split by salt put on the topic in this process, zero for none: what a
+	// piece put on it next knows the rows of its salts were written by (016 section 4). Under the runtime's lock.
+	partitions int32
+	// salted and unsalted are the rows its readers handed over with a bk_salt and without, since the process started.
+	salted, unsalted atomic.Uint64
+	// schemas are the schemas its messages were written by, for its metric fields (MetricFields).
+	schemas metricSchemas
+}
+
+// metricSchemas is the schemas a host basic topic's messages were written by, over the window now and the one before
+// (MetricFieldsWindow): a window ends once MetricFieldsWindow has passed since it began, the one before it then
+// forgotten. A window over with no message read begins again instead: a quiet stretch keeps the schemas read last, so
+// the first message after it is read beside them, not in their place.
+type metricSchemas struct {
+	mu                sync.Mutex
+	began             time.Time
+	current, previous map[*realtimeinput.BasereportSchema]struct{}
+}
+
+// saw takes a message's schema, read at now.
+func (schemas *metricSchemas) saw(schema *realtimeinput.BasereportSchema, now time.Time) {
+	schemas.mu.Lock()
+	defer schemas.mu.Unlock()
+	schemas.turn(now)
+	if schemas.current == nil {
+		schemas.current = map[*realtimeinput.BasereportSchema]struct{}{}
+	}
+	schemas.current[schema] = struct{}{}
+}
+
+// turn ends the window now if it is over. Under the lock.
+func (schemas *metricSchemas) turn(now time.Time) {
+	switch {
+	case schemas.began.IsZero():
+		schemas.began = now
+	case now.Sub(schemas.began) < MetricFieldsWindow:
+	case len(schemas.current) == 0:
+		schemas.began = now
+	default:
+		schemas.previous, schemas.current, schemas.began = schemas.current, nil, now
+	}
+}
+
+// fields is the fields every schema of the two windows reads as a metric, sorted; false before a schema is read.
+func (schemas *metricSchemas) fields(now time.Time) ([]string, bool) {
+	schemas.mu.Lock()
+	defer schemas.mu.Unlock()
+	schemas.turn(now)
+	var common map[string]int
+	read := 0
+	for _, window := range []map[*realtimeinput.BasereportSchema]struct{}{schemas.previous, schemas.current} {
+		for schema := range window {
+			if common == nil {
+				common = make(map[string]int, len(schema.MetricFields))
+			}
+			read++
+			for _, field := range schema.MetricFields {
+				common[field]++
+			}
+		}
+	}
+	if read == 0 {
+		return nil, false
+	}
+	// A schema of both windows is counted twice: a field is every schema's where it is counted as often as they are.
+	fields := []string{}
+	for field, count := range common {
+		if count == read {
+			fields = append(fields, field)
+		}
+	}
+	sort.Strings(fields)
+	return fields, true
+}
+
+// TopicSalt is what the runtime read of a topic, for the Leader to split a group by salt on (016 section 4): the
+// partitions its shared reader lists, and the rows handed over with a salt and without, since the process started.
+type TopicSalt struct {
+	Cluster    string
+	Topic      string
+	Partitions int32
+	Salted     uint64
+	Unsalted   uint64
+}
+
+// MetricFieldsWindow is the window a host basic topic's metric fields are read over: a field is one while every schema
+// seen in the last window and the one before reads it as a metric, so schemas that take turns on a topic leave out
+// what any of them cannot give, and a schema put right has a whole window clean before its field is one again. A
+// Leader reads the workers' registrations once a source round, a minute.
+const MetricFieldsWindow = time.Minute
+
+// MetricFieldsMax is the most metric fields a topic is reported with: more are not reported
+// (ownership.RealtimeMetricFieldsTooMany).
+const MetricFieldsMax = 512
+
+// TopicMetricFields is what the runtime read of a host basic topic's schemas (MetricFieldsWindow): the fields every one
+// reads as a metric, sorted, or why none are reported - Omitted, too many.
+type TopicMetricFields struct {
+	Cluster string
+	Topic   string
+	Fields  []string
+	Omitted string
+}
+
+// MetricFields is, for each host basic topic the runtime has read a message of, the fields its schemas read as a
+// metric (TopicMetricFields), by cluster and topic.
+func (runtime *Runtime) MetricFields() []TopicMetricFields {
+	runtime.mu.Lock()
+	reads := make([]*topic, 0, len(runtime.topics))
+	for _, read := range runtime.topics {
+		if read.kind == contract.RealtimeSourceBasereport {
+			reads = append(reads, read)
+		}
+	}
+	runtime.mu.Unlock()
+	now := runtime.config.Now()
+	var out []TopicMetricFields
+	for _, read := range reads {
+		fields, known := read.schemas.fields(now)
+		if !known {
+			continue
+		}
+		reading := TopicMetricFields{Cluster: read.key.cluster, Topic: read.key.topic, Fields: fields}
+		if len(fields) > MetricFieldsMax {
+			reading.Fields, reading.Omitted = nil, ownership.RealtimeMetricFieldsTooMany
+		}
+		out = append(out, reading)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Cluster != out[j].Cluster {
+			return out[i].Cluster < out[j].Cluster
+		}
+		return out[i].Topic < out[j].Topic
+	})
+	return out
+}
+
+// SaltReadings is what the runtime read of each topic it reads, by cluster and topic.
+func (runtime *Runtime) SaltReadings() []TopicSalt {
+	runtime.mu.Lock()
+	reads := make([]*topic, 0, len(runtime.topics))
+	for _, read := range runtime.topics {
+		reads = append(reads, read)
+	}
+	runtime.mu.Unlock()
+	out := make([]TopicSalt, 0, len(reads))
+	for _, read := range reads {
+		reading := TopicSalt{Cluster: read.key.cluster, Topic: read.key.topic, Salted: read.salted.Load(),
+			Unsalted: read.unsalted.Load()}
+		if shared := read.shared.Load(); shared != nil {
+			reading.Partitions = shared.ListedPartitions()
+		}
+		out = append(out, reading)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Cluster != out[j].Cluster {
+			return out[i].Cluster < out[j].Cluster
+		}
+		return out[i].Topic < out[j].Topic
+	})
+	return out
 }
 
 type sharedReader struct{ TopicReader }
@@ -373,11 +592,162 @@ type readers struct {
 }
 
 // dispatched is one entry a topic's points are handed to: a group that is no piece, or the pieces of one split group
-// held here by index, of count, a point's piece found once for them all.
+// held here by index, of count, split by dimension, a point's piece found once for them all.
 type dispatched struct {
-	group  *heldGroup
-	count  int
-	pieces map[int]*heldGroup
+	group     *heldGroup
+	dimension string
+	count     int
+	pieces    map[int]*heldGroup
+}
+
+// decoderOf is how a topic of kind is decoded for the readers on gives at each message: a host basic table's by its
+// schema (realtimeinput.DecodeBasereport), for the fields those readers read, which is what most of its wide rows are
+// skipped by; every other kind's as inner messages.
+func decoderOf(kind string, on func() *readers, seen func(*realtimeinput.BasereportSchema)) realtimeinput.Decoder {
+	if kind != contract.RealtimeSourceBasereport {
+		return realtimeinput.InnerDecoder
+	}
+	return realtimeinput.Decoder{Name: realtimeinput.DecoderBasereport, Decode: func(value []byte) ([]realtimeinput.Row, error) {
+		readers := on()
+		return realtimeinput.DecodeBasereportSeen(value, func(field string) bool {
+			if readers == nil {
+				return false
+			}
+			_, referenced := readers.metrics[field]
+			return referenced
+		}, seen)
+	}}
+}
+
+// sawSchema is what a decoder of read tells the schema of each message it reads to (metricSchemas).
+func (runtime *Runtime) sawSchema(read *topic) func(*realtimeinput.BasereportSchema) {
+	return func(schema *realtimeinput.BasereportSchema) { read.schemas.saw(schema, runtime.config.Now()) }
+}
+
+// partitions is the partitions the groups read, for their topic's shared reader (TopicReader.SetPartitions): those of
+// each piece of a group split by salt (heldGroup.partitions), and nil - every one - where a group reads them all.
+func (on *readers) partitions() map[int32]bool {
+	if len(on.groups) == 0 {
+		return nil
+	}
+	want := map[int32]bool{}
+	for _, group := range on.groups {
+		own := group.partitions()
+		if own == nil {
+			return nil
+		}
+		for _, partition := range own {
+			want[partition] = true
+		}
+	}
+	return want
+}
+
+// partitions is the partitions of its topic a group reads: for a piece of a group split by salt whose topic's
+// partitions it knows, those its salts are written to (execution.SaltPartitions), and in its widening window every
+// partition, or another P's of its salts beside; nil - every one - for any other.
+func (group *heldGroup) partitions() []int32 {
+	if group.piece.Dimension != execution.SaltDimension || group.facts.Realtime == nil {
+		return nil
+	}
+	own := execution.SaltPartitions(group.piece.Index, group.piece.Count, int(group.facts.Realtime.Partitions))
+	if own == nil {
+		return nil
+	}
+	group.mu.Lock()
+	widen := group.widen
+	var whole bool
+	var extra []int32
+	if widen != nil && !widen.ended {
+		whole, extra = widen.whole, widen.extra
+	}
+	group.mu.Unlock()
+	if whole {
+		return nil
+	}
+	if len(extra) == 0 {
+		return own
+	}
+	union := append(append([]int32(nil), own...), extra...)
+	slices.Sort(union)
+	return slices.Compact(union)
+}
+
+// widen opens group's window of reading more than its own partitions as it is put on read (016 section 4): a piece of
+// a group split by salt reads every partition when the process knows no P of the topic before - the rows of its
+// salts may sit in any partition the writer used, and Kafka's partitions are only ever added to - and the previous
+// P's partitions of its salts beside its own when it knows another; reading more is read only, never claimed, since a
+// piece claims its own salts alone (pieceOf). A piece put on a topic of its own P, or that has a window from its
+// holding before, opens none. Called under the runtime's lock.
+func (runtime *Runtime) widen(read *topic, group *heldGroup) {
+	if group.partitions() == nil || group.widen != nil {
+		if p := group.facts.Realtime; group.piece.Dimension == execution.SaltDimension && p != nil && p.Partitions > 0 {
+			read.partitions = p.Partitions
+		}
+		return
+	}
+	partitions := group.facts.Realtime.Partitions
+	previous := read.partitions
+	read.partitions = partitions
+	switch {
+	case previous == 0:
+		group.widen = &saltWiden{since: runtime.config.Now(), whole: true}
+		runtime.observeSaltWiden(SaltWidenWholeTopic)
+	case previous != partitions:
+		group.widen = &saltWiden{since: runtime.config.Now(),
+			extra: execution.SaltPartitions(group.piece.Index, group.piece.Count, int(previous))}
+		runtime.observeSaltWiden(SaltWidenPreviousPartitions)
+	}
+}
+
+// narrow ends the widening window of each piece on read whose group has committed past the window: every period
+// starting before it closed, what the extra partitions held of it read.
+func (runtime *Runtime) narrow(read *topic) {
+	for _, group := range read.groups.Load().groups {
+		group.mu.Lock()
+		widen := group.widen
+		group.mu.Unlock()
+		if widen == nil {
+			continue
+		}
+		from, held := runtime.config.Buckets.UncommittedFrom(group.queryGroup)
+		group.mu.Lock()
+		if held && !widen.ended && !from.Before(widen.since.Add(saltWidenWindow)) {
+			widen.ended = true
+		}
+		group.mu.Unlock()
+	}
+}
+
+// checkWholeTopic compares, once a window, the partitions the shared reader lists with the P of each piece reading the
+// whole topic for its window, counting partitions_mismatch where they differ: a topic whose partitions were added to
+// as the process started.
+func (runtime *Runtime) checkWholeTopic(read *topic, shared TopicReader) {
+	var listed int
+	for _, group := range read.groups.Load().groups {
+		group.mu.Lock()
+		widen := group.widen
+		check := widen != nil && widen.whole && !widen.ended && !widen.checked
+		if check {
+			widen.checked = true
+		}
+		group.mu.Unlock()
+		if !check {
+			continue
+		}
+		if listed == 0 {
+			listed = len(shared.Progress(runtime.config.Now(), runtime.config.Freshness))
+		}
+		if listed > 0 && int32(listed) != group.facts.Realtime.Partitions {
+			runtime.observeSaltWiden(SaltWidenPartitionsMismatch)
+		}
+	}
+}
+
+func (runtime *Runtime) observeSaltWiden(reason string) {
+	if runtime.config.ObserveSaltWiden != nil {
+		runtime.config.ObserveSaltWiden(reason)
+	}
 }
 
 // readersOf is the readers of groups: the metrics they read, and the dispatch of their points.
@@ -396,7 +766,8 @@ func readersOf(groups []*heldGroup) *readers {
 		if !seen {
 			at = len(on.dispatch)
 			splits[group.split] = at
-			on.dispatch = append(on.dispatch, dispatched{count: group.piece.Count, pieces: map[int]*heldGroup{}})
+			on.dispatch = append(on.dispatch, dispatched{dimension: group.piece.Dimension, count: group.piece.Count,
+				pieces: map[int]*heldGroup{}})
 		}
 		on.dispatch[at].pieces[group.piece.Index] = group
 	}
@@ -415,9 +786,13 @@ type heldGroup struct {
 	byMetric        map[string][]*heldPlan
 	// catchUp is its catch-up, set before it is published on a topic its reader already reads; nil otherwise.
 	catchUp *catchUp
-	// carried are the coverage gaps its catch-up left it, by partition.
-	mu      sync.Mutex
-	carried map[int32][]realtimeinput.CoverageGap
+	// carried are the coverage gaps its catch-up left it, and carriedDecode the decode gaps of what its catch-up read,
+	// by partition; a refresh lets go of the decode gaps it has committed past.
+	mu            sync.Mutex
+	carried       map[int32][]realtimeinput.CoverageGap
+	carriedDecode map[int32][]realtimeinput.CoverageGap
+	// widen is its window of reading more than its own partitions, a piece of a group split by salt; nil for none.
+	widen *saltWiden
 }
 
 // catchUp is a group's catch-up (016 B6 section 3): from its start, up to where each partition stood as it registered
@@ -702,13 +1077,90 @@ func (runtime *Runtime) Refresh() {
 			continue
 		}
 		result := RefreshOK
+		runtime.narrow(read)
+		shared.SetPartitions(read.groups.Load().partitions())
 		if err := shared.RefreshPartitions(); err != nil {
 			result = RefreshFailed
 		}
+		runtime.checkWholeTopic(read, shared)
+		runtime.forgetDecodeGaps(read, shared)
 		if runtime.config.ObserveRefresh != nil {
 			runtime.config.ObserveRefresh(result)
 		}
 	}
+}
+
+// DecodeFailing is the runtime's topics failing to decode now, by cluster and topic: what the worker reports, so the
+// Leader polls their items (016 section 5.6).
+func (runtime *Runtime) DecodeFailing() []TopicDecodeFailing {
+	runtime.mu.Lock()
+	reads := make([]*topic, 0, len(runtime.topics))
+	for _, read := range runtime.topics {
+		reads = append(reads, read)
+	}
+	runtime.mu.Unlock()
+	now := runtime.config.Now()
+	var out []TopicDecodeFailing
+	for _, read := range reads {
+		shared := read.shared.Load()
+		if shared == nil {
+			continue
+		}
+		if failing, past := shared.DecodeFailing(now); past {
+			out = append(out, TopicDecodeFailing{Cluster: read.key.cluster, Topic: read.key.topic, DecodeFailing: failing})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Cluster != out[j].Cluster {
+			return out[i].Cluster < out[j].Cluster
+		}
+		return out[i].Topic < out[j].Topic
+	})
+	return out
+}
+
+// forgetDecodeGaps lets the shared reader of read go of its decode gaps that ended at or before the first period not
+// committed of the groups reading it, the earliest of them, and each group go of its carried ones that ended at or before
+// its own: none can be within a period still to be read. A group the buckets do not hold - let go of there as it is let
+// go of here, the groups read before - counts from the period its holding read from, and keeps its carried gaps.
+func (runtime *Runtime) forgetDecodeGaps(read *topic, shared TopicReader) {
+	var earliest time.Time
+	for _, group := range read.groups.Load().groups {
+		from, held := runtime.config.Buckets.UncommittedFrom(group.queryGroup)
+		if !held {
+			from = group.uncommittedFrom
+		}
+		if earliest.IsZero() || from.Before(earliest) {
+			earliest = from
+		}
+		if !held {
+			continue
+		}
+		group.mu.Lock()
+		for partition, gaps := range group.carriedDecode {
+			if gaps = realtimeinput.ForgetGaps(gaps, from); len(gaps) == 0 {
+				delete(group.carriedDecode, partition)
+			} else {
+				group.carriedDecode[partition] = gaps
+			}
+		}
+		group.mu.Unlock()
+	}
+	if !earliest.IsZero() {
+		shared.ForgetDecodeGaps(earliest)
+	}
+}
+
+// copiedGaps is a copy of gaps, by partition; nil for none.
+func copiedGaps(gaps map[int32][]realtimeinput.CoverageGap) map[int32][]realtimeinput.CoverageGap {
+	if len(gaps) == 0 {
+		return nil
+	}
+	out := make(map[int32][]realtimeinput.CoverageGap, len(gaps))
+	for partition, list := range gaps {
+		out[partition] = append([]realtimeinput.CoverageGap(nil), list...)
+	}
+	return out
 }
 
 // Run refreshes the readers every RefreshInterval and compares the holdings no Slot compared with, a quarter of
@@ -782,12 +1234,8 @@ func (runtime *Runtime) reviseSteps(queryGroup execution.QueryGroupIdentity, cur
 		}
 		if before != nil {
 			before.mu.Lock()
-			if len(before.carried) > 0 {
-				group.carried = make(map[int32][]realtimeinput.CoverageGap, len(before.carried))
-				for partition, gaps := range before.carried {
-					group.carried[partition] = append([]realtimeinput.CoverageGap(nil), gaps...)
-				}
-			}
+			group.carried, group.carriedDecode = copiedGaps(before.carried), copiedGaps(before.carriedDecode)
+			group.widen = before.widen
 			before.mu.Unlock()
 		}
 		read.put(queryGroup, group)
@@ -1073,29 +1521,30 @@ func (runtime *Runtime) heldPlans(queryGroup execution.QueryGroupIdentity, froze
 		plans = append(plans, realtimeperiod.HeldPlan{Identity: due.Identity, Revision: revision, Metric: item.Metric,
 			Levels: compiled.Levels().Len(), Judge: realtimeperiod.DetectJudge{Evaluator: runtime.config.Detect, Prepared: prepared},
 			Compiled: compiled, Facts: facts})
-		group.byMetric[item.Metric] = append(group.byMetric[item.Metric], &heldPlan{identity: due.Identity, facts: facts,
+		group.byMetric[item.Field()] = append(group.byMetric[item.Field()], &heldPlan{identity: due.Identity, facts: facts,
 			conditions: conditions, target: targetContext(due)})
 	}
 	if len(frozen.DuePlans) > 0 {
 		// The Plans of a piece are its split group's, each frozen with the piece's ShardRef, and read by its facts.
 		first := frozen.DuePlans[0]
-		if first.Shard.Dimension == execution.SeriesHashDimension && first.Shard.Count > 1 {
+		if (first.Shard.Dimension == execution.SeriesHashDimension || first.Shard.Dimension == execution.SaltDimension) &&
+			first.Shard.Count > 1 {
 			group.piece, group.facts = first.Shard, input.Facts[first.Identity]
-			group.split = splitOf(frozen.DuePlans, first.Shard.Count)
+			group.split = splitOf(frozen.DuePlans, first.Shard)
 		}
 	}
 	return plans, group, nil
 }
 
-// splitOf names the split group of a piece's Plans: the Plans, in order, and how many pieces - the pieces of one
-// split hold the same Plans, and a split into another count is another.
-func splitOf(plans []execution.DuePlan, count int) string {
+// splitOf names the split group of a piece's Plans: the Plans, in order, its dimension and how many pieces - the
+// pieces of one split hold the same Plans, and a split by another dimension or into another count is another.
+func splitOf(plans []execution.DuePlan, piece execution.ShardRef) string {
 	names := make([]string, 0, len(plans))
 	for _, due := range plans {
 		names = append(names, due.Identity.TenantID+"/"+due.Identity.BusinessID+"/"+due.Identity.StrategyID)
 	}
 	sort.Strings(names)
-	return strings.Join(names, ";") + "#" + strconv.Itoa(count)
+	return strings.Join(names, ";") + "#" + piece.Dimension + "/" + strconv.Itoa(piece.Count)
 }
 
 // targetContext is what the admission chain judges a point of due by: its identity and its monitoring target where
@@ -1184,6 +1633,7 @@ func (runtime *Runtime) register(ctx context.Context, queryGroup execution.Query
 				if before := current.topic; before != nil && before != read {
 					unread = runtime.unpublish(before, queryGroup)
 				}
+				runtime.widen(read, group)
 				read.put(queryGroup, group)
 				current.topic = read
 				outcome = "published"
@@ -1199,6 +1649,16 @@ func (runtime *Runtime) register(ctx context.Context, queryGroup execution.Query
 			started := runtime.config.Now()
 			stops := read.reader.Register(publish)
 			wait = runtime.config.Now().Sub(started)
+			if own := group.partitions(); own != nil {
+				// A piece of a group split by salt catches up on the partitions it reads, and on no other.
+				kept := make(map[int32]realtimeinput.Position, len(own))
+				for _, partition := range own {
+					if stop, given := stops[partition]; given {
+						kept[partition] = stop
+					}
+				}
+				stops = kept
+			}
 			caught.mu.Lock()
 			caught.stops = stops
 			if len(stops) == 0 {
@@ -1209,7 +1669,7 @@ func (runtime *Runtime) register(ctx context.Context, queryGroup execution.Query
 		} else {
 			publish()
 			if outcome == "published" {
-				reader, err := runtime.config.OpenReader(key.cluster, key.topic, read.from,
+				reader, err := runtime.config.OpenReader(key.cluster, key.topic, read.from, decoderOf(read.kind, read.groups.Load, runtime.sawSchema(read)),
 					func(message realtimeinput.Message) { runtime.handle(read, message) })
 				if err != nil {
 					// Its reader never opened, so there is nothing to close: the topic is let go of with the group,

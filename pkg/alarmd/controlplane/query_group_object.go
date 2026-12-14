@@ -381,6 +381,17 @@ func planObjectsArePiecesOfASeriesHashSplit(plans []QueryGroupPlanObject) bool {
 	return false
 }
 
+// saltTableOfObject is the table of a Query Group whose Plans are pieces of one split by salt, as the salt input
+// names it (saltTableKey); empty for any other.
+func saltTableOfObject(object QueryGroupObject) string {
+	for _, plan := range object.Plans {
+		if execution.ShardOf(plan.Shard).Dimension == execution.SaltDimension {
+			return saltTableKey(object.QueryPlan)
+		}
+	}
+	return ""
+}
+
 // BuildOutputContext projects the rendering context out of a published Plan.
 func BuildOutputContext(plan FrozenPlan) OutputContextObject {
 	return OutputContextObject{

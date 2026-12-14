@@ -24,26 +24,31 @@ type CrossPieceIdentity struct {
 }
 
 // Validate refuses an identity that names no piece - a Plan not split has no group spanning pieces - and one of a
-// split other than by series hash: its pieces are named as SeriesHashShard names them (Pieces), and a piece cut by a
-// host key, which judges its groups in itself in this first stage (016 B9 section 6.2, item 1), would be read as N
-// pieces that never wrote.
+// split other than by series hash or by salt (JudgesAbsenceAcrossPieces): their pieces are named by their place
+// alone (Pieces), and a piece cut by a host key, which judges its groups in itself in this first stage (016 B9 section
+// 6.2, item 1), would be read as N pieces that never wrote.
 func (identity CrossPieceIdentity) Validate() error {
 	if identity.Shard.IsZero() {
 		return errors.New("alarmd execution: a cross-piece identity names a piece")
 	}
-	if identity.Shard.Dimension != SeriesHashDimension {
-		return fmt.Errorf("alarmd execution: a cross-piece identity is a piece of a %s split, not one cut by %s",
-			SeriesHashDimension, identity.Shard.Dimension)
+	if !JudgesAbsenceAcrossPieces(identity.Shard) {
+		return fmt.Errorf("alarmd execution: a cross-piece identity is a piece of a %s or %s split, not one cut by %s",
+			SeriesHashDimension, SaltDimension, identity.Shard.Dimension)
 	}
 	return identity.Shard.Validate()
 }
 
-// Pieces is the identity of each piece of identity's split, by index: what piece 0 reads to judge a period.
+// Pieces is the identity of each piece of identity's split, by index, named as its dimension names them -
+// SeriesHashShard or SaltShard: what piece 0 reads to judge a period.
 func (identity CrossPieceIdentity) Pieces() []CrossPieceIdentity {
+	piece := SeriesHashShard
+	if identity.Shard.Dimension == SaltDimension {
+		piece = SaltShard
+	}
 	pieces := make([]CrossPieceIdentity, identity.Shard.Count)
 	for index := range pieces {
 		pieces[index] = CrossPieceIdentity{Plan: identity.Plan, StateGeneration: identity.StateGeneration,
-			Shard: SeriesHashShard(index, identity.Shard.Count)}
+			Shard: piece(index, identity.Shard.Count)}
 	}
 	return pieces
 }

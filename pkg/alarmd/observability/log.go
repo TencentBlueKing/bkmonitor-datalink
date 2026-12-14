@@ -1050,6 +1050,8 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			slog.Int("rebalance_unplaceable", facts.Unplaceable),
 			slog.Int("rebalance_declined_everywhere", facts.DeclinedEverywhere),
 			slog.Int("rebalance_capability_held", facts.CapabilityHeld),
+			slog.Int("rebalance_refused", refusedTotal(facts.Refused)),
+			slog.Any("rebalance_refused_by", facts.Refused),
 			slog.Bool("rebalance_paused", facts.Paused),
 			slog.Float64("rebalance_paused_for_seconds", facts.PausedForSeconds),
 			slog.Bool("rebalance_owned_truncated", facts.Truncated),
@@ -1874,6 +1876,9 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 			slog.String("realtime_closed_by", facts.ClosedBy), slog.Int("realtime_series", facts.Series),
 			slog.Any("realtime_partial_plans", facts.PartialPlans), slog.Any("realtime_no_data_withheld", facts.NoDataWithheld),
 			slog.Int("realtime_repeats", facts.Repeats)}
+	case StageRealtimeEarlyFailed:
+		return []slog.Attr{slog.String("realtime_early_cause", facts.Detail), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.Int("realtime_repeats", facts.Repeats)}
 	case StageRealtimePieceSourceUnsettled:
 		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
 			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}
@@ -1881,4 +1886,13 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 		return []slog.Attr{slog.Int("realtime_merged_kept", facts.MergedKept), slog.Int("realtime_merged_dropped", facts.MergedDropped)}
 	}
 	return nil
+}
+
+// refusedTotal is the candidates a rebalance round refused, all reasons.
+func refusedTotal(refused map[string]int) int {
+	total := 0
+	for _, count := range refused {
+		total += count
+	}
+	return total
 }

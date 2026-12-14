@@ -140,6 +140,8 @@ type earlyRig struct {
 	results chan string
 	// latencies is each latency the writer was heard to count, by path.
 	latencies chan earlyLatency
+	// failures is each point the writer was heard to count judge_failed or refused_no_lease, and why.
+	failures chan realtimeperiod.EarlyFailure
 }
 
 // earlyLatency is one latency the early writer counted.
@@ -157,16 +159,24 @@ func newEarlyRig(t *testing.T, plans ...realtimeperiod.HeldPlan) *earlyRig {
 // uncommittedFrom: zero, none known committed.
 func newEarlyRigFrom(t *testing.T, uncommittedFrom time.Time, plans ...realtimeperiod.HeldPlan) *earlyRig {
 	t.Helper()
+	return newEarlyRigAt(t, func() time.Time { return earlyNow }, uncommittedFrom, plans...)
+}
+
+// newEarlyRigAt is newEarlyRigFrom, the writer on the clock now.
+func newEarlyRigAt(t *testing.T, now func() time.Time, uncommittedFrom time.Time, plans ...realtimeperiod.HeldPlan) *earlyRig {
+	t.Helper()
 	r := &earlyRig{leases: &earlyLeases{authority: earlyLease{deadline: earlyNow.Add(time.Minute)}, held: true},
-		judge: &earlyJudge{verdict: abnormalVerdict("early-event")}, results: make(chan string, 16), latencies: make(chan earlyLatency, 16)}
+		judge: &earlyJudge{verdict: abnormalVerdict("early-event")}, results: make(chan string, 16), latencies: make(chan earlyLatency, 16),
+		failures: make(chan realtimeperiod.EarlyFailure, 16)}
 	r.sink = &earlySink{leases: r.leases}
 	r.buckets = realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{EarlyQueue: 16})
 	if err := r.buckets.Hold(group, plans, 1<<20, uncommittedFrom); err != nil {
 		t.Fatal(err)
 	}
 	writer, err := realtimeperiod.NewEarlyWriter(r.buckets, realtimeperiod.EarlyWriterConfig{Leases: r.leases, Judge: r.judge,
-		Sink: r.sink, Now: func() time.Time { return earlyNow }, Observe: func(result string) { r.results <- result },
-		ObserveLatency: func(path string, latency time.Duration) { r.latencies <- earlyLatency{path, latency} }})
+		Sink: r.sink, Now: now, Observe: func(result string) { r.results <- result },
+		ObserveLatency: func(path string, latency time.Duration) { r.latencies <- earlyLatency{path, latency} },
+		ObserveFailure: func(failure realtimeperiod.EarlyFailure) { r.failures <- failure }})
 	if err != nil {
 		t.Fatal(err)
 	}

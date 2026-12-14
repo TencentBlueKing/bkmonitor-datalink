@@ -59,6 +59,9 @@ type catalogIndexEntry struct {
 	// Piece is a Query Group a piece of a realtime one split by series hash
 	// (ContentEntry.Piece).
 	Piece bool
+	// SaltTable is the table of a piece of a realtime one split by salt
+	// (ContentEntry.SaltTable).
+	SaltTable string
 }
 
 type catalogIndex struct {
@@ -108,7 +111,8 @@ func indexFromCatalog(catalog Catalog) (map[execution.QueryGroupIdentity]catalog
 		}
 		groups[group.Identity] = catalogIndexEntry{Group: group.Identity, Digest: digest, Plans: planKeys(group), QueryRevision: group.QueryPlan.QueryRevision,
 			ScheduleRevision: group.ScheduleRevision, Realtime: planObjectsCarryRealtime(object.Plans),
-			Split: planObjectsArePiecesDetectingNoData(object.Plans), Piece: planObjectsArePiecesOfASeriesHashSplit(object.Plans)}
+			Split: planObjectsArePiecesDetectingNoData(object.Plans), Piece: planObjectsArePiecesOfASeriesHashSplit(object.Plans),
+			SaltTable: saltTableOfObject(object)}
 	}
 	return groups, nil
 }
@@ -140,6 +144,12 @@ type ContentEntry struct {
 	// every ready worker to declare it; this keeps a piece off a worker that
 	// joins after, one rolled back among them.
 	Piece bool
+	// SaltTable is, for a Query Group whose Plans are pieces of one split by
+	// salt, its table as <tenant>|<table> in lower case; empty for any other.
+	// The Leader confirms to metadata that a table will turn salt off or
+	// change its key only once no published group of it is split by salt
+	// (016 section 4 item 9).
+	SaltTable string
 }
 
 // PublishedContent is a publication seen through the manifest and the
@@ -319,7 +329,7 @@ func contentFromManifest(
 		}
 		sort.Slice(refs, func(i, j int) bool { return lessPlanIdentity(refs[i].Plan, refs[j].Plan) })
 		content.Groups[entry.QueryGroup] = ContentEntry{Digest: entry.ObjectDigest, Plans: append([]execution.PlanKey(nil), indexed.Plans...), Refs: refs,
-			Realtime: indexed.Realtime, Split: indexed.Split, Piece: indexed.Piece}
+			Realtime: indexed.Realtime, Split: indexed.Split, Piece: indexed.Piece, SaltTable: indexed.SaltTable}
 	}
 	return content, nil
 }
@@ -386,7 +396,8 @@ func (repository *RedisCatalogRepository) ensureCatalogIndex(
 			}
 			ensured.entries[entry.QueryGroup] = catalogIndexEntry{Group: object.Identity, Digest: entry.ObjectDigest, Plans: plans, QueryRevision: object.QueryPlan.QueryRevision,
 				ScheduleRevision: object.ScheduleRevision, Realtime: planObjectsCarryRealtime(object.Plans),
-				Split: planObjectsArePiecesDetectingNoData(object.Plans), Piece: planObjectsArePiecesOfASeriesHashSplit(object.Plans)}
+				Split: planObjectsArePiecesDetectingNoData(object.Plans), Piece: planObjectsArePiecesOfASeriesHashSplit(object.Plans),
+				SaltTable: saltTableOfObject(object)}
 			repository.controlReads.index.misses.Add(1)
 		}
 	}

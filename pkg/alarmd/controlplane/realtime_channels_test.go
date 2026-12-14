@@ -173,7 +173,7 @@ func TestEachRecordIsRefusedByNameAndTheOthersStillRead(t *testing.T) {
 			r["refused_items"] = []any{map[string]any{"strategy_id": 1, "item_id": 1, "query_md5": "m"}}
 		}), controlplane.RealtimeChannelRecordMalformed},
 		{"another table shape", "system|v2.shape", with(func(r map[string]any) { r["schema_version"] = 2 }), controlplane.RealtimeChannelRecordSchemaVersionUnsupported},
-		{"unknown source kind", "system|basereport.kind", with(func(r map[string]any) { r["source_kind"] = "basereport" }), controlplane.RealtimeChannelRecordSourceKindUnsupported},
+		{"unknown source kind", "system|logs.kind", with(func(r map[string]any) { r["source_kind"] = "logs" }), controlplane.RealtimeChannelRecordSourceKindUnsupported},
 	}
 	hash := map[string]string{"__schema__": "1", sampleField: writer.Hash[sampleField]}
 	for _, tc := range cases {

@@ -48,7 +48,12 @@ const (
 
 type PhaseTwoControlConfig struct {
 	StrategyCachePrefix string `yaml:"strategy_cache_prefix"`
-	ProviderRoute       string `yaml:"provider_route"`
+	// SaltModeAcksKey is the whole key of the hash the Leader writes its confirmations in, on the strategy cache's
+	// connection, that metadata may turn a table's salt off or change its key (006 design 7.2 item 3): the deployment
+	// renders the one key for both, <strategy_cache_prefix>.salt_mode_acks. Empty, the Leader writes none and splits no
+	// group by salt, so turning salt off never waits on it.
+	SaltModeAcksKey string `yaml:"salt_mode_acks_key"`
+	ProviderRoute   string `yaml:"provider_route"`
 	// Timezone defaults to DefaultTimezone.
 	Timezone          string   `yaml:"timezone"`
 	RefreshInterval   Duration `yaml:"-"`
@@ -507,6 +512,9 @@ func (c PhaseTwoRuntimeConfig) validateControlSource() error {
 	}
 	if _, err := time.LoadLocation(c.Control.Timezone); err != nil {
 		return errors.New("phase_two control timezone is invalid")
+	}
+	if key := c.Control.SaltModeAcksKey; key != "" && !canonicalRedisPrefix(key) {
+		return errors.New("phase_two control salt_mode_acks_key must be canonical Redis text")
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
@@ -166,4 +167,52 @@ func (closed *realtimePeriodLines) forget(queryGroup execution.QueryGroupIdentit
 func sortedHas(sorted []string, value string) bool {
 	at := sort.SearchStrings(sorted, value)
 	return at < len(sorted) && sorted[at] == value
+}
+
+// earlyFailureLineEvery is how often a (result, cause) of an early point's failure writes a line.
+const earlyFailureLineEvery = time.Minute
+
+// realtimeEarlyFailureLines counts each early point the writer counted judge_failed or refused_no_lease by its cause
+// (alarmd_realtime_early_failures_total) and writes a line of it: the first of a result and cause in a minute, the
+// rest of that minute counted on the next line written for it (016 B5 section 9.5). The writer is one goroutine; the
+// lock is for a reader of the lines in a test.
+type realtimeEarlyFailureLines struct {
+	lines realtimeLines
+	now   func() time.Time
+
+	mu         sync.Mutex
+	written    map[[2]string]time.Time
+	suppressed map[[2]string]int
+}
+
+func newRealtimeEarlyFailureLines(lines realtimeLines, now func() time.Time) *realtimeEarlyFailureLines {
+	if now == nil {
+		now = time.Now
+	}
+	return &realtimeEarlyFailureLines{lines: lines, now: now, written: map[[2]string]time.Time{}, suppressed: map[[2]string]int{}}
+}
+
+// observe counts failure and writes its line when its (result, cause) has written none in the last minute.
+func (lines *realtimeEarlyFailureLines) observe(failure realtimeperiod.EarlyFailure) {
+	if lines == nil {
+		return
+	}
+	lines.lines.recorder.ObserveRealtimeEarlyFailure(failure.Result, failure.Cause)
+	cell, now := [2]string{failure.Result, failure.Cause}, lines.now()
+	lines.mu.Lock()
+	last, seen := lines.written[cell]
+	if seen && now.Sub(last) < earlyFailureLineEvery {
+		lines.suppressed[cell]++
+		lines.mu.Unlock()
+		return
+	}
+	repeats := lines.suppressed[cell]
+	lines.written[cell], lines.suppressed[cell] = now, 0
+	lines.mu.Unlock()
+	reason := observability.ReasonRealtimeEarlyJudgeFailed
+	if failure.Result == observability.RealtimeEarlyRefusedNoLease {
+		reason = observability.ReasonRealtimeEarlyRefusedNoLease
+	}
+	lines.lines.write(failure.QueryGroup, observability.StageRealtimeEarlyFailed, observability.ResultDegraded, reason, failure.Err,
+		observability.RealtimeHoldingFacts{Detail: failure.Cause, PeriodStartUnixMilli: failure.PeriodStart * 1000, Repeats: repeats})
 }

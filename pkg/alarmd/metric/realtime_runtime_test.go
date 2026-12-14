@@ -19,6 +19,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 )
@@ -56,6 +57,26 @@ func TestTheRealtimeRuntimesHoldsAndPointsAreCountedByName(t *testing.T) {
 				return testutil.ToFloat64(recorder.phaseTwo.realtimeRefreshes.WithLabelValues(word))
 			},
 			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeRefreshes) }},
+		{"realtime_salt_left_total", controlplane.RealtimeSaltHeldReasons(), recorder.ObserveRealtimeSaltLeft,
+			func(word string) float64 {
+				return testutil.ToFloat64(recorder.phaseTwo.realtimeSaltLeft.WithLabelValues(word))
+			},
+			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeSaltLeft) }},
+		{"realtime_salt_acks_writes_total", controlplane.RealtimeSaltAcksWriteResults(), recorder.ObserveRealtimeSaltAcksWrite,
+			func(word string) float64 {
+				return testutil.ToFloat64(recorder.phaseTwo.realtimeSaltAcksWrites.WithLabelValues(word))
+			},
+			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeSaltAcksWrites) }},
+		{"realtime_metric_fields_omitted_total", ownership.RealtimeMetricFieldsOmittedReasons(), recorder.ObserveRealtimeMetricFieldsOmitted,
+			func(word string) float64 {
+				return testutil.ToFloat64(recorder.phaseTwo.realtimeMetricFieldsOmitted.WithLabelValues(word))
+			},
+			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeMetricFieldsOmitted) }},
+		{"realtime_salt_widened_total", realtimeruntime.SaltWidenReasons(), recorder.ObserveRealtimeSaltWiden,
+			func(word string) float64 {
+				return testutil.ToFloat64(recorder.phaseTwo.realtimeSaltWidened.WithLabelValues(word))
+			},
+			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeSaltWidened) }},
 		{"realtime_early_slot_reads_total", observability.RealtimeEarlySlotReadResults(), recorder.ObserveRealtimeEarlySlotRead,
 			func(word string) float64 {
 				return testutil.ToFloat64(recorder.phaseTwo.realtimeEarlySlotReads.WithLabelValues(word))
@@ -203,5 +224,38 @@ func TestARealtimeLatencyIsCountedOnItsPathAndAClockSkewAsZero(t *testing.T) {
 	}
 	if got, want := testutil.CollectAndCount(recorder.phaseTwo.realtimeLatency), len(realtimeperiod.LatencyPaths()); got != want {
 		t.Fatalf("realtime_latency_seconds has %d series, want its %d paths'", got, want)
+	}
+}
+
+// The salt mode's gauges are a Control Leader's readings: held_groups has a series for each word of the closed set and
+// none for a word outside it, and a replica that stops leading reads 0 groups split by salt and 0 held by any word -
+// every replica's series are summed or maxed by whoever reads whether salt is off everywhere, and the last value of a
+// term that ended is not an answer about the fleet now.
+func TestTheSaltModesGaugesHoldTheClosedSetAndGoToZeroOnSteppingDown(t *testing.T) {
+	recorder := NewRecorder(BuildInfo{})
+	held := map[string]int{"not_a_word_of_it": 3}
+	for index, reason := range controlplane.RealtimeSaltHeldReasons() {
+		held[reason] = index + 1
+	}
+	recorder.SetRealtimeSaltModes(2, held)
+	if got, want := testutil.CollectAndCount(recorder.phaseTwo.realtimeSaltHeld), len(controlplane.RealtimeSaltHeldReasons()); got != want {
+		t.Fatalf("realtime_salt_held_groups has %d series after a word outside its set, want its %d words'", got, want)
+	}
+	for index, reason := range controlplane.RealtimeSaltHeldReasons() {
+		if got := testutil.ToFloat64(recorder.phaseTwo.realtimeSaltHeld.WithLabelValues(reason)); got != float64(index+1) {
+			t.Fatalf("realtime_salt_held_groups{%s} = %v, want %d", reason, got, index+1)
+		}
+	}
+	if got := testutil.ToFloat64(recorder.phaseTwo.realtimeSaltGroups); got != 2 {
+		t.Fatalf("realtime_salt_groups = %v, want 2", got)
+	}
+	recorder.ControlLeaderStepDown()
+	if got := testutil.ToFloat64(recorder.phaseTwo.realtimeSaltGroups); got != 0 {
+		t.Fatalf("realtime_salt_groups = %v after stepping down, want 0", got)
+	}
+	for _, reason := range controlplane.RealtimeSaltHeldReasons() {
+		if got := testutil.ToFloat64(recorder.phaseTwo.realtimeSaltHeld.WithLabelValues(reason)); got != 0 {
+			t.Fatalf("realtime_salt_held_groups{%s} = %v after stepping down, want 0", reason, got)
+		}
 	}
 }

@@ -568,3 +568,38 @@ func TestASupplementOfAPlanDetectingNoDataReadsItsMemory(t *testing.T) {
 		t.Fatalf("facts %+v events %d, want the series supplemented", facts, ports.eventCount)
 	}
 }
+
+// A supplement of a Slot whose Plan its skips named for a table's salt switchover (016 section 5.7) is handed the read
+// as the access source hands it: the Plan's query completed unavailable, its input bound unavailable SALT_SWITCHOVER,
+// Plan-local, and nothing replayed for it. The supplement ends whole - not failed, nothing for a source to retry - and
+// decides nothing: the Plan is not evaluated, no State is applied (the series' State stays at the version the Slot
+// left), and no event or gap marker is written. Its facts count no candidate, so the lookback files the Slot
+// supplemented with every series outcome zero.
+func TestASupplementOfAPlanItsSlotSkippedDecidesNothingAndEndsWhole(t *testing.T) {
+	header := supplementHeader(t)
+	ports, evaluator, coordinator := workerG4Coordinator(t)
+	ports.gapMissing = true
+	requirement, query := header.Requirements[0], header.RequiredPhysicalQueries[0]
+	ref := execution.ProviderResultRef(string(query.Digest) + ":readiness:1")
+	completion := execution.QueryExecutionCompletion{AllRequiredCompleted: true,
+		PhysicalQueries: []execution.PhysicalQueryCompletion{{Ref: ref, PhysicalQuery: query.Digest,
+			QueryRevision: query.QueryRevision, Completeness: execution.CompletenessUnavailable, DataState: execution.DataStateUnknown}},
+		CompletionBindings: []execution.NamedInputBinding{{Consumer: requirement.Consumers[0].Consumer,
+			RequirementID: requirement.RequirementID, DatasetName: requirement.DatasetName, Role: requirement.Role,
+			ProviderResult: ref, QueryWindow: requirement.AbsoluteWindow(header.Contract.Slot.EvaluationTime),
+			Completeness: execution.CompletenessUnavailable, DataState: execution.DataStateUnknown,
+			Disposition: execution.AccessUnavailable, ReasonCode: execution.ReasonCode(contract.ReasonSaltSwitchover),
+			ImpactScope: execution.ImpactPlan, Provenance: execution.InputProvenance{PhysicalQuery: query.Digest, AttemptNo: 1}}}}
+	ports.executeOverride = streamExecution(header, nil, completion)
+	result, err := coordinator.Execute(context.Background(), supplementRequest(header.Contract, hotSeries))
+	if err != nil || result.Supplement == nil || result.Result == observability.ResultFailed || result.SourceRetry {
+		t.Fatalf("supplement result %+v error %v; want it ended whole, nothing to retry", result, err)
+	}
+	if facts := *result.Supplement; facts != (execution.SupplementFacts{}) {
+		t.Fatalf("facts %+v; want no candidate and nothing decided", facts)
+	}
+	if len(evaluator.requests) != 0 || ports.stateApplyCalls != 0 || ports.eventCount != 0 || len(ports.gapMutations) != 0 {
+		t.Fatalf("evaluations %d, state applies %d, events %d, gap mutations %+v; want nothing evaluated or written",
+			len(evaluator.requests), ports.stateApplyCalls, ports.eventCount, ports.gapMutations)
+	}
+}

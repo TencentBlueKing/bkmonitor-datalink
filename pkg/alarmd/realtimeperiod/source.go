@@ -94,7 +94,8 @@ func ClosedByValues() []string { return []string{ClosedByWatermark, ClosedByCloc
 // group's, the buckets' and the crosscheck's for every Plan of it, and a Plan's own.
 func PeriodPartialReasons() []string {
 	return []string{PeriodPartialOverQuota, PeriodPartialPlanChanged, PeriodPartialPlanAdded, PeriodPartialClosedByClock,
-		PeriodPartialCoverageGap, PeriodPartialPhaseNotOKVMPresent, PeriodPartialTopicSilentVMPresent, PeriodPartialCrosscheckFailed}
+		PeriodPartialCoverageGap, PeriodPartialDecodeFailed, PeriodPartialPhaseNotOKVMPresent, PeriodPartialTopicSilentVMPresent,
+		PeriodPartialCrosscheckFailed}
 }
 
 // PeriodFacts is a period as the period source handed it over: its group

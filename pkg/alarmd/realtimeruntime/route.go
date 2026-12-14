@@ -21,7 +21,26 @@ import (
 // point it projects to carries it, and projecting it is what a point costs most - most of a topic's values are of
 // metrics no Plan reads. A row naming no metric is projected, and refused there by name.
 func (runtime *Runtime) handle(read *topic, message realtimeinput.Message) {
-	runtime.handleOn(read.kind, read.groups.Load(), message)
+	on := read.groups.Load()
+	// The rows of a metric a group reads, with a salt and without: another table's rows on the topic, or rows of a
+	// metric nothing reads, say nothing of the groups' salt.
+	var salted, unsalted uint64
+	for _, row := range message.Rows {
+		if row.Metric == nil {
+			continue
+		}
+		if _, referenced := on.metrics[*row.Metric]; !referenced {
+			continue
+		}
+		if row.Salt != nil {
+			salted++
+		} else {
+			unsalted++
+		}
+	}
+	read.salted.Add(salted)
+	read.unsalted.Add(unsalted)
+	runtime.handleOn(read.kind, on, message)
 }
 
 // handleOn is handle for the groups of on, its rows projected as kind writes them: the topic's groups for its shared
@@ -65,10 +84,12 @@ func (runtime *Runtime) handleOn(kind string, on *readers, message realtimeinput
 	}
 }
 
-// pieceOf is the piece of a split group held here that point's series falls in (016 B9 sections 4 and 5), by the
-// series identity digest its record and State key carry, found once for the split group: nil and why where no Plan of
-// it reads the point's metric (not_referenced), two of its labels are one dimension, or its piece is held elsewhere
-// (not_owned) - each counted once the split group, before its conditions are judged.
+// pieceOf is the piece of a split group held here that point's series falls in, found once for the split group: of
+// one split by series hash (016 B9 sections 4 and 5), by the series identity digest its record and State key carry; of
+// one split by salt (016 section 4), by the salt of the row it was read from. nil and why where no Plan of it reads the
+// point's metric (not_referenced), two of its labels are one dimension, the point has no salt or one no piece holds
+// (salt_invalid), or its piece is held elsewhere (not_owned) - each counted once the split group, before its
+// conditions are judged.
 func (runtime *Runtime) pieceOf(entry dispatched, point realtimeinput.Point) (*heldGroup, string) {
 	var any *heldGroup
 	for _, piece := range entry.pieces {
@@ -78,11 +99,20 @@ func (runtime *Runtime) pieceOf(entry dispatched, point realtimeinput.Point) (*h
 	if len(any.byMetric[point.Metric]) == 0 {
 		return nil, PointNotReferenced
 	}
-	digest, err := realtimeperiod.PointSeriesDigest(any.facts, point)
-	if err != nil {
-		return nil, PointDimensionsConflict
+	var index int
+	if entry.dimension == execution.SaltDimension {
+		if !point.Salted || point.Salt < 0 || point.Salt >= execution.SaltValues {
+			return nil, PointSaltInvalid
+		}
+		index = execution.SaltPiece(int(point.Salt), entry.count)
+	} else {
+		digest, err := realtimeperiod.PointSeriesDigest(any.facts, point)
+		if err != nil {
+			return nil, PointDimensionsConflict
+		}
+		index = execution.SeriesHashPiece(digest, entry.count)
 	}
-	piece, held := entry.pieces[execution.SeriesHashPiece(digest, entry.count)]
+	piece, held := entry.pieces[index]
 	if !held {
 		return nil, PointNotOwned
 	}

@@ -34,6 +34,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/filterclose"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/memoryline"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/newopens"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/obchannel"
@@ -53,6 +54,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/state"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/storecensus"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategycache"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/targetplan"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/tracing"
@@ -306,24 +308,11 @@ func TestCustomMetricFamilySeriesDevelopmentLimits(t *testing.T) {
 		}
 	}
 	for family := range descriptors {
-		_, ok := bounds[family]
-		_, pending := pendingSeriesUpperBounds[family]
-		if !ok && !pending {
+		if _, ok := bounds[family]; !ok {
 			t.Errorf("registered custom metric family %s has no series upper bound", family)
-		}
-		if ok && pending {
-			t.Errorf("metric family %s has a bound now: take it off pendingSeriesUpperBounds", family)
-		}
-	}
-	for family := range pendingSeriesUpperBounds {
-		if !descriptors[family] {
-			t.Errorf("pending family %s is registered no more: take it off pendingSeriesUpperBounds", family)
 		}
 	}
 	for family, got := range countCustomSeriesByFamily(t, recorder) {
-		if _, pending := pendingSeriesUpperBounds[family]; pending {
-			continue
-		}
 		if got > bounds[family] {
 			t.Errorf("metric family %s registered series = %d, theoretical maximum = %d", family, got, bounds[family])
 		}
@@ -407,50 +396,6 @@ func TestEveryFamilyIsAlarmdsAndCarriesNoConstantLabel(t *testing.T) {
 	if families == 0 {
 		t.Fatal("the recorder described no alarmd family; the check read nothing")
 	}
-}
-
-// pendingSeriesUpperBounds are the families a Bind method registers that had
-// no bound when every Bind method was first bound here (11-17, B3): fleet,
-// object cache, observation memory and store census families, whose labels
-// come from their sources. Each is to be given a bound derived from where
-// its labels come from, and taken off; a family on it that gains a bound or
-// is registered no more fails the test until it is.
-//
-// RETIRE(0.7): the list goes when it is empty - every family on it given a
-// bound derived from its label source and taken off. The test fails for a
-// listed family that gains a bound or is registered no more, so the list
-// only shrinks.
-var pendingSeriesUpperBounds = map[string]string{
-	"alarmd_fleet_anomalies":                         "PENDING bound",
-	"alarmd_fleet_anomaly_oldest_age_seconds":        "PENDING bound",
-	"alarmd_fleet_checks":                            "PENDING bound",
-	"alarmd_fleet_degradations":                      "PENDING bound",
-	"alarmd_fleet_failures":                          "PENDING bound",
-	"alarmd_fleet_gaps":                              "PENDING bound",
-	"alarmd_fleet_handover_objects":                  "PENDING bound",
-	"alarmd_fleet_health":                            "PENDING bound",
-	"alarmd_fleet_losses":                            "PENDING bound",
-	"alarmd_fleet_objects":                           "PENDING bound",
-	"alarmd_fleet_partition_objects":                 "PENDING bound",
-	"alarmd_fleet_query_cooldown_objects":            "PENDING bound",
-	"alarmd_fleet_running_strategies":                "PENDING bound",
-	"alarmd_fleet_stalled_objects":                   "PENDING bound",
-	"alarmd_fleet_workers":                           "PENDING bound",
-	"alarmd_object_cache_decoded_ratio":              "PENDING bound",
-	"alarmd_object_cache_decoded_samples_total":      "PENDING bound",
-	"alarmd_observation_memory_admitted_bytes_total": "PENDING bound",
-	"alarmd_observation_memory_budget_held_bytes":    "PENDING bound",
-	"alarmd_observation_memory_budget_size_bytes":    "PENDING bound",
-	"alarmd_observation_memory_headroom_bytes":       "PENDING bound",
-	"alarmd_observation_memory_held_bytes":           "PENDING bound",
-	"alarmd_observation_memory_over_total":           "PENDING bound",
-	"alarmd_observation_memory_refused_total":        "PENDING bound",
-	"alarmd_store_census_exact":                      "PENDING bound",
-	"alarmd_store_census_family_bytes":               "PENDING bound",
-	"alarmd_store_census_family_keys":                "PENDING bound",
-	"alarmd_store_census_family_samples":             "PENDING bound",
-	"alarmd_store_census_keys":                       "PENDING bound",
-	"alarmd_store_census_timestamp_seconds":          "PENDING bound",
 }
 
 // bindEverySource binds each Bind method bindBudgetSources did not, as the
@@ -1001,6 +946,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_early_event_mismatches_total"): len(observability.RealtimeEarlyMismatchReasons()),
 		fqName("realtime_early_events_compared_total"):  len(observability.RealtimeEarlyComparedResults()),
 		fqName("realtime_early_points_total"):           len(observability.RealtimeEarlyPointResults()),
+		// One series a (result, cause) cell of an early point counted judge_failed or refused_no_lease (016 B5 section 9.5).
+		fqName("realtime_early_failures_total"): len(observability.RealtimeEarlyFailureCells()),
 		// One series a holding result, and one an outcome of a point, of the realtime input runtime (016 B6).
 		fqName("realtime_holds_total"):         len(realtimeruntime.HoldResults()),
 		fqName("realtime_points_total"):        len(realtimeruntime.PointOutcomes()),
@@ -1016,6 +963,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_channel_reads_total"):       len(controlplane.RealtimeChannelReadResults()),
 		// One series a refresh result of a topic's reader, and one a detail a realtime Slot is read refused by (016 B6).
 		fqName("realtime_partition_refreshes_total"): len(realtimeruntime.RefreshResults()),
+		fqName("realtime_salt_widened_total"):        len(realtimeruntime.SaltWidenReasons()),
 		fqName("realtime_slots_refused_total"):       len(realtimeperiod.RefusalDetails()),
 		fqName("realtime_route_switches_total"):      len(controlplane.RealtimeRouteDirections()),
 		// One series a reason a realtime Query Group is split further by (016 B9 section 11, 3c).
@@ -1102,8 +1050,17 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("realtime_crosschecks_total")] = len(realtimecrosscheck.Triggers()) * len(realtimecrosscheck.Results())
 	bounds[fqName("realtime_channel_phase_reads_total")] = len(realtimecrosscheck.PhaseReads())
 	// The realtime input readers' counts, one series a word of each closed set (016 section 8).
-	bounds[fqName("realtime_messages_total")] = 2
-	bounds[fqName("realtime_decode_failures_total")] = len(realtimeinput.DecodeFailureReasons())
+	bounds[fqName("realtime_messages_total")] = 2 * len(realtimeinput.DecoderNames())
+	bounds[fqName("realtime_decode_fallbacks_total")] = len(realtimeinput.DecodeFailureReasons())
+	bounds[fqName("realtime_decode_failing_topics")] = 1
+	// The salt mode's readings, one series a word of each closed set (016 section 4).
+	bounds[fqName("realtime_salt_groups")] = 1
+	bounds[fqName("realtime_salt_held_groups")] = len(controlplane.RealtimeSaltHeldReasons())
+	bounds[fqName("realtime_salt_entered_total")] = 1
+	bounds[fqName("realtime_salt_left_total")] = len(controlplane.RealtimeSaltHeldReasons())
+	bounds[fqName("realtime_salt_acks_writes_total")] = len(controlplane.RealtimeSaltAcksWriteResults())
+	bounds[fqName("realtime_metric_fields_omitted_total")] = len(ownership.RealtimeMetricFieldsOmittedReasons())
+	bounds[fqName("realtime_decode_failures_total")] = len(realtimeinput.DecoderNames()) * len(realtimeinput.DecodeFailureReasons())
 	bounds[fqName("realtime_bad_points_total")] = len(realtimeinput.BadPointReasons())
 	bounds[fqName("realtime_seeks_total")] = len(realtimeinput.SeekResults())
 	bounds[fqName("realtime_partitions_closed_total")] = len(realtimeinput.PartitionClosedReasons())
@@ -1407,6 +1364,63 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("platform_settings_unavailable_total")] = len(platformsettings.UnavailableReasons)
 	bounds[fqName("platform_settings_change_total")] = len(platformsettings.Fields)
 	bounds[fqName("platform_settings_read_retry_total")] = 1
+
+	// The fleet judgment (fleet.go). Every labelled family is fed through a
+	// closed fleet set or a literal list in the producer, so each bound is
+	// that set's size.
+	//
+	// One health series a scrape, its value one of fleet.Healths.
+	bounds[fqName("fleet_health")] = len(fleet.Healths)
+	// expected, covered, determined and unknown, written out in Collect.
+	bounds[fqName("fleet_objects")] = 4
+	// healthy, anomalous, demoted, undecidable, by_design and unknown,
+	// written out in Collect.
+	bounds[fqName("fleet_partition_objects")] = 6
+	bounds[fqName("fleet_query_cooldown_objects")] = 1
+	bounds[fqName("fleet_stalled_objects")] = 1
+	bounds[fqName("fleet_handover_objects")] = 1
+	// acked, lagging and unknown: the producer's literal list.
+	bounds[fqName("fleet_workers")] = 3
+	// fleet.MetricGapKind folds a kind not of fleet.MetricGapKinds into OTHER.
+	bounds[fqName("fleet_gaps")] = len(fleet.MetricGapKinds) + 1
+	// fleet.MetricKind folds an unknown kind into OTHER.
+	bounds[fqName("fleet_anomalies")] = len(fleet.AnomalyKinds) + 1
+	bounds[fqName("fleet_anomaly_oldest_age_seconds")] = len(fleet.AnomalyKinds) + 1
+	// fleet.MetricFailureCategory returns a member of the closed category
+	// list, folding an unknown one into its other.
+	bounds[fqName("fleet_failures")] = len(observability.QueryFailureCategories)
+	bounds[fqName("fleet_checks")] = len(fleet.Checks())
+	bounds[fqName("fleet_degradations")] = len(fleet.DegradationKinds)
+	// Every loss kind plus GRACE_UNKNOWN.
+	bounds[fqName("fleet_losses")] = len(fleet.Losses) + 1
+	bounds[fqName("fleet_running_strategies")] = len(fleet.StateWords)
+
+	// The observation memory line (observation_memory.go): two unlabelled
+	// gauges, and one series a consumer for each by-consumer family.
+	bounds[fqName("observation_memory_headroom_bytes")] = 1
+	bounds[fqName("observation_memory_held_bytes")] = 1
+	bounds[fqName("observation_memory_refused_total")] = len(memoryline.Consumers)
+	bounds[fqName("observation_memory_admitted_bytes_total")] = len(memoryline.Consumers)
+	bounds[fqName("observation_memory_over_total")] = len(memoryline.Consumers)
+	// One series a reserved budget: memoryline.Line.Reserve reserves only
+	// the names of memoryline.Budgets.
+	bounds[fqName("observation_memory_budget_size_bytes")] = len(memoryline.Budgets)
+	bounds[fqName("observation_memory_budget_held_bytes")] = len(memoryline.Budgets)
+
+	// The store census (store_census.go): a store is named by the client
+	// label its operations are counted under, a member of the closed client
+	// set, and a census names at most storecensus.MaxFamilies families.
+	bounds[fqName("store_census_keys")] = len(redisClientNames)
+	bounds[fqName("store_census_exact")] = len(redisClientNames)
+	bounds[fqName("store_census_timestamp_seconds")] = len(redisClientNames)
+	bounds[fqName("store_census_family_keys")] = len(redisClientNames) * storecensus.MaxFamilies
+	bounds[fqName("store_census_family_bytes")] = len(redisClientNames) * storecensus.MaxFamilies
+	bounds[fqName("store_census_family_samples")] = len(redisClientNames) * storecensus.MaxFamilies
+
+	// The object cache's decoded reading (decoded_objects.go): last and max,
+	// written out in Collect, and one unlabelled counter.
+	bounds[fqName("object_cache_decoded_ratio")] = 2
+	bounds[fqName("object_cache_decoded_samples_total")] = 1
 	return bounds
 }
 

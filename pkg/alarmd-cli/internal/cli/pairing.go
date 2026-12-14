@@ -436,11 +436,13 @@ func (a *App) exchange(code string, expected Profile, verifier string, rebind bo
 	}
 	pairing := readPairing(result, &session)
 	session.name = p.name
-	name, renamed, err := a.Store.bind(session, rebind)
+	name, action, renamed, err := a.Store.bind(session, rebind)
 	if err != nil {
 		return nil, "configuration_error", err.Error()
 	}
-	out := map[string]any{"profile": name, "environment_id": session.EnvironmentID, "expires_at": session.ExpiresAt, "session_id": session.SessionID, "pairing": pairing, "scope": session.Scope}
+	// The session id is the start of it alone: a login's output is what a person pastes on.
+	out := map[string]any{"profile": name, "profile_action": action, "environment_id": session.EnvironmentID, "expires_at": session.ExpiresAt,
+		"session_id_prefix": sessionPrefix(session.SessionID), "pairing": pairing, "scope": session.Scope}
 	if renamed != nil {
 		out["profile_renamed"] = map[string]any{"from": renamed.From, "to": renamed.To}
 		fmt.Fprintf(a.Err, "Profile %s is now %s: environment %s has more than one deployment, so --env %s is refused as ambiguous; name each with --env %s or --env %s.\n",

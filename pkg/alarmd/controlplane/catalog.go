@@ -536,6 +536,9 @@ type Catalog struct {
 	// pieceSplits are the realtime Query Groups this build split into more
 	// pieces than the last publication had (RealtimePieceSplit).
 	pieceSplits []RealtimePieceSplit
+	// saltModes is how this build split each realtime Query Group by salt or
+	// by series hash (RealtimeSaltMode).
+	saltModes []RealtimeSaltMode
 	// RetainedStaleRevisions counts the last-good Plans this build did not
 	// retain because their persisted facts no longer hold under this binary,
 	// under either refusal. Zero on every build within one release.
@@ -666,6 +669,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// The groups a realtime Plan of this round was read in, by the identity
 	// they have unsplit: whose splits the Catalog reports.
 	realtimeBases := map[execution.QueryGroupIdentity]bool{}
+	realtimeFacts := map[execution.QueryGroupIdentity]execution.QueryPlanFacts{}
 	addPlan := func(facts execution.QueryPlanFacts, plan FrozenPlan) error {
 		if _, duplicate := seenPlans[plan.Key()]; duplicate {
 			return errors.New("alarmd controlplane: duplicate Plan identity")
@@ -837,15 +841,15 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			if route.realtime {
 				// Split into the pieces the round decided for its group, each
 				// piece a Query Group of its own (016 B9 section 4).
-				base, count, held, err := pieces.of(route.facts)
+				base, count, partitions, held, err := pieces.of(route.facts)
 				if err != nil {
 					return Catalog{}, err
 				}
-				realtimeBases[base] = true
+				realtimeBases[base], realtimeFacts[base] = true, route.facts
 				if held != "" {
 					notes = append(notes, pieceSplitHeldNote(source.SourceID, held))
 				}
-				if pieceFacts, piecePlans, err = seriesHashPieces(route.facts, route.plan, count); err != nil {
+				if pieceFacts, piecePlans, err = realtimePiecesOf(route.facts, route.plan, count, partitions); err != nil {
 					return Catalog{}, err
 				}
 			} else {
@@ -940,6 +944,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 		return Catalog{}, err
 	}
 	catalog.pieceSplits = pieces.splitsOf(realtimeBases)
+	catalog.saltModes = pieces.saltModesOf(realtimeFacts)
 	request.Cache.endRound()
 	return catalog, nil
 }

@@ -187,3 +187,43 @@ func (rig *cacheRig) requireSlotDigests(round int, want ...execution.SlotIdentit
 		}
 	}
 }
+
+// However long a Plan's members go on being written in part - each round a
+// different few of them at the round's Slot, the rest left at the Slots they
+// were last written at, as the segment skip leaves stable members - the Slot
+// digests the cache reports (state_cache_compact_slot_digests) are the
+// distinct Slots its members were last written at, as the rounds here keep
+// them, so never more than the compact members. The members gone, none is
+// reported.
+func TestTheSlotDigestsHeldAreNeverMoreThanTheCompactMembers(t *testing.T) {
+	const series, rounds = 6, 40
+	rig := newCacheRig(t, 1<<20)
+	lastWritten, writes := make([]int, series), make([]uint64, series)
+	for round := 0; round < rounds; round++ {
+		written := func(index int) bool { return round == 0 || (round*7+index*3)%5 == 0 }
+		// Each member is written at the revision its store holds: the writes it has had.
+		revisions := append([]uint64(nil), writes...)
+		for index := range lastWritten {
+			if written(index) {
+				lastWritten[index] = round
+				writes[index]++
+			}
+		}
+		distinct := map[int]bool{}
+		for _, at := range lastWritten {
+			distinct[at] = true
+		}
+		rig.roundOwnDigest(slotAt(round, 1), series, written, func(index int) uint64 { return revisions[index] })
+		stats := rig.store.StateCacheStats()
+		if stats.CompactSlotDigests != int64(len(distinct)) || stats.CompactSlotDigests > stats.Entries[StateCacheEntryCompact] {
+			t.Fatalf("after round %d the cache reports %d Slot digests for %d compact members, want the %d Slots they were last written at",
+				round, stats.CompactSlotDigests, stats.Entries[StateCacheEntryCompact], len(distinct))
+		}
+		rig.now = rig.now.Add(time.Minute)
+	}
+	rig.store.DropStateCacheQueryGroup(frozenRef().Slot.QueryGroup)
+	if stats := rig.store.StateCacheStats(); stats.CompactSlotDigests != 0 || stats.Entries[StateCacheEntryCompact] != 0 {
+		t.Fatalf("the members gone, the cache reports %d Slot digests and %d compact members, want none", stats.CompactSlotDigests,
+			stats.Entries[StateCacheEntryCompact])
+	}
+}

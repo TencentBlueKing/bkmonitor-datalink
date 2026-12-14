@@ -164,6 +164,7 @@ type realtimeContentSource struct {
 	groups  map[execution.QueryGroupIdentity]bool
 	split   map[execution.QueryGroupIdentity]bool
 	piece   map[execution.QueryGroupIdentity]bool
+	salt    map[execution.QueryGroupIdentity]string
 	plans   map[execution.QueryGroupIdentity][]execution.PlanKey
 	err     error
 }
@@ -179,7 +180,7 @@ func (source realtimeContentSource) LoadPublishedContent(_ context.Context, publ
 	content := controlplane.PublishedContent{Publication: publication, Groups: map[execution.QueryGroupIdentity]controlplane.ContentEntry{}}
 	for group, realtime := range source.groups {
 		content.Groups[group] = controlplane.ContentEntry{Digest: "digest", Plans: source.plans[group], Realtime: realtime, Split: source.split[group],
-			Piece: source.piece[group]}
+			Piece: source.piece[group], SaltTable: source.salt[group]}
 	}
 	return content, nil
 }
@@ -266,6 +267,40 @@ func TestTheControlLeaderCountsRealtimeSwitchesAndWritesItsBaseline(t *testing.T
 	for direction, want := range map[string]float64{controlplane.RealtimeRouteToRealtime: 1, controlplane.RealtimeRouteToPolled: 2} {
 		if got := counterValue(t, recorder, "alarmd_realtime_route_switches_total", map[string]string{"direction": direction}); got != want {
 			t.Errorf("alarmd_realtime_route_switches_total{direction=%q} = %v, want %v", direction, got, want)
+		}
+	}
+}
+
+// A piece of a realtime Query Group split by salt is placed only on a worker that declares salt-pieces.v1, which reads
+// its piece's partitions and claims its rows by their salt (016 section 4): the Leader enters salt mode only with every
+// ready worker declaring it, and a worker without it that joins meanwhile holds none of the pieces before the mode is
+// left. The pieces are the entries of the current publication naming a salt table.
+func TestASaltPieceIsPlacedOnlyOnAWorkerThatSplitsBySalt(t *testing.T) {
+	source := realtimeContentSource{current: controlplane.SnapshotPublicationRef{SnapshotRevision: "snap-9", PublicationEpoch: 2},
+		groups: map[execution.QueryGroupIdentity]bool{"salt-piece": true, "hash-piece": true},
+		salt:   map[execution.QueryGroupIdentity]string{"salt-piece": "tenant|2_system_cpu_summary"}}
+	groups, err := currentRealtimeGroups(source)(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, salted := groups.Salt["salt-piece"]; !salted || len(groups.Salt) != 1 {
+		t.Fatalf("the salt pieces read %v, want salt-piece alone", groups.Salt)
+	}
+	placement := &realtimePlacement{}
+	placement.replace(groups)
+	realtime := ownership.WorkerRegistration{WorkerID: "worker-old", Capabilities: []string{ownership.CapabilityRealtimeInput}}
+	salting := ownership.WorkerRegistration{WorkerID: "worker-new",
+		Capabilities: []string{ownership.CapabilityRealtimeInput, ownership.CapabilitySaltPieces}}
+	for _, test := range []struct {
+		group  execution.QueryGroupIdentity
+		worker ownership.WorkerRegistration
+		want   string
+	}{
+		{"salt-piece", realtime, ownership.CapabilitySaltPieces}, {"salt-piece", salting, ""},
+		{"hash-piece", realtime, ""}, {"hash-piece", salting, ""},
+	} {
+		if got := placement.Missing(test.group, test.worker); got != test.want {
+			t.Errorf("Missing(%s, %s) = %q, want %q", test.group, test.worker.WorkerID, got, test.want)
 		}
 	}
 }

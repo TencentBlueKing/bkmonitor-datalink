@@ -1941,11 +1941,21 @@ Labels: `trigger`, `result`
 
 Questions the realtime period source asked the aggregation link, by what made the channel not healthy and what came back: trigger phase_not_ok (the table's channel record says a phase other than Ok) or topic_silent (every partition of the topic, read up to date, quiet past the clock's lag), phase_not_ok when both hold; result vm_present (the group's metrics had points in the period's own minute: the period is read PARTIAL), vm_absent (none: judged as usual, no data among it), failed (no answer: read PARTIAL) or deferred (none on the first question, before the period's closing by the clock: asked again then, as the link may not have written the minute yet). Each question is counted once, the second one too. A healthy channel asks nothing, so every cell stays at zero while the channels are healthy. Every cell exists from the start on a worker reading realtime input.
 
+## alarmd_realtime_decode_failing_topics
+
+Realtime topics a Control Leader holds to polling as failing to decode as its latest source round decided (016 section 5.6): their REAL_TIME items are polled, REALTIME_DECODE_FAILING, until each hold ends. 0 while every topic read decodes.
+
 ## alarmd_realtime_decode_failures_total
+
+Labels: `decoder`, `reason`
+
+Realtime messages that could not be decoded, by the decoder each was read by (inner or basereport, as in alarmd_realtime_messages_total) and why (016 section 8): not_latin1_text, not_avro_container, codec_unsupported, block_corrupt or schema_unsupported. No row of such a message is read; its partition reads on.
+
+## alarmd_realtime_decode_fallbacks_total
 
 Labels: `reason`
 
-Realtime messages that could not be decoded, by why (016 section 8): not_latin1_text, not_avro_container, codec_unsupported, block_corrupt or schema_unsupported. No row of such a message is read; its partition reads on.
+Realtime topics a Control Leader held to polling as failing to decode (016 section 5.6, REALTIME_DECODE_FAILING), by the reason the first worker by name reported (not_latin1_text, not_avro_container, codec_unsupported, block_corrupt or schema_unsupported): each hold begun, a topic held anew or let back after its hold and failing again. Which topics are held, since when, until when and how many times retried is in fleet.get. Every reason exists from the start on a Control Leader.
 
 ## alarmd_realtime_early_event_mismatches_total
 
@@ -1958,6 +1968,12 @@ Records of realtime Plans an event was written for early, as their point first c
 Labels: `result`
 
 Records of realtime Plans an event was written for early, held against the event their period's Slot wrote as the period closed, by how (016 B5 section 3): matched (the same event), mismatched (another, or none: realtime_early_event_mismatches_total says why) or resumed (not held: the Plan resumed series an earlier attempt of the Slot applied, which send no event this attempt). The denominator of the mismatches; a Plan whose output was withheld is not counted. Every result exists from the start.
+
+## alarmd_realtime_early_failures_total
+
+Labels: `result`, `cause`
+
+Realtime points the early writer counted judge_failed or refused_no_lease (alarmd_realtime_early_points_total), by why (016 B5 section 9.5). judge_failed by the step of the judgement that failed: period_slot (its period's Slot, the frozen Plan, could not be read), delivery, revision, bindings, inputs (not built, or not whole), activation (could not be read), state_item, effective_time, evaluation (not asked, or no result known), event, record (the point's record could not be formed), verdict (the judge answered a reason or an event the writer does not take) or other (an error naming no step). refused_no_lease by how the lease refused the write: not_held (not held here), confirm_refused (past its deadline, and a confirmation did not move it on) or sink_deferred (too near it for the batch). Each failure has a line, the first of a result and cause in a minute, the rest of that minute counted on its next (stage realtime_early_failed). Every point counted here is judged by its period's Slot as it closes.
 
 ## alarmd_realtime_early_points_total
 
@@ -1991,15 +2007,21 @@ Seconds from a realtime point's message written to Kafka to what came of it, by 
 
 ## alarmd_realtime_messages_total
 
-Labels: `result`
+Labels: `decoder`, `result`
 
-Messages the realtime input readers read from their topics, by what each came to (016 section 8): decoded, or decode_failed - why is alarmd_realtime_decode_failures_total. Every cell exists from the start on a worker reading realtime input.
+Messages the realtime input readers read from their topics, by the decoder each was read by (016 section 5.6): inner, an inner topic's, of either plugin source, or basereport, a host basic table's; and by what each came to (016 section 8): decoded, or decode_failed - why is alarmd_realtime_decode_failures_total. Every cell exists from the start on a worker reading realtime input.
+
+## alarmd_realtime_metric_fields_omitted_total
+
+Labels: `reason`
+
+A worker's host basic topics whose metric fields - those every schema of their messages over the last window reads as a number every row has (016 section 5.6) - its registration leaves out, at each renewal, by why: too_many_fields, more than 512; registration_bytes, the registration's room for them spent on the topics before. A topic left out holds no strategy of it to polling (REALTIME_FIELD_UNSUPPORTED): its messages are refused for a metric they cannot give, as before.
 
 ## alarmd_realtime_partial_periods_total
 
 Labels: `reason`
 
-Periods of realtime Query Groups handed over read PARTIAL, by each reason one of its Plans read it by (016 section 8): over_quota, plan_changed, plan_added, period_closed_by_clock, coverage_gap, phase_not_ok_vm_present, topic_silent_vm_present or crosscheck_failed. A period of several reasons counts once under each; one its group reads PARTIAL counts under the group's reason for all its Plans.
+Periods of realtime Query Groups handed over read PARTIAL, by each reason one of its Plans read it by (016 section 8): over_quota, plan_changed, plan_added, period_closed_by_clock, coverage_gap, decode_failed (a message of its topic that could not be decoded may have held some of its points), phase_not_ok_vm_present, topic_silent_vm_present or crosscheck_failed. A period of several reasons counts once under each; one its group reads PARTIAL counts under the group's reason for all its Plans.
 
 ## alarmd_realtime_partial_unavailable_levels_total
 
@@ -2061,13 +2083,45 @@ Realtime Query Groups a Control Leader's successful publication split into more 
 
 Labels: `outcome`
 
-Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).
+Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), salt_invalid (the point of a group split by salt has no salt, or one outside 0 to 127), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).
 
 ## alarmd_realtime_route_switches_total
 
 Labels: `direction`
 
 REAL_TIME items a Control Leader's successful publication moved between their two reads, by direction (016 B7 section 5): to_realtime, from polled to read from their table's topic in process; to_polled, the other way - the realtime input gate closed, the channel stopped applying the item, or its shape changed. Counted by item (strategy, item, query_md5) against the last publication the Leader made in its term: a new, removed or edited item is no switch, a publication lost to another Leader counts nothing, and a term's first publication is its baseline (the realtime_route_baseline line) and counts nothing either.
+
+## alarmd_realtime_salt_acks_writes_total
+
+Labels: `result`
+
+A Control Leader's writes of its confirmations to metadata that a table may turn salt off or change its key (salt_mode_acks_key, 006 design 7.2 item 3), once a source round, by how each went: ok, or failed - the next round writes again, and the hash keeps the last one written until its TTL.
+
+## alarmd_realtime_salt_entered_total
+
+Realtime Query Groups a Control Leader's successful publication split by salt that its publication before did not (016 section 4): each a re-split, its pieces read anew.
+
+## alarmd_realtime_salt_groups
+
+Realtime Query Groups the current publication of a Control Leader splits by salt (016 section 4), as its last successful publication set it. Rolling back to a binary that does not read a salt split waits for this to read 0 on every Leader and stay there for 30 minutes (RealtimeSaltSoftHold) after turning salt_mode_acks_key off; fleet.get lists the groups by cluster, topic and table. A replica that does not lead reads 0.
+
+## alarmd_realtime_salt_held_groups
+
+Labels: `reason`
+
+Realtime Query Groups of more than one piece the current publication of a Control Leader does not split by salt, or keeps split by salt though a soft condition fails, by why (016 section 4): unknown, acks_off, version_short, not_salted, window_open, partitions_unknown, partitions_changed, partitions_too_few, unsalted, salted_short. A hard condition - acks_off, window_open, not_salted, unsalted, partitions_changed, partitions_too_few - sends a group back by series hash at once; a soft one - unknown, version_short, partitions_unknown - keeps one split by salt for up to 30 minutes in a row; salted_short only keeps a group out. fleet.get names each group's reason.
+
+## alarmd_realtime_salt_left_total
+
+Labels: `reason`
+
+Realtime Query Groups a Control Leader's successful publication no longer splits by salt that its publication before did, by why (RealtimeSaltHeldReasons, 016 section 4): each a re-split back by series hash.
+
+## alarmd_realtime_salt_widened_total
+
+Labels: `reason`
+
+Pieces of realtime Query Groups split by salt that read more than their own partitions for a window, as each was put on its topic, by why (016 section 4): whole_topic (the process knew no P of the topic before - started since, or the topic's first group split by salt - so the piece reads every partition, the rows of its salts possibly in any), previous_partitions (it knew another P, so the piece reads that P's partitions of its salts beside its own); and partitions_mismatch, counted once a whole_topic window, when the partitions the shared reader lists differ from the piece's P - partitions added to as the process started. A window ends once the group committed past it; reading more is read only, the rows of other salts counted not_owned.
 
 ## alarmd_realtime_seeks_total
 
@@ -2251,7 +2305,7 @@ Reads of the strategy cache's record of the tables' salt switchovers (<prefix>.s
 
 Labels: `result`
 
-Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
+Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label the switchovers' publisher does not resolve (__data_labels__) - and it was skipped for a switchover of its tenant's; a resolved label is judged as a table, by its own field), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
 
 ## alarmd_schedule_cursor_advance_total
 

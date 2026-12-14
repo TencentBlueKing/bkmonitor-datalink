@@ -559,6 +559,10 @@ func (shard ShardRef) Validate() error {
 	if shard.Index < 0 || shard.Index >= shard.Count {
 		return fmt.Errorf("alarmd execution: shard index %d is outside of %d pieces", shard.Index, shard.Count)
 	}
+	if shard.Dimension == SaltDimension && shard.Count > SaltValues {
+		// A piece past the salts would hold no row.
+		return fmt.Errorf("alarmd execution: a salt split into %d pieces has more pieces than the %d salts", shard.Count, SaltValues)
+	}
 	if !shardDigestPattern.MatchString(shard.MatcherDigest) {
 		return errors.New("alarmd execution: shard matcher digest must be a canonical sha256 digest")
 	}

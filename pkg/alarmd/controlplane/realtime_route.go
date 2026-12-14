@@ -10,6 +10,8 @@
 package controlplane
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -52,8 +54,22 @@ const (
 	// threshold.
 	ReasonRealtimeAlgorithmUnsupported = "REALTIME_ALGORITHM_UNSUPPORTED"
 	// ReasonRealtimeInputHeld: not every ready worker reads the realtime
-	// input (RealtimeInputAdmission), named in the note's detail.
+	// input (RealtimeInputAdmission), or, for a host basic table, its source;
+	// named in the note's detail.
 	ReasonRealtimeInputHeld = "REALTIME_INPUT_HELD"
+	// ReasonRealtimeDecodeFailing: a ready worker reading the channel's topic
+	// has failed to decode every message of it since one last decoded, past
+	// the bounds (realtimeinput.DecodeFailing), and the topic is held to
+	// polling (RealtimeDecodeHolds); named in the note's detail with the
+	// reason and the workers.
+	ReasonRealtimeDecodeFailing = "REALTIME_DECODE_FAILING"
+	// ReasonRealtimeFieldUnsupported: the item's metric is not a field a
+	// ready worker reporting the host basic table's topic reads as a metric
+	// in every schema of its messages (RealtimeInputAdmission.MetricFields):
+	// absent, or not a number every row has. Read in process, every message
+	// of the topic would be refused for it; named in the note's detail with
+	// the field and the workers.
+	ReasonRealtimeFieldUnsupported = "REALTIME_FIELD_UNSUPPORTED"
 	// ReasonRealtimeRuleRefused: the channel's rules left the item out, for
 	// the writer's reason (its refused items).
 	ReasonRealtimeRuleRefused = "REALTIME_RULE_REFUSED"
@@ -72,7 +88,8 @@ const (
 func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
-		ReasonRealtimeInputHeld, ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing}
+		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported, ReasonRealtimeRuleRefused,
+		ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing}
 }
 
 // RealtimeChannelMissingAfter is how long after its strategy's update an item
@@ -95,13 +112,66 @@ type RealtimeInputAdmission struct {
 	// that do not declare the input, named on the held note.
 	Known   bool
 	Unaware []string
+	// BasereportAdmitted is the host basic gate open: every ready worker declares the host basic source too
+	// (ownership.CapabilityRealtimeBasereport); BasereportUnaware are those that do not.
+	BasereportAdmitted bool
+	BasereportUnaware  []string
+	// DecodeFailing are the topics held to polling as failing to decode, by
+	// cluster and topic (RealtimeDecodeHolds.Decide).
+	DecodeFailing map[RealtimeTopicKey]RealtimeDecodeHold
+	// MetricFields are the fields of each host basic topic the ready workers
+	// reporting it read as a metric, by cluster and topic, a report a worker
+	// (ownership.WorkerRegistration.RealtimeMetricFields).
+	MetricFields map[RealtimeTopicKey][]RealtimeMetricFieldsReport
+}
+
+// RealtimeMetricFieldsReport is the fields of a host basic topic a worker
+// reads as a metric, sorted.
+type RealtimeMetricFieldsReport struct {
+	Worker string
+	Fields []string
 }
 
 // key is the admission as the round key carries it.
 func (admission RealtimeInputAdmission) key() string {
 	unaware := append([]string(nil), admission.Unaware...)
 	sort.Strings(unaware)
-	return fmt.Sprintf("realtime:%t:%t:%s", admission.Admitted, admission.Known, strings.Join(unaware, ","))
+	basereport := append([]string(nil), admission.BasereportUnaware...)
+	sort.Strings(basereport)
+	failing := make([]string, 0, len(admission.DecodeFailing))
+	for key, hold := range admission.DecodeFailing {
+		failing = append(failing, key.Cluster+"/"+key.Topic+"="+realtimeDecodeFailingDetail(hold))
+	}
+	sort.Strings(failing)
+	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s:fields:%s", admission.Admitted, admission.Known,
+		strings.Join(unaware, ","), admission.BasereportAdmitted, strings.Join(basereport, ","), strings.Join(failing, ";"),
+		admission.metricFieldsKey())
+}
+
+// metricFieldsKey is the digest of the metric fields reported, every topic's in order: the fields of a topic may be
+// some hundreds, and the round key carries their digest, not them.
+func (admission RealtimeInputAdmission) metricFieldsKey() string {
+	if len(admission.MetricFields) == 0 {
+		return ""
+	}
+	topics := make([]RealtimeTopicKey, 0, len(admission.MetricFields))
+	for topic := range admission.MetricFields {
+		topics = append(topics, topic)
+	}
+	sort.Slice(topics, func(i, j int) bool {
+		if topics[i].Cluster != topics[j].Cluster {
+			return topics[i].Cluster < topics[j].Cluster
+		}
+		return topics[i].Topic < topics[j].Topic
+	})
+	digest := sha256.New()
+	for _, topic := range topics {
+		fmt.Fprintf(digest, "%q/%q\n", topic.Cluster, topic.Topic)
+		for _, report := range admission.MetricFields[topic] {
+			fmt.Fprintf(digest, "%q=%q\n", report.Worker, report.Fields)
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 // RealtimeInput is what a round is told of the realtime input: the admission,
@@ -118,6 +188,10 @@ type RealtimeInput struct {
 	SeriesPlans map[execution.QueryGroupIdentity]SeriesPlanReading
 	// Pieces is whether a group may be split into more pieces this round.
 	Pieces PieceSplitAdmission
+	// Salt is what a group split into pieces is split by salt on (016 section 4), and Now the round's moment its
+	// switchovers and readings are judged at, one for the key and the Catalog alike.
+	Salt RealtimeSaltInput
+	Now  time.Time
 
 	// pieces is the round's decision, made before its key (decided).
 	pieces realtimePieces
@@ -185,6 +259,23 @@ func realtimeUpdatedAt(document json.RawMessage, compiledAt time.Time) (time.Tim
 	return time.Unix(int64(whole), int64(math.Round(fraction*1e9))).UTC(), nil
 }
 
+// realtimeTable is the table a REAL_TIME item's channel is keyed by: its
+// query's result table, or, where the query names none - a built-in metric
+// published by its data label alone - its data label, which is the table
+// its polled query reads (compileLegacyQueryConfig). It is the order the channel
+// publisher keys a channel in, so a query naming both keeps the key its
+// channel was published under. Empty when the query names neither.
+func realtimeTable(config legacyQueryConfig) string {
+	if config.ResultTableID != "" {
+		return config.ResultTableID
+	}
+	return config.DataLabel
+}
+
+// realtimeTableUnnamed is the detail of a REAL_TIME item whose query names
+// neither a result table nor a data label: no channel is keyed by nothing.
+const realtimeTableUnnamed = "the query names no result table or data label"
+
 // compileRealtimeCandidate is the realtime candidate of item, nil when the
 // item is not a REAL_TIME one. polled is the item's Plan as polled;
 // compiledAt the round compiling the document.
@@ -210,7 +301,7 @@ func compileRealtimeCandidate(source SourceStrategy, item legacyItem, polled Fro
 	if err != nil {
 		return nil, fmt.Errorf("alarmd controlplane: update_time of strategy %q: %w", source.SourceID, err)
 	}
-	candidate := &realtimeCandidate{resultTable: configs[0].ResultTableID, updatedAt: updatedAt,
+	candidate := &realtimeCandidate{resultTable: realtimeTable(configs[0]), updatedAt: updatedAt,
 		key: contract.RealtimeItemKey{StrategyID: strategyID, ItemID: item.ID, QueryMD5: item.QueryMD5}}
 	conditions, reason, detail := realtimeConditions(configs[0].AggConditions)
 	if reason == "" {
@@ -287,7 +378,9 @@ func realtimeShapeRefusal(item legacyItem, configs []legacyQueryConfig) (string,
 		return ReasonRealtimeShapeUnsupported, "functions"
 	case expression != "" && !strings.EqualFold(expression, alias):
 		return ReasonRealtimeShapeUnsupported, "expression " + strconv.Quote(expression)
-	case len(config.AggDimensions) != 0:
+	case len(config.AggDimensions) != 0 && !realTimeTargetIdentityOnly(config.AggDimensions):
+		// Grouped by the target identity alone it is a series per label set (realTimeTargetIdentity); by anything
+		// else its dimensions are not the point's labels.
 		return ReasonRealtimeShapeUnsupported, "agg_dimension " + strings.Join(config.AggDimensions, ",")
 	}
 	if interval, _, err := itemInterval(item); err != nil || interval != execution.RealtimePeriodSeconds {
@@ -327,6 +420,9 @@ type realtimeRoute struct {
 // query's facts; identity its strategy's.
 func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCandidate,
 	polledFacts execution.QueryPlanFacts, now time.Time) (realtimeRoute, error) {
+	if candidate.resultTable == "" {
+		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: realtimeTableUnnamed}, nil
+	}
 	channel, recorded := input.Channels[RealtimeChannelKey{Tenant: identity.TenantID, ResultTable: candidate.resultTable}]
 	switch {
 	case !recorded:
@@ -337,6 +433,21 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: candidate.reason, detail: candidate.detail}, nil
 	case !input.Admission.Admitted:
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeHeldDetail(input.Admission)}, nil
+	case channel.SourceKind == contract.RealtimeSourceBasereport && !input.Admission.BasereportAdmitted:
+		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeBasereportHeldDetail(input.Admission)}, nil
+	}
+	if hold, failing := input.Admission.DecodeFailing[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]; failing &&
+		channel.Topic != "" {
+		return realtimeRoute{reason: ReasonRealtimeDecodeFailing, detail: realtimeDecodeFailingDetail(hold)}, nil
+	}
+	if channel.SourceKind == contract.RealtimeSourceBasereport && candidate.plan.Plan.Realtime != nil {
+		field := candidate.plan.Plan.Realtime.Field()
+		reports := input.Admission.MetricFields[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]
+		if lacking := realtimeFieldLacking(reports, field); len(lacking) > 0 {
+			return realtimeRoute{reason: ReasonRealtimeFieldUnsupported,
+				detail: dispositionDetail(fmt.Sprintf("field %s is no metric of the topic's schemas as %s read them", field,
+					strings.Join(lacking, ",")))}, nil
+		}
 	}
 	covered := RealtimeItemRef{StrategyID: candidate.key.StrategyID, ItemID: candidate.key.ItemID, QueryMD5: candidate.key.QueryMD5}
 	for _, refused := range channel.RefusedItems {
@@ -361,6 +472,19 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 	return realtimeRoute{realtime: true, plan: candidate.plan, facts: facts}, nil
 }
 
+// realtimeFieldLacking is the workers of reports whose topic's schemas do not read field as a metric: each worker
+// reporting the topic is judged, one whose schemas lack it lacking it however many others have it - its messages
+// would be refused for it. No report lacks nothing; a report of no field lacks every one.
+func realtimeFieldLacking(reports []RealtimeMetricFieldsReport, field string) []string {
+	var lacking []string
+	for _, report := range reports {
+		if _, found := slices.BinarySearch(report.Fields, field); !found {
+			lacking = append(lacking, report.Worker)
+		}
+	}
+	return lacking
+}
+
 // realtimeFacts are a REAL_TIME item's polled facts as its table's topic is
 // read instead: everything that says what the data is kept as it was polled,
 // so the item's state is the same whichever way it is read, and what only a
@@ -383,6 +507,17 @@ func realtimeHeldDetail(admission RealtimeInputAdmission) string {
 	unaware := append([]string(nil), admission.Unaware...)
 	sort.Strings(unaware)
 	return dispositionDetail("workers not declaring the realtime input: " + strings.Join(unaware, ","))
+}
+
+// realtimeBasereportCapability is the word a worker declares to read a host basic table's channel; it is
+// ownership.CapabilityRealtimeBasereport, which this package does not import.
+const realtimeBasereportCapability = "realtime-basereport.v1"
+
+// realtimeBasereportHeldDetail names the ready workers that read realtime input but not a host basic table's rows.
+func realtimeBasereportHeldDetail(admission RealtimeInputAdmission) string {
+	unaware := append([]string(nil), admission.BasereportUnaware...)
+	sort.Strings(unaware)
+	return dispositionDetail("workers not declaring " + realtimeBasereportCapability + ": " + strings.Join(unaware, ","))
 }
 
 // realtimePolledNote is the note a polled REAL_TIME item's Plan carries.

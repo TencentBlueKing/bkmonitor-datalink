@@ -24,6 +24,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
@@ -204,6 +205,7 @@ type phaseTwoMetrics struct {
 	realtimeEarlyMismatches         *prometheus.CounterVec
 	realtimeEarlyCompared           *prometheus.CounterVec
 	realtimeEarlyPoints             *prometheus.CounterVec
+	realtimeEarlyFailures           *prometheus.CounterVec
 	realtimeHolds                   *prometheus.CounterVec
 	realtimePeriodCloses            *prometheus.CounterVec
 	realtimeChannelReads            *prometheus.CounterVec
@@ -215,9 +217,18 @@ type phaseTwoMetrics struct {
 	realtimeCatchUps                *prometheus.CounterVec
 	realtimeCoverageGaps            prometheus.Counter
 	realtimeRefreshes               *prometheus.CounterVec
+	realtimeSaltWidened             *prometheus.CounterVec
+	realtimeDecodeFallbacks         *prometheus.CounterVec
+	realtimeDecodeFailingTopics     prometheus.Gauge
 	realtimeSlotsRefused            *prometheus.CounterVec
 	realtimeRouteSwitches           *prometheus.CounterVec
 	realtimePieceSplits             *prometheus.CounterVec
+	realtimeSaltGroups              prometheus.Gauge
+	realtimeSaltHeld                *prometheus.GaugeVec
+	realtimeSaltEntered             prometheus.Counter
+	realtimeSaltLeft                *prometheus.CounterVec
+	realtimeSaltAcksWrites          *prometheus.CounterVec
+	realtimeMetricFieldsOmitted     *prometheus.CounterVec
 	realtimeSeriesPlanReads         *prometheus.CounterVec
 	realtimePieceInherited          *prometheus.CounterVec
 	realtimePieceNoDataCross        *prometheus.CounterVec
@@ -1946,6 +1957,13 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, result := range observability.RealtimeEarlyPointResults() {
 		metrics.realtimeEarlyPoints.WithLabelValues(result)
 	}
+	metrics.realtimeEarlyFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_early_failures_total",
+		Help: "Realtime points the early writer counted judge_failed or refused_no_lease (alarmd_realtime_early_points_total), by why (016 B5 section 9.5). judge_failed by the step of the judgement that failed: period_slot (its period's Slot, the frozen Plan, could not be read), delivery, revision, bindings, inputs (not built, or not whole), activation (could not be read), state_item, effective_time, evaluation (not asked, or no result known), event, record (the point's record could not be formed), verdict (the judge answered a reason or an event the writer does not take) or other (an error naming no step). refused_no_lease by how the lease refused the write: not_held (not held here), confirm_refused (past its deadline, and a confirmation did not move it on) or sink_deferred (too near it for the batch). Each failure has a line, the first of a result and cause in a minute, the rest of that minute counted on its next (stage realtime_early_failed). Every point counted here is judged by its period's Slot as it closes.",
+	}, []string{"result", "cause"})
+	for _, cell := range observability.RealtimeEarlyFailureCells() {
+		metrics.realtimeEarlyFailures.WithLabelValues(cell[0], cell[1])
+	}
 	metrics.realtimeHolds = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_holds_total",
 		Help: "Realtime Query Group holdings by what each came to (016 B6 section 2): held (its buckets held from the period its Progress' next Slot reads, its topic's reader handing it its points), not_realtime (its Slot reads no realtime input), progress_unread or plans_unread (its Progress, or the Plan its next Slot would freeze, could not be read; counted every retry), prime_timed_out (its tenant's CMDB facts were not in hand within the bound; held all the same), hold_refused (the frozen Plan is not one the period source would close, or a Plan of it is not its own), reader_unopened (its topic's reader could not be opened; counted every retry), superseded (let go of before it held), released (let go of as the worker let go of the group) held_again (held again without its holding before let go of - the worker lets go of a group before it holds it again, so this says it did not; the holding before keeps the group's points until the one after is held) or revised (a Slot of the group - or the runtime, a minute after none - froze other Plans than it is held or was refused for: another revision, Plan set, topic or target; it is held again for them, in place on the topic it reads, and what that comes to is counted beside). Where a group long not held waits is the realtime_hold_waiting line.",
@@ -2005,8 +2023,9 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	metrics.realtimePartialPeriods = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_partial_periods_total",
 		Help: "Periods of realtime Query Groups handed over read PARTIAL, by each reason one of its Plans read it by (016 " +
-			"section 8): over_quota, plan_changed, plan_added, period_closed_by_clock, coverage_gap, " +
-			"phase_not_ok_vm_present, topic_silent_vm_present or crosscheck_failed. A period of several reasons counts " +
+			"section 8): over_quota, plan_changed, plan_added, period_closed_by_clock, coverage_gap, decode_failed (a " +
+			"message of its topic that could not be decoded may have held some of its points), phase_not_ok_vm_present, " +
+			"topic_silent_vm_present or crosscheck_failed. A period of several reasons counts " +
 			"once under each; one its group reads PARTIAL counts under the group's reason for all its Plans.",
 	}, []string{"reason"})
 	for _, reason := range realtimeperiod.PeriodPartialReasons() {
@@ -2014,7 +2033,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	}
 	metrics.realtimePoints = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_points_total",
-		Help: "Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).",
+		Help: "Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), salt_invalid (the point of a group split by salt has no salt, or one outside 0 to 127), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).",
 	}, []string{"outcome"})
 	for _, outcome := range realtimeruntime.PointOutcomes() {
 		metrics.realtimePoints.WithLabelValues(outcome)
@@ -2033,6 +2052,30 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, result := range realtimeruntime.RefreshResults() {
 		metrics.realtimeRefreshes.WithLabelValues(result)
 	}
+	metrics.realtimeSaltWidened = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_salt_widened_total",
+		Help: "Pieces of realtime Query Groups split by salt that read more than their own partitions for a window, as each was put on its topic, by why (016 section 4): whole_topic (the process knew no P of the topic before - started since, or the topic's first group split by salt - so the piece reads every partition, the rows of its salts possibly in any), previous_partitions (it knew another P, so the piece reads that P's partitions of its salts beside its own); and partitions_mismatch, counted once a whole_topic window, when the partitions the shared reader lists differ from the piece's P - partitions added to as the process started. A window ends once the group committed past it; reading more is read only, the rows of other salts counted not_owned.",
+	}, []string{"reason"})
+	for _, reason := range realtimeruntime.SaltWidenReasons() {
+		metrics.realtimeSaltWidened.WithLabelValues(reason)
+	}
+	metrics.realtimeDecodeFallbacks = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_decode_fallbacks_total",
+		Help: "Realtime topics a Control Leader held to polling as failing to decode (016 section 5.6, " +
+			"REALTIME_DECODE_FAILING), by the reason the first worker by name reported (not_latin1_text, " +
+			"not_avro_container, codec_unsupported, block_corrupt or schema_unsupported): each hold begun, a topic held " +
+			"anew or let back after its hold and failing again. Which topics are held, since when, until when and how " +
+			"many times retried is in fleet.get. Every reason exists from the start on a Control Leader.",
+	}, []string{"reason"})
+	for _, reason := range realtimeinput.DecodeFailureReasons() {
+		metrics.realtimeDecodeFallbacks.WithLabelValues(reason)
+	}
+	metrics.realtimeDecodeFailingTopics = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: metricSubsystem, Name: "realtime_decode_failing_topics",
+		Help: "Realtime topics a Control Leader holds to polling as failing to decode as its latest source round " +
+			"decided (016 section 5.6): their REAL_TIME items are polled, REALTIME_DECODE_FAILING, until each hold ends. " +
+			"0 while every topic read decodes.",
+	})
 	metrics.realtimeRouteSwitches = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_route_switches_total",
 		Help: "REAL_TIME items a Control Leader's successful publication moved between their two reads, by direction " +
@@ -2055,6 +2098,28 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	}, []string{"reason"})
 	for _, reason := range controlplane.RealtimePieceSplitReasons() {
 		metrics.realtimePieceSplits.WithLabelValues(reason)
+	}
+	metrics.realtimeSaltGroups = prometheus.NewGauge(prometheus.GaugeOpts{
+		Subsystem: metricSubsystem, Name: "realtime_salt_groups", Help: "Realtime Query Groups the current publication of a Control Leader splits by salt (016 section 4), as its last successful publication set it. Rolling back to a binary that does not read a salt split waits for this to read 0 on every Leader and stay there for 30 minutes (RealtimeSaltSoftHold) after turning salt_mode_acks_key off; fleet.get lists the groups by cluster, topic and table. A replica that does not lead reads 0."})
+	metrics.realtimeSaltHeld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: metricSubsystem, Name: "realtime_salt_held_groups", Help: "Realtime Query Groups of more than one piece the current publication of a Control Leader does not split by salt, or keeps split by salt though a soft condition fails, by why (016 section 4): unknown, acks_off, version_short, not_salted, window_open, partitions_unknown, partitions_changed, partitions_too_few, unsalted, salted_short. A hard condition - acks_off, window_open, not_salted, unsalted, partitions_changed, partitions_too_few - sends a group back by series hash at once; a soft one - unknown, version_short, partitions_unknown - keeps one split by salt for up to 30 minutes in a row; salted_short only keeps a group out. fleet.get names each group's reason."}, []string{"reason"})
+	metrics.realtimeSaltEntered = prometheus.NewCounter(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_salt_entered_total", Help: "Realtime Query Groups a Control Leader's successful publication split by salt that its publication before did not (016 section 4): each a re-split, its pieces read anew."})
+	metrics.realtimeSaltLeft = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_salt_left_total", Help: "Realtime Query Groups a Control Leader's successful publication no longer splits by salt that its publication before did, by why (RealtimeSaltHeldReasons, 016 section 4): each a re-split back by series hash."}, []string{"reason"})
+	for _, reason := range controlplane.RealtimeSaltHeldReasons() {
+		metrics.realtimeSaltHeld.WithLabelValues(reason)
+		metrics.realtimeSaltLeft.WithLabelValues(reason)
+	}
+	metrics.realtimeSaltAcksWrites = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_salt_acks_writes_total", Help: "A Control Leader's writes of its confirmations to metadata that a table may turn salt off or change its key (salt_mode_acks_key, 006 design 7.2 item 3), once a source round, by how each went: ok, or failed - the next round writes again, and the hash keeps the last one written until its TTL."}, []string{"result"})
+	for _, result := range controlplane.RealtimeSaltAcksWriteResults() {
+		metrics.realtimeSaltAcksWrites.WithLabelValues(result)
+	}
+	metrics.realtimeMetricFieldsOmitted = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_metric_fields_omitted_total", Help: "A worker's host basic topics whose metric fields - those every schema of their messages over the last window reads as a number every row has (016 section 5.6) - its registration leaves out, at each renewal, by why: too_many_fields, more than 512; registration_bytes, the registration's room for them spent on the topics before. A topic left out holds no strategy of it to polling (REALTIME_FIELD_UNSUPPORTED): its messages are refused for a metric they cannot give, as before."}, []string{"reason"})
+	for _, reason := range ownership.RealtimeMetricFieldsOmittedReasons() {
+		metrics.realtimeMetricFieldsOmitted.WithLabelValues(reason)
 	}
 	metrics.realtimeSeriesPlanReads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_series_plan_reads_total",
@@ -2100,7 +2165,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	}
 	metrics.saltSwitchoverRounds = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "salt_switchover_rounds_total",
-		Help: "Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.",
+		Help: "Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label the switchovers' publisher does not resolve (__data_labels__) - and it was skipped for a switchover of its tenant's; a resolved label is judged as a table, by its own field), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.",
 	}, []string{"result"})
 	for _, result := range saltswitch.RoundResults() {
 		metrics.saltSwitchoverRounds.WithLabelValues(result)
@@ -2905,7 +2970,7 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.queryFailures,
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
-		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
+		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
 	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
 		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
@@ -3837,6 +3902,9 @@ func (gauge *loadedGauge) Collect(ch chan<- prometheus.Metric) {
 // whose HELP says to aggregate replicas with max, which is exactly the
 // aggregation a stale value wins.
 //
+// The salt mode's gauges (realtime_salt_groups, realtime_salt_held_groups) are
+// set to 0: a replica that never led reads 0 for them too.
+//
 // The per-replica gauges are not here: a replica reports its own view of
 // draining Query Groups, its own index staleness, whether it leads or not,
 // and those readings stay true.
@@ -3904,6 +3972,9 @@ func (r *Recorder) ControlLeaderStepDown() {
 			gauge.Unload()
 		}
 	}
+	// The salt mode's gauges go to 0 rather than off the scrape: every replica reports them from 0, and rolling back
+	// reads every Leader's as 0.
+	r.SetRealtimeSaltModes(0, nil)
 }
 
 // readingOf is the counter's word for one completion's evidence.
@@ -4163,6 +4234,21 @@ func (r *Recorder) ObserveRealtimeCatchUp(result string) {
 	r.phaseTwo.realtimeCatchUps.WithLabelValues(result).Inc()
 }
 
+// ObserveRealtimeDecodeHolds counts the holds of topics failing to decode a Control Leader's decision began, by the
+// reason each was reported with, and sets how many topics it holds (controlplane.RealtimeDecodeHolds); a reason outside
+// the closed set is not counted.
+func (r *Recorder) ObserveRealtimeDecodeHolds(begun []controlplane.RealtimeDecodeHold, held int) {
+	if r == nil || r.phaseTwo.realtimeDecodeFallbacks == nil {
+		return
+	}
+	for _, hold := range begun {
+		if slices.Contains(realtimeinput.DecodeFailureReasons(), hold.Reason) {
+			r.phaseTwo.realtimeDecodeFallbacks.WithLabelValues(hold.Reason).Inc()
+		}
+	}
+	r.phaseTwo.realtimeDecodeFailingTopics.Set(float64(held))
+}
+
 // ObserveRealtimeRefresh counts how refreshing a realtime topic's shared reader went (realtimeruntime's
 // Config.ObserveRefresh); a result outside the closed set is not counted.
 func (r *Recorder) ObserveRealtimeRefresh(result string) {
@@ -4170,6 +4256,15 @@ func (r *Recorder) ObserveRealtimeRefresh(result string) {
 		return
 	}
 	r.phaseTwo.realtimeRefreshes.WithLabelValues(result).Inc()
+}
+
+// ObserveRealtimeSaltWiden counts a piece of a group split by salt reading more than its own partitions, by why
+// (realtimeruntime's Config.ObserveSaltWiden); a reason outside the closed set is not counted.
+func (r *Recorder) ObserveRealtimeSaltWiden(reason string) {
+	if r == nil || r.phaseTwo.realtimeSaltWidened == nil || !slices.Contains(realtimeruntime.SaltWidenReasons(), reason) {
+		return
+	}
+	r.phaseTwo.realtimeSaltWidened.WithLabelValues(reason).Inc()
 }
 
 // ObserveRealtimeSlotRefused counts a realtime Slot read at once unavailable for its group's holding refused, by the
@@ -4256,6 +4351,54 @@ func (r *Recorder) ObserveRealtimeSeriesPlanRead(result string) {
 	r.phaseTwo.realtimeSeriesPlanReads.WithLabelValues(result).Inc()
 }
 
+// SetRealtimeSaltModes sets, from a Control Leader's successful publication, the realtime Query Groups it splits by
+// salt and those it holds by why (realtime_salt_groups, realtime_salt_held_groups); a reason outside the closed set is
+// not set.
+func (r *Recorder) SetRealtimeSaltModes(salted int, held map[string]int) {
+	if r == nil || r.phaseTwo.realtimeSaltGroups == nil {
+		return
+	}
+	r.phaseTwo.realtimeSaltGroups.Set(float64(salted))
+	for _, reason := range controlplane.RealtimeSaltHeldReasons() {
+		r.phaseTwo.realtimeSaltHeld.WithLabelValues(reason).Set(float64(held[reason]))
+	}
+}
+
+// ObserveRealtimeSaltEntered counts a realtime Query Group a publication split by salt that the one before did not.
+func (r *Recorder) ObserveRealtimeSaltEntered() {
+	if r == nil || r.phaseTwo.realtimeSaltEntered == nil {
+		return
+	}
+	r.phaseTwo.realtimeSaltEntered.Inc()
+}
+
+// ObserveRealtimeSaltLeft counts a realtime Query Group a publication no longer splits by salt, by why; a reason
+// outside the closed set is not counted.
+func (r *Recorder) ObserveRealtimeSaltLeft(reason string) {
+	if r == nil || r.phaseTwo.realtimeSaltLeft == nil || !slices.Contains(controlplane.RealtimeSaltHeldReasons(), reason) {
+		return
+	}
+	r.phaseTwo.realtimeSaltLeft.WithLabelValues(reason).Inc()
+}
+
+// ObserveRealtimeMetricFieldsOmitted counts a host basic topic's metric fields left out of a worker's registration, by
+// why; a reason outside ownership.RealtimeMetricFieldsOmittedReasons is not counted.
+func (r *Recorder) ObserveRealtimeMetricFieldsOmitted(reason string) {
+	if r == nil || r.phaseTwo.realtimeMetricFieldsOmitted == nil || !slices.Contains(ownership.RealtimeMetricFieldsOmittedReasons(), reason) {
+		return
+	}
+	r.phaseTwo.realtimeMetricFieldsOmitted.WithLabelValues(reason).Inc()
+}
+
+// ObserveRealtimeSaltAcksWrite counts a write of the Leader's confirmations to metadata, by how it went; a result
+// outside the closed set is not counted.
+func (r *Recorder) ObserveRealtimeSaltAcksWrite(result string) {
+	if r == nil || r.phaseTwo.realtimeSaltAcksWrites == nil || !slices.Contains(controlplane.RealtimeSaltAcksWriteResults(), result) {
+		return
+	}
+	r.phaseTwo.realtimeSaltAcksWrites.WithLabelValues(result).Inc()
+}
+
 // ObserveRealtimePieceSplit counts a realtime Query Group a publication split into more pieces, by why
 // (controlplane.RealtimePieceSplitReasons).
 func (r *Recorder) ObserveRealtimePieceSplit(reason string) {
@@ -4294,6 +4437,16 @@ func (r *Recorder) ObserveRealtimePoint(outcome string) {
 		return
 	}
 	r.phaseTwo.realtimePoints.WithLabelValues(outcome).Inc()
+}
+
+// ObserveRealtimeEarlyFailure counts a realtime point the early writer
+// counted judge_failed or refused_no_lease, by cause; a cell outside
+// observability.RealtimeEarlyFailureCells is not counted.
+func (r *Recorder) ObserveRealtimeEarlyFailure(result, cause string) {
+	if r == nil || r.phaseTwo.realtimeEarlyFailures == nil || !slices.Contains(observability.RealtimeEarlyFailureCells(), [2]string{result, cause}) {
+		return
+	}
+	r.phaseTwo.realtimeEarlyFailures.WithLabelValues(result, cause).Inc()
 }
 
 // ObserveRealtimeEarlyPoint counts a realtime point handed to the early

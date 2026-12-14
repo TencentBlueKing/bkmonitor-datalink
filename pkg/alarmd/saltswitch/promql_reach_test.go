@@ -66,7 +66,7 @@ func TestAPromQLReadReachesBackByItsRangesAndIsMovedByItsOffsets(t *testing.T) {
 			query      execution.QueryPlanFacts
 			start, end int64
 		}{planA: {execution.QueryPlanFacts{PromQL: &execution.PromQLQuery{Expression: test.expression}}, -120, -60}})
-		got := skipsOver(t, test.values, h).PlanSkips(context.Background(), execution.EvaluationTime(slot), frozen)
+		got := skipsOver(t, test.values, h).PlanSkips(context.Background(), execution.EvaluationTime(slot), frozen, true)
 		want := len(test.heard) == 1 && test.heard[0] == RoundSkipped
 		if skipped := got[planA] != ""; skipped != want || !reflect.DeepEqual(h.results, test.heard) {
 			t.Errorf("%s: skipped %t, heard %v; want %t, %v", test.name, skipped, h.results, want, test.heard)

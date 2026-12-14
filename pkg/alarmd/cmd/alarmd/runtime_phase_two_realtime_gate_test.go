@@ -114,8 +114,9 @@ func (failingChannelsReader) HGetAll(ctx context.Context, _ string) *redis.Strin
 // bundle builds the realtime runtime on or does not open. One that is not refuses a realtime Query Group by name, so
 // the gate stays closed while any ready worker is not configured, every REAL_TIME item read polled (016 B7 section 6).
 // Reading it, it takes a piece's series alone too (series-hash-pieces.v1, 016 B9 section 11, item 4), and judges
-// absence across the pieces of a split (cross-piece-no-data.v1, section 6.2). The declarations move no other contract
-// and not the digest the Leader's placement compares.
+// absence across the pieces of a split (cross-piece-no-data.v1, section 6.2), reads a host basic table's channel
+// (realtime-basereport.v1) and a group split by salt (salt-pieces.v1, 016 section 4). The declarations move no other
+// contract and not the digest the Leader's placement compares.
 func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 	plain := validGoAccessRuntimeConfig()
 	reading := validGoAccessRuntimeConfig()
@@ -134,13 +135,16 @@ func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 		t.Fatalf("declared without realtime input %v, with it %v: want realtime-input.v1 only with it", without.Capabilities, with.Capabilities)
 	}
 	if without.Declares(ownership.CapabilitySeriesHashPieces) || !with.Declares(ownership.CapabilitySeriesHashPieces) ||
-		without.Declares(ownership.CapabilityCrossPieceNoData) || !with.Declares(ownership.CapabilityCrossPieceNoData) {
-		t.Fatalf("declared without realtime input %v, with it %v: want series-hash-pieces.v1 and cross-piece-no-data.v1 only with it",
-			without.Capabilities, with.Capabilities)
+		without.Declares(ownership.CapabilityCrossPieceNoData) || !with.Declares(ownership.CapabilityCrossPieceNoData) ||
+		without.Declares(ownership.CapabilityRealtimeBasereport) || !with.Declares(ownership.CapabilityRealtimeBasereport) ||
+		without.Declares(ownership.CapabilitySaltPieces) || !with.Declares(ownership.CapabilitySaltPieces) {
+		t.Fatalf("declared without realtime input %v, with it %v: want series-hash-pieces.v1, cross-piece-no-data.v1, "+
+			"realtime-basereport.v1 and salt-pieces.v1 only with it", without.Capabilities, with.Capabilities)
 	}
 	others := slices.DeleteFunc(slices.Clone(with.Capabilities), func(capability string) bool {
 		return capability == ownership.CapabilityRealtimeInput || capability == ownership.CapabilitySeriesHashPieces ||
-			capability == ownership.CapabilityCrossPieceNoData
+			capability == ownership.CapabilityCrossPieceNoData || capability == ownership.CapabilityRealtimeBasereport ||
+			capability == ownership.CapabilitySaltPieces
 	})
 	if !slices.Equal(others, without.Capabilities) || with.CapabilitiesDigest != without.CapabilitiesDigest {
 		t.Fatalf("with realtime input %v (digest %s), without %v (digest %s): want the same other contracts and digest",

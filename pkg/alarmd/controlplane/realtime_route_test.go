@@ -33,12 +33,15 @@ type realtimeStrategy struct {
 	interval                         int64
 	functions, expression, algorithm string
 	detectInterval                   string
+	// tables is the query's table fields, result_table_id and data_label.
+	tables string
 }
 
 func defaultRealtimeStrategy(id int64) realtimeStrategy {
 	return realtimeStrategy{id: id, item: 1, queryMD5: fmt.Sprintf("query-%d", id), updatedAt: 1700000000,
 		conditions: `[{"key":"ip","method":"eq","value":["127.0.0.1"]}]`, dimensions: `[]`, interval: 60, functions: `[]`,
-		expression: "a", algorithm: `{"level":1,"type":"Threshold","config":[[{"method":"gte","threshold":1}]]}`}
+		expression: "a", algorithm: `{"level":1,"type":"Threshold","config":[[{"method":"gte","threshold":1}]]}`,
+		tables: `"result_table_id":"system.cpu"`}
 }
 
 func (s realtimeStrategy) source() controlplane.SourceStrategy {
@@ -49,9 +52,9 @@ func (s realtimeStrategy) source() controlplane.SourceStrategy {
 	document := fmt.Sprintf(`{"id":%d,"bk_biz_id":2,"update_time":%d,"items":[{%s"id":%d,"query_md5":%q,"expression":%q,`+
 		`"functions":[],"query_configs":[{"data_source_label":"bk_monitor","data_type_label":"time_series","metric_field":"usage",`+
 		`"alias":"a","agg_method":"REAL_TIME","agg_interval":%d,"agg_dimension":%s,"agg_condition":%s,`+
-		`"result_table_id":"system.cpu","functions":%s}],"algorithms":[%s]}],`+
+		`%s,"functions":%s}],"algorithms":[%s]}],`+
 		`"detects":[{"level":1,"trigger_config":{"count":1,"check_window":5},"recovery_config":{"check_window":3}}]}`,
-		s.id, s.updatedAt, detect, s.item, s.queryMD5, s.expression, s.interval, s.dimensions, s.conditions, s.functions, s.algorithm)
+		s.id, s.updatedAt, detect, s.item, s.queryMD5, s.expression, s.interval, s.dimensions, s.conditions, s.tables, s.functions, s.algorithm)
 	return controlplane.SourceStrategy{SourceID: fmt.Sprint(s.id), Document: json.RawMessage(document),
 		Identity: controlplane.SourceIdentity{TenantID: "tenant-a", BusinessID: "2", SpaceScope: "bkcc__2"}}
 }
@@ -375,21 +378,28 @@ func TestACatalogSaysWhenItsFirstPendingRealtimeItemTurnsMissing(t *testing.T) {
 
 // A round's realtime input joins its round key: the same input keys the
 // same, whatever order its records and its unaware workers are held in, and
-// a record that applies another item, or an admission that opens, keys
-// another round - so the Catalog is built again, not reused.
+// a record that applies another item, or an admission that opens - the
+// realtime input's or the host basic source's - or names other workers keys
+// another round, so the Catalog is built again, not reused.
 func TestARoundsRealtimeInputKeyMovesWithTheRecordsAndTheAdmission(t *testing.T) {
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
-	held := controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2", "worker-1"}}
+	held := controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2", "worker-1"},
+		BasereportUnaware: []string{"worker-4", "worker-3"}}
 	base := controlplane.RealtimeInput{Admission: held, Channels: appliedChannel(first.ref())}
-	same := controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-1", "worker-2"}},
-		Channels: appliedChannel(first.ref())}
+	same := controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-1", "worker-2"},
+		BasereportUnaware: []string{"worker-3", "worker-4"}}, Channels: appliedChannel(first.ref())}
+	hostBasicAdmitted, hostBasicOther := held, held
+	hostBasicAdmitted.BasereportAdmitted, hostBasicAdmitted.BasereportUnaware = true, nil
+	hostBasicOther.BasereportUnaware = []string{"worker-3"}
 	if base.KeyForTest() != same.KeyForTest() {
 		t.Fatal("the same input keys two rounds")
 	}
 	for name, other := range map[string]controlplane.RealtimeInput{
-		"another item applied": {Admission: held, Channels: appliedChannel(first.ref(), second.ref())},
-		"the input admitted":   {Admission: admitted(), Channels: appliedChannel(first.ref())},
-		"no records":           {Admission: held},
+		"another item applied":                      {Admission: held, Channels: appliedChannel(first.ref(), second.ref())},
+		"the input admitted":                        {Admission: admitted(), Channels: appliedChannel(first.ref())},
+		"no records":                                {Admission: held},
+		"the host basic source admitted":            {Admission: hostBasicAdmitted, Channels: appliedChannel(first.ref())},
+		"another worker not reading the host basic": {Admission: hostBasicOther, Channels: appliedChannel(first.ref())},
 	} {
 		if other.KeyForTest() == base.KeyForTest() {
 			t.Errorf("%s: keyed the same round", name)

@@ -412,14 +412,22 @@ func (s Store) bindingName(p Profile, rebind bool) (string, error) {
 }
 
 func (s Store) save(p Profile, rebind bool) error {
-	_, _, err := s.bind(p, rebind)
+	_, _, _, err := s.bind(p, rebind)
 	return err
 }
 
+// The ways a login keeps its session in a profile (profileAction).
+const (
+	profileCreated = "created"
+	profileUpdated = "updated"
+)
+
 // bind saves p into the profile bindingName gives, checked, and says which,
-// and which profile it renamed (renameEnvironmentNamed).
-func (s Store) bind(p Profile, rebind bool) (string, *profileRename, error) {
+// whether it was created or one already there was updated, and which profile
+// it renamed (renameEnvironmentNamed).
+func (s Store) bind(p Profile, rebind bool) (string, string, *profileRename, error) {
 	var name string
+	action := profileCreated
 	var renamed *profileRename
 	err := s.locked(func(c *config) (bool, error) {
 		name = bindingName(c, p)
@@ -427,11 +435,26 @@ func (s Store) bind(p Profile, rebind bool) (string, *profileRename, error) {
 			return false, err
 		}
 		renamed = renameEnvironmentNamed(c, name, p)
+		if _, existed := c.Profiles[name]; existed {
+			action = profileUpdated
+		}
 		p.name = ""
 		c.Profiles[name] = p
 		return true, nil
 	})
-	return name, renamed, err
+	return name, action, renamed, err
+}
+
+// sessionPrefixLength is how much of a session id a listing or a login shows: enough to tell two sessions apart,
+// not the id a person may paste on.
+const sessionPrefixLength = 6
+
+// sessionPrefix is the first sessionPrefixLength characters of a session id.
+func sessionPrefix(id string) string {
+	if len(id) <= sessionPrefixLength {
+		return id
+	}
+	return id[:sessionPrefixLength]
 }
 
 // storedName is the key expected was read under: its name, or, for a
@@ -509,7 +532,7 @@ func (s Store) list() (map[string]any, error) {
 	err := s.locked(func(c *config) (bool, error) {
 		profiles := map[string]any{}
 		for name, p := range c.Profiles {
-			profiles[name] = map[string]any{"name": name, "environment_id": p.EnvironmentID, "environment_name": p.EnvironmentName, "public_base_url": p.PublicBaseURL, "fallback_base_urls": p.FallbackBaseURLs, "session_id": p.SessionID, "expires_at": p.ExpiresAt, "authenticated": p.AccessToken != "", "paired": p.RefreshToken != "", "ca_cert": p.CACert, "insecure_tls": p.InsecureTLS}
+			profiles[name] = map[string]any{"name": name, "environment_id": p.EnvironmentID, "environment_name": p.EnvironmentName, "public_base_url": p.PublicBaseURL, "fallback_base_urls": p.FallbackBaseURLs, "session_id_prefix": sessionPrefix(p.SessionID), "expires_at": p.ExpiresAt, "authenticated": p.AccessToken != "", "paired": p.RefreshToken != "", "ca_cert": p.CACert, "insecure_tls": p.InsecureTLS}
 		}
 		result["profiles"], result["default_environment"] = profiles, c.DefaultEnvironment
 		return false, nil

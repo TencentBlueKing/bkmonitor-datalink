@@ -22,9 +22,9 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
-// crossPieceWrite is what one piece of a Plan split by series hash writes of a period (016 B9 section 6.2, item 2):
-// its hashes' changes, before its memory, and its record of the period, after it. The period is the Slot's evaluation
-// time, the one piece 0 reads a period's records under.
+// crossPieceWrite is what one piece of a Plan split by series hash or by salt writes of a period (016 B9 section 6.2,
+// item 2): its hashes' changes, before its memory, and its record of the period, after it. The period is the Slot's
+// evaluation time, the one piece 0 reads a period's records under.
 type crossPieceWrite struct {
 	piece  execution.CrossPieceIdentity
 	period execution.EvaluationTime
@@ -517,11 +517,11 @@ type crossPieceConfirmed struct {
 	confirmation execution.CrossPieceConfirmation
 }
 
-// readCrossPieceConfirmations reads, for each due piece of a split by series hash judging no-data, its split's
-// confirmed watermark J and, where J is known, the piece's returned groups to drop: those J has passed, whose return
-// piece 0 has read (016 B9 section 6.2, items 2 and 4). A watermark not read - missing, unreadable, or its read
-// failed - is unknown, never 0: the round forgets nothing and no returned group is dropped. A returned hash that
-// could not be read drops nothing. Neither fails the Slot.
+// readCrossPieceConfirmations reads, for each due piece of a split by series hash or by salt judging no-data, its
+// split's confirmed watermark J and, where J is known, the piece's returned groups to drop: those J has passed, whose
+// return piece 0 has read (016 B9 section 6.2, items 2 and 4). A watermark not read - missing, unreadable, or its read
+// failed - is unknown, never 0: the round forgets nothing and no returned group is dropped. A returned hash that could
+// not be read drops nothing. Neither fails the Slot.
 func (stream *streamedExecution) readCrossPieceConfirmations(ctx context.Context) {
 	stream.crossConfirmed = nil
 	if stream.coordinator.ports.CrossPieces == nil {
@@ -530,7 +530,7 @@ func (stream *streamedExecution) readCrossPieceConfirmations(ctx context.Context
 	var plans []execution.PlanIdentity
 	var pieces []execution.CrossPieceIdentity
 	for _, due := range stream.header.DuePlans {
-		if due.CompiledPlan.NoData() == nil || due.Shard.Dimension != execution.SeriesHashDimension {
+		if due.CompiledPlan.NoData() == nil || !execution.JudgesAbsenceAcrossPieces(due.Shard) {
 			continue
 		}
 		plans, pieces = append(plans, due.Identity), append(pieces, crossPieceOf(due))
@@ -627,9 +627,9 @@ func crossPiecesFrom(ctx context.Context) *crossPieceRounds {
 	return rounds
 }
 
-// crossPieceWrites is a write for every due Plan of the Slot that is a piece of a Plan split by series hash judging
-// no-data: its round's, where it ran and its output landed; otherwise no change to the hashes - its memory is not
-// written either - and its record not_kept. Without it piece 0 would read a period a piece kept no memory of as
+// crossPieceWrites is a write for every due Plan of the Slot that is a piece of a Plan split by series hash or by salt
+// judging no-data: its round's, where it ran and its output landed; otherwise no change to the hashes - its memory is
+// not written either - and its record not_kept. Without it piece 0 would read a period a piece kept no memory of as
 // whole, J would pass groups the piece never listed, and the piece would forget them unjudged. Nil for an apply its
 // no-data pass did not hand rounds to, or on a worker without the store.
 func (apply *slotApply) crossPieceWrites(rounds *crossPieceRounds) []crossPieceWrite {
@@ -642,7 +642,7 @@ func (apply *slotApply) crossPieceWrites(rounds *crossPieceRounds) []crossPieceW
 	}
 	var writes []crossPieceWrite
 	for _, due := range apply.header.DuePlans {
-		if due.CompiledPlan.NoData() == nil || due.Shard.Dimension != execution.SeriesHashDimension {
+		if due.CompiledPlan.NoData() == nil || !execution.JudgesAbsenceAcrossPieces(due.Shard) {
 			continue
 		}
 		write, found := ran[due.Identity]

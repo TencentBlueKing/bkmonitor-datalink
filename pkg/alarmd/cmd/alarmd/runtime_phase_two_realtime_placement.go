@@ -23,7 +23,8 @@ import (
 // placementGroups are the Query Groups of a publication only some workers may hold: Realtime, those carrying a
 // realtime part, which need ownership.CapabilityRealtimeInput (016 B7 section 3); Split, those whose Plan is a piece
 // of a split strategy detecting no-data, which need ownership.CapabilityCrossPieceNoData (016 B9 6.2); Piece, the
-// pieces of a realtime one split by series hash, which need ownership.CapabilitySeriesHashPieces (016 B9 section 5).
+// pieces of a realtime one split by series hash, which need ownership.CapabilitySeriesHashPieces (016 B9 section 5);
+// Salt, the pieces of a realtime one split by salt, which need ownership.CapabilitySaltPieces (016 section 4).
 //
 // Plans is each realtime Query Group's Plans, by strategy and piece, which the Leader reads the pieces of a re-split
 // off (pieceSources).
@@ -31,6 +32,7 @@ type placementGroups struct {
 	Realtime map[execution.QueryGroupIdentity]struct{}
 	Split    map[execution.QueryGroupIdentity]struct{}
 	Piece    map[execution.QueryGroupIdentity]struct{}
+	Salt     map[execution.QueryGroupIdentity]struct{}
 	Plans    map[execution.QueryGroupIdentity][]execution.PlanKey
 }
 
@@ -38,7 +40,10 @@ type placementGroups struct {
 // realtime one only on those declaring ownership.CapabilityRealtimeInput (016 B7 section 3), a piece of a split
 // strategy detecting no-data only on those declaring ownership.CapabilityCrossPieceNoData (016 B9 6.2), a piece of a
 // realtime one split by series hash only on those declaring ownership.CapabilitySeriesHashPieces, which take their
-// piece's series alone (016 B9 section 5). A worker
+// piece's series alone (016 B9 section 5), and a piece of a realtime one split by salt only on those declaring
+// ownership.CapabilitySaltPieces, which read their piece's partitions and claim its rows by their salt (016 section 4):
+// the Leader splits by salt only with every ready worker declaring it, and one without it that joins meanwhile holds
+// none of the pieces until the split is left. A worker
 // without the realtime input refuses its object by name, and on the round it joins the Catalog still has realtime
 // Query Groups - the source round read the capability gate on the ready set before it, and compiles the items polled
 // again only on its next round - so the Leader keeps them off it meanwhile. A worker without the cross-piece judgment
@@ -85,6 +90,9 @@ func (placement *realtimePlacement) Missing(queryGroup execution.QueryGroupIdent
 	if _, piece := groups.Piece[queryGroup]; piece && !worker.Declares(ownership.CapabilitySeriesHashPieces) {
 		return ownership.CapabilitySeriesHashPieces
 	}
+	if _, salt := groups.Salt[queryGroup]; salt && !worker.Declares(ownership.CapabilitySaltPieces) {
+		return ownership.CapabilitySaltPieces
+	}
 	return ""
 }
 
@@ -105,6 +113,7 @@ func currentRealtimeGroups(source contentScopeSource) func(context.Context) (pla
 		}
 		groups := placementGroups{Realtime: make(map[execution.QueryGroupIdentity]struct{}),
 			Split: make(map[execution.QueryGroupIdentity]struct{}), Piece: make(map[execution.QueryGroupIdentity]struct{}),
+			Salt:  make(map[execution.QueryGroupIdentity]struct{}),
 			Plans: make(map[execution.QueryGroupIdentity][]execution.PlanKey)}
 		for identity, entry := range published.Groups {
 			if entry.Realtime {
@@ -116,6 +125,9 @@ func currentRealtimeGroups(source contentScopeSource) func(context.Context) (pla
 			}
 			if entry.Piece {
 				groups.Piece[identity] = struct{}{}
+			}
+			if entry.SaltTable != "" {
+				groups.Salt[identity] = struct{}{}
 			}
 		}
 		return groups, nil

@@ -791,7 +791,8 @@ func continuousAcrossPieces(previous []PlanActivationRecord, record PlanActivati
 // them if the piece ran no Slot in between; under a moved generation it
 // carries none, the state of its old generation not its. A changed piece
 // names, at level 0, the pieces of the activation before under its generation
-// that share series with it, and a level up each level of their own sources,
+// that share series with it (execution.PiecesShare: by series hash, by salt,
+// and between a piece of one dimension and every piece of another), and a level up each level of their own sources,
 // every level kept to the pieces that share its series, at most
 // MaxShardSourceLevels; since this activation, from its cutover boundary.
 // Sources once written are not changed in place: a piece that stayed carries
@@ -801,10 +802,7 @@ func continuousAcrossPieces(previous []PlanActivationRecord, record PlanActivati
 func pieceSourcesOf(record PlanActivationRecord, previous []PlanActivationRecord,
 	groupOf map[execution.PlanKey]execution.QueryGroupIdentity, boundary execution.EvaluationTime) *execution.ShardSourceLevels {
 	selected := record.Fact.Selected
-	mine, splittable := seriesHashPiece(record.Fact.Shard)
-	if !splittable {
-		return nil
-	}
+	mine := record.Fact.Shard
 	var sharing []PlanActivationRecord
 	for _, before := range previous {
 		if before.Fact.Key() == record.Fact.Key() && execution.ShardsEqual(before.Fact.Shard, record.Fact.Shard) {
@@ -816,7 +814,7 @@ func pieceSourcesOf(record PlanActivationRecord, previous []PlanActivationRecord
 		if before.Fact.Selected.StateGeneration != selected.StateGeneration {
 			continue
 		}
-		if theirs, ok := seriesHashPiece(before.Fact.Shard); ok && theirs.shares(mine) {
+		if execution.PiecesShare(before.Fact.Shard, mine) {
 			sharing = append(sharing, before)
 		}
 	}
@@ -837,7 +835,7 @@ func pieceSourcesOf(record PlanActivationRecord, previous []PlanActivationRecord
 		// source: keyed by its group and its piece.
 		type sourceKey struct {
 			group execution.QueryGroupIdentity
-			piece hashPiece
+			piece execution.ShardRef
 		}
 		seen := map[sourceKey]struct{}{}
 		for _, before := range sharing {
@@ -846,9 +844,8 @@ func pieceSourcesOf(record PlanActivationRecord, previous []PlanActivationRecord
 				continue
 			}
 			for _, source := range theirs.Levels[level] {
-				piece, ok := seriesHashPiece(source.Shard)
-				key := sourceKey{group: source.QueryGroup, piece: piece}
-				if _, again := seen[key]; again || !ok || !piece.shares(mine) {
+				key := sourceKey{group: source.QueryGroup, piece: execution.ShardOf(source.Shard)}
+				if _, again := seen[key]; again || !execution.PiecesShare(source.Shard, mine) {
 					continue
 				}
 				seen[key] = struct{}{}
@@ -861,27 +858,4 @@ func pieceSourcesOf(record PlanActivationRecord, previous []PlanActivationRecord
 		levels = append(levels, up)
 	}
 	return &execution.ShardSourceLevels{Levels: levels, Since: selected.StateApplyEpoch, From: boundary}
-}
-
-// hashPiece is a piece of a Plan split by series hash, the unsplit Plan its
-// one piece of one.
-type hashPiece struct{ index, count int }
-
-// seriesHashPiece is shard as a series-hash piece, ok false for a piece of
-// another dimension, which shares nothing by the hash.
-func seriesHashPiece(shard *execution.ShardRef) (hashPiece, bool) {
-	if shard == nil || shard.IsZero() {
-		return hashPiece{index: 0, count: 1}, true
-	}
-	if shard.Dimension != execution.SeriesHashDimension {
-		return hashPiece{}, false
-	}
-	return hashPiece{index: shard.Index, count: shard.Count}, true
-}
-
-// shares says two pieces hold series in common: of counts that are powers of
-// two, the one of the smaller count holds every series of the other whose
-// index it is modulo that count.
-func (piece hashPiece) shares(other hashPiece) bool {
-	return execution.SeriesHashPiecesShare(piece.index, piece.count, other.index, other.count)
 }

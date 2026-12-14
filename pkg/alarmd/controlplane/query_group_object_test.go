@@ -306,8 +306,12 @@ func TestPublishedPlanFieldsAreEachPlacedInOneDigest(t *testing.T) {
 			// pieceSplits is which realtime Query Groups the build split
 			// further, for the round to report: what it says is the pieces'
 			// Query Groups, which are digested, and nothing persists it.
+			// saltModes is which realtime Query Groups the build split by salt
+			// or held out of it, and why, for the round to report: what it
+			// says of a split is the pieces' Query Groups, which are digested;
+			// the reasons nothing reads back, and nothing persists it.
 			neither: []string{"ObservationID", "SnapshotRevision", "Dispositions", "RetainedStaleRevisions", "LastGoodIdentityChanged",
-				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits"},
+				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits", "saltModes"},
 		},
 		reflect.TypeOf(controlplane.QueryGroup{}): {
 			execution: []string{"Identity", "QueryPlan", "MembershipDigest", "ScheduleRevision"},

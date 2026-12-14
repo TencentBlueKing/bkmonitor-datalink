@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -360,12 +361,18 @@ func (compiler *LegacyPrimaryQueryCompiler) compilePrimaryQueryConfigs(source Pr
 	if err != nil {
 		return execution.QueryPlanFacts{}, err
 	}
+	perLabelSet := len(configs) == 1 && configs[0].AggMethod == "REAL_TIME" && metricQuerySource(configs[0].DataSourceLabel, configs[0].DataTypeLabel) &&
+		source.IdentityFields == nil && (len(identityFields) == 0 || realTimeTargetIdentityOnly(identityFields))
+	if perLabelSet {
+		// Grouped by the target identity alone, it is a series per label set too: its agg_dimension names the target,
+		// not the series, and a target's raw series - a disk each - are its series (016 B11).
+		identityFields = []string{}
+	}
 	normalization, err := buildLegacyUQNormalization(identityFields)
 	if err != nil {
 		return execution.QueryPlanFacts{}, queryConfigRejected("QUERY_NORMALIZATION_INVALID", err)
 	}
-	if len(configs) == 1 && configs[0].AggMethod == "REAL_TIME" && metricQuerySource(configs[0].DataSourceLabel, configs[0].DataTypeLabel) &&
-		len(identityFields) == 0 && source.IdentityFields == nil {
+	if perLabelSet {
 		// A REAL_TIME item of no agg_dimension is a series per label set, as the platform's realtime access reads it
 		// and as its realtime input is projected: every label is a dimension, but those it leaves out.
 		normalization.DatasetContract.DynamicDimensions = true
@@ -1139,6 +1146,22 @@ func typedFunctionScalar(raw json.RawMessage, kind execution.QueryScalarKind) (e
 	default:
 		return execution.QueryScalar{}, errors.New("unsupported function parameter kind")
 	}
+}
+
+// realTimeTargetIdentity is the agg_dimension a host model's metric - a plugin's - is saved with, sorted: the target's
+// model and instance, and nothing of the series. A REAL_TIME item grouped by it alone is a series per label set, as one
+// of no agg_dimension is: grouped by those two, a target's raw series - a disk each - would be two rows of one key,
+// and its polled read fails on them (STREAMED_NAMED_INPUT_DUPLICATE) while its realtime read could not tell them
+// apart (016 B11).
+var realTimeTargetIdentity = []string{"model_id", "model_inst_id"}
+
+// realTimeTargetIdentityOnly is whether fields, sorted and unique, are realTimeTargetIdentity.
+func realTimeTargetIdentityOnly(fields []string) bool {
+	sorted := slices.Clone(fields)
+	slices.Sort(sorted)
+	want := slices.Clone(realTimeTargetIdentity)
+	slices.Sort(want)
+	return slices.Equal(slices.Compact(sorted), want)
 }
 
 // realTimeDimensionsExcluded are the labels a REAL_TIME item of no agg_dimension leaves out of a series' dimensions and

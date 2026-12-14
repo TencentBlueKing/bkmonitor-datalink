@@ -550,6 +550,8 @@ var AlwaysReportedNoted = []string{
 	ReasonRealtimeIntervalUnsupported,
 	ReasonRealtimeAlgorithmUnsupported,
 	ReasonRealtimeInputHeld,
+	ReasonRealtimeDecodeFailing,
+	ReasonRealtimeFieldUnsupported,
 	ReasonRealtimeRuleRefused,
 	ReasonRealtimeChannelPending,
 	ReasonRealtimeChannelMissing,

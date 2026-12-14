@@ -113,6 +113,8 @@ var capabilityByReason = map[string]CapabilityClass{
 	"REALTIME_INTERVAL_UNSUPPORTED":         {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_ALGORITHM_UNSUPPORTED":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_INPUT_HELD":                   {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_DECODE_FAILING":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_FIELD_UNSUPPORTED":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_RULE_REFUSED":                 {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_CHANNEL_PENDING":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_CHANNEL_MISSING":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},

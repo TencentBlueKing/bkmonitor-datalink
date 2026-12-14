@@ -36,11 +36,11 @@ func QueryClauseReads(clauses []execution.QueryClause) ([]PromQLRead, bool) {
 		if !ok {
 			return nil, false
 		}
-		table := ""
+		table, label := "", strings.ToLower(clause.TableID)
 		if strings.Contains(clause.TableID, ".") {
-			table = strings.ToLower(clause.TableID)
+			table, label = label, ""
 		}
-		reads = append(reads, PromQLRead{Table: table,
+		reads = append(reads, PromQLRead{Table: table, DataLabel: label,
 			extents: []promQLExtent{{reach: max(window, promQLLookbackMillis), offset: offset}}})
 	}
 	return reads, true

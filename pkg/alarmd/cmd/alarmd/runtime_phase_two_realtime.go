@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimecrosscheck"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
@@ -80,22 +82,22 @@ func (readers realtimeReaders) cluster(name string) (realtimeinput.Cluster, erro
 	return cluster, nil
 }
 
-func (readers realtimeReaders) open(name, topic string, from func() time.Time, handle func(realtimeinput.Message)) (
-	realtimeruntime.TopicReader, error) {
+func (readers realtimeReaders) open(name, topic string, from func() time.Time, decode realtimeinput.Decoder,
+	handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
 	cluster, err := readers.cluster(name)
 	if err != nil {
 		return nil, err
 	}
-	return realtimeinput.NewReader(cluster, readers.clientID, topic, from, handle, readers.counts)
+	return realtimeinput.NewReaderDecoding(cluster, readers.clientID, topic, from, decode, handle, readers.counts)
 }
 
 func (readers realtimeReaders) catchUp(name, topic string, from time.Time, stops map[int32]realtimeinput.Position,
-	handle func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
+	decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
 	cluster, err := readers.cluster(name)
 	if err != nil {
 		return nil, err
 	}
-	return realtimeinput.NewCatchUp(cluster, readers.clientID, topic, from, stops, handle, readers.counts)
+	return realtimeinput.NewCatchUpDecoding(cluster, readers.clientID, topic, from, stops, decode, handle, readers.counts)
 }
 
 // noRealtimeProgress is the progress of a Worker reading no realtime input: no topic read.
@@ -154,8 +156,12 @@ type phaseTwoRealtime struct {
 	counts *realtimeinput.Counts
 	// periodLines writes its periods' lines, counting a reason's periods in a row by group.
 	periodLines *realtimePeriodLines
+	// earlyFailures counts and writes the early points counted judge_failed or refused_no_lease, by cause.
+	earlyFailures *realtimeEarlyFailureLines
 	// early is the early judge as it is shown each realtime Slot's contract, bound as the realtime input starts.
 	early atomic.Pointer[earlyContractsBox]
+	// omitted counts a host basic topic's metric fields left out of the registration, by why.
+	omitted func(reason string)
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -209,7 +215,7 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 		return nil, errors.New("alarmd: the realtime input is built by the polled source, frozen Plans, channel records, " +
 			"presence, detection, admission and a clock")
 	}
-	realtime := &phaseTwoRealtime{}
+	realtime := &phaseTwoRealtime{omitted: in.Recorder.ObserveRealtimeMetricFieldsOmitted}
 	realtime.buckets = realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{Now: in.Now,
 		ObserveEarly: in.Recorder.ObserveRealtimeEarlyPoint})
 	channels := controlplane.NewRealtimeChannelStates(in.Channels, in.Config.PhaseTwo.Control.StrategyCachePrefix)
@@ -278,7 +284,7 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 			ObserveHold: in.Recorder.ObserveRealtimeHold, ObservePoint: in.Recorder.ObserveRealtimePoint,
 			ObserveCatchUp: in.Recorder.ObserveRealtimeCatchUp, ObserveRefresh: in.Recorder.ObserveRealtimeRefresh,
 			ObserveWaiting: lines.waiting, ObserveHeld: lines.held, ObserveRefused: lines.refused, ObserveGap: lines.gap,
-			Now: in.Now,
+			ObserveSaltWiden: in.Recorder.ObserveRealtimeSaltWiden, Now: in.Now,
 		})
 		if err != nil {
 			return nil, err
@@ -287,6 +293,8 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 	}
 	closed := newRealtimePeriodLines(realtimeLines{observer: in.Observer, recorder: in.Recorder, workerID: in.Config.PhaseTwo.Worker.ID})
 	realtime.periodLines = closed
+	realtime.earlyFailures = newRealtimeEarlyFailureLines(realtimeLines{observer: in.Observer, recorder: in.Recorder,
+		workerID: in.Config.PhaseTwo.Worker.ID}, in.Now)
 	periods, err := realtimeperiod.NewSource(realtime.buckets, realtimeperiod.SourceConfig{Plans: in.Plans, Progress: progress,
 		Access: in.Access, Now: in.Now, Channels: channels, Crosscheck: crosscheck, Holdings: holdings,
 		ObserveRefused: func(_ execution.QueryGroupIdentity, detail string) { in.Recorder.ObserveRealtimeSlotRefused(detail) },
@@ -327,6 +335,90 @@ func (realtime *phaseTwoRealtime) fleetFacts() func() *fleet.RealtimeWorkerFacts
 	return newRealtimeFleetFacts(realtime.runtime.Census, realtime.counts.Snapshot, realtimeperiod.ClockLag).read
 }
 
+// decodeFailing reads the topics the runtime reads failing to decode, as the worker's registration names them (016
+// section 5.6); nil on a worker configured with no cluster.
+func (realtime *phaseTwoRealtime) decodeFailing() func() []ownership.RealtimeDecodeFailing {
+	if realtime == nil || realtime.runtime == nil {
+		return nil
+	}
+	runtime := realtime.runtime
+	return func() []ownership.RealtimeDecodeFailing {
+		topics := runtime.DecodeFailing()
+		if len(topics) == 0 {
+			return nil
+		}
+		out := make([]ownership.RealtimeDecodeFailing, 0, len(topics))
+		for _, topic := range topics {
+			out = append(out, ownership.RealtimeDecodeFailing{Cluster: topic.Cluster, Topic: topic.Topic, Reason: topic.Reason,
+				Since: topic.Since.UTC()})
+		}
+		return out
+	}
+}
+
+// realtimeMetricFieldsBytes is the room a registration gives the metric fields of its host basic topics, as their
+// JSON: a worker's topics of a schema of some tens of fields take a few hundred bytes each.
+const realtimeMetricFieldsBytes = 64 << 10
+
+// metricFieldsRegistration is topics as a registration names them: those reported, in order, while they fit in
+// realtimeMetricFieldsBytes. Each one left out - too many fields, or no room left - is told to omitted by why
+// (ownership.RealtimeMetricFieldsOmittedReasons); the registration is written whatever is left out.
+func metricFieldsRegistration(topics []realtimeruntime.TopicMetricFields, omitted func(reason string)) []ownership.RealtimeMetricFields {
+	var out []ownership.RealtimeMetricFields
+	room := realtimeMetricFieldsBytes - len("[]")
+	for _, topic := range topics {
+		if topic.Omitted != "" {
+			omitted(topic.Omitted)
+			continue
+		}
+		named := ownership.RealtimeMetricFields{Cluster: topic.Cluster, Topic: topic.Topic, Fields: topic.Fields}
+		encoded, err := json.Marshal(named)
+		if err != nil || len(encoded)+len(",") > room {
+			omitted(ownership.RealtimeMetricFieldsRegistrationBytes)
+			continue
+		}
+		room -= len(encoded) + len(",")
+		out = append(out, named)
+	}
+	return out
+}
+
+// metricFields reads the metric fields of each host basic topic the runtime reads, as the worker's registration names
+// them (016 section 5.6); nil on a worker configured with no cluster.
+func (realtime *phaseTwoRealtime) metricFields() func() []ownership.RealtimeMetricFields {
+	if realtime == nil || realtime.runtime == nil {
+		return nil
+	}
+	runtime, omitted := realtime.runtime, realtime.omitted
+	if omitted == nil {
+		omitted = func(string) {}
+	}
+	return func() []ownership.RealtimeMetricFields {
+		return metricFieldsRegistration(runtime.MetricFields(), omitted)
+	}
+}
+
+// saltReadings reads what the runtime read of each topic, as the worker's registration names it for the Leader to
+// split a group by salt on (016 section 4); nil on a worker configured with no cluster.
+func (realtime *phaseTwoRealtime) saltReadings() func() []ownership.RealtimeSaltReading {
+	if realtime == nil || realtime.runtime == nil {
+		return nil
+	}
+	runtime := realtime.runtime
+	return func() []ownership.RealtimeSaltReading {
+		topics := runtime.SaltReadings()
+		if len(topics) == 0 {
+			return nil
+		}
+		out := make([]ownership.RealtimeSaltReading, 0, len(topics))
+		for _, topic := range topics {
+			out = append(out, ownership.RealtimeSaltReading{Cluster: topic.Cluster, Topic: topic.Topic,
+				Partitions: topic.Partitions, Salted: topic.Salted, Unsalted: topic.Unsalted})
+		}
+		return out
+	}
+}
+
 func (realtime *phaseTwoRealtime) holdings() phaseTwoRealtimeHoldings {
 	if realtime == nil || realtime.runtime == nil {
 		return nil
@@ -354,8 +446,8 @@ func (realtime *phaseTwoRealtime) start(bundle *phaseTwoWorkerBundle, evaluator 
 	}
 	realtime.early.Store(&earlyContractsBox{judge: judge})
 	writer, err := realtimeperiod.NewEarlyWriter(realtime.buckets, realtimeperiod.EarlyWriterConfig{Leases: bundle,
-		Judge: judge, Sink: events, Observe: recorder.ObserveRealtimeEarlyPoint, ObserveLatency: recorder.ObserveRealtimeLatency,
-		Now: bundle.dependencies.Now})
+		Judge: judge, Sink: events, Observe: recorder.ObserveRealtimeEarlyPoint, ObserveFailure: realtime.earlyFailures.observe,
+		ObserveLatency: recorder.ObserveRealtimeLatency, Now: bundle.dependencies.Now})
 	if err != nil {
 		return err
 	}

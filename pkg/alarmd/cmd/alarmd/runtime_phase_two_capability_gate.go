@@ -13,11 +13,13 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
 
@@ -55,6 +57,11 @@ type readyWorkersGate struct {
 	// joined meanwhile, and another Leader held the item for it. Zero takes
 	// any record.
 	fresh time.Duration
+	// decodeHolds are the topics failing to decode the source round holds to
+	// polling (016 section 5.6), decided on each round's ready set; observe,
+	// when set, is told the holds each decision begins and how many it holds.
+	decodeHolds        controlplane.RealtimeDecodeHolds
+	observeDecodeHolds func(begun []controlplane.RealtimeDecodeHold, held int)
 }
 
 // readyWorkersRecord is one ready set, and when it was read.
@@ -136,9 +143,64 @@ func (gate *readyWorkersGate) realtimeInput(ctx context.Context) controlplane.Re
 	if !known {
 		return controlplane.RealtimeInputAdmission{}
 	}
-	decided := ownership.RealtimeInputAdmission(workers)
-	return controlplane.RealtimeInputAdmission{Admitted: decided.Admitted, Known: true,
-		Unaware: append([]string(nil), decided.Unaware...)}
+	decided, basereport := ownership.RealtimeInputAdmission(workers), ownership.RealtimeBasereportAdmission(workers)
+	admission := controlplane.RealtimeInputAdmission{Admitted: decided.Admitted, Known: true,
+		Unaware:            append([]string(nil), decided.Unaware...),
+		BasereportAdmitted: basereport.Admitted, BasereportUnaware: append([]string(nil), basereport.Unaware...)}
+	reports := map[controlplane.RealtimeTopicKey][]controlplane.RealtimeDecodeReport{}
+	for _, worker := range workers {
+		for _, failing := range worker.RealtimeDecodeFailing {
+			key := controlplane.RealtimeTopicKey{Cluster: failing.Cluster, Topic: failing.Topic}
+			reports[key] = append(reports[key], controlplane.RealtimeDecodeReport{Worker: worker.WorkerID, Reason: failing.Reason,
+				Since: failing.Since})
+		}
+	}
+	fields := map[controlplane.RealtimeTopicKey][]controlplane.RealtimeMetricFieldsReport{}
+	for _, worker := range workers {
+		for _, topic := range worker.RealtimeMetricFields {
+			key := controlplane.RealtimeTopicKey{Cluster: topic.Cluster, Topic: topic.Topic}
+			fields[key] = append(fields[key], controlplane.RealtimeMetricFieldsReport{Worker: worker.WorkerID,
+				Fields: slices.Sorted(slices.Values(topic.Fields))})
+		}
+	}
+	for _, reports := range fields {
+		slices.SortFunc(reports, func(left, right controlplane.RealtimeMetricFieldsReport) int {
+			return strings.Compare(left.Worker, right.Worker)
+		})
+	}
+	if len(fields) > 0 {
+		admission.MetricFields = fields
+	}
+	held, begun := gate.decodeHolds.Decide(gate.clock(), reports)
+	if len(held) > 0 {
+		admission.DecodeFailing = held
+	}
+	if gate.observeDecodeHolds != nil {
+		gate.observeDecodeHolds(begun, len(held))
+	}
+	return admission
+}
+
+// decodeFailingFacts are the topics held to polling as failing to decode, or let back, as the page shows them.
+func (gate *readyWorkersGate) decodeFailingFacts() []fleet.RealtimeDecodeFailingFacts {
+	if gate == nil {
+		return nil
+	}
+	holds := gate.decodeHolds.Holds()
+	if len(holds) == 0 {
+		return nil
+	}
+	out := make([]fleet.RealtimeDecodeFailingFacts, 0, len(holds))
+	for _, hold := range holds {
+		facts := fleet.RealtimeDecodeFailingFacts{Cluster: hold.Cluster, Topic: hold.Topic, Reason: hold.Reason, Workers: hold.Workers,
+			Since: hold.Since.UTC(), HeldAt: hold.HeldAt.UTC(), Until: hold.Until.UTC(), HoldSeconds: hold.Hold.Seconds(), Retries: hold.Retries}
+		if !hold.LetBackAt.IsZero() {
+			letBack := hold.LetBackAt.UTC()
+			facts.LetBackAt = &letBack
+		}
+		out = append(out, facts)
+	}
+	return out
 }
 
 // pieces is the split gates for a source round (016 B9 section 11, 3c): the

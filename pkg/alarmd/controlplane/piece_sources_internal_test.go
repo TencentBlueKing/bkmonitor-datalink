@@ -128,3 +128,66 @@ func TestAPiecesSourcesReachUpAndAreCarriedWhileItStays(t *testing.T) {
 		{sourcedPiece(sourcedPieceGroup(0, 2), 0, 2), sourcedPiece(sourcedPieceGroup(1, 2), 1, 2)},
 		{sourcedPiece(sourcedPieceGroup(0, 1), 0, 1)}}, Since: 3, From: 300})
 }
+
+// saltPieceRecord is sourcedPieceRecord's record with piece index of count of a salt split.
+func saltPieceRecord(index, count int, generation execution.StateGeneration, epoch execution.StateApplyEpoch) PlanActivationRecord {
+	record := sourcedPieceRecord(0, 1, generation, epoch, nil)
+	shard := execution.SaltShard(index, count)
+	record.Fact.Shard = &shard
+	selected := shard
+	record.Fact.Selected.Shard = &selected
+	return record
+}
+
+// saltGroupsOf names each record's Query Group as salt-qg-<count>-<index>, its piece's.
+func saltGroupsOf(records ...PlanActivationRecord) map[execution.PlanKey]execution.QueryGroupIdentity {
+	groups := map[execution.PlanKey]execution.QueryGroupIdentity{}
+	for _, record := range records {
+		groups[record.Fact.Key()] = saltPieceGroup(record.Fact.Shard.Index, record.Fact.Shard.Count)
+	}
+	return groups
+}
+
+func saltPieceGroup(index, count int) execution.QueryGroupIdentity {
+	return execution.QueryGroupIdentity(fmt.Sprintf("salt-qg-%d-%d", count, index))
+}
+
+func saltSource(index, count int) execution.ShardSource {
+	shard := execution.SaltShard(index, count)
+	return execution.ShardSource{QueryGroup: saltPieceGroup(index, count), Shard: &shard}
+}
+
+// A piece of a salt split takes its sources as a series hash piece does, by which pieces before hold its series
+// (016 section 4): every piece of a series hash split it was cut from, a series' salt and its digest unrelated; the
+// pieces of a salt split of another count whose salts it holds - 1 of 12 holds 1, 13, 25 and so on, which fall in 1
+// and 5 of 8; and a series hash piece cut back from a salt split takes every salt piece.
+func TestASaltPiecesSourcesAreThePiecesBeforeThatHoldItsRows(t *testing.T) {
+	hashTwo := []PlanActivationRecord{sourcedPieceRecord(0, 2, "g1", 2, nil), sourcedPieceRecord(1, 2, "g1", 2, nil)}
+	var saltEight, saltThree []PlanActivationRecord
+	for index := 0; index < 8; index++ {
+		saltEight = append(saltEight, saltPieceRecord(index, 8, "g1", 2))
+	}
+	for index := 0; index < 3; index++ {
+		saltThree = append(saltThree, saltPieceRecord(index, 3, "g1", 2))
+	}
+	for name, tc := range map[string]struct {
+		record   PlanActivationRecord
+		previous []PlanActivationRecord
+		groups   map[execution.PlanKey]execution.QueryGroupIdentity
+		want     *execution.ShardSourceLevels
+	}{
+		"salt from series hash": {record: saltPieceRecord(4, 12, "g1", 3), previous: hashTwo, groups: sourcedGroupsOf(hashTwo...),
+			want: &execution.ShardSourceLevels{Levels: [][]execution.ShardSource{{sourcedPiece(sourcedPieceGroup(0, 2), 0, 2),
+				sourcedPiece(sourcedPieceGroup(1, 2), 1, 2)}}, Since: 3, From: 300}},
+		"salt from eight salt pieces into twelve": {record: saltPieceRecord(1, 12, "g1", 3), previous: saltEight, groups: saltGroupsOf(saltEight...),
+			want: &execution.ShardSourceLevels{Levels: [][]execution.ShardSource{{saltSource(1, 8), saltSource(5, 8)}}, Since: 3, From: 300}},
+		"series hash back from salt": {record: sourcedPieceRecord(1, 2, "g1", 3, nil), previous: saltThree, groups: saltGroupsOf(saltThree...),
+			want: &execution.ShardSourceLevels{Levels: [][]execution.ShardSource{{saltSource(0, 3), saltSource(1, 3), saltSource(2, 3)}},
+				Since: 3, From: 300}},
+		"salt with its generation moved": {record: saltPieceRecord(4, 12, "g2", 3), previous: hashTwo, groups: sourcedGroupsOf(hashTwo...)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sourcedEqual(t, pieceSourcesOf(tc.record, tc.previous, tc.groups, 300), tc.want)
+		})
+	}
+}

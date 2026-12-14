@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -47,6 +48,13 @@ type realtimeInputRound struct {
 	// seriesPlans is where the round reads each realtime group's reading from its current owner
 	// (withSeriesPlans); nil reads none, and no group is split further.
 	seriesPlans atomic.Pointer[seriesPlanSource]
+	// salt is the salt input of the round over the channels it read (saltInputs.input on the ready set), and now the
+	// round's moment it is judged at; nil splits no group by salt.
+	salt func(context.Context, map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput
+	now  func() time.Time
+	// acks writes the Leader's confirmations to metadata (saltAcks.write), each round whatever the admission: a
+	// table's turning salt off waits on them; nil writes none.
+	acks func(context.Context) error
 
 	mu       sync.Mutex
 	channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel
@@ -148,12 +156,25 @@ func (round *realtimeInputRound) read(ctx context.Context) controlplane.Realtime
 		}
 	}
 	round.mu.Lock()
-	defer round.mu.Unlock()
 	switch {
 	case err == nil && read.Result == controlplane.RealtimeChannelsOK:
 		round.channels = read.Channels
 	case err == nil && read.Result == controlplane.RealtimeChannelsAbsent:
 		round.channels = nil
 	}
-	return controlplane.RealtimeInput{Admission: admission, Channels: round.channels, SeriesPlans: readings, Pieces: pieces}
+	channels := round.channels
+	round.mu.Unlock()
+	if round.acks != nil {
+		// A failed write is the next round's to make; past the hash's TTL metadata waits for none, and this Leader's
+		// groups split by salt then leave by the switchover's own hard condition.
+		_ = round.acks(ctx)
+	}
+	input := controlplane.RealtimeInput{Admission: admission, Channels: channels, SeriesPlans: readings, Pieces: pieces}
+	if admission.Admitted && round.salt != nil {
+		input.Salt = round.salt(ctx, channels)
+	}
+	if round.now != nil {
+		input.Now = round.now()
+	}
+	return input
 }

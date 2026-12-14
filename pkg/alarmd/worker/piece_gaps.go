@@ -343,42 +343,21 @@ func readPieceSources(ctx context.Context, contractRef execution.FrozenExecution
 }
 
 // sharesSeriesWithAny is the sources of candidates that share series with any
-// of below: a piece cut by series hash with another, a piece that is none
-// with every piece (execution.SeriesHashPiecesShare); a piece cut otherwise
-// with every piece, so that no history is passed over.
+// of below (execution.PiecesShare): a piece cut by series hash or by salt with
+// another of its dimension by what it holds, a piece that is none with every
+// piece; a piece of one dimension with every piece of another, and a piece cut
+// otherwise with every piece, so that no history is passed over.
 func sharesSeriesWithAny(candidates, below []execution.ShardSource) []execution.ShardSource {
 	var sharing []execution.ShardSource
 	for _, candidate := range candidates {
 		for _, source := range below {
-			if seriesPiecesShare(candidate.Shard, source.Shard) {
+			if execution.PiecesShare(candidate.Shard, source.Shard) {
 				sharing = append(sharing, candidate)
 				break
 			}
 		}
 	}
 	return sharing
-}
-
-// seriesPiecesShare says two sources' pieces hold series in common.
-func seriesPiecesShare(left, right *execution.ShardRef) bool {
-	leftIndex, leftCount, leftKnown := seriesHashPlace(left)
-	rightIndex, rightCount, rightKnown := seriesHashPlace(right)
-	if !leftKnown || !rightKnown {
-		return true
-	}
-	return execution.SeriesHashPiecesShare(leftIndex, leftCount, rightIndex, rightCount)
-}
-
-// seriesHashPlace is a piece's index and count, one of one for none; false
-// for a piece cut otherwise than by series hash.
-func seriesHashPlace(shard *execution.ShardRef) (int, int, bool) {
-	if shard == nil || shard.IsZero() {
-		return 0, 1, true
-	}
-	if shard.Dimension != execution.SeriesHashDimension || shard.Count <= 0 {
-		return 0, 0, false
-	}
-	return shard.Index, shard.Count, true
 }
 
 // mergeSourceScopes is the scopes several sources hold, each at the worst any

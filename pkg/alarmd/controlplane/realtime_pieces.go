@@ -141,6 +141,10 @@ type realtimePieces struct {
 	count  map[execution.QueryGroupIdentity]int
 	held   map[execution.QueryGroupIdentity]heldSplit
 	splits map[execution.QueryGroupIdentity]RealtimePieceSplit
+	// salt is the topic's partitions of each group split by salt (016 section 4); saltHeld why a group split into
+	// pieces is split by series hash instead (RealtimeSaltHeldReasons).
+	salt     map[execution.QueryGroupIdentity]int32
+	saltHeld map[execution.QueryGroupIdentity]string
 }
 
 // piecesOf decides the round's realtimePieces from the last publication (016 B9 sections 4 and 11, 3c). A group
@@ -155,7 +159,8 @@ type realtimePieces struct {
 // skips it (016 B9 section 6.2).
 func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces, error) {
 	decided := realtimePieces{count: map[execution.QueryGroupIdentity]int{}, held: map[execution.QueryGroupIdentity]heldSplit{},
-		splits: map[execution.QueryGroupIdentity]RealtimePieceSplit{}}
+		splits: map[execution.QueryGroupIdentity]RealtimePieceSplit{}, salt: map[execution.QueryGroupIdentity]int32{},
+		saltHeld: map[execution.QueryGroupIdentity]string{}}
 	if lastGood == nil {
 		return decided, nil
 	}
@@ -163,6 +168,10 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 		count  int
 		pieces map[int]execution.QueryGroupIdentity
 		noData bool
+		// salted says its pieces are split by salt; facts are a piece's, its table's and, split by salt, its topic's
+		// partitions.
+		salted bool
+		facts  execution.QueryPlanFacts
 	}
 	splits := map[execution.QueryGroupIdentity]*split{}
 	for _, group := range lastGood.QueryGroups {
@@ -170,12 +179,12 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 		if facts.Realtime == nil {
 			continue
 		}
-		count, index := 1, 0
+		count, index, salted := 1, 0, false
 		if facts.Shard != nil {
-			if facts.Shard.Dimension != execution.SeriesHashDimension {
+			if facts.Shard.Dimension != execution.SeriesHashDimension && facts.Shard.Dimension != execution.SaltDimension {
 				continue
 			}
-			count, index = facts.Shard.Count, facts.Shard.Index
+			count, index, salted = facts.Shard.Count, facts.Shard.Index, facts.Shard.Dimension == execution.SaltDimension
 		}
 		base, err := unsplitQueryGroupIdentity(facts)
 		if err != nil {
@@ -185,7 +194,8 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 		if entry == nil || count > entry.count {
 			// A strategy retained at the pieces it had beside the group's split further: the larger count is the
 			// group's.
-			entry = &split{count: count, pieces: map[int]execution.QueryGroupIdentity{}, noData: entry != nil && entry.noData}
+			entry = &split{count: count, pieces: map[int]execution.QueryGroupIdentity{}, noData: entry != nil && entry.noData,
+				salted: salted, facts: facts}
 			splits[base] = entry
 		}
 		if count == entry.count {
@@ -211,11 +221,40 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 				}
 			}
 		}
+		if (count > 1 && input.Salt.Known) || entry.salted {
+			// A group of more than one piece is split by salt where its table's salt allows, its pieces then the
+			// fewest dividing its topic's partitions that are no fewer; back by series hash otherwise, into a power of
+			// two no fewer than the pieces it had (016 section 4 items 4 and 8). A deployment that reads no salt asks
+			// nothing of it.
+			var current int32
+			if entry.salted && entry.facts.Realtime != nil {
+				current = entry.facts.Realtime.Partitions
+			}
+			partitions, pieces, why := input.Salt.splitBySalt(entry.facts, input.Now, current, count)
+			if why != "" {
+				decided.saltHeld[base] = why
+			}
+			switch {
+			case partitions > 0:
+				decided.salt[base], count = partitions, pieces
+			case entry.salted:
+				count = powerOfTwoAtLeast(count)
+			}
+		}
 		if count > 1 {
 			decided.count[base] = count
 		}
 	}
 	return decided, nil
+}
+
+// powerOfTwoAtLeast is the least power of two no less than count.
+func powerOfTwoAtLeast(count int) int {
+	power := 1
+	for power < count {
+		power *= 2
+	}
+	return power
 }
 
 // readingsOf sums what the count pieces of a group observed and takes the least of their bounds; false when a piece
@@ -234,20 +273,26 @@ func (input RealtimeInput) readingsOf(pieces map[int]execution.QueryGroupIdentit
 	return observed, bound, true
 }
 
-// unsplitQueryGroupIdentity is the identity a group of facts has unsplit: the one its pieces are split from.
+// unsplitQueryGroupIdentity is the identity a group of facts has unsplit: the one its pieces are split from, whether
+// by series hash or by salt - a piece split by salt names its topic's partitions, which the group unsplit does not.
 func unsplitQueryGroupIdentity(facts execution.QueryPlanFacts) (execution.QueryGroupIdentity, error) {
 	facts.Shard = nil
+	if facts.Realtime != nil && facts.Realtime.Partitions != 0 {
+		realtime := *facts.Realtime
+		realtime.Partitions = 0
+		facts.Realtime = &realtime
+	}
 	return deriveQueryGroupIdentity(facts)
 }
 
-// of is the identity a group of unsplit facts has, how many pieces it is split into this round, and why a further
-// split is held.
-func (pieces realtimePieces) of(facts execution.QueryPlanFacts) (execution.QueryGroupIdentity, int, string, error) {
+// of is the identity a group of unsplit facts has, how many pieces it is split into this round, the topic's
+// partitions where it is split by salt - zero by series hash - and why a further split is held.
+func (pieces realtimePieces) of(facts execution.QueryPlanFacts) (execution.QueryGroupIdentity, int, int32, string, error) {
 	base, err := unsplitQueryGroupIdentity(facts)
 	if err != nil {
-		return "", 0, "", err
+		return "", 0, 0, "", err
 	}
-	return base, max(pieces.count[base], 1), pieces.held[base].detail, nil
+	return base, max(pieces.count[base], 1), pieces.salt[base], pieces.held[base].detail, nil
 }
 
 // splitsOf are the round's splits of the groups bases names - those the Catalog holds - in order of identity.
@@ -263,7 +308,8 @@ func (pieces realtimePieces) splitsOf(bases map[execution.QueryGroupIdentity]boo
 }
 
 // key is the decision as the round key carries it: the counts and the gates the holds wait at, in order - not the
-// workers a hold's note names (heldSplit).
+// workers a hold's note names (heldSplit) - and, for a group split by salt alone, its topic's partitions: what decides
+// the pieces, not why a group is or is not split by salt, which moves without moving them.
 func (pieces realtimePieces) key() string {
 	bases := make([]string, 0, len(pieces.count)+len(pieces.held))
 	for base := range pieces.count {
@@ -278,15 +324,20 @@ func (pieces realtimePieces) key() string {
 	var key strings.Builder
 	for _, base := range bases {
 		identity := execution.QueryGroupIdentity(base)
-		key.WriteString(base + "=" + strconv.Itoa(max(pieces.count[identity], 1)) + "/" + pieces.held[identity].gate + ";")
+		key.WriteString(base + "=" + strconv.Itoa(max(pieces.count[identity], 1)) + "/" + pieces.held[identity].gate)
+		if partitions := pieces.salt[identity]; partitions > 0 {
+			key.WriteString("/salt" + strconv.Itoa(int(partitions)))
+		}
+		key.WriteString(";")
 	}
 	return key.String()
 }
 
-// seriesHashPieces are the count pieces of a realtime Plan read in process, each with its group's facts: the facts
-// and the Plan carrying the piece's ShardRef (execution.SeriesHashShard), the facts' revision derived again. One
-// piece is the Plan as it is.
-func seriesHashPieces(facts execution.QueryPlanFacts, plan FrozenPlan, count int) ([]execution.QueryPlanFacts, []FrozenPlan, error) {
+// realtimePiecesOf is the count pieces of a realtime Plan read in process, each with its group's facts: the facts
+// and the Plan carrying the piece's ShardRef - by series hash (execution.SeriesHashShard), or by salt
+// (execution.SaltShard) where partitions, the topic's, are given, the facts then naming them - the facts' revision
+// derived again. One piece is the Plan as it is.
+func realtimePiecesOf(facts execution.QueryPlanFacts, plan FrozenPlan, count int, partitions int32) ([]execution.QueryPlanFacts, []FrozenPlan, error) {
 	if count <= 1 {
 		return []execution.QueryPlanFacts{facts}, []FrozenPlan{plan}, nil
 	}
@@ -295,6 +346,12 @@ func seriesHashPieces(facts execution.QueryPlanFacts, plan FrozenPlan, count int
 	for index := 0; index < count; index++ {
 		shard := execution.SeriesHashShard(index, count)
 		piece := facts
+		if partitions > 0 && facts.Realtime != nil {
+			shard = execution.SaltShard(index, count)
+			realtime := *facts.Realtime
+			realtime.Partitions = partitions
+			piece.Realtime = &realtime
+		}
 		piece.QueryRevision, piece.Shard = "", &shard
 		built, err := execution.BuildQueryPlanFacts(piece)
 		if err != nil {

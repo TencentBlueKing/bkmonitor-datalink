@@ -25,6 +25,10 @@ const (
 	// StageRealtimePeriodClosed: a group's period handed over read PARTIAL, or closed by the clock: the first, second,
 	// fourth and eighth time in a row by a reason, and so on, from the last period that closed by its watermark whole.
 	StageRealtimePeriodClosed = "realtime_period_closed"
+	// StageRealtimeEarlyFailed: an early point counted judge_failed or refused_no_lease, by its cause: the first of a
+	// (result, cause) in a minute, the ones after it in that minute counted on the next line written for it
+	// (016 B5 section 9.5).
+	StageRealtimeEarlyFailed = "realtime_early_failed"
 )
 
 // The reasons a realtime holding line that is not a success names: where a group long not held waits - the words its
@@ -38,12 +42,16 @@ const (
 	ReasonRealtimeHoldRefused         ReasonCode = "hold_refused"
 	ReasonRealtimeCoverageGap         ReasonCode = "coverage_gap"
 	ReasonRealtimePeriodPartial       ReasonCode = "period_partial"
+	// ReasonRealtimeEarlyJudgeFailed and ReasonRealtimeEarlyRefusedNoLease are an early point's failure lines, by the
+	// result it was counted under.
+	ReasonRealtimeEarlyJudgeFailed    ReasonCode = "early_judge_failed"
+	ReasonRealtimeEarlyRefusedNoLease ReasonCode = "early_refused_no_lease"
 )
 
 // RealtimeHoldingReasons is the closed list of the reasons a realtime holding line names.
 var RealtimeHoldingReasons = []ReasonCode{ReasonRealtimeProgressUnread, ReasonRealtimePlansUnread, ReasonRealtimePrimeTimedOut,
 	ReasonRealtimeReaderUnopened, ReasonRealtimeClusterUnconfigured, ReasonRealtimeHoldRefused, ReasonRealtimeCoverageGap,
-	ReasonRealtimePeriodPartial}
+	ReasonRealtimePeriodPartial, ReasonRealtimeEarlyJudgeFailed, ReasonRealtimeEarlyRefusedNoLease}
 
 // RealtimeHoldingFacts is a realtime holding line's facts, those of its stage set.
 type RealtimeHoldingFacts struct {
@@ -59,7 +67,8 @@ type RealtimeHoldingFacts struct {
 	Plans                    int    `json:"plans,omitempty"`
 	UncommittedFromUnixMilli int64  `json:"uncommitted_from_ms,omitempty"`
 	RegisterWaitMS           int64  `json:"register_wait_ms,omitempty"`
-	// Detail is a refused holding's (realtimeperiod.RefusalDetails).
+	// Detail is a refused holding's (realtimeperiod.RefusalDetails), and an early point's failure cause
+	// (RealtimeEarlyJudgeCauses, RealtimeEarlyRefusalCauses).
 	Detail string `json:"detail,omitempty"`
 	// Partition, GapFromUnixMilli and GapToUnixMilli are a coverage gap's.
 	Partition        int32 `json:"partition,omitempty"`

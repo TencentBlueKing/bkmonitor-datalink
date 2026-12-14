@@ -16,6 +16,9 @@ const (
 	RealtimeSourceCustomReport = "custom_report"
 	RealtimeSourcePluginFlat   = "plugin_flat"
 	RealtimeSourcePluginNested = "plugin_nested"
+	// RealtimeSourceBasereport is a host basic table's channel: its rows are the wide rows BasereportSink writes beside
+	// VictoriaMetrics (016 section 5.6).
+	RealtimeSourceBasereport = "basereport"
 	// RealtimeSourceUnresolved is a channel whose source the publisher has not resolved yet: a record may say it, and no
 	// row of such a channel is projected.
 	RealtimeSourceUnresolved = ""
@@ -23,5 +26,6 @@ const (
 
 // RealtimeSourceKinds is the closed set of the source kinds a channel's rows are projected by.
 func RealtimeSourceKinds() []string {
-	return []string{RealtimeSourceK8s, RealtimeSourceCustomReport, RealtimeSourcePluginFlat, RealtimeSourcePluginNested}
+	return []string{RealtimeSourceK8s, RealtimeSourceCustomReport, RealtimeSourcePluginFlat, RealtimeSourcePluginNested,
+		RealtimeSourceBasereport}
 }

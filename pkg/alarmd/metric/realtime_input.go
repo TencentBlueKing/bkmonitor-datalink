@@ -43,13 +43,15 @@ func newRealtimeInputCollector() *realtimeInputCollector {
 	}
 	return &realtimeInputCollector{
 		messages: descriptor("realtime_messages_total",
-			"Messages the realtime input readers read from their topics, by what each came to (016 section 8): decoded, or "+
-				"decode_failed - why is alarmd_realtime_decode_failures_total. Every cell exists from the start on a worker "+
-				"reading realtime input.", "result"),
+			"Messages the realtime input readers read from their topics, by the decoder each was read by (016 section 5.6): "+
+				"inner, an inner topic's, of either plugin source, or basereport, a host basic table's; and by what each came "+
+				"to (016 section 8): decoded, or decode_failed - why is alarmd_realtime_decode_failures_total. Every cell "+
+				"exists from the start on a worker reading realtime input.", "decoder", "result"),
 		decodeFailures: descriptor("realtime_decode_failures_total",
-			"Realtime messages that could not be decoded, by why (016 section 8): not_latin1_text, not_avro_container, "+
+			"Realtime messages that could not be decoded, by the decoder each was read by (inner or basereport, as in "+
+				"alarmd_realtime_messages_total) and why (016 section 8): not_latin1_text, not_avro_container, "+
 				"codec_unsupported, block_corrupt or schema_unsupported. No row of such a message is read; its partition reads "+
-				"on.", "reason"),
+				"on.", "decoder", "reason"),
 		badPoints: descriptor("realtime_bad_points_total",
 			"Rows of realtime messages that project to no point, by why (016 section 8, realtimeinput.BadPointReasons): the "+
 				"row read lacks what a point needs, or carries it malformed; a flat plugin row without group_info, which the "+
@@ -104,13 +106,17 @@ func (c *realtimeInputCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 	counts := source()
-	var failed uint64
-	for _, reason := range realtimeinput.DecodeFailureReasons() {
-		failed += counts.Failed[reason]
-		ch <- prometheus.MustNewConstMetric(c.decodeFailures, prometheus.CounterValue, float64(counts.Failed[reason]), reason)
+	for _, decoder := range realtimeinput.DecoderNames() {
+		var failed uint64
+		for _, reason := range realtimeinput.DecodeFailureReasons() {
+			failed += counts.Failed[decoder][reason]
+			ch <- prometheus.MustNewConstMetric(c.decodeFailures, prometheus.CounterValue, float64(counts.Failed[decoder][reason]),
+				decoder, reason)
+		}
+		ch <- prometheus.MustNewConstMetric(c.messages, prometheus.CounterValue, float64(counts.Decoded[decoder]), decoder,
+			realtimeMessageDecoded)
+		ch <- prometheus.MustNewConstMetric(c.messages, prometheus.CounterValue, float64(failed), decoder, realtimeMessageDecodeFailed)
 	}
-	ch <- prometheus.MustNewConstMetric(c.messages, prometheus.CounterValue, float64(counts.Decoded), realtimeMessageDecoded)
-	ch <- prometheus.MustNewConstMetric(c.messages, prometheus.CounterValue, float64(failed), realtimeMessageDecodeFailed)
 	for _, reason := range realtimeinput.BadPointReasons() {
 		ch <- prometheus.MustNewConstMetric(c.badPoints, prometheus.CounterValue, float64(counts.BadPoints[reason]), reason)
 	}

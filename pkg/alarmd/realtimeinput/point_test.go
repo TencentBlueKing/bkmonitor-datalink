@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -295,8 +296,28 @@ func TestRowsThatYieldNoPointAreNamed(t *testing.T) {
 		})
 	}
 	row := whole()
-	if _, err := realtimeinput.Project("basereport", row); !errors.Is(err, realtimeinput.ErrSourceKindUnsupported) {
+	if _, err := realtimeinput.Project("logs", row); !errors.Is(err, realtimeinput.ErrSourceKindUnsupported) {
 		t.Fatalf("an unknown source kind gave %v", err)
+	}
+}
+
+// A host basic row is projected to one point: its metric, value and event time, and the labels its decoder read
+// (DecodeBasereport) - already the series' labels as VictoriaMetrics keeps them, taken as they are. A row of no metric,
+// value or time is refused as any other.
+func TestAHostBasicRowIsProjectedToAPointWithTheLabelsItWasReadWith(t *testing.T) {
+	metric, value, at := "usage", 11.5, int64(1_700_000_040_000)
+	labels := []realtimeinput.Label{{Name: "bk_host_id", Value: "11"}, {Name: "ip", Value: "192.0.2.11"}}
+	points, err := realtimeinput.Project("basereport", realtimeinput.Row{Metric: &metric, Value: &value, EventTimeMs: &at, Labels: labels})
+	if err != nil || len(points) != 1 {
+		t.Fatalf("points %+v (%v), want one", points, err)
+	}
+	if got := points[0]; got.Metric != metric || got.Value != value || got.EventTimeMs != at || !reflect.DeepEqual(got.Labels, labels) {
+		t.Fatalf("point %+v, want usage 11.5 at its time with its labels", got)
+	}
+	var bad *realtimeinput.BadPoint
+	if _, err := realtimeinput.Project("basereport", realtimeinput.Row{Value: &value, EventTimeMs: &at, Labels: labels}); !errors.As(err, &bad) ||
+		bad.Reason != realtimeinput.BadPointMetricMissing {
+		t.Fatalf("a row of no metric gave %v", err)
 	}
 }
 

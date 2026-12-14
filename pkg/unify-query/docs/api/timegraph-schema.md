@@ -4,7 +4,7 @@
 Redis 的空间定义或部署覆盖可能不同；先取得实际 Schema，再使用完整主键对齐实体。
 定义存在不代表指标已写入、当前空间有路由或容量已验收。扩展及接入前提见 [使用指南](timegraph.md#schema-and-routing)。
 
-## 资源（26）
+## 资源（27）
 
 所有请求和响应 dimensions 值均为字符串。字段类型是 Schema 语义；不能用可选展示字段构造实体身份。
 
@@ -15,6 +15,7 @@ Redis 的空间定义或部署覆盖可能不同；先取得实际 Schema，再�
 | node | bcs_cluster_id, node |  |  |
 | container | bcs_cluster_id, namespace, pod, container | version |  |
 | pod | bcs_cluster_id, namespace, pod |  |  |
+| pod_owner | bcs_cluster_id, namespace, created_by_kind, created_by_name |  |  |
 | job | bcs_cluster_id, namespace, job |  |  |
 | replicaset | bcs_cluster_id, namespace, replicaset |  |  |
 | deployment | bcs_cluster_id, namespace, deployment |  |  |
@@ -37,7 +38,7 @@ Redis 的空间定义或部署覆盖可能不同；先取得实际 Schema，再�
 | svn_revision | svn_repo, revision |  |  |
 | host | bk_host_id | version, env_name, env_type, service_version, service_type, bk_host_name, rack_id, rack_name, idc_unit_id, idc_unit_name, idc_id, sub_zone_id, sub_zone_name, idc_city_id, idc_city_name, clb_vip | bk_host_id:integer |
 
-## 关系（34）
+## 关系（35）
 
 静态双向关系可沿两向遍历；定向关系按请求的 both/outbound/inbound 选方向。物理指标列按显式 metric_name 或默认命名规则生成；返回的 metric_name 允许为空，表示未显式覆盖。
 
@@ -50,6 +51,7 @@ Redis 的空间定义或部署覆盖可能不同；先取得实际 Schema，再�
 | pod_with_replicaset | pod | replicaset | static | bidirectional | pod_with_replicaset_relation |
 | pod_with_statefulset | pod | statefulset | static | bidirectional | pod_with_statefulset_relation |
 | daemonset_with_pod | pod | daemonset | static | bidirectional | daemonset_with_pod_relation |
+| pod_with_pod_owner | pod | pod_owner | static | bidirectional | kube_pod_info |
 | deployment_with_replicaset | replicaset | deployment | static | bidirectional | deployment_with_replicaset_relation |
 | pod_with_service | pod | service | static | bidirectional | pod_with_service_relation |
 | datasource_with_pod | datasource | pod | static | bidirectional | datasource_with_pod_relation |

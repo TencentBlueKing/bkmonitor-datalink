@@ -234,7 +234,7 @@ compact 版本为 `version:1`；timestamps 是整份网格，节点/边按属性
 <a id="schema-and-routing"></a>
 ## Schema、指标与空间路由
 
-[生成目录](timegraph-schema.md)包含默认 26 种资源主键/可选属性以及 34 类关系方向；[JSON 原始目录](timegraph-schema.json)可供示例主键解析。Redis provider 可以按空间覆盖定义，所以生产接入应固定所使用的实际 Schema；默认目录不是环境探测结果。
+[生成目录](timegraph-schema.md)包含默认 27 种资源主键/可选属性以及 35 类关系方向；[JSON 原始目录](timegraph-schema.json)可供示例主键解析。Redis provider 可以按空间覆盖定义，所以生产接入应固定所使用的实际 Schema；默认目录不是环境探测结果。
 
 新增资源需定义完整主键、可选字段及类型；新增关系需定义两端类型、关系名、类别、方向，以及必要的 metric_name 显式覆盖。静态关系默认按两端名字排序生成 `<a>_with_<b>_relation`，定向关系默认 `<from>_to_<to>_flow`；info 指标为 `<resource>_info_relation`。当前 business/set 唯一关系名是 `business_with_set`，对应物理指标 `business_with_set_relation`。关系类型名称与指标名称是不同字段，不是两个别名。
 

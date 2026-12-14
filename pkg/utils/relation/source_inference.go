@@ -20,6 +20,7 @@ var sourceInferenceOrder = []string{
 	"replicaset",
 	"statefulset",
 	"daemonset",
+	"pod_owner",
 	"deployment",
 	"service",
 	"ingress",

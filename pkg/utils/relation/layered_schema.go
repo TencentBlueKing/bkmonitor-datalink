@@ -12,6 +12,7 @@ package relation
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -259,6 +260,10 @@ func SameResourceDefinition(override, builtin *ResourceDefinition) bool {
 			return false
 		}
 		if field.Type != "" && field.Type != want.Type {
+			return false
+		}
+		// 缺省（nil）时读方沿用内置的缺失取值；显式给出的取值不同就是不同的定义。
+		if field.ExcludeValues != nil && !slices.Equal(field.ExcludeValues, want.ExcludeValues) {
 			return false
 		}
 	}

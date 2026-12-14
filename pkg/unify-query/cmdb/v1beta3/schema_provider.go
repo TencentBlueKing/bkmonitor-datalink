@@ -39,6 +39,13 @@ type ResourceFieldTypeProvider interface {
 	GetResourceFieldType(namespace string, resourceType ResourceType, field string) string
 }
 
+// ResourceFieldExcludeValuesProvider is an optional SchemaProvider extension: per field of a resource, the values
+// that mean the field is missing (relation.FieldDefinition.ExcludeValues). Relation queries exclude them, so such
+// rows form no node. Providers without it exclude nothing.
+type ResourceFieldExcludeValuesProvider interface {
+	GetResourceFieldExcludeValues(namespace string, resourceType ResourceType) map[string][]string
+}
+
 // SchemaProviderValidator lets adapters surface backend failures that the
 // legacy, slice-only SchemaProvider interface cannot represent.
 type SchemaProviderValidator interface {
@@ -119,6 +126,25 @@ func relationSchemaSnapshot() (metric.RelationSchemaSnapshot, bool) {
 
 var defaultResourceFieldTypes = buildDefaultResourceFieldTypes()
 
+var defaultResourceFieldExcludeValues = buildDefaultResourceFieldExcludeValues()
+
+func buildDefaultResourceFieldExcludeValues() map[ResourceType]map[string][]string {
+	result := make(map[ResourceType]map[string][]string)
+	for _, definition := range relation.DefaultResourceDefinitions() {
+		resourceType := ResourceType(definition.Name)
+		for _, field := range definition.Fields {
+			if len(field.ExcludeValues) == 0 {
+				continue
+			}
+			if result[resourceType] == nil {
+				result[resourceType] = make(map[string][]string)
+			}
+			result[resourceType][field.Name] = append([]string(nil), field.ExcludeValues...)
+		}
+	}
+	return result
+}
+
 func buildDefaultResourceFieldTypes() map[ResourceType]map[string]string {
 	result := make(map[ResourceType]map[string]string)
 	for _, definition := range relation.DefaultResourceDefinitions() {
@@ -177,6 +203,30 @@ func (a *v1beta3SchemaProviderAdapter) GetResourceFieldType(namespace string, re
 		}
 	}
 	return defaultResourceFieldTypes[resourceType][fieldName]
+}
+
+// GetResourceFieldExcludeValues 返回资源各字段表示缺失的取值。定义里该字段为 nil 时沿用内置定义的取值
+// （与字段类型的补齐方式相同），显式的空列表表示不排除。
+func (a *v1beta3SchemaProviderAdapter) GetResourceFieldExcludeValues(namespace string, resourceType ResourceType) map[string][]string {
+	resourceDef := a.getResourceDefinition(namespace, resourceType)
+	if resourceDef == nil {
+		return nil
+	}
+	var result map[string][]string
+	for _, field := range resourceDef.Fields {
+		values := field.ExcludeValues
+		if values == nil {
+			values = defaultResourceFieldExcludeValues[resourceType][field.Name]
+		}
+		if len(values) == 0 {
+			continue
+		}
+		if result == nil {
+			result = make(map[string][]string)
+		}
+		result[field.Name] = append([]string(nil), values...)
+	}
+	return result
 }
 
 func (a *v1beta3SchemaProviderAdapter) ListResourceTypes(namespace string) []ResourceType {

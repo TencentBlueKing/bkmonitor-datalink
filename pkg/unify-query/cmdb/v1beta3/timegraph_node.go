@@ -148,6 +148,11 @@ func (n *NodeBuilder) resourceInfoFields(resourceType cmdb.Resource) cmdb.Index 
 	return n.config[resourceType].Info
 }
 
+// resourceExcludeValues 返回主键字段表示缺失的取值，只读。
+func (n *NodeBuilder) resourceExcludeValues(resourceType cmdb.Resource, field string) []string {
+	return n.config[resourceType].Exclude[field]
+}
+
 // Clean 清理节点构建器的所有数据
 // 将所有 Matcher 对象归还到对象池中，重置所有映射关系
 func (n *NodeBuilder) Clean() {

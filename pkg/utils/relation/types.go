@@ -34,6 +34,11 @@ type FieldDefinition struct {
 	Name      string `json:"name"`
 	Required  bool   `json:"required"`
 	Type      string `json:"type,omitempty"`
+	// ExcludeValues 是表示「字段缺失」的取值，例如 kube-state-metrics 给没有 owner 的 Pod 写的
+	// created_by_kind="<none>"。端点字段取这些值的关系序列不形成节点：关系查询在条件里排除它们，
+	// 否则所有缺失同一字段的实体会经这个占位节点连到一起。覆盖层定义里为 nil 时沿用内置定义的取值，
+	// 显式的空列表表示没有。
+	ExcludeValues []string `json:"exclude_values,omitempty"`
 }
 
 const (

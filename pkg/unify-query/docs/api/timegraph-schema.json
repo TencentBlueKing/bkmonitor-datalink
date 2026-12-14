@@ -103,6 +103,40 @@
     },
     {
       "namespace": "__all__",
+      "name": "pod_owner",
+      "fields": [
+        {
+          "namespace": "",
+          "name": "bcs_cluster_id",
+          "required": true
+        },
+        {
+          "namespace": "",
+          "name": "namespace",
+          "required": true
+        },
+        {
+          "namespace": "",
+          "name": "created_by_kind",
+          "required": true,
+          "exclude_values": [
+            "\u003cnone\u003e"
+          ]
+        },
+        {
+          "namespace": "",
+          "name": "created_by_name",
+          "required": true,
+          "exclude_values": [
+            "\u003cnone\u003e"
+          ]
+        }
+      ],
+      "labels": null,
+      "spec": null
+    },
+    {
+      "namespace": "__all__",
       "name": "job",
       "fields": [
         {
@@ -656,6 +690,19 @@
       "is_directional": false,
       "is_belongs_to": true,
       "labels": null,
+      "spec": null
+    },
+    {
+      "namespace": "__all__",
+      "name": "pod_with_pod_owner",
+      "from_resource": "pod",
+      "to_resource": "pod_owner",
+      "category": "",
+      "is_directional": false,
+      "is_belongs_to": true,
+      "labels": {
+        "metric_name": "kube_pod_info"
+      },
       "spec": null
     },
     {

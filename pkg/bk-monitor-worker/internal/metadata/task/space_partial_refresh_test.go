@@ -13,9 +13,11 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/jinzhu/gorm"
 	"github.com/stretchr/testify/require"
 
 	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
@@ -145,5 +147,190 @@ func TestPartialSpaceRefreshQueries(t *testing.T) {
 			}
 		}
 		require.Len(t, fixture.Redis.HGetAll(cfg.SpaceToResultTableKey), 4)
+	})
+}
+
+func TestPushAndPublishSpaceRouterInfoConcurrentRefresh(t *testing.T) {
+	// 验证全量刷新在预取（preFetchSpaceTableIds / PreloadSpaceDependencies）完成之后、
+	// 目标空间写回 Redis 之前发生并发元数据变更和单空间刷新时，旧快照不得覆盖较新的路由。
+	tests := []struct {
+		name string
+		// setupBeforeFull 在基线单空间刷新之后、全量任务启动之前执行，用于构造全量任务待同步的未推送变更。
+		setupBeforeFull func(t *testing.T, fixture *routefixture.Fixture)
+		// mutateAndPush 在全量预取完成、目标空间开始写回之前执行，模拟按需刷新或外部写入方先行写入最新路由。
+		mutateAndPush func(t *testing.T, fixture *routefixture.Fixture)
+		// expectPresent 和 expectAbsent 描述并发全量任务结束后 Redis 中 bkcc__1 应满足的最终路由状态。
+		expectPresent []string
+		expectAbsent  []string
+	}{
+		{
+			name: "new_es_log_table_via_refresh_space_route",
+			// 复现 TAPD 1010158081141139948 现场：全量预取 s.logTables 后新增 ES 路由表，
+			// 按需刷新先将其写入 Redis，随后全量刷新到达该空间时不得移除新建路由。
+			mutateAndPush: func(t *testing.T, fixture *routefixture.Fixture) {
+				require.NoError(t, fixture.DB.Exec(
+					`INSERT INTO metadata_resulttable(table_id,bk_tenant_id,default_storage,is_enable,is_deleted,bk_biz_id)
+					 VALUES ('bklog_index_set_42475_memory_prod_service_log','system','elasticsearch',1,0,1)`,
+				).Error)
+				require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+			},
+			expectPresent: []string{
+				"bklog_index_set_42475_memory_prod_service_log.__default__",
+				"logs.__default__",
+			},
+		},
+		{
+			name: "disable_existing_es_log_table_via_refresh_space_route",
+			// 反向场景：全量预取 s.logTables 后禁用了已有 ES 路由表并触发按需刷新，
+			// 全量任务继续执行时不得将已禁用表重新写回 Redis。
+			mutateAndPush: func(t *testing.T, fixture *routefixture.Fixture) {
+				require.NoError(t, fixture.DB.Exec(
+					`UPDATE metadata_resulttable SET is_enable = 0 WHERE table_id = 'logs' AND bk_biz_id = 1`,
+				).Error)
+				require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+			},
+			expectAbsent: []string{"logs.__default__"},
+		},
+		{
+			name: "new_vm_short_link_via_refresh_space_route",
+			// 覆盖 preFetchSpaceTableIds 预取路径：全量预取 VM 短链路表后新增记录并触发按需刷新，
+			// 全量任务持有的旧 prefetchedValues 不得覆盖新路由。
+			mutateAndPush: func(t *testing.T, fixture *routefixture.Fixture) {
+				require.NoError(t, fixture.DB.Exec(
+					`INSERT INTO metadata_vmshortlinkrecord(bk_tenant_id,space_type,space_id,table_id,vm_result_table_id,is_global,is_enabled,is_deleted,query_router_config)
+					 VALUES ('system','bkcc','1','short.concurrent_new','short.concurrent_new',0,1,0,'{}')`,
+				).Error)
+				require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+			},
+			expectPresent: []string{"short.concurrent_new"},
+		},
+		{
+			name: "external_writer_direct_redis_update_after_preload",
+			// 覆盖 bk-monitor Python 在 ENABLE_BMW_ROUTE_REFRESH=false 时直接写入 Redis 的场景：
+			// 全量预取后外部写入方提交了包含新表的路由，全量刷新不得用旧快照覆盖。
+			mutateAndPush: func(t *testing.T, fixture *routefixture.Fixture) {
+				require.NoError(t, fixture.DB.Exec(
+					`INSERT INTO metadata_resulttable(table_id,bk_tenant_id,default_storage,is_enable,is_deleted,bk_biz_id)
+					 VALUES ('bklog_index_set_external_writer','system','elasticsearch',1,0,1)`,
+				).Error)
+				current := fixture.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")
+				routes := make(map[string]any)
+				require.NoError(t, json.Unmarshal([]byte(current), &routes))
+				routes["bklog_index_set_external_writer.__default__"] = map[string]any{"filters": []any{}}
+				payload, err := json.Marshal(routes)
+				require.NoError(t, err)
+				require.NoError(t, fixture.Redis.HSet(cfg.SpaceToResultTableKey, "bkcc__1", string(payload)))
+			},
+			expectPresent: []string{
+				"bklog_index_set_external_writer.__default__",
+				"logs.__default__",
+			},
+		},
+		{
+			name: "update_path_cas_conflict_merges_preexisting_and_concurrent_changes",
+			// 覆盖非快速路径的 CAS 冲突：全量任务本身携带待写入的未同步预计算表（新值与快照不同），
+			// 同时预取后又有并发新增 ES 表经按需刷新写入 Redis，冲突重建后两者都必须保留。
+			setupBeforeFull: func(t *testing.T, fixture *routefixture.Fixture) {
+				require.NoError(t, fixture.DB.Exec(
+					`INSERT INTO metadata_recordrule(bk_tenant_id,space_type,space_id,table_id)
+					 VALUES ('system','bkcc','1','rule.pending_before_full')`,
+				).Error)
+			},
+			mutateAndPush: func(t *testing.T, fixture *routefixture.Fixture) {
+				require.NoError(t, fixture.DB.Exec(
+					`INSERT INTO metadata_resulttable(table_id,bk_tenant_id,default_storage,is_enable,is_deleted,bk_biz_id)
+					 VALUES ('bklog_index_set_update_path','system','elasticsearch',1,0,1)`,
+				).Error)
+				require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+			},
+			expectPresent: []string{
+				"rule.pending_before_full",
+				"bklog_index_set_update_path.__default__",
+				"logs.__default__",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := routefixture.New(t)
+			fixture.ResetOutput(t)
+
+			// 先执行一次单空间刷新建立基线 Redis 路由，模拟生产环境中空间已有路由的状态。
+			require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+			if tc.setupBeforeFull != nil {
+				tc.setupBeforeFull(t, fixture)
+			}
+
+			// 固定单协程以消除协程调度抖动，同时在进入空间组装阶段首次查询 metadata_spacedatasource 前
+			// 插入并发变更：此时 preFetchSpaceTableIds 和本批 PreloadSpaceLogTables 均已完成。
+			limitPatch := gomonkey.ApplyFuncReturn(GetGoroutineLimit, 1)
+			defer limitPatch.Reset()
+
+			const hookName = "test:concurrent_space_route_refresh"
+			var triggerOnce sync.Once
+			var triggered bool
+			fixture.DB.Callback().Query().Before("gorm:query").Register(hookName, func(scope *gorm.Scope) {
+				if scope.TableName() != "metadata_spacedatasource" {
+					return
+				}
+				triggerOnce.Do(func() {
+					fixture.DB.Callback().Query().Remove(hookName)
+					triggered = true
+					tc.mutateAndPush(t, fixture)
+				})
+			})
+			t.Cleanup(func() {
+				fixture.DB.Callback().Query().Remove(hookName)
+			})
+
+			require.NoError(t, PushAndPublishSpaceRouterInfo(context.Background(), nil))
+			require.True(t, triggered, "并发注入点未触发，未能验证预取后写回前的交错时序")
+
+			var finalRoutes map[string]any
+			require.NoError(t, json.Unmarshal([]byte(fixture.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &finalRoutes))
+			for _, tableID := range tc.expectPresent {
+				require.Contains(t, finalRoutes, tableID)
+			}
+			for _, tableID := range tc.expectAbsent {
+				require.NotContains(t, finalRoutes, tableID)
+			}
+		})
+	}
+
+	t.Run("concurrent_refresh_space_route_retries_on_cas_conflict", func(t *testing.T) {
+		// 验证两个并发 RefreshSpaceRoute 交错时，先启动但后写入的一方遇到 CAS 冲突后会丢弃旧预取并重查重建。
+		fixture := routefixture.New(t)
+		fixture.ResetOutput(t)
+		require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+
+		const hookName = "test:concurrent_refresh_space_route"
+		var triggerOnce sync.Once
+		var triggered bool
+		fixture.DB.Callback().Query().Before("gorm:query").Register(hookName, func(scope *gorm.Scope) {
+			if scope.TableName() != "metadata_spacedatasource" {
+				return
+			}
+			triggerOnce.Do(func() {
+				fixture.DB.Callback().Query().Remove(hookName)
+				triggered = true
+				require.NoError(t, fixture.DB.Exec(
+					`INSERT INTO metadata_vmshortlinkrecord(bk_tenant_id,space_type,space_id,table_id,vm_result_table_id,is_global,is_enabled,is_deleted,query_router_config)
+					 VALUES ('system','bkcc','1','short.concurrent_rt','short.concurrent_rt',0,1,0,'{}')`,
+				).Error)
+				require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+			})
+		})
+		t.Cleanup(func() {
+			fixture.DB.Callback().Query().Remove(hookName)
+		})
+
+		require.NoError(t, RefreshSpaceRoute("system", "bkcc", "1"))
+		require.True(t, triggered)
+
+		var finalRoutes map[string]any
+		require.NoError(t, json.Unmarshal([]byte(fixture.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &finalRoutes))
+		require.Contains(t, finalRoutes, "short.concurrent_rt")
 	})
 }

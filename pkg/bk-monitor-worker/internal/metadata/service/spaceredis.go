@@ -217,6 +217,14 @@ type SpaceTableIdValues = map[string]map[string]any
 // SpaceTableIdValuesBySpace stores redis values grouped by space route key.
 type SpaceTableIdValuesBySpace map[string]SpaceTableIdValues
 
+// SpaceToResultTableRedisKey 返回 space_to_result_table Hash 中空间对应的 field 名称。
+func SpaceToResultTableRedisKey(bkTenantId, spaceType, spaceId string) string {
+	if cfg.EnableMultiTenantMode {
+		return fmt.Sprintf("%s__%s|%s", spaceType, spaceId, bkTenantId)
+	}
+	return fmt.Sprintf("%s__%s", spaceType, spaceId)
+}
+
 // SpaceRouteKey returns the grouping key used by space route prefetch.
 func SpaceRouteKey(spaceType, spaceId string) string {
 	return fmt.Sprintf("%s__%s", spaceType, spaceId)
@@ -1641,17 +1649,42 @@ func (s *SpacePusher) PushBkAppToSpace() (err error) {
 	return err
 }
 
+const maxSpaceRouteCASRetries = 3
+
 // PushSpaceTableIds 推送空间及对应的结果表和过滤条件
 func (s *SpacePusher) PushSpaceTableIds(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues) error {
-	// NOTE:该操作比较特殊，Publish操作需要在这里进行而不能直接在HSetWithCompareAndPublish中进行
+	redisField := SpaceToResultTableRedisKey(bkTenantId, spaceType, spaceId)
+	client := redis.GetStorageRedisInstance()
+	for attempt := 1; attempt <= maxSpaceRouteCASRetries; attempt++ {
+		digests, err := client.HGetSHA1Hex(cfg.SpaceToResultTableKey, redisField)
+		if err != nil {
+			return errors.Wrapf(err, "PushSpaceTableIds: snapshot digest failed, space_type [%s], space_id [%s]", spaceType, spaceId)
+		}
+		err = s.PushSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, digests[redisField])
+		if !errors.Is(err, redis.ErrHashFieldVersionConflict) {
+			return err
+		}
+		logger.Warnf(
+			"PushSpaceTableIds: space_to_result_table CAS conflict, retry [%d/%d], space_type [%s], space_id [%s]",
+			attempt, maxSpaceRouteCASRetries, spaceType, spaceId,
+		)
+	}
+	return redis.ErrHashFieldVersionConflict
+}
 
+// PushSpaceTableIdsWithDigest 使用调用方在查库前捕获的摘要快照执行空间路由 CAS 写入。
+// 当发生并发冲突时返回 redis.ErrHashFieldVersionConflict，由调用方丢弃旧快照并重新查库组装。
+func (s *SpacePusher) PushSpaceTableIdsWithDigest(
+	bkTenantId, spaceType, spaceId string,
+	prefetchedSpaceTableIdValues SpaceTableIdValues,
+	expectedDigest string,
+) error {
 	isSuccess := false
 	var err error
 	logger.Infof("PushSpaceTableIds:start to push space table_id data, space_type [%s], space_id [%s]", spaceType, spaceId)
-	// NOTE:这里统一根据Redis中的新老值是否存在差异决定是否需要Publish
 	switch spaceType {
 	case models.SpaceTypeBKCC:
-		isSuccess, err = s.pushBkccSpaceTableIds(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues)
+		isSuccess, err = s.pushBkccSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, &expectedDigest)
 		if err != nil {
 			logger.Errorf("PushSpaceTableIds:push bkcc space table_id data failed, space_type [%s], space_id [%s], err: %v", spaceType, spaceId, err)
 			return err
@@ -1659,14 +1692,14 @@ func (s *SpacePusher) PushSpaceTableIds(bkTenantId, spaceType, spaceId string, p
 		logger.Infof("PushSpaceTableIds:push bkcc space table_id data success, space_type [%s], space_id [%s]", spaceType, spaceId)
 	case models.SpaceTypeBKCI:
 		// 开启容器服务，则需要处理集群+业务+构建机+其它(在当前空间下创建的插件、自定义上报等)
-		isSuccess, err = s.pushBkciSpaceTableIds(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues)
+		isSuccess, err = s.pushBkciSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, &expectedDigest)
 		if err != nil {
 			logger.Errorf("PushSpaceTableIds:push bkci space table_id data failed, space_type [%s], space_id [%s], err: %v", spaceType, spaceId, err)
 			return err
 		}
 		logger.Infof("PushSpaceTableIds:push bkci space table_id data success, space_type [%s], space_id [%s]", spaceType, spaceId)
 	case models.SpaceTypeBKSAAS:
-		isSuccess, err = s.pushBksaasSpaceTableIds(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues)
+		isSuccess, err = s.pushBksaasSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, &expectedDigest)
 		if err != nil {
 			logger.Errorf("PushSpaceTableIds:push bksaas space table_id data failed, space_type [%s], space_id [%s], err: %v", spaceType, spaceId, err)
 			return err
@@ -1681,6 +1714,44 @@ func (s *SpacePusher) PushSpaceTableIds(bkTenantId, spaceType, spaceId string, p
 	return nil
 }
 
+func (s *SpacePusher) writeSpaceTableIds(
+	bkTenantId, spaceType, spaceId string,
+	values SpaceTableIdValues,
+	expectedDigest *string,
+) (bool, error) {
+	if len(values) == 0 {
+		return false, nil
+	}
+	redisKey := SpaceToResultTableRedisKey(bkTenantId, spaceType, spaceId)
+	client := redis.GetStorageRedisInstance()
+	valuesStr, err := jsonx.MarshalString(values)
+	if err != nil {
+		return false, errors.Wrapf(err, "writeSpaceTableIds: marshal space [%s] values failed", redisKey)
+	}
+	key := cfg.SpaceToResultTableKey
+	logger.Infof(
+		"writeSpaceTableIds: start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]",
+		key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey,
+	)
+	var isSuccess bool
+	if expectedDigest != nil {
+		isSuccess, err = client.HSetWithCASAndPublish(key, redisKey, *expectedDigest, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
+	} else {
+		isSuccess, err = client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
+	}
+	if err != nil {
+		if errors.Is(err, redis.ErrHashFieldVersionConflict) {
+			return false, err
+		}
+		return false, errors.Wrapf(err, "writeSpaceTableIds: push space [%s] value [%v] failed", redisKey, valuesStr)
+	}
+	logger.Infof(
+		"writeSpaceTableIds: push_and_publish_space_router_info, key [%s], redisKey [%s], isSuccess [%t]",
+		key, redisKey, isSuccess,
+	)
+	return isSuccess, nil
+}
+
 // composeValue 组装数据
 func (s *SpacePusher) composeValue(values *map[string]map[string]any, composedData *map[string]map[string]any) {
 	if composedData != nil && len(*composedData) != 0 {
@@ -1692,6 +1763,10 @@ func (s *SpacePusher) composeValue(values *map[string]map[string]any, composedDa
 
 // 推送 bkcc 类型空间数据
 func (s *SpacePusher) pushBkccSpaceTableIds(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues) (bool, error) {
+	return s.pushBkccSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, nil)
+}
+
+func (s *SpacePusher) pushBkccSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues, expectedDigest *string) (bool, error) {
 	logger.Infof("pushBkccSpaceTableIds:start to push bkcc space table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
 	// 组装基础数据,需要filters
 	values, errMetric := s.composeData(bkTenantId, spaceType, spaceId, nil, nil, nil)
@@ -1728,40 +1803,20 @@ func (s *SpacePusher) pushBkccSpaceTableIds(bkTenantId, spaceType, spaceId strin
 	// 合并当前空间预取的路由数据，优先级高于普通结果表路由。
 	s.composeValue(&values, &prefetchedSpaceTableIdValues)
 
-	if len(values) != 0 {
-		var redisKey string
-
-		// 如果开启了多租户模式，则需要加上租户ID后缀
-		if cfg.EnableMultiTenantMode {
-			redisKey = fmt.Sprintf("%s__%s|%s", spaceType, spaceId, bkTenantId)
-		} else {
-			redisKey = fmt.Sprintf("%s__%s", spaceType, spaceId)
-		}
-
-		client := redis.GetStorageRedisInstance()
-		valuesStr, err := jsonx.MarshalString(values)
-		if err != nil {
-			return false, errors.Wrapf(err, "pushBkccSpaceTableIds:push bkcc space [%s] marshal valued [%v] failed", redisKey, values)
-		}
-		// TODO: 待旁路没有问题，可以移除的逻辑
-		key := cfg.SpaceToResultTableKey
-		logger.Infof("pushBkccSpaceTableIds:push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v]", key, redisKey, valuesStr)
-
-		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Set & Publish
-		logger.Infof("pushBkccSpaceTableIds:start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
-		if err != nil {
-			return false, errors.Wrapf(err, "pushBkccSpaceTableIds:push bkcc space [%s] value [%v] failed", redisKey, valuesStr)
-		}
-		logger.Infof("pushBkccSpaceTableIds:push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], isSuccess [%t]", key, redisKey, valuesStr, isSuccess)
-		return isSuccess, nil
+	isSuccess, err := s.writeSpaceTableIds(bkTenantId, spaceType, spaceId, values, expectedDigest)
+	if err != nil {
+		return false, err
 	}
 	logger.Infof("pushBkccSpaceTableIds:push redis space_to_result_table, space_type [%s], space_id [%s] success", spaceType, spaceId)
-	return false, nil
+	return isSuccess, nil
 }
 
 // 推送 bcs 类型空间下的关联业务的数据
 func (s *SpacePusher) pushBkciSpaceTableIds(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues) (bool, error) {
+	return s.pushBkciSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, nil)
+}
+
+func (s *SpacePusher) pushBkciSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues, expectedDigest *string) (bool, error) {
 	logger.Infof("pushBkciSpaceTableIds: start to push biz of bcs space table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
 	values, err := s.composeBcsSpaceBizTableIds(spaceType, spaceId)
 	if err != nil {
@@ -1823,38 +1878,20 @@ func (s *SpacePusher) pushBkciSpaceTableIds(bkTenantId, spaceType, spaceId strin
 	s.composeValue(&values, &prefetchedSpaceTableIdValues)
 
 	// 推送数据
-	if len(values) != 0 {
-		client := redis.GetStorageRedisInstance()
-
-		var redisKey string
-		// 如果开启了多租户模式，则需要加上租户ID后缀
-		if cfg.EnableMultiTenantMode {
-			redisKey = fmt.Sprintf("%s__%s|%s", spaceType, spaceId, bkTenantId)
-		} else {
-			redisKey = fmt.Sprintf("%s__%s", spaceType, spaceId)
-		}
-
-		valuesStr, err := jsonx.MarshalString(values)
-		if err != nil {
-			return false, errors.Wrapf(err, "push bkci space [%s] marshal valued failed", redisKey)
-		}
-		// TODO: 待旁路没有问题，可以移除的逻辑
-		key := cfg.SpaceToResultTableKey
-		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Set & Publish
-		logger.Infof("pushBkciSpaceTableIds:start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
-		if err != nil {
-			return false, errors.Wrapf(err, "push bkci space [%s] value [%v] failed", redisKey, valuesStr)
-		}
-		logger.Infof("push and publish redis space_to_result_table, space_type [%s], space_id [%s] isSuccess [%v]", spaceType, spaceId, isSuccess)
-		return isSuccess, nil
+	isSuccess, err := s.writeSpaceTableIds(bkTenantId, spaceType, spaceId, values, expectedDigest)
+	if err != nil {
+		return false, err
 	}
-	logger.Infof("push redis space_to_result_table, space_type [%s], space_id [%s] success", spaceType, spaceId)
-	return false, nil
+	logger.Infof("push redis space_to_result_table, space_type [%s], space_id [%s] success, isSuccess [%v]", spaceType, spaceId, isSuccess)
+	return isSuccess, nil
 }
 
 // 推送 bksaas 类型空间下的数据
 func (s *SpacePusher) pushBksaasSpaceTableIds(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues) (bool, error) {
+	return s.pushBksaasSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId, prefetchedSpaceTableIdValues, nil)
+}
+
+func (s *SpacePusher) pushBksaasSpaceTableIdsWithDigest(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues, expectedDigest *string) (bool, error) {
 	logger.Infof("pushBksaasSpaceTableIds: start to push bksaas space table_id, space_type [%s], space_id [%s]", spaceType, spaceId)
 	values, err := s.composeBksaasSpaceClusterTableIds(spaceType, spaceId)
 	if err != nil {
@@ -1894,35 +1931,12 @@ func (s *SpacePusher) pushBksaasSpaceTableIds(bkTenantId, spaceType, spaceId str
 	s.composeValue(&values, &prefetchedSpaceTableIdValues)
 
 	// 推送数据
-	if len(values) != 0 {
-		client := redis.GetStorageRedisInstance()
-
-		var redisKey string
-		// 如果开启了多租户模式，则需要加上租户ID后缀
-		if cfg.EnableMultiTenantMode {
-			redisKey = fmt.Sprintf("%s__%s|%s", spaceType, spaceId, bkTenantId)
-		} else {
-			redisKey = fmt.Sprintf("%s__%s", spaceType, spaceId)
-		}
-
-		valuesStr, err := jsonx.MarshalString(values)
-		if err != nil {
-			return false, errors.Wrapf(err, "push bksaas space [%s] marshal valued [%v] failed", redisKey, values)
-		}
-		// TODO: 待旁路没有问题，可以移除的逻辑
-		key := cfg.SpaceToResultTableKey
-		// NOTE:这里的HSetWithCompareAndPublish会判定新老值是否存在差异，若存在差异，则进行Set & Publish
-		logger.Infof("pushBksaasSpaceTableIds: start to push_and_publish_space_router_info, key [%s], redisKey [%s], values [%v], channelName [%s], channelKey [%s]", key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
-		isSuccess, err := client.HSetWithCompareAndPublish(key, redisKey, valuesStr, cfg.SpaceToResultTableChannel, redisKey)
-		if err != nil {
-			return false, errors.Wrapf(err, "push bksaas space [%s] value [%v] failed", redisKey, valuesStr)
-		}
-		logger.Infof("pushBksaasSpaceTableIds: push and publish redis space_to_result_table, space_type [%s], space_id [%s] isSuccess [%v]", spaceType, spaceId, isSuccess)
-		return isSuccess, nil
-
+	isSuccess, err := s.writeSpaceTableIds(bkTenantId, spaceType, spaceId, values, expectedDigest)
+	if err != nil {
+		return false, err
 	}
-	logger.Infof("pushBksaasSpaceTableIds: push redis space_to_result_table, space_type [%s], space_id [%s]", spaceType, spaceId)
-	return false, nil
+	logger.Infof("pushBksaasSpaceTableIds: push redis space_to_result_table, space_type [%s], space_id [%s], isSuccess [%v]", spaceType, spaceId, isSuccess)
+	return isSuccess, nil
 }
 
 // ComposeRecordRuleTableIdValuesBySpace compose record rule redis values grouped by space.
@@ -3207,8 +3221,18 @@ func (s *SpacePusher) bkciPrefixTables(tenant, prefix string) ([]string, error) 
 	return ids, err
 }
 
-// PreloadSpaceDependencies loads shared candidates once before the full-refresh workers start.
+// PreloadSpaceDependencies loads shared candidates and ES/Doris tables once before full-refresh workers start.
 func (s *SpacePusher) PreloadSpaceDependencies(spaces []space.Space) error {
+	if err := s.PreloadSpaceSharedDependencies(spaces); err != nil {
+		return err
+	}
+	s.PreloadSpaceLogTables(spaces)
+	return nil
+}
+
+// PreloadSpaceSharedDependencies loads cross-space shared dependencies once without preloading ES/Doris tables.
+// 全量任务可在批次推送前分别调用 PreloadSpaceLogTables，以缩小 ES/Doris 预取到写回的窗口。
+func (s *SpacePusher) PreloadSpaceSharedDependencies(spaces []space.Space) error {
 	needClusters := false
 	tenants := make(map[string]struct{})
 	for _, sp := range spaces {
@@ -3236,7 +3260,7 @@ func (s *SpacePusher) PreloadSpaceDependencies(spaces []space.Space) error {
 			return err
 		}
 	}
-	s.preloadSpaceLogTables(spaces)
+	s.preloadSpacesByUID(spaces)
 	s.bkciLevelTables = make(map[string][]string)
 	s.bkciAliases = make(map[string]map[string]string)
 	s.bkciCrossTables = make(map[string]map[string][]string)
@@ -3248,6 +3272,11 @@ func (s *SpacePusher) PreloadSpaceDependencies(spaces []space.Space) error {
 
 // Only successful batches are installed. An uncovered business or tenant uses the targeted query.
 func (s *SpacePusher) preloadSpaceLogTables(spaces []space.Space) {
+	s.preloadSpacesByUID(spaces)
+	s.PreloadSpaceLogTables(spaces)
+}
+
+func (s *SpacePusher) preloadSpacesByUID(spaces []space.Space) {
 	// Match SpaceQuerySet.One (First) using the database collation. Two tenants may
 	// have space IDs that differ only in case. Other spellings use the targeted lookup.
 	var firstIDs []int
@@ -3256,7 +3285,6 @@ func (s *SpacePusher) preloadSpaceLogTables(spaces []space.Space) {
 		logger.Warnf("preload space IDs failed: %v", err)
 	}
 	byID := make(map[int]*space.Space, len(spaces))
-	var bizIDs []int
 	for i := range spaces {
 		sp := &spaces[i]
 		switch sp.SpaceTypeId {
@@ -3265,7 +3293,6 @@ func (s *SpacePusher) preloadSpaceLogTables(spaces []space.Space) {
 			continue
 		}
 		byID[sp.Id] = sp
-		bizIDs = append(bizIDs, spaceBizID(sp.SpaceTypeId, sp.SpaceId, sp.Id))
 	}
 	s.spacesByUID = make(map[string]*space.Space, len(byID))
 	if err == nil {
@@ -3274,6 +3301,20 @@ func (s *SpacePusher) preloadSpaceLogTables(spaces []space.Space) {
 				s.spacesByUID[sp.SpaceUid()] = sp
 			}
 		}
+	}
+}
+
+// PreloadSpaceLogTables 为当前一批空间预取 ES/Doris 结果表；未覆盖或失败的业务继续回源定向查库。
+func (s *SpacePusher) PreloadSpaceLogTables(spaces []space.Space) {
+	var bizIDs []int
+	for i := range spaces {
+		sp := &spaces[i]
+		switch sp.SpaceTypeId {
+		case models.SpaceTypeBKCC, models.SpaceTypeBKCI, models.SpaceTypeBKSAAS:
+		default:
+			continue
+		}
+		bizIDs = append(bizIDs, spaceBizID(sp.SpaceTypeId, sp.SpaceId, sp.Id))
 	}
 	s.logTables = make(map[int]map[string][]string)
 	for _, batch := range slicex.ChunkSlice(slicex.RemoveDuplicate(&bizIDs), 0) {

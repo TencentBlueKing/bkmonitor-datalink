@@ -6,6 +6,9 @@ traces_dataid: {{ trace_data_id | default(0) }}
 metrics_dataid: {{ metric_data_id | default(0) }}
 logs_dataid: {{ log_data_id | default(0) }}
 profiles_dataid: {{ profile_data_id | default(0) }}
+{% if otp_histogram_buckets is defined and otp_histogram_buckets %}
+otp_histogram_buckets: {{ otp_histogram_buckets | tojson }}
+{%- endif %}
 
 {% if sdk_config is defined %}
 skywalking_agent:

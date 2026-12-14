@@ -10,10 +10,14 @@
 package receiver
 
 import (
+	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/confengine"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/define"
@@ -56,6 +60,48 @@ apm:
 			},
 		},
 	}, subConfig)
+}
+
+func TestOTPHistogramBucketsReload(t *testing.T) {
+	defer globalAppConfigs.Store(globalAppConfigs.Load())
+	path := filepath.Join(t.TempDir(), "app.yml")
+	conf := confengine.MustLoadConfigContent("apm:\n  patterns: [" + path + "]")
+	r := &Receiver{}
+	reload := func(buckets string) {
+		content := `type: subconfig
+token: demo
+skywalking_agent: {sn: demo-sn}
+otp_histogram_buckets: ` + buckets
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		r.Reload(conf)
+	}
+
+	reload(`[{"monitor_name":"jobs","metric_name":"delay","buckets":[0.25,1,3]}]`)
+	lookup := OTPHistogramBuckets("demo")
+	require.NotNil(t, lookup)
+	assert.Equal(t, []float64{0.25, 1, 3, math.Inf(1)}, lookup("jobs", "delay"))
+	assert.Nil(t, lookup("other", "delay"))
+	assert.Nil(t, lookup("jobs", "other"))
+	assert.Nil(t, OTPHistogramBuckets("other"))
+
+	reload(`[{"monitor_name":"jobs","metric_name":"delay","buckets":[2]}]`)
+	updated := OTPHistogramBuckets("demo")
+	require.NotNil(t, updated)
+	assert.Equal(t, []float64{2, math.Inf(1)}, updated("jobs", "delay"))
+	assert.Equal(t, []float64{0.25, 1, 3, math.Inf(1)}, lookup("jobs", "delay"))
+	for _, rules := range []string{"[]", "invalid"} {
+		reload(rules)
+		assert.Nil(t, OTPHistogramBuckets("demo"))
+		assert.Equal(t, "demo-sn", SkywalkingConfigFetcher{}.Fetch("demo").Sn)
+	}
+}
+
+func TestInvalidHistogramRules(t *testing.T) {
+	for _, bounds := range [][]float64{nil, {0}, {-1}, {2, 1}, {1, 1}, {math.NaN()}, {math.Inf(1)}} {
+		assert.Nil(t, compileHistogramRules([]histogramRule{{Monitor: "jobs", Metric: "delay", Buckets: bounds}}))
+	}
+	rule := histogramRule{Monitor: "jobs", Metric: "delay", Buckets: []float64{1}}
+	assert.Nil(t, compileHistogramRules([]histogramRule{rule, rule}))
 }
 
 func TestLoadThrottleConfig(t *testing.T) {

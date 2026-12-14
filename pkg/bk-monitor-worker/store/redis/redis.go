@@ -38,7 +38,8 @@ var (
 	ErrHashFieldVersionConflict = errors.New("redis hash field modified concurrently")
 )
 
-const hgetSHA1HexBatchSize = 500
+// 单批 Lua 摘要计算上限；大空间单条路由 JSON 可达数百 KB，控制批大小以降低单线程 Redis 延迟毛刺与 slowlog 风险。
+const hgetSHA1HexBatchSize = 50
 
 // hgetSHA1HexScript 在 Redis 服务端按字段计算当前值的 SHA1 十六进制摘要，避免批量传输大路由体。
 // 字段不存在时返回空字符串，与空快照约定一致。

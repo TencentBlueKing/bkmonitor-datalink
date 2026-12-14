@@ -264,7 +264,7 @@ func TestPushAndPublishSpaceRouterInfoConcurrentRefresh(t *testing.T) {
 			}
 
 			// 固定单协程以消除协程调度抖动，同时在进入空间组装阶段首次查询 metadata_spacedatasource 前
-			// 插入并发变更：此时 preFetchSpaceTableIds 和本批 PreloadSpaceLogTables 均已完成。
+			// 插入并发变更：此时 preFetchSpaceTableIds 和 PreloadSpaceDependencies 均已完成。
 			limitPatch := gomonkey.ApplyFuncReturn(GetGoroutineLimit, 1)
 			defer limitPatch.Reset()
 

@@ -1651,11 +1651,28 @@ func (s *SpacePusher) PushBkAppToSpace() (err error) {
 
 const maxSpaceRouteCASRetries = 3
 
-// PushSpaceTableIds 推送空间及对应的结果表和过滤条件
+func (s *SpacePusher) hasPreloadedDependencies() bool {
+	return s.clusterDataIDs != nil ||
+		s.bkciBizTableIDs != nil ||
+		s.spacesByUID != nil ||
+		s.logTables != nil ||
+		s.bkciLevelTables != nil ||
+		s.bkciAliases != nil ||
+		s.bkciCrossTables != nil
+}
+
+// PushSpaceTableIds 推送空间及对应的结果表和过滤条件。
+// 若调用方已提前查库预取 prefetchedSpaceTableIdValues 或预加载了 SpacePusher 依赖，
+// 应在查库前先快照摘要并调用 PushSpaceTableIdsWithDigest；此处仅在无外部预取/预加载数据时
+// 才在 CAS 冲突后自动重试，避免用旧快照重取最新摘要并覆盖并发写入。
 func (s *SpacePusher) PushSpaceTableIds(bkTenantId, spaceType, spaceId string, prefetchedSpaceTableIdValues SpaceTableIdValues) error {
 	redisField := SpaceToResultTableRedisKey(bkTenantId, spaceType, spaceId)
 	client := redis.GetStorageRedisInstance()
-	for attempt := 1; attempt <= maxSpaceRouteCASRetries; attempt++ {
+	maxAttempts := maxSpaceRouteCASRetries
+	if len(prefetchedSpaceTableIdValues) > 0 || s.hasPreloadedDependencies() {
+		maxAttempts = 1
+	}
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		digests, err := client.HGetSHA1Hex(cfg.SpaceToResultTableKey, redisField)
 		if err != nil {
 			return errors.Wrapf(err, "PushSpaceTableIds: snapshot digest failed, space_type [%s], space_id [%s]", spaceType, spaceId)
@@ -1664,10 +1681,12 @@ func (s *SpacePusher) PushSpaceTableIds(bkTenantId, spaceType, spaceId string, p
 		if !errors.Is(err, redis.ErrHashFieldVersionConflict) {
 			return err
 		}
-		logger.Warnf(
-			"PushSpaceTableIds: space_to_result_table CAS conflict, retry [%d/%d], space_type [%s], space_id [%s]",
-			attempt, maxSpaceRouteCASRetries, spaceType, spaceId,
-		)
+		if attempt < maxAttempts {
+			logger.Warnf(
+				"PushSpaceTableIds: space_to_result_table CAS conflict, retry [%d/%d], space_type [%s], space_id [%s]",
+				attempt, maxAttempts, spaceType, spaceId,
+			)
+		}
 	}
 	return redis.ErrHashFieldVersionConflict
 }
@@ -3221,18 +3240,8 @@ func (s *SpacePusher) bkciPrefixTables(tenant, prefix string) ([]string, error) 
 	return ids, err
 }
 
-// PreloadSpaceDependencies loads shared candidates and ES/Doris tables once before full-refresh workers start.
+// PreloadSpaceDependencies loads shared candidates once before the full-refresh workers start.
 func (s *SpacePusher) PreloadSpaceDependencies(spaces []space.Space) error {
-	if err := s.PreloadSpaceSharedDependencies(spaces); err != nil {
-		return err
-	}
-	s.PreloadSpaceLogTables(spaces)
-	return nil
-}
-
-// PreloadSpaceSharedDependencies loads cross-space shared dependencies once without preloading ES/Doris tables.
-// 全量任务可在批次推送前分别调用 PreloadSpaceLogTables，以缩小 ES/Doris 预取到写回的窗口。
-func (s *SpacePusher) PreloadSpaceSharedDependencies(spaces []space.Space) error {
 	needClusters := false
 	tenants := make(map[string]struct{})
 	for _, sp := range spaces {
@@ -3260,7 +3269,7 @@ func (s *SpacePusher) PreloadSpaceSharedDependencies(spaces []space.Space) error
 			return err
 		}
 	}
-	s.preloadSpacesByUID(spaces)
+	s.preloadSpaceLogTables(spaces)
 	s.bkciLevelTables = make(map[string][]string)
 	s.bkciAliases = make(map[string]map[string]string)
 	s.bkciCrossTables = make(map[string]map[string][]string)
@@ -3272,11 +3281,6 @@ func (s *SpacePusher) PreloadSpaceSharedDependencies(spaces []space.Space) error
 
 // Only successful batches are installed. An uncovered business or tenant uses the targeted query.
 func (s *SpacePusher) preloadSpaceLogTables(spaces []space.Space) {
-	s.preloadSpacesByUID(spaces)
-	s.PreloadSpaceLogTables(spaces)
-}
-
-func (s *SpacePusher) preloadSpacesByUID(spaces []space.Space) {
 	// Match SpaceQuerySet.One (First) using the database collation. Two tenants may
 	// have space IDs that differ only in case. Other spellings use the targeted lookup.
 	var firstIDs []int
@@ -3285,27 +3289,6 @@ func (s *SpacePusher) preloadSpacesByUID(spaces []space.Space) {
 		logger.Warnf("preload space IDs failed: %v", err)
 	}
 	byID := make(map[int]*space.Space, len(spaces))
-	for i := range spaces {
-		sp := &spaces[i]
-		switch sp.SpaceTypeId {
-		case models.SpaceTypeBKCC, models.SpaceTypeBKCI, models.SpaceTypeBKSAAS:
-		default:
-			continue
-		}
-		byID[sp.Id] = sp
-	}
-	s.spacesByUID = make(map[string]*space.Space, len(byID))
-	if err == nil {
-		for _, id := range firstIDs {
-			if sp := byID[id]; sp != nil {
-				s.spacesByUID[sp.SpaceUid()] = sp
-			}
-		}
-	}
-}
-
-// PreloadSpaceLogTables 为当前一批空间预取 ES/Doris 结果表；未覆盖或失败的业务继续回源定向查库。
-func (s *SpacePusher) PreloadSpaceLogTables(spaces []space.Space) {
 	var bizIDs []int
 	for i := range spaces {
 		sp := &spaces[i]
@@ -3314,7 +3297,16 @@ func (s *SpacePusher) PreloadSpaceLogTables(spaces []space.Space) {
 		default:
 			continue
 		}
+		byID[sp.Id] = sp
 		bizIDs = append(bizIDs, spaceBizID(sp.SpaceTypeId, sp.SpaceId, sp.Id))
+	}
+	s.spacesByUID = make(map[string]*space.Space, len(byID))
+	if err == nil {
+		for _, id := range firstIDs {
+			if sp := byID[id]; sp != nil {
+				s.spacesByUID[sp.SpaceUid()] = sp
+			}
+		}
 	}
 	s.logTables = make(map[int]map[string][]string)
 	for _, batch := range slicex.ChunkSlice(slicex.RemoveDuplicate(&bizIDs), 0) {

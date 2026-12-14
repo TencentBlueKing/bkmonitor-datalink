@@ -762,3 +762,88 @@ func TestFullSpaceRouterQueryScope(t *testing.T) {
 	require.Equal(t, got, afterFailure)
 	require.Len(t, queries.ForTable("metadata_resulttable"), 1)
 }
+
+
+func TestPushSpaceTableIdsCASRetryPolicy(t *testing.T) {
+	// 验证 PushSpaceTableIds 的冲突重试边界：
+	// 1) 调用方携带外部预取值或已预加载依赖时，不得重取最新摘要并静默重试，防止用旧快照覆盖并发写入；
+	// 2) 无外部预取与预加载状态时，冲突后可安全重取摘要并重新查库组装。
+	injectConcurrentRedisUpdate := func(t *testing.T, f *routefixture.Fixture, extraTableID string, alsoInsertDB bool) *bool {
+		const hook = "test:push_space_table_ids_cas_conflict"
+		triggered := false
+		f.DB.Callback().Query().Before("gorm:query").Register(hook, func(scope *gorm.Scope) {
+			if scope.TableName() != "metadata_spacedatasource" || triggered {
+				return
+			}
+			triggered = true
+			f.DB.Callback().Query().Remove(hook)
+			if alsoInsertDB {
+				require.NoError(t, f.DB.Exec(
+					`INSERT INTO metadata_resulttable(table_id,bk_tenant_id,default_storage,is_enable,is_deleted,bk_biz_id)
+					 VALUES (?,'system','elasticsearch',1,0,1)`,
+					extraTableID,
+				).Error)
+			}
+			current := f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")
+			routes := make(map[string]any)
+			require.NoError(t, json.Unmarshal([]byte(current), &routes))
+			routes[extraTableID+".__default__"] = map[string]any{"filters": []any{}}
+			payload, err := json.Marshal(routes)
+			require.NoError(t, err)
+			require.NoError(t, f.Redis.HSet(cfg.SpaceToResultTableKey, "bkcc__1", string(payload)))
+		})
+		t.Cleanup(func() { f.DB.Callback().Query().Remove(hook) })
+		return &triggered
+	}
+
+	t.Run("prefetched_values_fail_fast_without_retry", func(t *testing.T) {
+		f := routefixture.New(t)
+		f.ResetOutput(t)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+
+		triggered := injectConcurrentRedisUpdate(t, f, "concurrent_prefetch_guard", false)
+		stalePrefetch := SpaceTableIdValues{"stale.prefetched": {"filters": []map[string]any{}}}
+		err := NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", stalePrefetch)
+		require.ErrorIs(t, err, redis.ErrHashFieldVersionConflict)
+		require.True(t, *triggered)
+
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &got))
+		require.Contains(t, got, "concurrent_prefetch_guard.__default__")
+		require.NotContains(t, got, "stale.prefetched")
+	})
+
+	t.Run("preloaded_pusher_fails_fast_without_retry", func(t *testing.T) {
+		f := routefixture.New(t)
+		f.ResetOutput(t)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+
+		var spaces []space.Space
+		require.NoError(t, f.DB.Find(&spaces).Error)
+		p := NewSpacePusher()
+		require.NoError(t, p.PreloadSpaceDependencies(spaces))
+
+		triggered := injectConcurrentRedisUpdate(t, f, "concurrent_preload_guard", true)
+		err := p.PushSpaceTableIds("system", "bkcc", "1", nil)
+		require.ErrorIs(t, err, redis.ErrHashFieldVersionConflict)
+		require.True(t, *triggered)
+
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &got))
+		require.Contains(t, got, "concurrent_preload_guard.__default__")
+	})
+
+	t.Run("clean_pusher_without_prefetch_retries_on_conflict", func(t *testing.T) {
+		f := routefixture.New(t)
+		f.ResetOutput(t)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+
+		triggered := injectConcurrentRedisUpdate(t, f, "concurrent_clean_retry", true)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+		require.True(t, *triggered)
+
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &got))
+		require.Contains(t, got, "concurrent_clean_retry.__default__")
+	})
+}

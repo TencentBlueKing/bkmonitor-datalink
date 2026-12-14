@@ -350,7 +350,7 @@ func PushAndPublishSpaceRouterInfo(ctx context.Context, t *t.Task) error {
 
 	goroutineCount := GetGoroutineLimit("push_and_publish_space_router_info")
 	pusher := service.NewSpacePusher()
-	if err := pusher.PreloadSpaceSharedDependencies(spaceList); err != nil {
+	if err := pusher.PreloadSpaceDependencies(spaceList); err != nil {
 		return err
 	}
 	// 存放结果表数据
@@ -372,45 +372,30 @@ func PushAndPublishSpaceRouterInfo(ctx context.Context, t *t.Task) error {
 		logger.Infof("%s success, cost: %s", name, time.Since(t1))
 	})
 
-	// 按批预取 ES/Doris 表并推送 space_to_result_table，缩短预取到写回的窗口；
+	// 循环每个空间处理 space_to_result_table 空间路由数据；
 	// 写回阶段若命中 CAS 冲突，丢弃旧快照并以单空间刷新从数据库重建。
-	batchSize := cfg.DefaultDBFilterSize
-	if batchSize <= 0 {
-		batchSize = len(spaceList)
-	}
-	for start := 0; start < len(spaceList); start += batchSize {
-		end := start + batchSize
-		if end > len(spaceList) {
-			end = len(spaceList)
-		}
-		batch := spaceList[start:end]
-		pusher.PreloadSpaceLogTables(batch)
-
-		var batchWg sync.WaitGroup
-		for _, sp := range batch {
-			batchWg.Add(1)
-			sp := sp
-			_ = p.Submit(func() {
-				defer batchWg.Done()
-				t1 := time.Now()
-				name := fmt.Sprintf("[task] PushAndPublishSpaceRouterInfo space_to_result_table space[%s] ", sp.SpaceUid())
-				// 所有预取路由（预计算、短链路、APM、全局结果表）统一按 (tenant, spaceType, spaceId) 入桶，
-				// 此处直接按当前空间的租户键一次取出即可，不再做 plain key 兼容合并。
-				prefetchedValues := prefetchedValuesBySpace[service.SpaceRouteKeyWithTenant(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)]
-				redisField := service.SpaceToResultTableRedisKey(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
-				pushErr := pusher.PushSpaceTableIdsWithDigest(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, prefetchedValues, expectedDigests[redisField])
-				if errors.Is(pushErr, redis.ErrHashFieldVersionConflict) {
-					logger.Warnf("%s CAS conflict detected, discard stale snapshot and rebuild space from DB", name)
-					pushErr = RefreshSpaceRoute(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
-				}
-				if pushErr != nil {
-					logger.Errorf("%s error %s", name, pushErr)
-					return
-				}
-				logger.Infof("%s success, cost: %s", name, time.Since(t1))
-			})
-		}
-		batchWg.Wait()
+	for _, sp := range spaceList {
+		wg.Add(1)
+		sp := sp
+		_ = p.Submit(func() {
+			defer wg.Done()
+			t1 := time.Now()
+			name := fmt.Sprintf("[task] PushAndPublishSpaceRouterInfo space_to_result_table space[%s] ", sp.SpaceUid())
+			// 所有预取路由（预计算、短链路、APM、全局结果表）统一按 (tenant, spaceType, spaceId) 入桶，
+			// 此处直接按当前空间的租户键一次取出即可，不再做 plain key 兼容合并。
+			prefetchedValues := prefetchedValuesBySpace[service.SpaceRouteKeyWithTenant(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)]
+			redisField := service.SpaceToResultTableRedisKey(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
+			pushErr := pusher.PushSpaceTableIdsWithDigest(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, prefetchedValues, expectedDigests[redisField])
+			if errors.Is(pushErr, redis.ErrHashFieldVersionConflict) {
+				logger.Warnf("%s CAS conflict detected, discard stale snapshot and rebuild space from DB", name)
+				pushErr = RefreshSpaceRoute(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
+			}
+			if pushErr != nil {
+				logger.Errorf("%s error %s", name, pushErr)
+				return
+			}
+			logger.Infof("%s success, cost: %s", name, time.Since(t1))
+		})
 	}
 
 	// 处理 data_label_to_result_table 关联路由

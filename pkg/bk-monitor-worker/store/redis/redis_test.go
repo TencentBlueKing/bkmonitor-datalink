@@ -311,10 +311,13 @@ func TestHGetSHA1HexBatchAndMissingFields(t *testing.T) {
 	}
 	fields = append(fields, "bkcc__missing")
 
+	assert.Greater(t, len(fields), hgetSHA1HexBatchSize)
 	digests, err := instance.HGetSHA1Hex(key, fields...)
 	assert.NoError(t, err)
 	assert.Len(t, digests, 502)
 	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__0"])
+	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__49"])
+	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__50"])
 	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__500"])
 	assert.Equal(t, "", digests["bkcc__missing"])
 }

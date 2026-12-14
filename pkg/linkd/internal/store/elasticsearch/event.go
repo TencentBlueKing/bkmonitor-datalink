@@ -333,7 +333,13 @@ func (r *Repository) GetEvent(
 	if err != nil {
 		return store.StoredEvent{}, err
 	}
-	return r.getEventFromTarget(ctx, route.WriteTarget, bkTenantID, eventID)
+	stored, err := r.getEventFromTarget(ctx, route.WriteTarget, bkTenantID, eventID)
+	if errors.Is(err, store.ErrNotFound) {
+		if legacyIndex, ok := r.legacyEventBucketTarget(eventID); ok && legacyIndex != route.WriteTarget {
+			return r.getEventFromTarget(ctx, legacyIndex, bkTenantID, eventID)
+		}
+	}
+	return stored, err
 }
 
 // GetLifecycleEvent realtime 读取 Lifecycle 所需的 Event 投影。
@@ -356,7 +362,13 @@ func (r *Repository) GetLifecycleEvent(
 	if err != nil {
 		return store.StoredEvent{}, err
 	}
-	return r.getLifecycleEventFromTarget(ctx, route.WriteTarget, bkTenantID, eventID)
+	stored, err := r.getLifecycleEventFromTarget(ctx, route.WriteTarget, bkTenantID, eventID)
+	if errors.Is(err, store.ErrNotFound) {
+		if legacyIndex, ok := r.legacyEventBucketTarget(eventID); ok && legacyIndex != route.WriteTarget {
+			return r.getLifecycleEventFromTarget(ctx, legacyIndex, bkTenantID, eventID)
+		}
+	}
+	return stored, err
 }
 
 // GetEvents 按首次出现顺序批量查询 Event，并使用单次 _msearch 避免逐 ID 网络往返。
@@ -1040,11 +1052,13 @@ func (r *Repository) loadEvents(
 		)
 	}
 	results := make(map[string]store.StoredEvent, len(eventIDs))
+	var missed []string
 	for index, hits := range responses {
 		// multiSearch 和上面的长度校验保证 index 同时属于 eventIDs。
 		eventID := eventIDs[index]
 		switch len(hits) {
 		case 0:
+			missed = append(missed, eventID)
 			continue
 		case 1:
 			stored, err := decodeEventHit(hits[0])
@@ -1063,7 +1077,81 @@ func (r *Repository) loadEvents(
 			)
 		}
 	}
+	if len(missed) > 0 {
+		if err := r.loadLegacyEvents(ctx, bkTenantID, missed, results); err != nil {
+			return nil, err
+		}
+	}
 	return results, nil
+}
+
+func (r *Repository) legacyEventBucketTarget(eventID string) (string, bool) {
+	bucketRouter, ok := r.router.(*BucketRouter)
+	if !ok {
+		return "", false
+	}
+	return bucketRouter.legacyEventBucketIndex(eventID)
+}
+
+func (r *Repository) loadLegacyEvents(
+	ctx context.Context,
+	bkTenantID string,
+	eventIDs []string,
+	results map[string]store.StoredEvent,
+) error {
+	bucketRouter, ok := r.router.(*BucketRouter)
+	if !ok {
+		return nil
+	}
+	var lookupIDs []string
+	var headers []map[string]any
+	var bodies []map[string]any
+	for _, eventID := range eventIDs {
+		legacyIndex, valid := bucketRouter.legacyEventBucketIndex(eventID)
+		if !valid {
+			continue
+		}
+		lookupIDs = append(lookupIDs, eventID)
+		headers = append(headers, map[string]any{
+			"index":              []string{legacyIndex},
+			"ignore_unavailable": true,
+		})
+		bodies = append(bodies, exactEntitySearchBody(
+			bkTenantID,
+			"event_id",
+			eventID,
+			documentID(bkTenantID, eventID),
+		))
+	}
+	if len(lookupIDs) == 0 {
+		return nil
+	}
+	responses, err := r.multiSearch(ctx, headers, bodies)
+	if err != nil {
+		return fmt.Errorf("batch search legacy events: %w", err)
+	}
+	if len(responses) != len(lookupIDs) {
+		return fmt.Errorf("elasticsearch legacy event multi-search returned %d responses for %d IDs", len(responses), len(lookupIDs))
+	}
+	for index, hits := range responses {
+		eventID := lookupIDs[index]
+		switch len(hits) {
+		case 0:
+			continue
+		case 1:
+			stored, decodeErr := decodeEventHit(hits[0])
+			if decodeErr != nil {
+				return decodeErr
+			}
+			if stored.Event.BKTenantID != bkTenantID || stored.Event.EventID != eventID {
+				return fmt.Errorf("elasticsearch legacy event search returned an unexpected identity")
+			}
+			results[eventID] = stored
+		default:
+			return fmt.Errorf("%w: event %q exists in multiple elasticsearch indices", store.ErrIdentityConflict, eventID)
+		}
+	}
+	return nil
 }
 
 func (r *Repository) getEventFromTarget(

@@ -473,10 +473,19 @@ supersedes: alert_fields/es-index-design.md
 
 ## 8. Schema 升版（v3 → v4）与性能预算
 
-1. **Schema 升版策略**：
-   - 因 `title` / `content` / `subject_name` 由 `storedString(index=false)` 改为 `text+.keyword`、`extra_data` 由 `object(enabled=false)` 改为 `flattened`、且新增顶层检索字段，属于**不兼容 mapping 变更**；
-   - `currentSchemaVersion` 由 `3` 递增至 **`4`**，沿用 [template.go](../../../internal/store/elasticsearch/template.go) 的严格版本门禁（防止新旧 mapping 静默混写）。
-   - 升级切换：测试与新环境采用全新索引前缀或重建 Event 桶；存量生产环境通过时间桶切换至新前缀 v4 物理桶，读 Alias 同时挂载旧只读桶（兼容历史查询）+ 新 v4 写入桶，实现零停机平滑过渡。
+1. **Schema 升版策略（v3 → v4 平滑升级兼容）**：
+   - 因 `title` / `content` / `subject_name` / `end_reason` 由 `storedString(index=false)` 改为 `text+.keyword`、`extra_data` 由 `object(enabled=false)` 改为 `flattened`、且新增顶层检索字段，属于**不兼容 mapping 变更**，`currentSchemaVersion` 由 `3` 递增至 **`4`**。
+   - **前置校验**：`ReconcileSchemaAndActive` 在写任何 v4 `_index_template` 之前先校验已有 Active 索引归属与版本，遇到异主索引或非 v3/v4 版本直接拒绝退出，不提前覆盖模板。
+   - **迁移窗口**：首次迁移前暂停活跃告警写入并等待在途请求完成，确认迁移成功后再恢复写入。切换后的 create-only 补差只能补入缺失文档，无法同步复制期间旧索引中已复制告警的更新或删除。
+   - **Active Alert（蓝绿迁移 + 原子切换）**：新装环境仍使用 `<prefix>-alerts-active-000001`；存量 v3 环境自动创建 `<prefix>-alerts-active-v4-000001`，按 `alert_id` 升序有界分页复制活跃告警（v3 文档完全兼容 v4 strict mapping），单次原子 `_aliases` 切换 `alerts-write` / `alerts-active` / `alerts` 并摘除旧 Active，再执行一次 create-only 补差同步吸收滚动窗口新增文档（旧物理索引不自动删除，留作冷备份）。
+   - **Event / AlertHistory 时间桶（双轨切写 + 只读保留）**：
+     - 既有 v3 历史桶保留在读 Alias（`events` / `alert-history` / `alerts`）中只读可查，不做全量 Reindex；
+     - `Event` 预创建窗口内的已有 v3 桶自动配对同周期 `<prefix>-events-YYYYMMDD-v4` 写入桶并切换 `events-write-YYYYMMDD`；
+     - `AlertHistory` 读 Alias 下的全部既有 v3 桶均配对 `<prefix>-alert-history-YYYYMMDD-v4` 并切换 `alert-history-write-YYYYMMDD`，确保任意历史周创建的活跃告警关闭归档时落入 v4 桶；
+     - 未来全新周桶仍使用标准名 `<prefix>-{events,alert-history}-YYYYMMDD`；按 ID / 时间范围查询在写桶未命中或同周扫描时自动兼容回退旧 v3 物理桶。
+   - **AlertLog 时间桶**：v3 与 v4 mapping/settings 完全一致，直接复用既有 v3 桶不拆分。
+   - **混合过渡期全文检索兼容**：`SearchEventsV2` / `SearchAlertsV2` 无关键词过滤时无缝返回 v3 + v4 全量数据；带关键词全文检索命中旧 v3 桶 `index=false` 字段报错时，自动按 `_mapping` 过滤仅在 `schema_version >= 4` 索引上重试，避免跨代搜索返回 400。
+   - **幂等与就绪检查**：重复执行 `linkd storage migrate` / 控制面对账零重复搬运；数据面 `VerifyReady` 同时兼容新装标准名与升级后 `-v4` 物理写索引名。
 2. **写入与存储性能预算控制**：
    - `title / content / object / metric_id` 等文本字段均关闭 `norms: false`（节省评分因子存储与内存）；
    - `raw_overrides`、`enrich_trace`、`values`、`source_raw_data`、`processing.{policy_decision, active_alert_limit, evaluations}` 全部 `enabled: false`，倒排索引零额外负担；

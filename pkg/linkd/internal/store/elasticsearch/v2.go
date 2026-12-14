@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -122,10 +123,10 @@ func (r *Repository) SearchEventsV2(ctx context.Context, query store.EventSearch
 		return store.EventSearchV2Result{}, err
 	}
 	var response searchResponse
-	err = r.performJSON(ctx, http.MethodPost, "/"+joinTargets(targets)+"/_search", url.Values{
-		"ignore_unavailable":           {"true"},
-		"allow_partial_search_results": {"false"},
-	}, body, &response)
+	err = r.performV2Search(ctx, targets, q.Query != "", body, &response)
+	if errors.Is(err, errNoSearchableV4Targets) {
+		return store.EventSearchV2Result{Items: []store.StoredEvent{}}, nil
+	}
 	if err != nil {
 		return store.EventSearchV2Result{}, classifySearchError("search events v2", err)
 	}
@@ -311,10 +312,10 @@ func (r *Repository) SearchAlertsV2(ctx context.Context, query store.AlertSearch
 		return store.AlertSearchV2Result{}, err
 	}
 	var response searchResponse
-	err = r.performJSON(ctx, http.MethodPost, "/"+joinTargets(targets)+"/_search", url.Values{
-		"ignore_unavailable":           {"true"},
-		"allow_partial_search_results": {"false"},
-	}, body, &response)
+	err = r.performV2Search(ctx, targets, q.Query != "", body, &response)
+	if errors.Is(err, errNoSearchableV4Targets) {
+		return store.AlertSearchV2Result{Items: []store.StoredAlert{}}, nil
+	}
 	if err != nil {
 		return store.AlertSearchV2Result{}, classifySearchError("search alerts v2", err)
 	}
@@ -567,10 +568,81 @@ func buildPolicyTagFilterClause(tags []string) map[string]any {
 	}
 }
 
+var errNoSearchableV4Targets = errors.New("no searchable v4 elasticsearch targets")
+
+// performV2Search 执行 Linkd 2.0 检索；在 v3/v4 混合过渡期若全文检索命中旧 v3 桶的 index=false 字段，
+// 自动按 _mapping 元数据筛出 schema_version>=4 的物理索引重试，避免混合只读历史桶导致关键词搜索报 400。
+func (r *Repository) performV2Search(
+	ctx context.Context,
+	targets []string,
+	hasTextQuery bool,
+	body []byte,
+	response *searchResponse,
+) error {
+	query := url.Values{
+		"ignore_unavailable":           {"true"},
+		"allow_partial_search_results": {"false"},
+	}
+	err := r.performJSON(ctx, http.MethodPost, "/"+joinTargets(targets)+"/_search", query, body, response)
+	if err == nil || !hasTextQuery || !isUnindexedFieldSearchError(err) {
+		return err
+	}
+	searchable, filterErr := r.filterSearchableV4Targets(ctx, targets)
+	if filterErr != nil {
+		return err
+	}
+	if len(searchable) == 0 {
+		return errNoSearchableV4Targets
+	}
+	return r.performJSON(ctx, http.MethodPost, "/"+joinTargets(searchable)+"/_search", query, body, response)
+}
+
+func isUnindexedFieldSearchError(err error) bool {
+	var respErr *responseError
+	if !errors.As(err, &respErr) || respErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if strings.Contains(strings.ToLower(respErr.Reason), "is not indexed") {
+		return true
+	}
+	for _, cause := range respErr.Causes {
+		if strings.Contains(strings.ToLower(cause), "is not indexed") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Repository) filterSearchableV4Targets(ctx context.Context, targets []string) ([]string, error) {
+	var mappings map[string]struct {
+		Mappings struct {
+			Metadata schemaMetadata `json:"_meta"`
+		} `json:"mappings"`
+	}
+	err := r.performJSON(ctx, http.MethodGet, "/"+joinTargets(targets)+"/_mapping", url.Values{
+		"ignore_unavailable": {"true"},
+	}, nil, &mappings)
+	if isResponseStatus(err, http.StatusNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	searchable := make([]string, 0, len(mappings))
+	for index, item := range mappings {
+		if item.Mappings.Metadata.SchemaVersion >= currentSchemaVersion {
+			searchable = append(searchable, index)
+		}
+	}
+	sort.Strings(searchable)
+	return searchable, nil
+}
+
 func classifySearchError(operation string, err error) error {
 	var rejected *responseError
 	if errors.As(err, &rejected) {
 		rejected.Reason = ""
+		rejected.Causes = nil
 		if rejected.StatusCode == http.StatusBadRequest {
 			return fmt.Errorf("%w: %s rejected: %w", store.ErrInvalidArgument, operation, err)
 		}

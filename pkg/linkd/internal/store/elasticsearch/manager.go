@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -71,9 +70,15 @@ func (m *Manager) ReconcileSchemaAndActive(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("reconcile elasticsearch resources: context must not be nil")
 	}
+	// 1. 先检查已有 Active 索引归属与版本，避免不兼容集群被提前覆盖模板。
+	if err := m.preflightActiveAlert(ctx); err != nil {
+		return err
+	}
+	// 2. 幂等写入最新 v4 composable index templates。
 	if err := m.repository.EnsureSchema(ctx, m.router.SchemaConfig()); err != nil {
 		return fmt.Errorf("reconcile elasticsearch schema: %w", err)
 	}
+	// 3. 收敛 Active Alert 索引（存量 v3 索引自动蓝绿迁移至 v4 并原子切换 alias）。
 	if err := m.ensureActiveAlert(ctx); err != nil {
 		return err
 	}
@@ -108,17 +113,44 @@ func (m *Manager) reconcileExistingBuckets(ctx context.Context) error {
 			return fmt.Errorf("elasticsearch alias %q exceeds max bucket count %d", family.readAlias, m.config.MaxBucketsPerEntity)
 		}
 		for _, index := range indices {
-			_, date, found := strings.Cut(index, family.readAlias+"-")
-			start, err := time.Parse(bucketDateLayout, date)
-			if !found || err != nil || family.index(start) != index {
+			start, upgraded, ok := parseBucketIndex(family, index)
+			if !ok {
 				return fmt.Errorf("elasticsearch alias %q contains incompatible bucket %q", family.readAlias, index)
 			}
 			expected := schemaMetadata{ManagedBy: managedByLinkd, Entity: family.entity, Role: family.role,
 				SchemaVersion: currentSchemaVersion, BucketDays: family.days,
 				BucketStart: start.Format(time.RFC3339), BucketEnd: start.AddDate(0, 0, family.days).Format(time.RFC3339)}
-			if err := m.verifyManagedIndex(ctx, index, expected); err != nil {
+			state, err := m.inspectIndexMapping(ctx, index)
+			if err != nil {
 				return fmt.Errorf("reconcile existing %s bucket %q: %w", family.entity, index, err)
 			}
+			if !state.exists {
+				return fmt.Errorf("reconcile existing %s bucket %q: index missing", family.entity, index)
+			}
+			// 1. v4 标准桶或 -v4 升级桶：校验严格元数据并补齐增量字段。
+			if state.metadata == expected {
+				if err := m.ensureBucketAdditiveMapping(ctx, index, expected.Entity, state.properties); err != nil {
+					return fmt.Errorf("reconcile existing %s bucket %q: %w", family.entity, index, err)
+				}
+				continue
+			}
+			// 2. 合法的存量 v3 标准桶：只读保留在读 alias；AlertLog 直接复用；AlertHistory 额外切出 v4 写入桶承接历史周归档。
+			if !upgraded && isLegacyCompatibleMetadata(state.metadata, expected) {
+				if family.entity == entityAlertHistory {
+					writeMembers, err := m.aliasMembers(ctx, family.writeAlias(start))
+					if err != nil {
+						return fmt.Errorf("reconcile existing %s bucket %q write alias: %w", family.entity, index, err)
+					}
+					upgradedIndex := family.upgradeIndex(start)
+					if len(writeMembers) != 1 || !writeMembers[upgradedIndex] {
+						if err := m.ensureUpgradedWriteBucket(ctx, family, start); err != nil {
+							return fmt.Errorf("reconcile existing %s bucket %q: %w", family.entity, index, err)
+						}
+					}
+				}
+				continue
+			}
+			return fmt.Errorf("reconcile existing %s bucket %q: elasticsearch index %q has incompatible managed metadata; stop Linkd, delete managed indices and aliases, then restart linkd run control-plane or linkd run all-in-one", family.entity, index, index)
 		}
 	}
 	return nil
@@ -155,39 +187,47 @@ func (m *Manager) VerifyReady(ctx context.Context) error {
 		}
 	}
 	now := m.now()
-	for alias, expectedIndex := range map[string]string{
-		m.router.activeAlertWriteAlias():     m.router.activeAlertIndex(),
-		m.router.eventWriteAlias(now):        m.router.eventIndex(now),
-		m.router.alertHistoryWriteAlias(now): m.router.alertHistoryIndex(now),
-		m.router.alertLogWriteAlias(now):     m.router.alertLogIndex(now),
+	activeIndex, err := m.verifyWriteAliasTarget(
+		ctx,
+		m.router.activeAlertWriteAlias(),
+		m.router.activeAlertIndex(),
+		m.router.activeAlertUpgradeIndex(),
+	)
+	if err != nil {
+		return err
+	}
+	for _, check := range []struct {
+		alias   string
+		allowed []string
+	}{
+		{m.router.eventWriteAlias(now), []string{m.router.eventIndex(now), m.router.eventUpgradeIndex(now)}},
+		{m.router.alertHistoryWriteAlias(now), []string{m.router.alertHistoryIndex(now), m.router.alertHistoryUpgradeIndex(now)}},
+		{m.router.alertLogWriteAlias(now), []string{m.router.alertLogIndex(now)}},
 	} {
-		members, err := m.aliasMembers(ctx, alias)
-		if err != nil {
-			return fmt.Errorf("verify elasticsearch write alias %q: %w", alias, err)
-		}
-		if len(members) != 1 || !members[expectedIndex] {
-			return fmt.Errorf("elasticsearch write alias %q must point to %q with is_write_index=true", alias, expectedIndex)
+		if _, err := m.verifyWriteAliasTarget(ctx, check.alias, check.allowed...); err != nil {
+			return err
 		}
 	}
-	if err := m.verifyActiveAlertRefreshInterval(ctx, m.router.activeAlertIndex()); err != nil {
+	if err := m.verifyActiveAlertRefreshInterval(ctx, activeIndex); err != nil {
 		return err
 	}
 	return nil
 }
 
 type bucketFamily struct {
-	entity     string
-	role       string
-	days       int
-	readAlias  string
-	index      func(time.Time) string
-	writeAlias func(time.Time) string
+	entity       string
+	role         string
+	days         int
+	readAlias    string
+	index        func(time.Time) string
+	upgradeIndex func(time.Time) string
+	writeAlias   func(time.Time) string
 }
 
 func (m *Manager) bucketFamilies() []bucketFamily {
 	return []bucketFamily{
-		{entity: entityEvent, role: "bucket", days: m.router.eventBucketDays, readAlias: m.router.eventReadAlias(), index: m.router.eventIndex, writeAlias: m.router.eventWriteAlias},
-		{entity: entityAlertHistory, role: "history", days: m.router.alertBucketDays, readAlias: m.router.alertHistoryReadAlias(), index: m.router.alertHistoryIndex, writeAlias: m.router.alertHistoryWriteAlias},
+		{entity: entityEvent, role: "bucket", days: m.router.eventBucketDays, readAlias: m.router.eventReadAlias(), index: m.router.eventIndex, upgradeIndex: m.router.eventUpgradeIndex, writeAlias: m.router.eventWriteAlias},
+		{entity: entityAlertHistory, role: "history", days: m.router.alertBucketDays, readAlias: m.router.alertHistoryReadAlias(), index: m.router.alertHistoryIndex, upgradeIndex: m.router.alertHistoryUpgradeIndex, writeAlias: m.router.alertHistoryWriteAlias},
 		{entity: entityAlertLog, role: "bucket", days: m.router.alertLogBucketDays, readAlias: m.router.alertLogReadAlias(), index: m.router.alertLogIndex, writeAlias: m.router.alertLogWriteAlias},
 	}
 }
@@ -210,6 +250,13 @@ func (m *Manager) ensureActiveAlert(ctx context.Context) error {
 		ManagedBy: managedByLinkd, Entity: entityAlert, Role: "active", SchemaVersion: currentSchemaVersion,
 	}
 	index := m.router.activeAlertIndex()
+	state, err := m.inspectIndexMapping(ctx, index)
+	if err != nil {
+		return fmt.Errorf("inspect active alert index %q: %w", index, err)
+	}
+	if state.exists && isLegacyCompatibleMetadata(state.metadata, metadata) {
+		return m.upgradeActiveAlert(ctx, index, metadata)
+	}
 	if err := m.ensureManagedIndex(ctx, index, metadata); err != nil {
 		return fmt.Errorf("ensure active alert index: %w", err)
 	}
@@ -271,6 +318,21 @@ func (m *Manager) ensureBucket(ctx context.Context, family bucketFamily, start t
 		BucketStart: start.Format(time.RFC3339), BucketEnd: start.AddDate(0, 0, family.days).Format(time.RFC3339),
 	}
 	index := family.index(start)
+	state, err := m.inspectIndexMapping(ctx, index)
+	if err != nil {
+		return fmt.Errorf("inspect %s bucket %q: %w", family.entity, index, err)
+	}
+	if state.exists && isLegacyCompatibleMetadata(state.metadata, metadata) && family.upgradeIndex != nil {
+		if err := m.ensureAlias(ctx, family.readAlias, index, false, false); err != nil {
+			return err
+		}
+		if family.entity == entityAlertHistory {
+			if err := m.ensureAlias(ctx, m.router.alertReadAlias(), index, false, false); err != nil {
+				return err
+			}
+		}
+		return m.ensureUpgradedWriteBucket(ctx, family, start)
+	}
 	if err := m.ensureManagedIndex(ctx, index, metadata); err != nil {
 		return fmt.Errorf("ensure %s bucket %q: %w", family.entity, index, err)
 	}
@@ -326,27 +388,26 @@ func (m *Manager) ensureManagedIndex(ctx context.Context, index string, metadata
 }
 
 func (m *Manager) verifyManagedIndex(ctx context.Context, index string, expected schemaMetadata) error {
-	var response map[string]struct {
-		Mappings struct {
-			Metadata   schemaMetadata            `json:"_meta"`
-			Properties map[string]map[string]any `json:"properties"`
-		} `json:"mappings"`
-	}
-	if err := m.repository.performJSON(ctx, http.MethodGet, "/"+index+"/_mapping", nil, nil, &response); err != nil {
+	state, err := m.inspectIndexMapping(ctx, index)
+	if err != nil {
 		return err
 	}
-	item, ok := response[index]
-	if !ok || len(response) != 1 || item.Mappings.Metadata != expected {
+	compatible := state.exists && (state.metadata == expected || (expected.Entity == entityAlertLog && isLegacyCompatibleMetadata(state.metadata, expected)))
+	if !compatible {
 		return fmt.Errorf("elasticsearch index %q has incompatible managed metadata; stop Linkd, delete managed indices and aliases, then restart linkd run control-plane or linkd run all-in-one", index)
 	}
-	if expected.Entity == entityEvent {
-		if err := m.repository.ensureEventEnrichmentMapping(ctx, index, item.Mappings.Properties); err != nil {
+	return m.ensureBucketAdditiveMapping(ctx, index, expected.Entity, state.properties)
+}
+
+func (m *Manager) ensureBucketAdditiveMapping(ctx context.Context, index, entity string, properties map[string]map[string]any) error {
+	if entity == entityEvent {
+		if err := m.repository.ensureEventEnrichmentMapping(ctx, index, properties); err != nil {
 			return err
 		}
-		return m.repository.ensureEventPolicyMapping(ctx, index, item.Mappings.Properties)
+		return m.repository.ensureEventPolicyMapping(ctx, index, properties)
 	}
-	if expected.Entity == entityAlert || expected.Entity == entityAlertHistory {
-		return m.repository.ensureAlertPolicyMapping(ctx, index, item.Mappings.Properties)
+	if entity == entityAlert || entity == entityAlertHistory {
+		return m.repository.ensureAlertPolicyMapping(ctx, index, properties)
 	}
 	return nil
 }

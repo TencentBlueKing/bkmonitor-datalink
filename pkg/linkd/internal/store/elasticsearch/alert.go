@@ -206,6 +206,17 @@ func (r *Repository) GetAlertCurrent(
 			return store.StoredAlert{}, fmt.Errorf("read current alert %q: %w", alertID, readErr)
 		}
 	}
+	if legacyHistory, ok := r.legacyAlertHistoryBucketTarget(alertID); ok {
+		if _, exists := seen[legacyHistory]; !exists {
+			stored, readErr := r.getAlertFromTarget(ctx, legacyHistory, bkTenantID, alertID, documentID)
+			if readErr == nil {
+				return stored, nil
+			}
+			if !errors.Is(readErr, store.ErrNotFound) {
+				return store.StoredAlert{}, fmt.Errorf("read current alert %q: %w", alertID, readErr)
+			}
+		}
+	}
 	return store.StoredAlert{}, fmt.Errorf("%w: alert %q", store.ErrNotFound, alertID)
 }
 
@@ -497,10 +508,12 @@ func (r *Repository) loadAlerts(
 		return nil, fmt.Errorf("batch search alerts: %w", err)
 	}
 	results := make(map[string]store.StoredAlert, len(alertIDs))
+	var missed []string
 	for index, hits := range responses {
 		alertID := alertIDs[index] //nolint:gosec // response count is validated by multiSearch.
 		switch len(hits) {
 		case 0:
+			missed = append(missed, alertID)
 			continue
 		default:
 			stored, decodeErr := collapseAlertHits(hits, bkTenantID, alertID)
@@ -510,7 +523,72 @@ func (r *Repository) loadAlerts(
 			results[alertID] = stored
 		}
 	}
+	if len(missed) > 0 {
+		if err := r.loadLegacyAlerts(ctx, bkTenantID, missed, results); err != nil {
+			return nil, err
+		}
+	}
 	return results, nil
+}
+
+func (r *Repository) legacyAlertHistoryBucketTarget(alertID string) (string, bool) {
+	bucketRouter, ok := r.router.(*BucketRouter)
+	if !ok {
+		return "", false
+	}
+	return bucketRouter.legacyAlertHistoryBucketIndex(alertID)
+}
+
+func (r *Repository) loadLegacyAlerts(
+	ctx context.Context,
+	bkTenantID string,
+	alertIDs []string,
+	results map[string]store.StoredAlert,
+) error {
+	bucketRouter, ok := r.router.(*BucketRouter)
+	if !ok {
+		return nil
+	}
+	var lookupIDs []string
+	var headers []map[string]any
+	var bodies []map[string]any
+	for _, alertID := range alertIDs {
+		legacyIndex, valid := bucketRouter.legacyAlertHistoryBucketIndex(alertID)
+		if !valid {
+			continue
+		}
+		lookupIDs = append(lookupIDs, alertID)
+		headers = append(headers, map[string]any{"index": []string{legacyIndex}, "ignore_unavailable": true})
+		bodies = append(bodies, map[string]any{
+			"size": 3, "track_total_hits": false, "seq_no_primary_term": true,
+			"query": map[string]any{"bool": map[string]any{"filter": []any{
+				map[string]any{"term": map[string]any{"bk_tenant_id": bkTenantID}},
+				map[string]any{"term": map[string]any{"alert_id": alertID}},
+			}}},
+		})
+	}
+	if len(lookupIDs) == 0 {
+		return nil
+	}
+	responses, err := r.multiSearch(ctx, headers, bodies)
+	if err != nil {
+		return fmt.Errorf("batch search legacy alerts: %w", err)
+	}
+	if len(responses) != len(lookupIDs) {
+		return fmt.Errorf("elasticsearch legacy alert multi-search returned %d responses for %d IDs", len(responses), len(lookupIDs))
+	}
+	for index, hits := range responses {
+		if len(hits) == 0 {
+			continue
+		}
+		alertID := lookupIDs[index]
+		stored, decodeErr := collapseAlertHits(hits, bkTenantID, alertID)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		results[alertID] = stored
+	}
+	return nil
 }
 
 func (r *Repository) getAlertFromTarget(
@@ -642,6 +720,26 @@ func (r *Repository) getAlertsCurrent(ctx context.Context, tenant string, ids []
 			}
 			for _, index := range fallback[id] {
 				docs = append(docs, map[string]string{"_index": index, "_id": documentID(tenant, id)})
+				positions = append(positions, id)
+			}
+		}
+		additional, err := r.readCurrentAlertDocuments(ctx, tenant, docs, positions, mode)
+		if err != nil {
+			return store.AlertBatch{}, err
+		}
+		for id, row := range additional {
+			selected[id] = row
+		}
+	}
+	// 升级过渡期，若同周历史写 alias 已切至 -v4 桶，未命中项再补查旧 v3 历史物理桶。
+	if bucketRouter, ok := r.router.(*BucketRouter); ok {
+		docs, positions = nil, nil
+		for _, id := range ids {
+			if _, found := selected[id]; found {
+				continue
+			}
+			if legacyHistory, valid := bucketRouter.legacyAlertHistoryBucketIndex(id); valid {
+				docs = append(docs, map[string]string{"_index": legacyHistory, "_id": documentID(tenant, id)})
 				positions = append(positions, id)
 			}
 		}

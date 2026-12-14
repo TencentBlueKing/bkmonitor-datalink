@@ -122,6 +122,7 @@ type responseError struct {
 	StatusCode int
 	Type       string
 	Reason     string
+	Causes     []string
 }
 
 func (e *responseError) Error() string {
@@ -223,15 +224,32 @@ func (r *Repository) performContent(
 	return nil
 }
 
+type errorDetail struct {
+	Type     string       `json:"type"`
+	Reason   string       `json:"reason"`
+	CausedBy *errorDetail `json:"caused_by"`
+}
+
+func collectErrorReasons(detail *errorDetail, out *[]string, depth int) {
+	if detail == nil || depth > 8 {
+		return
+	}
+	if detail.Reason != "" {
+		*out = append(*out, detail.Reason)
+	}
+	collectErrorReasons(detail.CausedBy, out, depth+1)
+}
+
 func decodeResponseError(statusCode int, data []byte) error {
 	var envelope struct {
 		Error struct {
-			Type      string `json:"type"`
-			Reason    string `json:"reason"`
-			RootCause []struct {
-				Type   string `json:"type"`
-				Reason string `json:"reason"`
-			} `json:"root_cause"`
+			Type         string        `json:"type"`
+			Reason       string        `json:"reason"`
+			CausedBy     *errorDetail  `json:"caused_by"`
+			RootCause    []errorDetail `json:"root_cause"`
+			FailedShards []struct {
+				Reason errorDetail `json:"reason"`
+			} `json:"failed_shards"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
@@ -247,7 +265,15 @@ func decodeResponseError(statusCode int, data []byte) error {
 			reason = envelope.Error.RootCause[0].Reason
 		}
 	}
-	return &responseError{StatusCode: statusCode, Type: errorType, Reason: reason}
+	var causes []string
+	collectErrorReasons(envelope.Error.CausedBy, &causes, 0)
+	for i := range envelope.Error.RootCause {
+		collectErrorReasons(&envelope.Error.RootCause[i], &causes, 0)
+	}
+	for i := range envelope.Error.FailedShards {
+		collectErrorReasons(&envelope.Error.FailedShards[i].Reason, &causes, 0)
+	}
+	return &responseError{StatusCode: statusCode, Type: errorType, Reason: reason, Causes: causes}
 }
 
 func contextError(ctx context.Context) error {

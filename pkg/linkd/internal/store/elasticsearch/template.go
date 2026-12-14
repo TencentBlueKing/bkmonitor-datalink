@@ -19,8 +19,12 @@ import (
 )
 
 const (
-	// currentSchemaVersion 只在需要删除重建索引的不兼容 mapping 变化时递增。
+	// legacyCompatibleSchemaVersion 是允许从 Linkd 1.x 平滑升级到 2.0 的上一代 ES schema 版本。
+	legacyCompatibleSchemaVersion = 3
+	// currentSchemaVersion 只在需要新建物理索引承载不兼容 mapping 变化时递增。
 	currentSchemaVersion = 4
+	// upgradeIndexSuffix 标记从 v3 存量桶平滑切分出的同周期 v4 写入桶后缀。
+	upgradeIndexSuffix = "-v4"
 	// flattenedIgnoreAbove 为最长四字节 UTF-8 字符预留 Lucene 单 term 上限，超长值仍保留在 _source。
 	flattenedIgnoreAbove = 8191
 	// whitespaceAnalyzerName 是 Linkd 2.0 中英文模糊与短语检索统一使用的分词器名称。
@@ -141,7 +145,9 @@ func (r *Repository) verifyIndexSchema(ctx context.Context, index, entity string
 		return fmt.Errorf("verify elasticsearch index %q schema: mapping response does not contain exactly that index", index)
 	}
 	metadata := item.Mappings.Metadata
-	if metadata.ManagedBy != managedByLinkd || metadata.Entity != entity || metadata.SchemaVersion != currentSchemaVersion {
+	compatibleVersion := metadata.SchemaVersion == currentSchemaVersion ||
+		(entity == entityAlertLog && metadata.SchemaVersion == legacyCompatibleSchemaVersion)
+	if metadata.ManagedBy != managedByLinkd || metadata.Entity != entity || !compatibleVersion {
 		return fmt.Errorf(
 			"elasticsearch index %q has incompatible schema metadata (managed_by=%q, entity=%q, schema_version=%d); stop Linkd, delete the index, and restart to rebuild it",
 			index,

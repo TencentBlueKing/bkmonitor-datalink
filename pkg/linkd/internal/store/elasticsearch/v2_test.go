@@ -382,3 +382,131 @@ func TestElasticsearchUpdateEventEnrichAndProcessCAS(t *testing.T) {
 		t.Fatalf("anchor mutation err=%v, want ErrInvalidTransition", err)
 	}
 }
+
+func TestElasticsearchSearchV2RetriesOnlyV4IndicesOnLegacyUnindexedError(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	ev := domain.Event{
+		BKTenantID:         "tenant-1",
+		EventSourceID:      "src-1",
+		EventSourceVersion: 1,
+		RelatedAlertIDs:    []string{"alert-v4-1"},
+		EventID:            "ev-v4-1",
+		Fingerprint:        "fp-1",
+		Severity:           "fatal",
+		Action:             domain.EventActionTriggered,
+		Title:              "CPU 过载",
+		Dimensions:         domain.DimensionMap{},
+		Labels:             domain.DimensionMap{},
+		SourceRawData:      domain.JSONObject{},
+		ExtraData:          domain.JSONObject{},
+		OccurredAt:         now,
+		ProducedAt:         now,
+		ReceivedAt:         now,
+		CreateAt:           now,
+	}
+	src, err := encodeEventDocument(ev, store.EventProcessing{State: domain.EventProcessStateAccepted, Outcome: "created", ProcessedAt: &now})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("mixed_v3_and_v4_retries_v4_only", func(t *testing.T) {
+		var paths []string
+		transport := transportFunc(func(request *http.Request) (*http.Response, error) {
+			paths = append(paths, request.Method+" "+request.URL.Path)
+			switch {
+			case request.Method == http.MethodPost && request.URL.Path == "/linkd-test-events/_search":
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Body: io.NopCloser(strings.NewReader(`{
+						"error":{
+							"type":"search_phase_execution_exception",
+							"reason":"all shards failed",
+							"root_cause":[{"type":"query_shard_exception","reason":"failed to create query: Cannot search on field [content] since it is not indexed."}],
+							"failed_shards":[{"reason":{"type":"query_shard_exception","reason":"failed to create query","caused_by":{"type":"illegal_argument_exception","reason":"Cannot search on field [content] since it is not indexed."}}}]
+						}
+					}`)),
+				}, nil
+			case request.Method == http.MethodGet && request.URL.Path == "/linkd-test-events/_mapping":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(`{
+						"linkd-test-events-20261207":{"mappings":{"_meta":{"managed_by":"linkd","entity":"event","schema_version":3}}},
+						"linkd-test-events-20261214-v4":{"mappings":{"_meta":{"managed_by":"linkd","entity":"event","schema_version":4}}}
+					}`)),
+				}, nil
+			case request.Method == http.MethodPost && request.URL.Path == "/linkd-test-events-20261214-v4/_search":
+				resp, _ := json.Marshal(map[string]any{
+					"hits": map[string]any{
+						"hits": []map[string]any{
+							{"_index": "linkd-test-events-20261214-v4", "_id": documentID("tenant-1", ev.EventID), "_seq_no": 1, "_primary_term": 1, "_source": json.RawMessage(src), "sort": []any{now.UnixNano(), ev.EventID}},
+						},
+					},
+				})
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(resp)))}, nil
+			default:
+				t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
+				return nil, nil
+			}
+		})
+		repo, err := New(transport, mustStaticRouter(t), DefaultConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := repo.SearchEventsV2(context.Background(), store.EventSearchV2Query{
+			BKTenantID: "tenant-1",
+			Query:      "CPU 过载",
+			Limit:      10,
+		})
+		if err != nil {
+			t.Fatalf("SearchEventsV2() error = %v", err)
+		}
+		if len(res.Items) != 1 || res.Items[0].Event.EventID != ev.EventID {
+			t.Fatalf("unexpected items = %+v", res.Items)
+		}
+		if len(paths) != 3 {
+			t.Fatalf("expected 3 requests (initial search, mapping, v4 retry), got %v", paths)
+		}
+	})
+
+	t.Run("all_v3_returns_empty_without_400", func(t *testing.T) {
+		transport := transportFunc(func(request *http.Request) (*http.Response, error) {
+			switch {
+			case request.Method == http.MethodPost && request.URL.Path == "/linkd-test-events/_search":
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Body: io.NopCloser(strings.NewReader(`{
+						"error":{
+							"type":"search_phase_execution_exception",
+							"reason":"all shards failed",
+							"root_cause":[{"type":"query_shard_exception","reason":"failed to create query: Cannot search on field [content] since it is not indexed."}],
+							"failed_shards":[{"reason":{"type":"query_shard_exception","reason":"failed to create query","caused_by":{"type":"illegal_argument_exception","reason":"Cannot search on field [content] since it is not indexed."}}}]
+						}
+					}`)),
+				}, nil
+			case request.Method == http.MethodGet && request.URL.Path == "/linkd-test-events/_mapping":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(`{
+						"linkd-test-events-20261207":{"mappings":{"_meta":{"managed_by":"linkd","entity":"event","schema_version":3}}}
+					}`)),
+				}, nil
+			default:
+				t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
+				return nil, nil
+			}
+		})
+		repo, err := New(transport, mustStaticRouter(t), DefaultConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := repo.SearchEventsV2(context.Background(), store.EventSearchV2Query{
+			BKTenantID: "tenant-1",
+			Query:      "CPU 过载",
+			Limit:      10,
+		})
+		if err != nil || len(res.Items) != 0 {
+			t.Fatalf("expected empty result without error, got items=%d err=%v", len(res.Items), err)
+		}
+	})
+}

@@ -194,9 +194,9 @@ func (r *BucketRouter) EventRangeTargets(_ context.Context, receivedFrom, receiv
 	}
 	start := bucketStart(receivedFrom, r.eventBucketDays)
 	end := bucketStart(receivedTo, r.eventBucketDays)
-	result := make([]string, 0, int(end.Sub(start)/(24*time.Hour))/r.eventBucketDays+1)
+	result := make([]string, 0, (int(end.Sub(start)/(24*time.Hour))/r.eventBucketDays+1)*2)
 	for value := start; !value.After(end); value = value.AddDate(0, 0, r.eventBucketDays) {
-		result = append(result, r.eventWriteAlias(value))
+		result = append(result, r.eventWriteAlias(value), r.eventIndex(value))
 	}
 	return result, nil
 }
@@ -262,8 +262,16 @@ func (r *BucketRouter) activeAlertWriteAlias() string { return r.prefix + "-aler
 
 func (r *BucketRouter) activeAlertIndex() string { return r.prefix + "-alerts-active-000001" }
 
+func (r *BucketRouter) activeAlertUpgradeIndex() string {
+	return r.prefix + "-alerts-active" + upgradeIndexSuffix + "-000001"
+}
+
 func (r *BucketRouter) eventIndex(value time.Time) string {
 	return r.prefix + "-events-" + bucketStart(value, r.eventBucketDays).Format(bucketDateLayout)
+}
+
+func (r *BucketRouter) eventUpgradeIndex(value time.Time) string {
+	return r.eventIndex(value) + upgradeIndexSuffix
 }
 
 func (r *BucketRouter) eventWriteAlias(value time.Time) string {
@@ -272,6 +280,10 @@ func (r *BucketRouter) eventWriteAlias(value time.Time) string {
 
 func (r *BucketRouter) alertHistoryIndex(value time.Time) string {
 	return r.prefix + "-alert-history-" + bucketStart(value, r.alertBucketDays).Format(bucketDateLayout)
+}
+
+func (r *BucketRouter) alertHistoryUpgradeIndex(value time.Time) string {
+	return r.alertHistoryIndex(value) + upgradeIndexSuffix
 }
 
 func (r *BucketRouter) alertHistoryWriteAlias(value time.Time) string {
@@ -284,6 +296,22 @@ func (r *BucketRouter) alertLogIndex(value time.Time) string {
 
 func (r *BucketRouter) alertLogWriteAlias(value time.Time) string {
 	return r.prefix + "-alert-logs-write-" + bucketStart(value, r.alertLogBucketDays).Format(bucketDateLayout)
+}
+
+func (r *BucketRouter) legacyEventBucketIndex(eventID string) (string, bool) {
+	parsed, err := domain.ParseEventID(eventID)
+	if err != nil {
+		return "", false
+	}
+	return r.eventIndex(parsed.Timestamp), true
+}
+
+func (r *BucketRouter) legacyAlertHistoryBucketIndex(alertID string) (string, bool) {
+	parsed, err := domain.ParseAlertID(alertID)
+	if err != nil {
+		return "", false
+	}
+	return r.alertHistoryIndex(parsed.Timestamp), true
 }
 
 func bucketStart(value time.Time, days int) time.Time {

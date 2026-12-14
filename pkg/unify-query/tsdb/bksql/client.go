@@ -82,7 +82,7 @@ func (c *Client) curlGet(ctx context.Context, method string, req QuerySyncReques
 		curl.Options{
 			UrlPath: c.url,
 			Body:    body,
-			Headers: user.Headers(headers),
+			Headers: bkapi.QueryHeadersForUser(user, headers),
 		},
 		res,
 	)

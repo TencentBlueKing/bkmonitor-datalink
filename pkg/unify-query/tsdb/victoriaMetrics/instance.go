@@ -689,7 +689,7 @@ func (i *Instance) vmQuery(
 	requestOptions := curl.Options{
 		UrlPath:          i.url,
 		Body:             body,
-		Headers:          user.Headers(headers),
+		Headers:          bkapi.QueryHeadersForUser(user, headers),
 		MaxResponseBytes: metadata.BackendResponseLimit(ctx),
 		Attempt:          1,
 	}

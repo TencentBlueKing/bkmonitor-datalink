@@ -143,8 +143,10 @@ func (i *Instance) getClient(ctx context.Context, connect Connect, options ...el
 		if err != nil {
 			return nil, err
 		}
+		headers = bkapi.QueryHeadersForUser(user, headers)
+	} else {
+		headers = user.Headers(headers)
 	}
-	headers = user.Headers(headers)
 	if len(headers) > 0 {
 		httpHeaders := make(http.Header, len(headers))
 		for k, v := range headers {

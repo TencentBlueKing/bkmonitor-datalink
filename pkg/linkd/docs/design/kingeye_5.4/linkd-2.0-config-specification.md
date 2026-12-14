@@ -2,15 +2,15 @@
 title: Linkd 2.0 全量配置格式规范（定稿基线）
 module: linkd
 status: draft-frozen-for-implementation
-updated: 2026-12-08
+updated: 2026-12-09
 ---
 
 # Linkd 2.0 全量配置格式规范（定稿基线）
 
 本文档汇总并冻结 Linkd 2.0 所需的全部配置格式，涵盖 **进程静态启动配置（`linkd.yaml`）**、**基础动态配置（`EventSource` / `dynamic_config` / 单表字段目录与 `field_bindings`）**、**五类 As-Code 业务策略配置** 以及 **控制面 v2 发布 / 校验 / 预览接口契约**。
 
-> **范围与拍板边界（2026-12-08 对齐确认）**：
-> 1. **告警源插件 Python Runtime**：本期暂缓，继续沿用 Kafka 标准事件接入，保留 `EventSource` 动态配置与版本发布契约。
+> **范围与拍板边界（2026-12-09 对齐更新）**：
+> 1. **告警源插件完全外部化，Linkd 仅作为统一标准告警接收端**：Linkd 2.x 不再关注或承载告警源插件管理、插件运行时（Python Runtime）、主动拉取/恢复周期调度及第三方原始数据清洗能力，上述能力完全外部化。Linkd 仅负责实现统一的标准告警接收端（支持标准 REST/HTTP 接收并入 Kafka 及既有 Kafka 订阅接入，支持按来源鉴权与携带额外自定义扩展字段并配合单表字段定义），对上游推送方保持无感知（不区分数据由外部插件推送还是由用户/第三方监控系统直接推送）。
 > 2. **告警处理（`linkd run handle`）与原子动作执行边界**：本次改造后，**告警处理编排本身迁入 Linkd 独立 `handle` 进程负责**（五级仲裁与决策冻结、内置分派/自动关闭/审批、升级与提醒、工单/自愈状态跟踪与 `CloseAlertCommand` 闭环）；仅涉及 **Python Runtime / 外部原子动作执行**（工单建单/查单、自愈建启/查态、辅助分析等）的部分，**本阶段暂时继续由 KAC 负责执行**，并在 `handle.action_executor` 中抽象统一执行契约，以便后续平滑切换至**独立的原子执行服务**。
 > 3. **2.0 架构收口与去中转共识**：字段管理合并为**单表 + 路径映射 + 租户/`bk_biz_id`（全局 `0`）隔离**；**`Event` 与 `Alert` 均重构为直接面向检索的结构（丰富后覆盖本体字段 + 记录 `raw_overrides` 原值与 `enrich_trace` 过程）**，后续 KAC 告警中心直接检索 Linkd `Event` / `Alert`，**不再经过 KAC 原本的 `alarm_event` 作为中转**；模板渲染统一采用纯大括号变量替换 `{{...}}`（禁止 Python/Jinja 脚本）。
 
@@ -35,7 +35,7 @@ updated: 2026-12-08
 | 类别 | 配置对象 | 管理面 / 来源 | Linkd 消费入口 | 2.0 状态 |
 | --- | --- | --- | --- | --- |
 | **静态配置** | `linkd.yaml` | 部署文件 | 各进程 `--config` 启动加载 | 沿用既有结构；移除合并控制面配置；新增独立 `handle:` 段（`action_executor` 本期指向 KAC，后续切换至独立原子执行服务） |
-| **动态基础配置** | `EventSource` | 控制面 API / Provider / `import` | `PUT /api/v1/event-sources/{id}` | 移除 `storage.type=internal_merge`；暂缓来源插件字段 |
+| **动态基础配置** | `EventSource` | 控制面 API / Provider / `import` | `PUT /api/v1/event-sources/{id}` | 移除 `storage.type=internal_merge`；告警源插件与主动调度完全外部化，Linkd 仅聚焦统一标准告警接收端（支持额外扩展字段与统一鉴权，无感知外部插件推送或用户直推） |
 | **动态基础配置** | `dynamic_config` | Kingeye MySQL / Redis 同步 | `GET /internal/settings/severity` | 沿用现行实现（同步全局 `Severity` 等级表） |
 | **动态元数据** | 单表字段目录 → `field_bindings` | KAC 单张字段表（按租户 + `bk_biz_id`） | 随策略 v2 发布冻结至 `Release` | **单表简化**：取代旧三表与 `stage × usage` 笛卡尔映射 |
 | **业务策略** | `AlertEnrichPolicy` | KAC 单表 `kac_alert_policy` | `PUT /api/v2/policies/AlertEnrichPolicy/{id}` | Raw Alert 域，`scope.source`，`cmdb` + `normal` |
@@ -267,9 +267,10 @@ event_sources: []
 
 通过 `PUT /api/v1/event-sources/{id}`（带 `expected_revision` CAS）管理并发布不可变 `EventSourceRelease`。
 
-**2.0 调整**：
+**2.0 调整与告警源外部化边界**：
 - **移除** `storage.type = internal_merge`（原 `builtin_alarm_merge` 内置合并来源随旧合并下线）；
-- **暂缓** 告警源插件 Python Runtime 绑定与主动采集调度字段，仅保留 Kafka 订阅模式。
+- **告警源插件与主动采集调度完全外部化**：Linkd 不再内建或维护告警源插件管理、插件运行时（Python Runtime）及主动拉取/查恢复周期调度能力，`EventSource` 配置不包含来源插件绑定与主动调度字段；
+- **Linkd 仅作为统一标准告警接收端**：Linkd 对上游推送方保持无感知（不区分数据是由外部插件加工推送，还是由用户/第三方监控系统直接推送），统一按标准告警接入契约接收数据（支持标准 REST/HTTP 接收直入 Kafka 及既有 Kafka 订阅模式，支持按来源鉴权与上报额外自定义扩展字段并配合单表字段定义），随后进入 Cleaner → Lifecycle 处理链路。
 
 ```json
 {
@@ -362,7 +363,7 @@ event_sources: []
 | `bk_biz_id` | `bigint` | 业务/空间隔离键；**`0` 表示全局空间**，非 `0` 表示具体业务空间 |
 | `field_name` | `varchar(128)` | 策略 As-Code 与上层检索统一使用的标准字段名（如 `name`、`object`、`custom_region`） |
 | `display_name` | `varchar(128)` | 页面展示中文名 |
-| `category` | `varchar(32)` | 分类：`basic` / `object` / `extra`（插件上报与丰富方案新增字段自动注册至 `extra`） |
+| `category` | `varchar(32)` | 分类：`basic` / `object` / `extra`（外部告警源上报与丰富方案新增字段自动注册至 `extra`） |
 | `source_type` | `varchar(32)` | 来源：`built_in` / `plugin` / `enrich` |
 | `value_type` | `varchar(32)` | 类型：`text` / `number` / `date` / `boolean` / `list` / `object` |
 | `path` | `varchar(256)` | Linkd Event / Alert 物理路径，点分格式（如 `title`、`dimensions.ip`、`extra_data.region`） |

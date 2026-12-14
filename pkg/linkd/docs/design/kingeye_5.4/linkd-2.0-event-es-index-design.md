@@ -2,7 +2,7 @@
 title: Linkd 2.0 Event 与 Alert ES 索引结构及丰富覆盖/原值留存模型（定稿基线）
 module: linkd
 status: draft-frozen-for-implementation
-updated: 2026-12-08
+updated: 2026-12-09
 supersedes: alert_fields/es-index-design.md
 ---
 
@@ -14,6 +14,7 @@ supersedes: alert_fields/es-index-design.md
 > 1. **彻底去 KAC `alarm_event` 中转层**：不新建 KAC `RawAlarmEvent`，2.0 新链路也**不再经过 KAC 原本的 `alarm_event` 索引作为写入与查询中转**；KAC 告警中心后续直接检索 Linkd 的 **`Event`** 与 **`Alert`（Active + History）** 索引（旧 `alarm_event` 仅作 5.3 历史只读与过渡期兼容）。
 > 2. **`Event` 与 `Alert` 统一面向检索设计（Schema v4）**：两者共享同一套公共可检索字段（`title / content / object / model_* / strategy_* / item* / metric_id / bk_biz_id / dimensions / labels / extra_data(flattened)` 等），`Alert` 在此基础上额外承载生命周期状态、屏蔽/收敛关系与处置展示字段。
 > 3. **丰富后直接覆盖本体 + 留存原值与过程**：在 Event 阶段完成丰富后，直接用丰富后的有效值覆盖本体可检索字段，并在同文档以 `enabled: false` 记录 **丰富前被覆盖的字段值（`raw_overrides`）** 与 **丰富过程记录（`enrich_trace`）**；创建/更新 `Alert` 时同步继承有效字段与对应快照，使 `Event` 和 `Alert` 均可直接检索丰富后的字段，同时支持完整溯源与无损还原。
+> 4. **告警源完全外部化与统一接收端输入**：告警源插件管理、插件运行时与主动采集调度能力已从 Linkd 完全外部化，Linkd 仅作为统一标准告警接收端接入标准告警（无感知上游是外部插件推送还是用户/第三方监控系统直接推送）；接收端支持携带额外自定义扩展字段并写入 `extra_data`（`flattened`），与单表字段定义协同，零 mapping 变更即可支持写入与检索。
 
 ---
 
@@ -389,7 +390,7 @@ supersedes: alert_fields/es-index-design.md
 
 采用 `extra_data: { type: "flattened", ignore_above: 8191 }` 配合单表字段目录（`kac_alert_field`），一次解决三大工程难题：
 
-1. **零 Mapping 变更成本**：插件上报或丰富方案保存时，新增扩展字段自动登记至单表 `path = "extra_data.<field_name>"`；ES 物理索引与模板**无需热改 mapping** 即可立即支持写入与检索。
+1. **零 Mapping 变更成本**：告警源接入声明、外部上报或丰富方案保存时，新增扩展字段自动登记至单表 `path = "extra_data.<field_name>"`；ES 物理索引与模板**无需热改 mapping** 即可立即支持写入与检索。
 2. **彻底免疫跨租户同名异类型冲突**：不同租户（或不同业务）将同名扩展字段分别写为字符串、数字或布尔时，`flattened` 统一按 keyword 索引子键值并在 `_source` 保留原始 JSON 标量类型，绝不会触发 ES mapping type conflict。
 3. **零字段数爆炸风险**：无论扩展字段数量如何增长，`extra_data` 始终只占用极少的 Lucene 字段槽位，严格受 `total_fields.limit: 1000` 保护。
 

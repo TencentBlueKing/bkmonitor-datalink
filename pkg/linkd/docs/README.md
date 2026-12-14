@@ -8,7 +8,7 @@ Linkd 项目仍处于早期开发阶段。文档中心区分当前代码、测�
 
 ## 开发实施方案
 
-- [Linkd 2.0 全量配置格式规范](design/kingeye_5.4/linkd-2.0-config-specification.md)：2.0 定稿基线，涵盖 `linkd.yaml`（含独立 `handle` 与 `action_executor` 抽象）、`EventSource`、单表字段与 `field_bindings`、五类 As-Code 策略 Schema 及控制面 v2 协议（未实施）。
+- [Linkd 2.0 全量配置格式规范](design/kingeye_5.4/linkd-2.0-config-specification.md)：2.0 定稿基线，涵盖告警源外部化与统一接收端边界、`linkd.yaml`（含独立 `handle` 与 `action_executor` 抽象）、`EventSource`、单表字段与 `field_bindings`、五类 As-Code 策略 Schema 及控制面 v2 协议（未实施）。
 - [Linkd 2.0 Event 与 Alert ES 索引及丰富留存设计](design/kingeye_5.4/linkd-2.0-event-es-index-design.md)：2.0 定稿基线，去 KAC `alarm_event` 中转，统一面向检索的 Schema v4、丰富覆盖本体与 `raw_overrides` / `enrich_trace` 留存模型（取代旧版 `es-index-design.md`，未实施）。
 - [KAC 5.4 告警字段管理设计](design/kingeye_5.4/alert_fields/alert_field_design.md)：Kingeye 5.4 早期三表字段设计副本（已由上方单表规范替代，留作参考）。
 - [5.4 告警 ES 索引设计](design/kingeye_5.4/alert_fields/es-index-design.md)：早期四类索引方案（已由上方 Linkd 2.0 索引设计替代，未实施）。

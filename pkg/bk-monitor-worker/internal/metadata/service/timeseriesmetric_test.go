@@ -54,11 +54,35 @@ func mockMetricUpdates(t *testing.T) sqlmock.Sqlmock {
 func TestMetricLastModifyTime(t *testing.T) {
 	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(int64(1)))
 	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(1.5))
-	for _, value := range []any{nil, int64(0), int64(-1), 0.0, -1.5, 0.9} {
+	for _, value := range []any{nil, int64(0), int64(-1), 0.0, -1.5, 0.9, int64(1_700_000_000_000), 1_700_000_000_000.0} {
 		before := time.Now().Truncate(time.Second)
 		got := metricLastModifyTime(value)
-		require.WithinRange(t, got, before, time.Now().Truncate(time.Second), "value=%v", value)
-		require.Zero(t, got.Nanosecond())
+		assert.WithinRange(t, got, before, time.Now().Truncate(time.Second), "value=%T(%v)", value, value)
+		assert.Zero(t, got.Nanosecond())
+	}
+}
+
+func TestMetricLastModifyTimeUpperBound(t *testing.T) {
+	const maxUTC int64 = 253402300799
+	original := time.Local
+	t.Cleanup(func() { time.Local = original })
+	for _, tc := range []struct {
+		zone *time.Location
+		max  int64
+	}{
+		{time.UTC, maxUTC},
+		{time.FixedZone("UTC+8", 8*3600), maxUTC - 8*3600},
+	} {
+		time.Local = tc.zone
+		for _, value := range []any{tc.max, float64(tc.max)} {
+			assert.Equal(t, time.Unix(tc.max, 0), metricLastModifyTime(value))
+		}
+		for _, value := range []any{tc.max + 1, float64(tc.max + 1), float64(maxUTC) + 0.5} {
+			before := time.Now().Truncate(time.Second)
+			got := metricLastModifyTime(value)
+			assert.WithinRange(t, got, before, time.Now().Truncate(time.Second), "%s %T", tc.zone, value)
+			assert.Zero(t, got.Nanosecond())
+		}
 	}
 }
 
@@ -141,6 +165,28 @@ type cancelAfterMetricBatch struct {
 func (r cancelAfterMetricBatch) RowsAffected() (int64, error) {
 	r.cancel()
 	return r.Result.RowsAffected()
+}
+
+func TestBulkUpdateMetricsByKeysCancelBetweenRows(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rows := sqlmock.NewRows([]string{"field_id", "field_name", "tag_list", "is_active"}).
+		AddRow(1, "a", `["target"]`, false).
+		AddRow(2, "b", `["target"]`, false)
+	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `metadata_timeseriesmetric` SET .*is_active").
+		WillReturnResult(cancelAfterMetricBatch{sqlmock.NewResult(0, 1), cancel})
+	mock.ExpectCommit()
+
+	keys := []string{metricKey("a", ""), metricKey("b", "")}
+	metrics := map[string]map[string]any{keys[0]: {"is_active": true}, keys[1]: {"is_active": true}}
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(ctx, testTenantID, metrics, keys, testGroupID, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, updated)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestBulkUpdateMetricsByKeysCancelBetweenBatches(t *testing.T) {

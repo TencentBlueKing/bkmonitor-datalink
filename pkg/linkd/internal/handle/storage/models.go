@@ -63,29 +63,34 @@ func (ExecuteDecisionRecord) TableName() string { return "handle_execute_decisio
 
 // StepExecutionRecord 记录工单、自愈或辅助分析等外部原子步骤的执行意图、外部引用、重试进度与结果。
 type StepExecutionRecord struct {
-	ID               uint64     `gorm:"column:id;primaryKey;autoIncrement"`
-	BKTenantID       string     `gorm:"column:bk_tenant_id;type:varchar(64);not null;uniqueIndex:uk_handle_step_tenant_step,priority:1;index:idx_handle_step_alert,priority:1;index:idx_handle_step_poll,priority:1;index:idx_handle_step_ext,priority:1"`
-	AlertID          string     `gorm:"column:alert_id;type:varchar(128);not null;index:idx_handle_step_alert,priority:2"`
-	ActionID         string     `gorm:"column:action_id;type:varchar(128);not null;index:idx_handle_step_action"`
-	StepID           string     `gorm:"column:step_id;type:varchar(128);not null;uniqueIndex:uk_handle_step_tenant_step,priority:2"`
-	OperationID      string     `gorm:"column:operation_id;type:varchar(128);not null;index:idx_handle_step_op"`
-	ActionType       string     `gorm:"column:action_type;type:varchar(32);not null;index:idx_handle_step_poll,priority:2"`
-	PluginName       string     `gorm:"column:plugin_name;type:varchar(128);not null;default:''"`
-	PluginVersion    string     `gorm:"column:plugin_version;type:varchar(64);not null;default:''"`
-	ExternalProvider string     `gorm:"column:external_provider;type:varchar(64);not null;default:'';index:idx_handle_step_ext,priority:2"`
-	ExternalID       string     `gorm:"column:external_id;type:varchar(128);not null;default:'';index:idx_handle_step_ext,priority:3"`
-	ExternalURL      string     `gorm:"column:external_url;type:varchar(512);not null;default:''"`
-	ApprovalRecordID string     `gorm:"column:approval_record_id;type:varchar(128);not null;default:''"`
-	Status           string     `gorm:"column:status;type:varchar(32);not null;index:idx_handle_step_poll,priority:3"`
-	RetryCount       int        `gorm:"column:retry_count;not null;default:0"`
-	MaxRetries       int        `gorm:"column:max_retries;not null;default:0"`
-	CloseOnFinish    bool       `gorm:"column:close_on_finish;not null;default:false"`
-	ParamsJSON       string     `gorm:"column:params_json;type:longtext;not null"`
-	ResultJSON       string     `gorm:"column:result_json;type:longtext;not null"`
-	ErrorMsg         string     `gorm:"column:error_msg;type:text;not null"`
-	NextPollAt       *time.Time `gorm:"column:next_poll_at;index:idx_handle_step_poll,priority:4"`
-	CreatedAt        time.Time  `gorm:"column:created_at;not null"`
-	UpdatedAt        time.Time  `gorm:"column:updated_at;not null"`
+	ID                  uint64     `gorm:"column:id;primaryKey;autoIncrement"`
+	BKTenantID          string     `gorm:"column:bk_tenant_id;type:varchar(64);not null;uniqueIndex:uk_handle_step_tenant_step,priority:1;index:idx_handle_step_alert,priority:1;index:idx_handle_step_poll,priority:1;index:idx_handle_step_ext,priority:1"`
+	AlertID             string     `gorm:"column:alert_id;type:varchar(128);not null;index:idx_handle_step_alert,priority:2"`
+	ActionID            string     `gorm:"column:action_id;type:varchar(128);not null;index:idx_handle_step_action"`
+	StepID              string     `gorm:"column:step_id;type:varchar(128);not null;uniqueIndex:uk_handle_step_tenant_step,priority:2"`
+	OperationID         string     `gorm:"column:operation_id;type:varchar(128);not null;index:idx_handle_step_op"`
+	ActionType          string     `gorm:"column:action_type;type:varchar(32);not null;index:idx_handle_step_poll,priority:2"`
+	PluginName          string     `gorm:"column:plugin_name;type:varchar(128);not null;default:''"`
+	PluginVersion       string     `gorm:"column:plugin_version;type:varchar(64);not null;default:''"`
+	ExternalProvider    string     `gorm:"column:external_provider;type:varchar(64);not null;default:'';index:idx_handle_step_ext,priority:2"`
+	ExternalID          string     `gorm:"column:external_id;type:varchar(128);not null;default:'';index:idx_handle_step_ext,priority:3"`
+	ExternalURL         string     `gorm:"column:external_url;type:varchar(512);not null;default:''"`
+	ApprovalRecordID    string     `gorm:"column:approval_record_id;type:varchar(128);not null;default:''"`
+	ApprovalOperator    string     `gorm:"column:approval_operator;type:varchar(256);not null;default:''"`
+	ApprovalOperationID string     `gorm:"column:approval_operation_id;type:varchar(128);not null;default:''"`
+	HealCompletionAt    *time.Time `gorm:"column:heal_completion_at"`
+	Status              string     `gorm:"column:status;type:varchar(32);not null;index:idx_handle_step_poll,priority:3"`
+	RetryCount          int        `gorm:"column:retry_count;not null;default:0"`
+	MaxRetries          int        `gorm:"column:max_retries;not null;default:0"`
+	CloseOnFinish       bool       `gorm:"column:close_on_finish;not null;default:false"`
+	TicketCompletionAt  *time.Time `gorm:"column:ticket_completion_at"`
+	ParamsJSON          string     `gorm:"column:params_json;type:longtext;not null"`
+	ResultJSON          string     `gorm:"column:result_json;type:longtext;not null"`
+	PendingOutcome      *string    `gorm:"column:pending_outcome;type:longtext"`
+	ErrorMsg            string     `gorm:"column:error_msg;type:text;not null"`
+	NextPollAt          *time.Time `gorm:"column:next_poll_at;index:idx_handle_step_poll,priority:4"`
+	CreatedAt           time.Time  `gorm:"column:created_at;not null"`
+	UpdatedAt           time.Time  `gorm:"column:updated_at;not null"`
 }
 
 // TableName 返回步骤执行记录表的固定物理表名。
@@ -161,6 +166,8 @@ type OperationReceiptRecord struct {
 	Scope         string    `gorm:"column:scope;type:varchar(32);not null;uniqueIndex:uk_handle_receipt_tenant_scope_key,priority:2"`
 	ReceiptKey    string    `gorm:"column:receipt_key;type:varchar(191);not null;uniqueIndex:uk_handle_receipt_tenant_scope_key,priority:3"`
 	RequestDigest string    `gorm:"column:request_digest;type:varchar(64);not null"`
+	RequestJSON   string    `gorm:"column:request_json;type:longtext"`
+	ResultJSON    string    `gorm:"column:result_json;type:longtext"`
 	CreatedAt     time.Time `gorm:"column:created_at;not null"`
 }
 
@@ -224,6 +231,8 @@ type Store interface {
 
 	// RecordReceipt 以 (bk_tenant_id, scope, receipt_key) 原子登记操作或回调回执。
 	RecordReceipt(ctx context.Context, record OperationReceiptRecord) (OperationReceiptRecord, bool, error)
+	CompleteReceipt(ctx context.Context, record OperationReceiptRecord, resultJSON string) error
+	ListPendingReceipts(ctx context.Context, scope string, afterID uint64, limit int) ([]OperationReceiptRecord, error)
 }
 
 func requireNonEmpty(values ...string) error {

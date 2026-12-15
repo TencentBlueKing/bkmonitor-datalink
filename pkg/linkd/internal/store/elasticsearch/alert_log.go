@@ -35,7 +35,7 @@ func (r *Repository) AppendAlertLog(
 	ctx context.Context,
 	log domain.AlertLog,
 ) (store.AppendAlertLogResult, error) {
-	items, err := r.AppendAlertLogs(ctx, []domain.AlertLog{log})
+	items, err := r.appendAlertLogs(ctx, []domain.AlertLog{log}, "false")
 	if err != nil {
 		return store.AppendAlertLogResult{}, err
 	}
@@ -45,12 +45,22 @@ func (r *Repository) AppendAlertLog(
 	return items[0].Result, items[0].Err
 }
 
+// AppendAlertLogVisible waits for search visibility of a single operator-facing record.
+func (r *Repository) AppendAlertLogVisible(ctx context.Context, log domain.AlertLog) (store.AppendAlertLogResult, error) {
+	items, err := r.appendAlertLogs(ctx, []domain.AlertLog{log}, "wait_for")
+	if err != nil {
+		return store.AppendAlertLogResult{}, err
+	}
+	return items[0].Result, items[0].Err
+}
+
 // AppendAlertLogs 使用 Elasticsearch Bulk create API 按输入顺序返回逐项结果。
 // refresh=false 只取消 search 可见性等待；调用返回前 Elasticsearch 仍须完成每个写请求。
-func (r *Repository) AppendAlertLogs(
-	ctx context.Context,
-	logs []domain.AlertLog,
-) ([]store.AppendAlertLogItemResult, error) {
+func (r *Repository) AppendAlertLogs(ctx context.Context, logs []domain.AlertLog) ([]store.AppendAlertLogItemResult, error) {
+	return r.appendAlertLogs(ctx, logs, alertRefreshMode(ctx))
+}
+
+func (r *Repository) appendAlertLogs(ctx context.Context, logs []domain.AlertLog, refresh string) ([]store.AppendAlertLogItemResult, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, err
 	}
@@ -84,14 +94,14 @@ func (r *Repository) AppendAlertLogs(
 			metadata, _ := json.Marshal(map[string]any{"create": map[string]string{"_index": item.writeTarget, "_id": item.documentID}})
 			n := len(metadata) + len(item.body) + 2
 			if end > start && size+n > r.config.MaxRequestBytes {
-				if err := r.createAlertLogBulkGroup(ctx, prepared, indices[start:end], requireAlias, results); err != nil {
+				if err := r.createAlertLogBulkGroup(ctx, prepared, indices[start:end], requireAlias, refresh, results); err != nil {
 					return nil, err
 				}
 				start, size = end, 0
 			}
 			size += n
 		}
-		if err := r.createAlertLogBulkGroup(ctx, prepared, indices[start:], requireAlias, results); err != nil {
+		if err := r.createAlertLogBulkGroup(ctx, prepared, indices[start:], requireAlias, refresh, results); err != nil {
 			return nil, err
 		}
 	}
@@ -142,6 +152,7 @@ func (r *Repository) createAlertLogBulkGroup(
 	prepared []*bulkAlertLogCreateItem,
 	indices []int,
 	requireAlias bool,
+	refresh string,
 	results []store.AppendAlertLogItemResult,
 ) error {
 	var body bytes.Buffer
@@ -159,7 +170,7 @@ func (r *Repository) createAlertLogBulkGroup(
 		body.Write(item.body)
 		body.WriteByte('\n')
 	}
-	query := url.Values{"refresh": []string{"false"}}
+	query := url.Values{"refresh": []string{refresh}}
 	if requireAlias {
 		query.Set("require_alias", "true")
 	}

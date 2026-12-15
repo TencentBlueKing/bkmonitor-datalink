@@ -365,6 +365,15 @@ func (r *Repository) SearchAlertsV2(ctx context.Context, query store.AlertSearch
 // UpdateAlertDisposal 按字段所有权仅局部更新 Alert.disposal 与 update_at，绝不覆写 Lifecycle 字段。
 // 因 Lifecycle 与 Handle 并发写互不相交的字段，遇到 409 版本冲突时执行有界重试以吸收并发竞争。
 func (r *Repository) UpdateAlertDisposal(ctx context.Context, bkTenantID, alertID string, disposal domain.AlertDisposal) error {
+	return r.updateAlertDisposal(ctx, bkTenantID, alertID, disposal, "false")
+}
+
+// UpdateAlertDisposalVisible makes manual disposition visible to the existing detail search before replying.
+func (r *Repository) UpdateAlertDisposalVisible(ctx context.Context, bkTenantID, alertID string, disposal domain.AlertDisposal) error {
+	return r.updateAlertDisposal(ctx, bkTenantID, alertID, disposal, "wait_for")
+}
+
+func (r *Repository) updateAlertDisposal(ctx context.Context, bkTenantID, alertID string, disposal domain.AlertDisposal, refresh string) error {
 	if err := contextError(ctx); err != nil {
 		return err
 	}
@@ -410,7 +419,7 @@ func (r *Repository) UpdateAlertDisposal(ctx context.Context, bkTenantID, alertI
 		query := url.Values{
 			"if_seq_no":       []string{strconv.FormatInt(version.SeqNo, 10)},
 			"if_primary_term": []string{strconv.FormatInt(version.PrimaryTerm, 10)},
-			"refresh":         []string{"false"},
+			"refresh":         []string{refresh},
 		}
 		var response indexResponse
 		err = r.performJSON(ctx, http.MethodPost, "/"+version.Index+"/_update/"+version.DocumentID, query, body, &response)

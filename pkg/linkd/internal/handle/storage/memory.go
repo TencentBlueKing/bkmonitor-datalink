@@ -234,6 +234,12 @@ func (m *MemoryStore) UpdateDecisionStatus(ctx context.Context, tenantID, action
 
 func cloneStep(rec StepExecutionRecord) StepExecutionRecord {
 	rec.NextPollAt = cloneTimePtr(rec.NextPollAt)
+	rec.TicketCompletionAt = cloneTimePtr(rec.TicketCompletionAt)
+	rec.HealCompletionAt = cloneTimePtr(rec.HealCompletionAt)
+	if rec.PendingOutcome != nil {
+		outcome := *rec.PendingOutcome
+		rec.PendingOutcome = &outcome
+	}
 	return rec
 }
 
@@ -729,7 +735,8 @@ func (m *MemoryStore) ListDueNotifications(ctx context.Context, tenantID string,
 		if tenantID != "" && rec.BKTenantID != tenantID {
 			continue
 		}
-		if rec.Status != "pending" && rec.Status != "failed" {
+		if rec.Status != "pending" && rec.Status != "failed" &&
+			((rec.Status != "sent" && rec.Status != "exhausted") || rec.NextRetryAt == nil) {
 			continue
 		}
 		if rec.NextRetryAt != nil && rec.NextRetryAt.After(dueBefore) {
@@ -815,6 +822,36 @@ func (m *MemoryStore) RecordReceipt(ctx context.Context, record OperationReceipt
 	record.ID = m.allocID()
 	m.receipts[key] = record
 	return record, true, nil
+}
+
+func (m *MemoryStore) CompleteReceipt(ctx context.Context, record OperationReceiptRecord, resultJSON string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := compositeKey(record.BKTenantID, record.Scope, record.ReceiptKey)
+	if existing, ok := m.receipts[key]; ok && existing.ID == record.ID && existing.RequestDigest == record.RequestDigest && existing.ResultJSON == record.ResultJSON {
+		existing.ResultJSON = resultJSON
+		m.receipts[key] = existing
+	}
+	return nil
+}
+
+func (m *MemoryStore) ListPendingReceipts(ctx context.Context, scope string, afterID uint64, limit int) ([]OperationReceiptRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var records []OperationReceiptRecord
+	for _, record := range m.receipts {
+		if record.ID > afterID && record.Scope == scope && record.RequestJSON != "" && record.ResultJSON == "" {
+			records = append(records, record)
+		}
+	}
+	slices.SortFunc(records, func(a, b OperationReceiptRecord) int { return cmp.Compare(a.ID, b.ID) })
+	return records[:min(len(records), normalizeLimit(limit))], nil
 }
 
 var _ Store = (*MemoryStore)(nil)

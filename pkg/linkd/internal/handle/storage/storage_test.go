@@ -180,14 +180,24 @@ func runStoreContractSuite(t *testing.T, s Store) {
 			t.Fatalf("expected 1 due step at pollAt, got %d err=%v", len(dueNow), err)
 		}
 
+		pending := `{"status":"succeeded","at":"2026-12-09T10:00:30Z"}`
+		step.PendingOutcome = &pending
+		if err := s.UpdateStepExecution(ctx, step); err != nil {
+			t.Fatal(err)
+		}
+		persisted, found, err := s.GetStepExecution(ctx, "t1", "step-1")
+		if err != nil || !found || persisted.PendingOutcome == nil || *persisted.PendingOutcome != pending {
+			t.Fatalf("pending outcome not persisted: %+v, %v", persisted, err)
+		}
 		step.Status = "succeeded"
+		step.PendingOutcome = nil
 		step.NextPollAt = nil
 		step.UpdatedAt = pollAt.Add(time.Second)
 		if err := s.UpdateStepExecution(ctx, step); err != nil {
 			t.Fatalf("UpdateStepExecution failed: %v", err)
 		}
 		steps, err := s.ListStepsByAlert(ctx, "t1", "a-step")
-		if err != nil || len(steps) != 1 || steps[0].Status != "succeeded" {
+		if err != nil || len(steps) != 1 || steps[0].Status != "succeeded" || steps[0].PendingOutcome != nil {
 			t.Fatalf("ListStepsByAlert unexpected: %+v err=%v", steps, err)
 		}
 	})
@@ -301,8 +311,9 @@ func runStoreContractSuite(t *testing.T, s Store) {
 	})
 
 	t.Run("operation receipts dedup", func(t *testing.T) {
+		createdAt := now.Add(123456789 * time.Nanosecond).Truncate(time.Millisecond)
 		r1, created, err := s.RecordReceipt(ctx, OperationReceiptRecord{
-			BKTenantID: "t1", Scope: "manual_op", ReceiptKey: "a1:op1", RequestDigest: "digest-a", CreatedAt: now,
+			BKTenantID: "t1", Scope: "manual_op", ReceiptKey: "a1:op1", RequestDigest: "digest-a", CreatedAt: createdAt,
 		})
 		if err != nil || !created || r1.RequestDigest != "digest-a" {
 			t.Fatalf("RecordReceipt first failed: %+v created=%v err=%v", r1, created, err)
@@ -310,7 +321,7 @@ func runStoreContractSuite(t *testing.T, s Store) {
 		r2, created, err := s.RecordReceipt(ctx, OperationReceiptRecord{
 			BKTenantID: "t1", Scope: "manual_op", ReceiptKey: "a1:op1", RequestDigest: "digest-b", CreatedAt: now,
 		})
-		if err != nil || created || r2.RequestDigest != "digest-a" {
+		if err != nil || created || r2.RequestDigest != "digest-a" || !r2.CreatedAt.Equal(r1.CreatedAt) {
 			t.Fatalf("RecordReceipt duplicate should return original digest: %+v created=%v err=%v", r2, created, err)
 		}
 	})

@@ -46,6 +46,7 @@ const (
 type HandleConfig struct {
 	// Enabled 控制 handle 进程配置是否启用，省略时默认为 true。
 	Enabled        *bool                      `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	OwnershipMode  string                     `yaml:"ownership_mode,omitempty" json:"ownership_mode,omitempty"`
 	Database       HandleDatabaseConfig       `yaml:"database" json:"database"`
 	Queue          HandleQueueConfig          `yaml:"queue" json:"queue"`
 	Workers        HandleWorkersConfig        `yaml:"workers" json:"workers"`
@@ -130,6 +131,11 @@ func (c HandleConfig) WithDefaults() HandleConfig {
 // 当 enabled=false 时仅校验各子段数值与枚举边界，不强制要求数据库 DSN 与远程地址非空。
 func (c HandleConfig) Validate() error {
 	c = c.WithDefaults()
+	switch c.OwnershipMode {
+	case "", "kac_only", "linkd_only", "dual":
+	default:
+		return fmt.Errorf("handle.ownership_mode: unsupported mode %q", c.OwnershipMode)
+	}
 	if err := c.Database.validate(c.IsEnabled()); err != nil {
 		return fmt.Errorf("handle.database: %w", err)
 	}

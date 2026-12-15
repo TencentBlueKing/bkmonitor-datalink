@@ -63,12 +63,13 @@ const (
 type TriggerCause string
 
 const (
-	TriggerCauseActivated        TriggerCause = "activated"
-	TriggerCauseUnshielded       TriggerCause = "unshielded"
-	TriggerCauseUnconverged      TriggerCause = "unconverged"
-	TriggerCauseSeverityUpgraded TriggerCause = "severity_upgraded"
-	TriggerCauseRecovered        TriggerCause = "recovered"
-	TriggerCauseClosed           TriggerCause = "closed"
+	TriggerCauseActivated         TriggerCause = "activated"
+	TriggerCauseOwnerRegistration TriggerCause = "register_owner"
+	TriggerCauseUnshielded        TriggerCause = "unshielded"
+	TriggerCauseUnconverged       TriggerCause = "unconverged"
+	TriggerCauseSeverityUpgraded  TriggerCause = "severity_upgraded"
+	TriggerCauseRecovered         TriggerCause = "recovered"
+	TriggerCauseClosed            TriggerCause = "closed"
 )
 
 // DecisionStatus 表示 handle_execute_decisions 记录的编排生命周期状态。
@@ -121,18 +122,25 @@ const (
 	ManualActionApprove        ManualAction = "approve"
 	ManualActionReject         ManualAction = "reject"
 	ManualActionManualClose    ManualAction = "manual_close"
+	ManualActionShieldNotify   ManualAction = "quick_shield"
+	ManualActionOnlyResponse   ManualAction = "only_response"
+	ManualActionManualTicket   ManualAction = "manual_ticket"
+	ManualActionManualHeal     ManualAction = "manual_heal"
 )
 
 // ActionCapability 表示发往外部原子动作执行器的能力名称。
 type ActionCapability string
 
 const (
-	CapabilityCreateTicket ActionCapability = "create_ticket"
-	CapabilityQueryTicket  ActionCapability = "query_ticket"
-	CapabilityLookupTicket ActionCapability = "lookup_ticket"
-	CapabilityStartHeal    ActionCapability = "start_heal"
-	CapabilityQueryHeal    ActionCapability = "query_heal"
-	CapabilityAnalyze      ActionCapability = "analyze"
+	CapabilityNotifyDisposition ActionCapability = "notify_disposition"
+	CapabilityResolveAssignees  ActionCapability = "resolve_assignees"
+	CapabilityCreateTicket      ActionCapability = "create_ticket"
+	CapabilityQueryTicket       ActionCapability = "query_ticket"
+	CapabilityLookupTicket      ActionCapability = "lookup_ticket"
+	CapabilityTicketClosePolicy ActionCapability = "ticket_close_policy"
+	CapabilityStartHeal         ActionCapability = "start_heal"
+	CapabilityQueryHeal         ActionCapability = "query_heal"
+	CapabilityAnalyze           ActionCapability = "analyze"
 )
 
 // ActionOutcome 表示外部原子动作执行器的四态标准化返回。
@@ -167,6 +175,7 @@ type TriggerRequest struct {
 	EvaluatedAt      time.Time    `json:"evaluated_at"`
 	AlertVersion     int64        `json:"alert_version,omitempty"`
 	AlertSnapshotRef string       `json:"alert_snapshot_ref,omitempty"`
+	NewNativeAlert   bool         `json:"new_native_alert,omitempty"`
 }
 
 // UnmarshalJSON 同时兼容 linkd_alert_id 与 alert_id 字段名，方便上游集成。
@@ -196,6 +205,8 @@ type AlertDisposal struct {
 	TicketID         string         `json:"ticket_id,omitempty"`
 	TicketURL        string         `json:"ticket_url,omitempty"`
 	HealTaskID       string         `json:"heal_task_id,omitempty"`
+	HealTaskURL      string         `json:"heal_task_url,omitempty"`
+	OperationID      string         `json:"operation_id,omitempty"`
 	ApprovalRecordID string         `json:"approval_record_id,omitempty"`
 	NotifyStatus     string         `json:"notify_status,omitempty"`
 	UpdatedAt        time.Time      `json:"updated_at"`
@@ -204,25 +215,27 @@ type AlertDisposal struct {
 
 // AlertView 是 Handle 消费的只读告警视图，避免直接耦合底层完整仓储实现。
 type AlertView struct {
-	BKTenantID    string         `json:"bk_tenant_id"`
-	AlertID       string         `json:"alert_id"`
-	Space         string         `json:"space,omitempty"`
-	BKBizID       int64          `json:"bk_biz_id,omitempty"`
-	Status        string         `json:"status"` // active | recovered | closed
-	ResponseState string         `json:"response_state,omitempty"`
-	Severity      string         `json:"severity"`
-	Title         string         `json:"title"`
-	Content       string         `json:"content"`
-	Object        string         `json:"object"`
-	ModelID       string         `json:"model_id,omitempty"`
-	ModelInstID   string         `json:"model_inst_id,omitempty"`
-	SourceName    string         `json:"source_name,omitempty"`
-	EventSourceID string         `json:"event_source_id,omitempty"`
-	Dimensions    map[string]any `json:"dimensions,omitempty"`
-	Labels        map[string]any `json:"labels,omitempty"`
-	ExtraData     map[string]any `json:"extra_data,omitempty"`
-	Disposal      *AlertDisposal `json:"disposal,omitempty"`
-	UpdatedAt     time.Time      `json:"updated_at"`
+	BKTenantID            string         `json:"bk_tenant_id"`
+	AlertID               string         `json:"alert_id"`
+	Space                 string         `json:"space,omitempty"`
+	BKBizID               int64          `json:"bk_biz_id,omitempty"`
+	Status                string         `json:"status"` // active | recovered | closed
+	EndOperationID        string         `json:"end_operation_id,omitempty"`
+	LastShieldOperationID string         `json:"last_shield_operation_id,omitempty"`
+	ResponseState         string         `json:"response_state,omitempty"`
+	Severity              string         `json:"severity"`
+	Title                 string         `json:"title"`
+	Content               string         `json:"content"`
+	Object                string         `json:"object"`
+	ModelID               string         `json:"model_id,omitempty"`
+	ModelInstID           string         `json:"model_inst_id,omitempty"`
+	SourceName            string         `json:"source_name,omitempty"`
+	EventSourceID         string         `json:"event_source_id,omitempty"`
+	Dimensions            map[string]any `json:"dimensions,omitempty"`
+	Labels                map[string]any `json:"labels,omitempty"`
+	ExtraData             map[string]any `json:"extra_data,omitempty"`
+	Disposal              *AlertDisposal `json:"disposal,omitempty"`
+	UpdatedAt             time.Time      `json:"updated_at"`
 }
 
 // IsLifecycleTerminal 报告告警在 Lifecycle 维度是否已恢复或已关闭。
@@ -342,26 +355,29 @@ type PluginRef struct {
 
 // MatchedHandleRule 表示策略求值命中并参与五级仲裁的一条 AlertHandlePolicy 规则。
 type MatchedHandleRule struct {
-	PolicyID           string            `json:"policy_id"`
-	PolicyVersion      int64             `json:"policy_version"`
-	PolicyUpdatedAt    time.Time         `json:"policy_updated_at"`
-	RuleID             string            `json:"rule_id"`
-	BindingsDigest     string            `json:"bindings_digest,omitempty"`
-	Priority           int               `json:"priority"`
-	Action             ActionType        `json:"action"`
-	Plugin             PluginRef         `json:"plugin,omitempty"`
-	Reason             string            `json:"reason,omitempty"`
-	Assignees          AssigneeSelector  `json:"assignees,omitempty"`
-	Remark             string            `json:"remark,omitempty"`
-	TicketSystemID     string            `json:"ticket_system_id,omitempty"`
-	TicketFlowID       string            `json:"ticket_flow_id,omitempty"`
-	HealFlowID         string            `json:"heal_flow_id,omitempty"`
-	NeedApproval       bool              `json:"need_approval,omitempty"`
-	Approvers          AssigneeSelector  `json:"approvers,omitempty"`
-	RetryTimes         int               `json:"retry_times,omitempty"`
-	CloseAlertOnFinish bool              `json:"close_alert_on_finish,omitempty"`
-	Params             map[string]string `json:"params,omitempty"`
-	Notify             NotifyPlan        `json:"notify,omitempty"`
+	WebOperationID        string            `json:"web_operation_id,omitempty"`
+	WebNotifyRecipients   []NotifyRecipient `json:"web_notify_recipients,omitempty"`
+	PolicyID              string            `json:"policy_id"`
+	PolicyVersion         int64             `json:"policy_version"`
+	PolicyUpdatedAt       time.Time         `json:"policy_updated_at"`
+	RuleID                string            `json:"rule_id"`
+	BindingsDigest        string            `json:"bindings_digest,omitempty"`
+	Priority              int               `json:"priority"`
+	Action                ActionType        `json:"action"`
+	Plugin                PluginRef         `json:"plugin,omitempty"`
+	Reason                string            `json:"reason,omitempty"`
+	Assignees             AssigneeSelector  `json:"assignees,omitempty"`
+	Remark                string            `json:"remark,omitempty"`
+	TicketSystemID        string            `json:"ticket_system_id,omitempty"`
+	TicketFlowID          string            `json:"ticket_flow_id,omitempty"`
+	HealFlowID            string            `json:"heal_flow_id,omitempty"`
+	NeedApproval          bool              `json:"need_approval,omitempty"`
+	Approvers             AssigneeSelector  `json:"approvers,omitempty"`
+	RetryTimes            int               `json:"retry_times,omitempty"`
+	CloseAlertOnFinish    bool              `json:"close_alert_on_finish,omitempty"`
+	ReadTicketClosePolicy bool              `json:"read_ticket_close_policy,omitempty"`
+	Params                map[string]string `json:"params,omitempty"`
+	Notify                NotifyPlan        `json:"notify,omitempty"`
 }
 
 // FrozenPlan 序列化保存在 handle_execute_decisions.frozen_plan_json 中，
@@ -375,13 +391,14 @@ type FrozenPlan struct {
 
 // CloseAlertCommand 是发往 Lifecycle 的单向关闭告警指令。
 type CloseAlertCommand struct {
-	BKTenantID   string `json:"bk_tenant_id"`
-	AlertID      string `json:"alert_id"`
-	OperationID  string `json:"operation_id"`
-	OperatorKind string `json:"operator_kind"` // system | user
-	Operator     string `json:"operator,omitempty"`
-	Reason       string `json:"reason"`
-	CloseSource  string `json:"close_source"` // auto_close | manual_close | ticket_close | heal_close
+	BKTenantID   string    `json:"bk_tenant_id"`
+	AlertID      string    `json:"alert_id"`
+	OperationID  string    `json:"operation_id"`
+	OperatorKind string    `json:"operator_kind"` // system | user
+	Operator     string    `json:"operator,omitempty"`
+	Reason       string    `json:"reason"`
+	CloseSource  string    `json:"close_source"` // auto_close | manual_close | ticket_close | heal_close
+	EffectiveAt  time.Time `json:"effective_at"`
 }
 
 // ActionExecuteRequest 是 Handle 发往外部原子动作执行器的统一请求契约。
@@ -394,11 +411,13 @@ type ActionExecuteRequest struct {
 	Provider       string            `json:"provider,omitempty"`
 	PluginName     string            `json:"plugin_name,omitempty"`
 	PluginVersion  string            `json:"plugin_version,omitempty"`
+	Operator       string            `json:"operator,omitempty"`
 	Capability     ActionCapability  `json:"capability"`
 	TicketSystemID string            `json:"ticket_system_id,omitempty"`
 	TicketFlowID   string            `json:"ticket_flow_id,omitempty"`
 	HealFlowID     string            `json:"heal_flow_id,omitempty"`
 	ExternalID     string            `json:"external_id,omitempty"`
+	QueryOnly      bool              `json:"query_only,omitempty"`
 	Params         map[string]string `json:"params,omitempty"`
 	AlertContext   map[string]any    `json:"alert_context,omitempty"`
 	TimeoutMS      int64             `json:"timeout_ms,omitempty"`
@@ -454,21 +473,39 @@ type TriggerResult struct {
 
 // DispositionOperationRequest 描述人工处置接口的入参契约。
 type DispositionOperationRequest struct {
-	BKTenantID       string       `json:"bk_tenant_id"`
-	AlertID          string       `json:"alert_id"`
-	OperationID      string       `json:"operation_id"`
-	Action           ManualAction `json:"action"`
-	Operator         string       `json:"operator"`
-	Assignees        []string     `json:"assignees,omitempty"`
-	ApprovalRecordID string       `json:"approval_record_id,omitempty"`
-	Reason           string       `json:"reason,omitempty"`
-	OccurredAt       time.Time    `json:"occurred_at,omitempty"`
+	BKTenantID             string            `json:"bk_tenant_id"`
+	AlertID                string            `json:"alert_id"`
+	OperationID            string            `json:"operation_id"`
+	Action                 ManualAction      `json:"action"`
+	Operator               string            `json:"operator"`
+	Assignees              []string          `json:"assignees,omitempty"`
+	ApprovalRecordID       string            `json:"approval_record_id,omitempty"`
+	Reason                 string            `json:"reason,omitempty"`
+	OccurredAt             time.Time         `json:"occurred_at,omitempty"`
+	ConfirmedOnly          bool              `json:"confirmed_only,omitempty"`
+	RequireCurrentAssignee bool              `json:"require_current_assignee,omitempty"`
+	RequireUnassigned      bool              `json:"require_unassigned,omitempty"`
+	NeedNotify             *bool             `json:"need_notify,omitempty"`
+	NotifyRecipients       []NotifyRecipient `json:"notify_recipients,omitempty"`
+	TicketSystemID         string            `json:"ticket_system_id,omitempty"`
+	TicketFlowID           string            `json:"ticket_flow_id,omitempty"`
+	HealFlowID             string            `json:"heal_flow_id,omitempty"`
+	ExecParams             map[string]any    `json:"exec_params,omitempty"`
+	RetryTimes             int               `json:"retry_times,omitempty"`
+	CloseAfterHealing      bool              `json:"close_after_healing,omitempty"`
+}
+
+// NotifyRecipient freezes a selected channel for a single user.
+type NotifyRecipient struct {
+	Username string `json:"username"`
+	Channel  string `json:"channel"`
 }
 
 // DispositionOperationResponse 描述人工处置接口的执行结果。
 type DispositionOperationResponse struct {
 	OK             bool           `json:"ok"`
 	Idempotent     bool           `json:"idempotent,omitempty"`
+	Confirmed      bool           `json:"confirmed,omitempty"`
 	AlertID        string         `json:"alert_id"`
 	OperationID    string         `json:"operation_id"`
 	DisposalStatus DisposalStatus `json:"disposal_status,omitempty"`
@@ -493,6 +530,7 @@ type CallbackEvent struct {
 type CallbackResponse struct {
 	OK             bool           `json:"ok"`
 	Duplicate      bool           `json:"duplicate,omitempty"`
+	Pending        bool           `json:"pending,omitempty"`
 	Ignored        bool           `json:"ignored,omitempty"`
 	StepID         string         `json:"step_id,omitempty"`
 	DisposalStatus DisposalStatus `json:"disposal_status,omitempty"`

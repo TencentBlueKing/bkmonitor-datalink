@@ -95,7 +95,7 @@ func (p *Processor) runHooks(ctx context.Context, cause AlertChangeCause, alert 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p.publishChange(ctx, alert, cause, actionReady)
+	p.publishChange(ctx, alert, cause, actionReady, outcome)
 	return p.executeFinalHooks(ctx, cause, alert, outcome, actionReady)
 }
 

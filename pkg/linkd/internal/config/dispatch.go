@@ -21,10 +21,11 @@ type DispatchConfig struct {
 	// AlertSearch 限制通用告警检索对控制面和 Elasticsearch 的资源占用。
 	AlertSearch AlertSearchConfig `yaml:"alert_search" json:"alert_search"`
 	// EventgenEnabled 仅在测试部署显式启用生成器管理；默认不打开其存储或后台任务。
-	EventgenEnabled bool   `yaml:"eventgen_enabled" json:"eventgen_enabled"`
-	Deployment      string `yaml:"deployment" json:"deployment"`
-	Listen          string `yaml:"listen" json:"listen"`
-	URL             string `yaml:"url" json:"url"`
+	EventgenEnabled     bool   `yaml:"eventgen_enabled" json:"eventgen_enabled"`
+	HandleTriggerStream string `yaml:"handle_trigger_stream,omitempty" json:"handle_trigger_stream,omitempty"`
+	Deployment          string `yaml:"deployment" json:"deployment"`
+	Listen              string `yaml:"listen" json:"listen"`
+	URL                 string `yaml:"url" json:"url"`
 	// JWT 配置内部调用签名；密钥仅由管理调用方和控制面持有。
 	JWT         JWTConfig `yaml:"jwt" json:"jwt"`
 	WorkerToken string    `yaml:"worker_token" json:"-"`

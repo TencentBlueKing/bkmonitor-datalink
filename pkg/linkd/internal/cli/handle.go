@@ -29,6 +29,8 @@ import (
 	"linkd/internal/handle"
 	handlestorage "linkd/internal/handle/storage"
 	"linkd/internal/internaltoken"
+	"linkd/internal/pipelinev2"
+	"linkd/internal/policyv2"
 	"linkd/internal/redisclient"
 	"linkd/internal/store"
 	repositoryassembly "linkd/internal/store/assembly"
@@ -138,16 +140,28 @@ func runHandleProcess(
 	}
 
 	var actionExecutor handle.ActionExecutor
+	var notifier handle.Notifier
+	var assignees handle.AssigneeResolver
 	if strings.TrimSpace(handleCfg.ActionExecutor.Endpoint) != "" {
-		actionExecutor, err = handle.NewHTTPActionExecutor(handleCfg.ActionExecutor, nil)
+		if handleCfg.ActionExecutor.Provider == config.ActionExecutorProviderKAC && handleCfg.ActionExecutor.JWT.SecretKey == "" {
+			handleCfg.ActionExecutor.JWT.SecretKey = cfg.Dispatch.JWT.SecretKey
+			handleCfg.ActionExecutor.JWT.Username = "linkd-handle"
+		}
+		executor, err := handle.NewHTTPActionExecutor(handleCfg.ActionExecutor, nil)
 		if err != nil {
 			return fmt.Errorf("initialize handle action executor: %w", err)
+		}
+		actionExecutor = executor
+		if handleCfg.ActionExecutor.Provider == config.ActionExecutorProviderKAC {
+			notifier = executor
+			assignees = executor
 		}
 	}
 
 	var (
 		alertReader  handle.AlertViewReader      = unavailableHandleAlertStore{}
 		alertUpdater handle.AlertDisposalUpdater = unavailableHandleAlertStore{}
+		repository   store.Repository
 	)
 	if cfg.Storage != nil && cfg.Storage.Repository != "" {
 		repoRuntime, err := repositoryassembly.OpenExisting(initCtx, *cfg.Storage, handleStorageMaxConns)
@@ -155,17 +169,53 @@ func runHandleProcess(
 			return fmt.Errorf("initialize handle alert repository: %w", err)
 		}
 		defer repositoryassembly.JoinCloseError(&runErr, repoRuntime)
-		adapter := newHandleStoreAlertAdapter(repoRuntime.Repository)
+		repository = repoRuntime.Repository
+		adapter := newHandleStoreAlertAdapter(repository)
 		alertReader = adapter
 		alertUpdater = adapter
 	}
 
+	var closer handle.CloseAlertClient
+	if strings.TrimSpace(cfg.Dispatch.JWT.SecretKey) != "" {
+		closer, err = handle.NewLifecycleCloseClient(cfg.Dispatch)
+		if err != nil {
+			return fmt.Errorf("initialize handle lifecycle close client: %w", err)
+		}
+	}
+	if strings.TrimSpace(listenAddress) != "" && closer == nil {
+		return fmt.Errorf("dispatch.jwt.secret_key is required for handle HTTP")
+	}
+
+	var appendLog func(context.Context, domain.AlertLog) (store.AppendAlertLogResult, error)
+	if repository != nil {
+		appendLog = repository.AppendAlertLog
+		if visible, ok := repository.(interface {
+			AppendAlertLogVisible(context.Context, domain.AlertLog) (store.AppendAlertLogResult, error)
+		}); ok {
+			appendLog = visible.AppendAlertLogVisible
+		}
+	}
+	var evaluator handle.PolicyEvaluator
+	if cfg.Dispatch.HandleTriggerStream != "" {
+		catalog, err := policyv2.NewConfiguredESStore(cfg.Storage)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = catalog.Close() }()
+		evaluator = pipelinev2.NewHandlePolicyEvaluator(policyv2.NewService(catalog), nil, nil)
+	}
 	orch, err := handle.NewOrchestrator(handle.OrchestratorDependencies{
 		Store:              gormStore,
+		Closer:             closer,
 		Alerts:             alertReader,
 		Updater:            alertUpdater,
+		AlertLogAppender:   appendLog,
 		Executor:           actionExecutor,
+		Evaluator:          evaluator,
+		Assignees:          assignees,
+		Notifier:           notifier,
 		Leases:             leases,
+		OwnershipMode:      handle.OwnershipMode(handleCfg.OwnershipMode),
 		Logger:             logger,
 		TicketPollInterval: handleCfg.Workers.TicketPollInterval(),
 		HealPollInterval:   handleCfg.Workers.HealingPollInterval(),
@@ -174,6 +224,9 @@ func runHandleProcess(
 		return fmt.Errorf("initialize handle orchestrator: %w", err)
 	}
 
+	if cfg.Dispatch.HandleTriggerStream != "" {
+		handleCfg.Queue.Stream = cfg.Dispatch.HandleTriggerStream
+	}
 	consumerID := buildHandleConsumerID()
 	consumer, err := handle.NewStreamConsumer(redisClient, handleCfg.Queue, consumerID, orch.HandleTrigger, logger)
 	if err != nil {
@@ -344,6 +397,12 @@ func (a *handleStoreAlertAdapter) GetAlertView(ctx context.Context, tenantID, al
 		ExtraData:     jsonObjectToMap(alert.ExtraData),
 		UpdatedAt:     alert.UpdateAt,
 	}
+	if alert.EndOperation != nil {
+		view.EndOperationID = alert.EndOperation.ID
+	}
+	if alert.LastShieldOperation != nil {
+		view.LastShieldOperationID = alert.LastShieldOperation.ID
+	}
 	if alert.Disposal != nil {
 		disposal := &handle.AlertDisposal{
 			Status:       handle.DisposalStatus(alert.Disposal.Status),
@@ -356,10 +415,13 @@ func (a *handleStoreAlertAdapter) GetAlertView(ctx context.Context, tenantID, al
 			NotifyStatus: alert.Disposal.NotifyStatus,
 			UpdatedAt:    alert.Disposal.UpdatedAt,
 		}
-		if rawMessage, ok := alert.Disposal.Summary["message"]; ok {
-			var summaryText string
-			if err := json.Unmarshal(rawMessage, &summaryText); err == nil {
-				disposal.Summary = summaryText
+		for key, target := range map[string]*string{
+			"message": &disposal.Summary, "approval_record_id": &disposal.ApprovalRecordID,
+			"ticket_url": &disposal.TicketURL, "heal_task_url": &disposal.HealTaskURL,
+			"operation_id": &disposal.OperationID,
+		} {
+			if raw, ok := alert.Disposal.Summary[key]; ok {
+				_ = json.Unmarshal(raw, target)
 			}
 		}
 		view.Disposal = disposal
@@ -382,10 +444,23 @@ func (a *handleStoreAlertAdapter) UpdateAlertDisposal(ctx context.Context, tenan
 		NotifyStatus: disposal.NotifyStatus,
 		UpdatedAt:    disposal.UpdatedAt,
 	}
-	if disposal.Summary != "" {
-		if encoded, err := json.Marshal(disposal.Summary); err == nil {
-			domainDisposal.Summary = domain.JSONObject{"message": encoded}
+	for key, value := range map[string]string{
+		"message": disposal.Summary, "approval_record_id": disposal.ApprovalRecordID,
+		"ticket_url": disposal.TicketURL, "heal_task_url": disposal.HealTaskURL,
+		"operation_id": disposal.OperationID,
+	} {
+		if value != "" {
+			if domainDisposal.Summary == nil {
+				domainDisposal.Summary = make(domain.JSONObject)
+			}
+			encoded, _ := json.Marshal(value)
+			domainDisposal.Summary[key] = encoded
 		}
+	}
+	if visible, ok := a.v2Store.(interface {
+		UpdateAlertDisposalVisible(context.Context, string, string, domain.AlertDisposal) error
+	}); ok && disposal.OperationID != "" {
+		return visible.UpdateAlertDisposalVisible(ctx, tenantID, alertID, domainDisposal)
 	}
 	return a.v2Store.UpdateAlertDisposal(ctx, tenantID, alertID, domainDisposal)
 }

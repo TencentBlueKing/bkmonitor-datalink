@@ -154,4 +154,56 @@ func (e *HTTPActionExecutor) Execute(ctx context.Context, req ActionExecuteReque
 	return out, nil
 }
 
+// Send submits a persisted Handle notification to the same KAC executor.
+// ResolveAssignees lets KAC expand tenant-scoped group, duty and department selectors.
+func (e *HTTPActionExecutor) ResolveAssignees(ctx context.Context, tenantID, alertID string, selector AssigneeSelector, _ time.Time) ([]string, error) {
+	if len(selector.Groups)+len(selector.DutyGroups)+len(selector.Departments) == 0 {
+		return mergeUniqueStrings(nil, selector.Users), nil
+	}
+	payload, err := json.Marshal(selector)
+	if err != nil {
+		return nil, err
+	}
+	result, err := e.Execute(ctx, ActionExecuteRequest{
+		BKTenantID: tenantID, AlertID: alertID, Capability: CapabilityResolveAssignees,
+		OperationID: "resolve_assignees", Params: map[string]string{"selector": string(payload)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	users, ok := result.AnalysisResult["users"].([]any)
+	if result.Outcome != OutcomeSucceeded || !ok {
+		return nil, fmt.Errorf("KAC assignee resolution failed for alert %q", alertID)
+	}
+	resolved := make([]string, 0, len(users))
+	for _, item := range users {
+		username, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("KAC assignee resolution returned a non-string username")
+		}
+		resolved = append(resolved, username)
+	}
+	return mergeUniqueStrings(selector.Users, resolved), nil
+}
+
+func (e *HTTPActionExecutor) Send(ctx context.Context, msg NotifyMessage) error {
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	response, err := e.Execute(ctx, ActionExecuteRequest{
+		BKTenantID: msg.BKTenantID, AlertID: msg.AlertID, ActionID: msg.ActionID,
+		OperationID: msg.DeliveryKey, Capability: CapabilityNotifyDisposition,
+		Params: map[string]string{"notification": string(payload)},
+	})
+	if err != nil {
+		return err
+	}
+	if response.Outcome != OutcomeSucceeded {
+		return fmt.Errorf("notification submission outcome: %s", response.Outcome)
+	}
+	return nil
+}
+
 var _ ActionExecutor = (*HTTPActionExecutor)(nil)
+var _ Notifier = (*HTTPActionExecutor)(nil)

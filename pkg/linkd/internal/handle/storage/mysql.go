@@ -406,19 +406,24 @@ func (s *GORMStore) UpdateStepExecution(ctx context.Context, record StepExecutio
 		Model(&StepExecutionRecord{}).
 		Where("bk_tenant_id = ? AND step_id = ?", record.BKTenantID, record.StepID).
 		Updates(map[string]any{
-			"external_provider":  record.ExternalProvider,
-			"external_id":        record.ExternalID,
-			"external_url":       record.ExternalURL,
-			"approval_record_id": record.ApprovalRecordID,
-			"status":             record.Status,
-			"retry_count":        record.RetryCount,
-			"max_retries":        record.MaxRetries,
-			"close_on_finish":    record.CloseOnFinish,
-			"params_json":        record.ParamsJSON,
-			"result_json":        record.ResultJSON,
-			"error_msg":          record.ErrorMsg,
-			"next_poll_at":       record.NextPollAt,
-			"updated_at":         record.UpdatedAt.UTC(),
+			"external_provider":     record.ExternalProvider,
+			"external_id":           record.ExternalID,
+			"external_url":          record.ExternalURL,
+			"approval_record_id":    record.ApprovalRecordID,
+			"status":                record.Status,
+			"retry_count":           record.RetryCount,
+			"max_retries":           record.MaxRetries,
+			"close_on_finish":       record.CloseOnFinish,
+			"ticket_completion_at":  record.TicketCompletionAt,
+			"heal_completion_at":    record.HealCompletionAt,
+			"approval_operator":     record.ApprovalOperator,
+			"approval_operation_id": record.ApprovalOperationID,
+			"pending_outcome":       record.PendingOutcome,
+			"params_json":           record.ParamsJSON,
+			"result_json":           record.ResultJSON,
+			"error_msg":             record.ErrorMsg,
+			"next_poll_at":          record.NextPollAt,
+			"updated_at":            record.UpdatedAt.UTC(),
 		})
 	if res.Error != nil {
 		return fmt.Errorf("update handle step execution: %w", res.Error)
@@ -673,7 +678,8 @@ func (s *GORMStore) EnqueueNotification(ctx context.Context, record Notification
 func (s *GORMStore) ListDueNotifications(ctx context.Context, tenantID string, dueBefore time.Time, limit int) ([]NotificationRecord, error) {
 	limit = normalizeLimit(limit)
 	query := s.db.WithContext(ctx).Model(&NotificationRecord{}).
-		Where("status IN ? AND (next_retry_at IS NULL OR next_retry_at <= ?)", []string{"pending", "failed"}, dueBefore.UTC())
+		Where(`(status IN ? AND (next_retry_at IS NULL OR next_retry_at <= ?)) OR
+			(status IN ? AND next_retry_at <= ?)`, []string{"pending", "failed"}, dueBefore.UTC(), []string{"sent", "exhausted"}, dueBefore.UTC())
 	if tenantID != "" {
 		query = query.Where("bk_tenant_id = ?", tenantID)
 	}
@@ -753,6 +759,21 @@ func (s *GORMStore) RecordReceipt(ctx context.Context, record OperationReceiptRe
 		return OperationReceiptRecord{}, false, fmt.Errorf("reload existing receipt: %w", getErr)
 	}
 	return OperationReceiptRecord{}, false, fmt.Errorf("record handle receipt: %w", err)
+}
+
+func (s *GORMStore) CompleteReceipt(ctx context.Context, record OperationReceiptRecord, resultJSON string) error {
+	return s.db.WithContext(ctx).Model(&OperationReceiptRecord{}).
+		Where("id = ? AND bk_tenant_id = ? AND request_digest = ?", record.ID, record.BKTenantID, record.RequestDigest).
+		Where("COALESCE(result_json, '') = ?", record.ResultJSON).
+		Update("result_json", resultJSON).Error
+}
+
+func (s *GORMStore) ListPendingReceipts(ctx context.Context, scope string, afterID uint64, limit int) ([]OperationReceiptRecord, error) {
+	var records []OperationReceiptRecord
+	err := s.db.WithContext(ctx).
+		Where("scope = ? AND id > ? AND request_json IS NOT NULL AND request_json <> '' AND (result_json IS NULL OR result_json = '')", scope, afterID).
+		Order("id").Limit(normalizeLimit(limit)).Find(&records).Error
+	return records, err
 }
 
 func isDuplicateKeyError(err error) bool {

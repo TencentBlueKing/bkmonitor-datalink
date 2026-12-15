@@ -20,6 +20,7 @@ type AlertChange struct {
 	BKTenantID string       `json:"bk_tenant_id"`
 	AlertID    string       `json:"alert_id"`
 	Action     *AlertAction `json:"action,omitempty"`
+	CreationID string       `json:"creation_id,omitempty"`
 }
 
 // AlertAction 仅携带处置实际需要的原因和终态信息，不复制告警正文。

@@ -41,7 +41,12 @@ func eventAlertLogID(event domain.Event, alertID string, operation domain.Operat
 }
 
 func operationAlertLogID(command CloseAlertCommand) string {
-	return digestStrings(alertLogIDDomain, command.BKTenantID, command.OperationID, command.AlertID, string(domain.OperationKindClose))
+	return CloseAlertLogID(command.BKTenantID, command.AlertID, command.OperationID)
+}
+
+// CloseAlertLogID identifies the close fact used by notification details.
+func CloseAlertLogID(tenantID, alertID, operationID string) string {
+	return digestStrings(alertLogIDDomain, tenantID, operationID, alertID, string(domain.OperationKindClose))
 }
 
 func finalHookLogID(cause AlertChangeCause, alert domain.Alert, outcome ProcessOutcome, result FinalHookResult, reasonCode string) string {

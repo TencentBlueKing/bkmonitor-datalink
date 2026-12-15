@@ -106,10 +106,13 @@ func (p *Processor) RecheckShield(ctx context.Context, tenant, id string, expect
 		}
 		replacement := current.Alert.Clone()
 		replacement.Shield = evaluated.Shield.Clone()
+		if current.Alert.ResponseState == domain.AlertResponseStateMasking {
+			updateShieldResponseState(&replacement)
+		}
 		replacement.PolicyTags = append(replacement.PolicyTags, evaluated.Tags...)
 		slices.Sort(replacement.PolicyTags)
 		replacement.PolicyTags = slices.Compact(replacement.PolicyTags)
-		changed := !reflect.DeepEqual(current.Alert.Shield.Bindings, replacement.Shield.Bindings) || !slices.Equal(current.Alert.PolicyTags, replacement.PolicyTags)
+		changed := current.Alert.ResponseState != replacement.ResponseState || !reflect.DeepEqual(current.Alert.Shield.Bindings, replacement.Shield.Bindings) || !slices.Equal(current.Alert.PolicyTags, replacement.PolicyTags)
 		if !changed {
 			next := now.Add(5 * time.Second)
 			if !next.After(*current.Alert.Shield.NextCheckAt) {
@@ -156,6 +159,21 @@ func (p *Processor) RecheckShield(ctx context.Context, tenant, id string, expect
 		return report, nil
 	}
 	return report, store.ErrVersionConflict
+}
+
+// updateShieldResponseState projects active shielding without discarding the underlying merge decision.
+func updateShieldResponseState(alert *domain.Alert) {
+	if alert.Status.Terminal() {
+		alert.ResponseState = ""
+	} else if alert.Shield.Active {
+		alert.ResponseState = domain.AlertResponseStateMasking
+	} else if alert.ResponseState == domain.AlertResponseStateMasking {
+		if alert.Merge.Blocking() {
+			alert.ResponseState = domain.AlertResponseStateConverging
+		} else {
+			alert.ResponseState = domain.AlertResponseStateActive
+		}
+	}
 }
 
 func shieldCheckOutcome(decision *store.ShieldDecision, changed bool) string {

@@ -33,8 +33,8 @@ func TestLifecyclePublishesSmallActionsWithoutBlockingOnQueueFailure(t *testing.
 	})
 	event := storetest.Event("tenant", "event", "fp", "warning")
 	created := persistAndProcess(t, repo, processor, event)
-	if len(changes) != 1 || changes[0].Action == nil || changes[0].Action.Type != "firing" {
-		t.Fatal("admitted firing missing", changes)
+	if len(changes) != 1 || changes[0].Action == nil || changes[0].Action.Type != "firing" || changes[0].CreationID != event.EventID {
+		t.Fatal("admitted firing missing native creation identity", changes)
 	}
 	command := CloseAlertCommand{OperationID: "close", BKTenantID: event.BKTenantID, AlertID: created.AlertIDs[0], OperatorID: "operator", OperatorKind: domain.OperatorKindUser, Reason: "done", EffectiveAt: event.ReceivedAt.Add(time.Hour)}
 	if _, err := processor.CloseAlert(t.Context(), command); err != nil {
@@ -43,8 +43,9 @@ func TestLifecyclePublishesSmallActionsWithoutBlockingOnQueueFailure(t *testing.
 	if _, err := processor.CloseAlert(t.Context(), command); err != nil {
 		t.Fatal(err)
 	}
-	if len(changes) != 3 || changes[1].Action.Type != "close" || changes[1].Action.ID != changes[2].Action.ID {
-		t.Fatal("close identity changed", changes)
+	if len(changes) != 3 || changes[1].Action.Type != "close" || changes[1].Action.ID != changes[2].Action.ID ||
+		changes[1].CreationID != "" || changes[2].CreationID != "" {
+		t.Fatal("close identity changed or was treated as a creation", changes)
 	}
 	raw, _ := json.Marshal(changes[1])
 	var body map[string]any

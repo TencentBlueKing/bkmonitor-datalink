@@ -51,6 +51,13 @@ func (c ShieldCommand) Validate() error {
 type ShieldCommandResult struct {
 	Alert          domain.Alert `json:"alert"`
 	AlreadyApplied bool         `json:"already_applied"`
+	LogID          string       `json:"log_id,omitempty"`
+}
+
+// ManualShieldLogID identifies the fact emitted for a quick-shield request.
+func ManualShieldLogID(tenantID, alertID, requestID string) string {
+	operationID := digestStrings("manual-shield", tenantID, alertID, requestID)
+	return digestStrings("policy-flow-log-v3", digestStrings("shield-change-log", operationID, string(domain.OperationKindShield)))
 }
 
 // ManualShieldEvaluator 只校验已发布策略和有效期，不对指定告警重跑普通匹配条件。
@@ -87,7 +94,7 @@ func (p *Processor) BindShield(ctx context.Context, c ShieldCommand) (ShieldComm
 			if err := p.recentAlerts.PutCurrent(ctx, current); err != nil {
 				return ShieldCommandResult{}, err
 			}
-			return ShieldCommandResult{Alert: a.Clone(), AlreadyApplied: true}, nil
+			return ShieldCommandResult{Alert: a.Clone(), AlreadyApplied: true, LogID: ManualShieldLogID(c.TenantID, c.AlertID, c.OperationID)}, nil
 		}
 		if a.Status != domain.AlertStatusActive || a.Revision != c.ExpectedRevision {
 			return ShieldCommandResult{}, store.ErrInvalidTransition
@@ -109,6 +116,7 @@ func (p *Processor) BindShield(ctx context.Context, c ShieldCommand) (ShieldComm
 		}
 		next := a.Clone()
 		next.Shield = evaluated.Shield.Clone()
+		updateShieldResponseState(&next)
 		next.PolicyTags = append(next.PolicyTags, evaluated.Tags...)
 		slices.Sort(next.PolicyTags)
 		next.PolicyTags = slices.Compact(next.PolicyTags)
@@ -129,7 +137,7 @@ func (p *Processor) BindShield(ctx context.Context, c ShieldCommand) (ShieldComm
 		if err = p.recentAlerts.PutCurrent(ctx, updated); err != nil {
 			return ShieldCommandResult{}, err
 		}
-		return ShieldCommandResult{Alert: updated.Alert.Clone()}, nil
+		return ShieldCommandResult{Alert: updated.Alert.Clone(), LogID: ManualShieldLogID(c.TenantID, c.AlertID, c.OperationID)}, nil
 	}
 	return ShieldCommandResult{}, store.ErrVersionConflict
 }

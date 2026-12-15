@@ -43,6 +43,7 @@ import (
 	policyruntime "linkd/internal/policy/runtime"
 	"linkd/internal/policy/simulation"
 	policystore "linkd/internal/policy/storage"
+	"linkd/internal/policyv2"
 	"linkd/internal/redisclient"
 	"linkd/internal/runtimeconfig"
 	"linkd/internal/shieldcheck"
@@ -178,6 +179,17 @@ func runDispatch(ctx context.Context, cfg config.Config, logger *slog.Logger, me
 	defer func() { _ = policyResources.Close() }()
 	policyResources.Catalog = policy.NewCatalogWithTTL(policies, time.Minute)
 	api := &controlapi.API{Policies: policies, Tasks: registry, OneModel: oneModelQueries, Previewer: newEnrichPreview(sources, *cfg.Storage, cfg.Resources, logger), DynamicConfig: dynamic, Lifecycle: lifecycle, Sources: sources, Controller: controller, Config: d}
+	if d.HandleTriggerStream != "" {
+		handleCatalog, err := policyv2.NewConfiguredESStore(cfg.Storage)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = handleCatalog.Close() }()
+		if err := handleCatalog.EnsureSchema(startup); err != nil {
+			return fmt.Errorf("prepare Handle policy catalog: %w", err)
+		}
+		api.PolicyV2Handler = policyv2.NewHandler(policyv2.NewService(handleCatalog), nil)
+	}
 	if generatorDocs != nil {
 		api.Eventgen = eventgen.NewService(generatorDocs, sources)
 		api.EventgenSeverity = func() config.SeverityConfig { return severity.SeveritySnapshot().Severity }

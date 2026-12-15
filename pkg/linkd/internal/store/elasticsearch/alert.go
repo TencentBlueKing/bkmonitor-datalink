@@ -430,9 +430,16 @@ func (r *Repository) compareAndSetAlert(
 }
 
 // CompareAndSetAlertFromSnapshot 复用已读 Alert 校验变更，直接使用其 ES 版本条件写入。
-// 不等待 refresh；调用方仍须成功更新 Recent Alert 缓存后才推进输出和 Event。
+// Operator commands may wait for search visibility before returning to the web client.
 func (r *Repository) CompareAndSetAlertFromSnapshot(ctx context.Context, current store.StoredAlert, replacement domain.Alert) (store.StoredAlert, error) {
-	return r.compareAndSetAlertFromSnapshot(ctx, current, replacement, "false")
+	return r.compareAndSetAlertFromSnapshot(ctx, current, replacement, alertRefreshMode(ctx))
+}
+
+func alertRefreshMode(ctx context.Context) string {
+	if store.RequiresSearchVisibility(ctx) {
+		return "wait_for"
+	}
+	return "false"
 }
 
 func (r *Repository) compareAndSetAlertFromSnapshot(ctx context.Context, current store.StoredAlert, replacement domain.Alert, refresh string) (store.StoredAlert, error) {

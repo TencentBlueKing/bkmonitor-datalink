@@ -42,7 +42,7 @@ func (a *API) bindManualShield(w http.ResponseWriter, r *http.Request) {
 		policyFailure(w, policy.ErrInvalid)
 		return
 	}
-	result, err := a.ManualShieldBinder.BindShield(r.Context(), command)
+	result, err := a.ManualShieldBinder.BindShield(store.WithSearchVisibility(r.Context()), command)
 	if err != nil {
 		var classified *lifecycleprocess.CloseError
 		switch {

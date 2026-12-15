@@ -129,7 +129,7 @@ func (w *UpgradeWorker) processUpgrade(ctx context.Context, item storage.Upgrade
 
 	var selector AssigneeSelector
 	_ = json.Unmarshal([]byte(item.TargetAssigneesJSON), &selector)
-	extraAssignees, err := w.orch.assignees.ResolveAssignees(ctx, item.BKTenantID, selector, now)
+	extraAssignees, err := w.orch.assignees.ResolveAssignees(ctx, item.BKTenantID, item.AlertID, selector, now)
 	if err != nil {
 		return err
 	}
@@ -346,17 +346,38 @@ func (w *HealingWorker) processHealStep(ctx context.Context, step storage.StepEx
 	if err != nil || !found {
 		return err
 	}
+	if fresh.Status != step.Status || fresh.RetryCount != step.RetryCount ||
+		(fresh.NextPollAt != nil && fresh.NextPollAt.After(now)) {
+		return nil
+	}
+	switch fresh.Status {
+	case StepStatusApproved, StepStatusStarting, StepStatusRunning, StepStatusUnknown:
+	default:
+		return nil
+	}
 	alert, err := w.orch.alerts.GetAlertView(ctx, fresh.BKTenantID, fresh.AlertID)
 	if err != nil {
 		return err
 	}
-	if alert.IsLifecycleTerminal() || (alert.Disposal != nil && alert.Disposal.Status.IsTerminal()) {
+	if fresh.PendingOutcome != nil || fresh.HealCompletionAt != nil {
+		rule, err := w.orch.loadFrozenRuleLocked(ctx, fresh.BKTenantID, fresh.ActionID)
+		if err != nil {
+			return err
+		}
+		_, err = w.orch.settleStepLocked(ctx, fresh, "succeeded", nil, "", alert, &rule)
+		return err
+	}
+	terminal := alert.IsLifecycleTerminal() || (alert.Disposal != nil && alert.Disposal.Status.IsTerminal())
+	if terminal && fresh.Status == StepStatusApproved {
 		fresh.Status = StepStatusCancelled
 		fresh.NextPollAt = nil
 		fresh.UpdatedAt = now
 		return w.orch.store.UpdateStepExecution(ctx, fresh)
 	}
-	rule, _ := w.orch.loadFrozenRuleLocked(ctx, fresh.BKTenantID, fresh.ActionID)
+	rule, err := w.orch.loadFrozenRuleLocked(ctx, fresh.BKTenantID, fresh.ActionID)
+	if err != nil {
+		return err
+	}
 
 	// 待启动/待重试状态：重新调用 start_heal。
 	if fresh.Status == StepStatusApproved {
@@ -373,14 +394,23 @@ func (w *HealingWorker) processHealStep(ctx context.Context, step storage.StepEx
 		AlertID:       fresh.AlertID,
 		ActionID:      fresh.ActionID,
 		StepID:        fresh.StepID,
-		OperationID:   fresh.OperationID,
+		OperationID:   healAttemptOperationID(fresh),
 		PluginName:    fresh.PluginName,
 		PluginVersion: fresh.PluginVersion,
 		Capability:    CapabilityQueryHeal,
+		QueryOnly:     terminal,
 		HealFlowID:    rule.HealFlowID,
 		ExternalID:    fresh.ExternalID,
 		AlertContext:  buildAlertContext(alert),
 	})
+	if execErr == nil && resp.AnalysisResult["start_unreceived"] == true && fresh.ExternalID == "" {
+		if terminal {
+			fresh.Status, fresh.NextPollAt, fresh.UpdatedAt = StepStatusCancelled, nil, now
+			return w.orch.store.UpdateStepExecution(ctx, fresh)
+		}
+		_, err := w.orch.startHealStepLocked(ctx, fresh, rule, alert)
+		return err
+	}
 	if execErr != nil || resp.Outcome == OutcomeUnknown {
 		nextPoll := now.Add(w.orch.healPollInterval)
 		fresh.NextPollAt = &nextPoll
@@ -406,6 +436,16 @@ func (w *HealingWorker) processHealStep(ctx context.Context, step storage.StepEx
 			status = "failed"
 		default:
 			status = "running"
+		}
+	}
+	if fresh.ExternalID != "" && resp.ExternalRef != nil {
+		if resp.ExternalRef.ExternalURL != "" {
+			fresh.ExternalURL = resp.ExternalRef.ExternalURL
+		}
+		if !terminal {
+			if _, err := w.orch.publishRunningHeal(ctx, fresh, rule, alert, now); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = w.orch.settleStepLocked(ctx, fresh, status, resp.AnalysisResult, resp.Reason, alert, &rule)
@@ -445,7 +485,7 @@ func (w *TicketPollingWorker) RunOnce(ctx context.Context, now time.Time) (int, 
 		ctx,
 		w.tenantID,
 		string(ActionCreateTicket),
-		[]string{StepStatusRunning, StepStatusUnknown},
+		[]string{StepStatusCreating, StepStatusRunning, StepStatusUnknown},
 		now,
 		w.batchSize,
 	)
@@ -490,16 +530,28 @@ func (w *TicketPollingWorker) processTicketStep(ctx context.Context, step storag
 	if err != nil || !found {
 		return err
 	}
+	if fresh.Status != step.Status || fresh.RetryCount != step.RetryCount ||
+		(fresh.NextPollAt != nil && fresh.NextPollAt.After(now)) {
+		return nil
+	}
+	switch fresh.Status {
+	case StepStatusCreating, StepStatusRunning, StepStatusUnknown:
+	default:
+		return nil
+	}
 	alert, err := w.orch.alerts.GetAlertView(ctx, fresh.BKTenantID, fresh.AlertID)
 	if err != nil {
 		return err
 	}
-	if alert.IsLifecycleTerminal() || (alert.Disposal != nil && alert.Disposal.Status.IsTerminal()) {
-		fresh.NextPollAt = nil
-		fresh.UpdatedAt = now
-		return w.orch.store.UpdateStepExecution(ctx, fresh)
+	rule, err := w.orch.loadFrozenRuleLocked(ctx, fresh.BKTenantID, fresh.ActionID)
+	if err != nil {
+		return err
 	}
-	rule, _ := w.orch.loadFrozenRuleLocked(ctx, fresh.BKTenantID, fresh.ActionID)
+	if fresh.PendingOutcome != nil || fresh.TicketCompletionAt != nil {
+		_, err := w.orch.settleStepLocked(ctx, fresh, "succeeded", nil, "", alert, &rule)
+		return err
+	}
+	terminal := alert.IsLifecycleTerminal() || (alert.Disposal != nil && alert.Disposal.Status.IsTerminal())
 
 	capability := CapabilityQueryTicket
 	if strings.TrimSpace(fresh.ExternalID) == "" {
@@ -520,6 +572,14 @@ func (w *TicketPollingWorker) processTicketStep(ctx context.Context, step storag
 		ExternalID:     fresh.ExternalID,
 		AlertContext:   buildAlertContext(alert),
 	})
+	if execErr == nil && capability == CapabilityLookupTicket && resp.AnalysisResult["create_unreceived"] == true {
+		if terminal {
+			fresh.Status, fresh.NextPollAt, fresh.UpdatedAt = StepStatusCancelled, nil, now
+			return w.orch.store.UpdateStepExecution(ctx, fresh)
+		}
+		_, err := w.orch.createTicketFromIntent(ctx, fresh, rule, alert)
+		return err
+	}
 	if execErr != nil || resp.Outcome == OutcomeUnknown {
 		nextPoll := now.Add(w.orch.ticketPollInterval)
 		fresh.NextPollAt = &nextPoll
@@ -551,17 +611,10 @@ func (w *TicketPollingWorker) processTicketStep(ctx context.Context, step storag
 		}
 	}
 
-	// 若 lookup_ticket 查明外部其实已经建单且正在处理中，恢复 Alert.disposal 为 ticket 状态。
-	if capability == CapabilityLookupTicket && fresh.ExternalID != "" && normalizeExternalStatus(status) == "running" {
-		_ = w.orch.updater.UpdateAlertDisposal(ctx, fresh.BKTenantID, fresh.AlertID, AlertDisposal{
-			Status:    DisposalStatusTicket,
-			Action:    ActionCreateTicket,
-			PolicyID:  rule.PolicyID,
-			TicketID:  fresh.ExternalID,
-			TicketURL: fresh.ExternalURL,
-			UpdatedAt: now,
-			Summary:   "ticket reconciled via lookup",
-		})
+	if fresh.ExternalID != "" && !terminal {
+		if _, err := w.orch.publishRunningTicket(ctx, fresh, rule, alert, now); err != nil {
+			return err
+		}
 	}
 
 	_, err = w.orch.settleStepLocked(ctx, fresh, status, resp.AnalysisResult, resp.Reason, alert, &rule)
@@ -639,13 +692,71 @@ func (w *NotifyWorker) RunOnce(ctx context.Context, now time.Time) (int, error) 
 					Recipient:   r.Recipient,
 				}
 			}
-			w.orch.deliverNotificationRecord(ctx, r, msg, now)
+			if r.Status == NotificationStatusPending || r.Status == NotificationStatusFailed {
+				if err := w.orch.updateNotificationDelivery(ctx, &r, msg, now); err != nil {
+					w.orch.logger.WarnContext(ctx, "save notification delivery failed", "error", err, "delivery_key", msg.DeliveryKey)
+					return
+				}
+			}
+			if msg.Metadata["log_id"] != "" {
+				if err := w.orch.publishNotificationRollup(ctx, msg, now); err != nil {
+					w.orch.logger.WarnContext(ctx, "publish disposition notification status failed", "error", err, "delivery_key", msg.DeliveryKey)
+					return
+				}
+				if r.Status == NotificationStatusSent || r.Status == NotificationStatusExhausted {
+					// A terminal record remains due until its status is visible on the alert.
+					r.NextRetryAt = nil
+					if err := w.orch.store.UpdateNotification(ctx, r); err != nil {
+						w.orch.logger.WarnContext(ctx, "confirm notification status publication failed", "error", err, "delivery_key", msg.DeliveryKey)
+					}
+				}
+			}
 			mu.Lock()
 			processed++
 			mu.Unlock()
 		}(rec)
 	}
 	wg.Wait()
+	return processed, nil
+}
+
+// CallbackWorker retries accepted callbacks after the corresponding execution step becomes visible.
+type CallbackWorker struct {
+	orch    *Orchestrator
+	afterID uint64
+}
+
+func (w *CallbackWorker) Name() string { return "callback_worker" }
+
+func (w *CallbackWorker) Run(ctx context.Context) error {
+	return runPeriodic(ctx, 5*time.Second, w.orch.now, w.RunOnce)
+}
+
+func (w *CallbackWorker) RunOnce(ctx context.Context, _ time.Time) (int, error) {
+	receipts, err := w.orch.store.ListPendingReceipts(ctx, "callback_event", w.afterID, defaultWorkerBatchSize)
+	if err != nil {
+		return 0, err
+	}
+	processed := 0
+	for _, receipt := range receipts {
+		w.afterID = receipt.ID
+		var evt CallbackEvent
+		if err := json.Unmarshal([]byte(receipt.RequestJSON), &evt); err != nil || evt.BKTenantID != receipt.BKTenantID {
+			w.orch.logger.Warn("invalid stored callback", "receipt_id", receipt.ID)
+			continue
+		}
+		result, err := w.orch.HandleCallback(ctx, evt)
+		if err != nil {
+			w.orch.logger.Warn("callback could not settle", "receipt_id", receipt.ID, "bk_tenant_id", receipt.BKTenantID, "error", err)
+			continue
+		}
+		if result.OK && !result.Pending {
+			processed++
+		}
+	}
+	if len(receipts) < defaultWorkerBatchSize {
+		w.afterID = 0
+	}
 	return processed, nil
 }
 
@@ -656,9 +767,10 @@ type WorkerSet struct {
 	Healing       *HealingWorker
 	TicketPolling *TicketPollingWorker
 	Notify        *NotifyWorker
+	Callback      *CallbackWorker
 }
 
-// NewWorkerSet 基于 HandleWorkersConfig 构造全套五类后台 Worker。
+// NewWorkerSet 基于 HandleWorkersConfig 构造后台 Worker。
 func NewWorkerSet(orch *Orchestrator, cfg config.HandleWorkersConfig) *WorkerSet {
 	cfg = cfg.WithDefaults()
 	return &WorkerSet{
@@ -667,12 +779,16 @@ func NewWorkerSet(orch *Orchestrator, cfg config.HandleWorkersConfig) *WorkerSet
 		Healing:       NewHealingWorker(orch, cfg.HealingPollInterval(), defaultWorkerBatchSize),
 		TicketPolling: NewTicketPollingWorker(orch, cfg.TicketPollInterval(), defaultWorkerBatchSize),
 		Notify:        NewNotifyWorker(orch, 5*time.Second, cfg.NotifyConcurrency, defaultWorkerBatchSize),
+		Callback:      &CallbackWorker{orch: orch},
 	}
 }
 
-// Run 并发运行全部五类 Worker，并在 ctx 取消时等待全部退出。
+// Run 并发运行全部 Worker，并在 ctx 取消时等待全部退出。
 func (s *WorkerSet) Run(ctx context.Context) error {
 	workers := []Worker{s.Upgrade, s.Reminder, s.Healing, s.TicketPolling, s.Notify}
+	if s.Callback != nil {
+		workers = append(workers, s.Callback)
+	}
 	var wg sync.WaitGroup
 	for _, w := range workers {
 		if w == nil {

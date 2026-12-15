@@ -124,7 +124,7 @@ func TestManualShieldBinderIncludesDependencyCatalog(t *testing.T) {
 	binder := NewManualShieldBinder(cfg, sources, policies, resources, runtimeconfig.NewSeverity(config.DefaultSeverityConfig()), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	command := lifecycle.ShieldCommand{TenantID: a.BKTenantID, AlertID: a.AlertID, OperationID: "manual", OperatorID: "user", ExpectedRevision: created.Alert.Revision, Policy: domain.PolicyVersion{ID: release.ID, Version: release.Version, Digest: release.Compiled.Digest}, EffectiveAt: now}
 	result, err := binder.BindShield(shared.context(t.Context()), command)
-	if err != nil || !result.Alert.Shield.Active || !hook.cleared || docs.lists == 0 {
+	if err != nil || !result.Alert.Shield.Active || result.Alert.ResponseState != domain.AlertResponseStateMasking || !hook.cleared || docs.lists == 0 {
 		t.Fatalf("manual binding/index cleanup failed: active=%v clear=%v lists=%d error=%v", result.Alert.Shield.Active, hook.cleared, docs.lists, err)
 	}
 	replay, err := binder.BindShield(shared.context(t.Context()), command)

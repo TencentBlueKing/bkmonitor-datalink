@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"linkd/internal/domain"
 	"linkd/internal/handle/storage"
+	"linkd/internal/store"
 )
 
 type fakeAlertStore struct {
@@ -145,6 +147,367 @@ func (c *testClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+}
+
+func TestDispositionNotificationRollupRetriesFailedChannelAndProjection(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	mem := storage.NewMemoryStore()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active",
+		Disposal: &AlertDisposal{Status: DisposalStatusWaiting, OperationID: "dispatch", Assignees: []string{"alice", "bob"}}})
+	notifier := &fakeNotifier{failTarget: map[string]int{"bob": 1}}
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: mem, Alerts: alerts, Updater: alerts, Notifier: notifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	needNotify := true
+	req := DispositionOperationRequest{BKTenantID: "tenant", AlertID: "alert", OperationID: "dispatch", Operator: "admin",
+		Action: ManualActionManualDispatch, NeedNotify: &needNotify,
+		NotifyRecipients: []NotifyRecipient{{Username: "alice", Channel: "email"}, {Username: "bob", Channel: "sms"}}}
+	if err := orch.completeManualOutputs(ctx, req, storage.OperationReceiptRecord{ReceiptKey: "dispatch", CreatedAt: now}, DispositionOperationResponse{}); err != nil {
+		t.Fatal(err)
+	}
+	worker := &NotifyWorker{orch: orch, batchSize: 10, concurrency: 1}
+	if _, err := worker.RunOnce(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := alerts.get("tenant", "alert").Disposal.NotifyStatus; got != "partial_failure" {
+		t.Fatalf("initial notification status = %q", got)
+	}
+	if _, err := worker.RunOnce(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := alerts.get("tenant", "alert").Disposal.NotifyStatus; got != "success" {
+		t.Fatalf("retried notification status = %q", got)
+	}
+	if len(notifier.sent) != 2 || notifier.sent[0].Recipient != "alice" || notifier.sent[1].Recipient != "bob" {
+		t.Fatalf("unexpected deliveries: %+v", notifier.sent)
+	}
+}
+
+func TestDualModeRegistersNativeCreationAndPreservesLegacyOwner(t *testing.T) {
+	ctx := t.Context()
+	mem := storage.NewMemoryStore()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "new", Status: "active"})
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: mem, Alerts: alerts, Updater: alerts, OwnershipMode: OwnershipModeDual,
+		Evaluator: &fakeEvaluator{rules: []MatchedHandleRule{{Action: ActionAutoHeal, NeedApproval: true,
+			Approvers: AssigneeSelector{Users: []string{"alice"}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ownership.BindOwner(ctx, "tenant", "legacy", OwnerKAC); err != nil {
+		t.Fatal(err)
+	}
+	unknown := TriggerRequest{BKTenantID: "tenant", AlertID: "new", ActionID: "creation"}
+	if _, err := orch.HandleTrigger(ctx, unknown); !errors.Is(err, ErrOwnershipPending) {
+		t.Fatalf("legacy trigger without a creation fact: %v", err)
+	}
+	legacy := TriggerRequest{BKTenantID: "tenant", AlertID: "legacy", ActionID: "legacy", NewNativeAlert: true}
+	if result, err := orch.HandleTrigger(ctx, legacy); err != nil || !result.OwnedByOther {
+		t.Fatalf("pre-pinned alert: %+v, %v", result, err)
+	}
+	registration := unknown
+	registration.ActionID = "register"
+	registration.TriggerCause = TriggerCauseOwnerRegistration
+	registration.NewNativeAlert = true
+	if _, err := orch.HandleTrigger(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if alerts.get("tenant", "new").Disposal != nil {
+		t.Fatal("registration alone must not start a policy")
+	}
+	result, err := orch.HandleTrigger(ctx, unknown)
+	if err != nil || result.DisposalStatus != DisposalStatusApproval {
+		t.Fatalf("new alert: %+v, %v", result, err)
+	}
+}
+
+func TestManualHealUsesFrozenNotificationRecipients(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			ctx := t.Context()
+			mem := storage.NewMemoryStore()
+			alerts := newFakeAlertStore(AlertView{BKTenantID: "t1", AlertID: "a", Status: "active"})
+			executor := &fakeActionExecutor{fn: func(_ ActionExecuteRequest) (ActionExecuteResponse, error) {
+				return ActionExecuteResponse{Outcome: OutcomeAccepted, ExternalRef: &ExternalTaskRef{Provider: "sops", ExternalID: "task"}}, nil
+			}}
+			orch, err := NewOrchestrator(OrchestratorDependencies{Store: mem, Alerts: alerts, Updater: alerts, Executor: executor})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := orch.ApplyDispositionOperation(ctx, DispositionOperationRequest{
+				BKTenantID: "t1", AlertID: "a", OperationID: "op", Operator: "alice", Action: ManualActionManualHeal,
+				HealFlowID: "12", NeedNotify: &enabled, NotifyRecipients: []NotifyRecipient{{Username: "bob", Channel: "email"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := orch.HandleCallback(ctx, CallbackEvent{BKTenantID: "t1", Provider: "sops", ExternalID: "task", EventID: "done", Status: "succeeded"}); err != nil {
+				t.Fatal(err)
+			}
+			records, err := mem.ListNotificationsByAlert(ctx, "t1", "a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !enabled && len(records) != 0 {
+				t.Fatalf("disabled notifications: %+v", records)
+			}
+			if enabled && (len(records) != 2 || records[1].Scene != "self_heal_finish" || records[1].Recipient != "bob" || records[1].Channel != "email") {
+				t.Fatalf("expected start and completion notifications for the frozen recipient: %+v", records)
+			}
+		})
+	}
+}
+
+func TestFailedHealFormIsBoundToOwnerAndTenant(t *testing.T) {
+	ctx := t.Context()
+	mem := storage.NewMemoryStore()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "t1", AlertID: "a", Status: "active"})
+	executor := &fakeActionExecutor{fn: func(_ ActionExecuteRequest) (ActionExecuteResponse, error) {
+		return ActionExecuteResponse{Outcome: OutcomeAccepted, ExternalRef: &ExternalTaskRef{Provider: "sops", ExternalID: "task"}}, nil
+	}}
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: mem, Alerts: alerts, Updater: alerts, Executor: executor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ApplyDispositionOperation(ctx, DispositionOperationRequest{
+		BKTenantID: "t1", AlertID: "a", OperationID: "op", Operator: "alice", Action: ManualActionManualHeal,
+		HealFlowID: "12", ExecParams: map[string]any{"target": "host1", "_operator": "alice"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.failedHealForm(ctx, "t1", "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("running workflow appeared as failed: %v", err)
+	}
+	if _, err := orch.HandleCallback(ctx, CallbackEvent{BKTenantID: "t1", Provider: "sops", ExternalID: "task", EventID: "failed", Status: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	form, err := orch.failedHealForm(ctx, "t1", "a")
+	if err != nil || form["auto_execute_id"] != "12" || form["auto_execute_retry_time"] != 0 {
+		t.Fatalf("failed workflow form: %+v, %v", form, err)
+	}
+	if params := form["params"].(map[string]any); len(params) != 1 || params["target"] != "host1" {
+		t.Fatalf("unexpected exposed fields: %+v", params)
+	}
+	if _, err := orch.failedHealForm(ctx, "t2", "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant lookup returned: %v", err)
+	}
+}
+
+func TestLegacyResponsePreservesConcurrentDispatchAssignees(t *testing.T) {
+	ctx := t.Context()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active",
+		Disposal: &AlertDisposal{Status: DisposalStatusWaiting, Assignees: []string{"alice"}}})
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: storage.NewMemoryStore(), Alerts: alerts, Updater: alerts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := orch.ApplyDispositionOperation(ctx, DispositionOperationRequest{
+		BKTenantID: "tenant", AlertID: "alert", OperationID: "only-response", Operator: "admin", Action: ManualActionOnlyResponse,
+	})
+	if err != nil || len(res.Assignees) != 2 || res.Assignees[0] != "alice" || res.Assignees[1] != "admin" {
+		t.Fatalf("legacy response lost the assigned user: %+v, %v", res, err)
+	}
+}
+
+func TestDelayedActivationDoesNotOverwriteManualDisposition(t *testing.T) {
+	ctx := t.Context()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active"})
+	memory := storage.NewMemoryStore()
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: memory, Alerts: alerts, Updater: alerts, OwnershipMode: OwnershipModeDual})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trigger := TriggerRequest{BKTenantID: "tenant", AlertID: "alert", ActionID: "first"}
+	if _, err := orch.HandleTrigger(ctx, trigger); !errors.Is(err, ErrOwnershipPending) {
+		t.Fatalf("unbound trigger: %v", err)
+	}
+	if _, err := orch.ownership.BindOwner(ctx, "tenant", "alert", OwnerLinkd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.ApplyDispositionOperation(ctx, DispositionOperationRequest{BKTenantID: "tenant", AlertID: "alert", OperationID: "claim", Operator: "alice", Action: ManualActionClaim}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.HandleTrigger(ctx, trigger); err != nil {
+		t.Fatal(err)
+	}
+	if disposal := alerts.get("tenant", "alert").Disposal; disposal.Status != DisposalStatusManual || disposal.Responder != "alice" {
+		t.Fatalf("activation overwrote claim: %+v", disposal)
+	}
+}
+
+type closeWithInterruptedOutput struct {
+	alerts   *fakeAlertStore
+	commands []CloseAlertCommand
+}
+
+func (c *closeWithInterruptedOutput) CloseAlert(_ context.Context, cmd CloseAlertCommand) error {
+	c.commands = append(c.commands, cmd)
+	a := c.alerts.get(cmd.BKTenantID, cmd.AlertID)
+	a.EndOperationID, a.Status = cmd.OperationID, "closed"
+	c.alerts.alerts[cmd.BKTenantID+"\x00"+cmd.AlertID] = a
+	if len(c.commands) == 1 {
+		return errors.New("projection failed")
+	}
+	return nil
+}
+
+func TestManualCloseResumesLifecycleOutputWithOriginalCommand(t *testing.T) {
+	ctx := t.Context()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active"})
+	closer := &closeWithInterruptedOutput{alerts: alerts}
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: storage.NewMemoryStore(), Alerts: alerts, Updater: alerts, Closer: closer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := DispositionOperationRequest{BKTenantID: "tenant", AlertID: "alert", OperationID: "close", Operator: "alice", Action: ManualActionManualClose}
+	if _, err := orch.ApplyDispositionOperation(ctx, req); err == nil {
+		t.Fatal("partial close was confirmed")
+	}
+	result, err := orch.ApplyDispositionOperation(ctx, req)
+	if err != nil || !result.Confirmed || len(closer.commands) != 2 || closer.commands[0] != closer.commands[1] {
+		t.Fatalf("replayed close: %+v, %v, commands %+v", result, err, closer.commands)
+	}
+	if disposal := alerts.get("tenant", "alert").Disposal; disposal.Status != DisposalStatusManualClosed || disposal.Responder != "alice" {
+		t.Fatalf("close projection missing: %+v", disposal)
+	}
+}
+
+func TestHealSettlementRetriesCloseAfterProjectionFailure(t *testing.T) {
+	ctx := t.Context()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active"})
+	closer := &closeWithInterruptedOutput{alerts: alerts}
+	executor := &fakeActionExecutor{fn: func(req ActionExecuteRequest) (ActionExecuteResponse, error) {
+		if req.Capability != CapabilityStartHeal {
+			return ActionExecuteResponse{}, fmt.Errorf("unexpected capability %s", req.Capability)
+		}
+		return ActionExecuteResponse{Outcome: OutcomeAccepted, ExternalRef: &ExternalTaskRef{Provider: "sops", ExternalID: "task-1"}}, nil
+	}}
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: storage.NewMemoryStore(), Alerts: alerts, Updater: alerts, Closer: closer, Executor: executor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = orch.ApplyDispositionOperation(ctx, DispositionOperationRequest{BKTenantID: "tenant", AlertID: "alert", OperationID: "heal", Operator: "alice", Action: ManualActionManualHeal, HealFlowID: "x", CloseAfterHealing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback := CallbackEvent{BKTenantID: "tenant", Provider: "sops", ExternalID: "task-1", EventID: "done", Status: "succeeded"}
+	if _, err := orch.HandleCallback(ctx, callback); err == nil {
+		t.Fatal("partial settlement acknowledged")
+	}
+	settled, err := orch.HandleCallback(ctx, callback)
+	if err != nil || settled.DisposalStatus != DisposalStatusHealClosed || len(closer.commands) != 2 || closer.commands[0] != closer.commands[1] {
+		t.Fatalf("retry settlement: %+v, %v, commands %+v", settled, err, closer.commands)
+	}
+}
+
+func TestLateTicketResultKeepsOriginalCloseAndCompletesMissingFact(t *testing.T) {
+	ctx := t.Context()
+	mem := storage.NewMemoryStore()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active"})
+	executor := &fakeActionExecutor{fn: func(req ActionExecuteRequest) (ActionExecuteResponse, error) {
+		switch req.Capability {
+		case CapabilityCreateTicket, CapabilityQueryTicket:
+			return ActionExecuteResponse{Outcome: OutcomeAccepted, ExternalRef: &ExternalTaskRef{Provider: "itsm", ExternalID: "T1", Status: "running"}}, nil
+		default:
+			return ActionExecuteResponse{}, fmt.Errorf("unexpected capability %s", req.Capability)
+		}
+	}}
+	var facts []domain.AlertLog
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: mem, Alerts: alerts, Updater: alerts, Executor: executor,
+		AlertLogAppender: func(_ context.Context, log domain.AlertLog) (store.AppendAlertLogResult, error) {
+			if log.OperationKind == domain.OperationKindKACAutoOrderingFinish {
+				facts = append(facts, log)
+				if len(facts) == 1 {
+					return store.AppendAlertLogResult{}, errors.New("temporarily failed to append")
+				}
+			}
+			return store.AppendAlertLogResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := DispositionOperationRequest{BKTenantID: "tenant", AlertID: "alert", OperationID: "ticket", Operator: "alice",
+		Action: ManualActionManualTicket, TicketSystemID: "1", TicketFlowID: "flow"}
+	if _, err := orch.ApplyDispositionOperation(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if active := alerts.get("tenant", "alert"); active.Disposal.OperationID != req.OperationID {
+		t.Fatalf("running projection lost the original web operation: %+v", active.Disposal)
+	}
+	if result, err := orch.ApplyDispositionOperation(ctx, req); err != nil || !result.Idempotent || len(executor.reqs) != 1 {
+		t.Fatalf("ticket replay response=%+v, error=%v, requests=%d", result, err, len(executor.reqs))
+	}
+	closed := alerts.get("tenant", "alert")
+	closed.Status, closed.EndOperationID = "closed", "original-close"
+	alerts.alerts["tenant\x00alert"] = closed
+	worker := NewTicketPollingWorker(orch, time.Second, 10)
+	if n, err := worker.RunOnce(ctx, orch.now().Add(time.Hour)); n != 1 || err != nil {
+		t.Fatalf("expected to poll a running ticket for a closed alert: %d, %v", n, err)
+	}
+	callback := CallbackEvent{BKTenantID: "tenant", Provider: "itsm", ExternalID: "T1", EventID: "finished", Status: "succeeded"}
+	if _, err := orch.HandleCallback(ctx, callback); err == nil {
+		t.Fatal("callback confirmed with a missing result fact")
+	}
+	if n, err := worker.RunOnce(ctx, orch.now().Add(time.Hour)); n != 1 || err != nil {
+		t.Fatalf("expected the worker to finish the previously accepted result: %d, %v", n, err)
+	}
+	steps, err := mem.ListStepsByAlert(ctx, "tenant", "alert")
+	if err != nil || len(steps) != 1 || steps[0].Status != StepStatusSucceeded || steps[0].PendingOutcome != nil {
+		t.Fatalf("settled steps: %+v, %v", steps, err)
+	}
+	if len(facts) != 2 || facts[0].LogID != facts[1].LogID || !facts[0].CreatedTime.Equal(facts[1].CreatedTime) ||
+		alerts.get("tenant", "alert").EndOperationID != "original-close" {
+		t.Fatalf("settlement altered the original alert or fact: %+v", facts)
+	}
+}
+
+func TestManualTicketReadsClosePolicyOnFirstCompletion(t *testing.T) {
+	for _, closeOnFinish := range []bool{true, false} {
+		t.Run(fmt.Sprintf("close=%t", closeOnFinish), func(t *testing.T) {
+			policy := !closeOnFinish
+			policyReads := 0
+			executor := &fakeActionExecutor{fn: func(req ActionExecuteRequest) (ActionExecuteResponse, error) {
+				switch req.Capability {
+				case CapabilityCreateTicket:
+					return ActionExecuteResponse{Outcome: OutcomeAccepted, ExternalRef: &ExternalTaskRef{Provider: "kac", ExternalID: "ticket-a"}}, nil
+				case CapabilityTicketClosePolicy:
+					policyReads++
+					return ActionExecuteResponse{Outcome: OutcomeSucceeded, AnalysisResult: map[string]any{"close_on_finish": policy}}, nil
+				default:
+					return ActionExecuteResponse{}, fmt.Errorf("unexpected capability %s", req.Capability)
+				}
+			}}
+			alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active"})
+			closer := &fakeCloser{}
+			orch, err := NewOrchestrator(OrchestratorDependencies{Store: storage.NewMemoryStore(), Alerts: alerts, Updater: alerts, Closer: closer, Executor: executor})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := orch.ApplyDispositionOperation(t.Context(), DispositionOperationRequest{
+				BKTenantID: "tenant", AlertID: "alert", Operator: "alice", OperationID: "op", Action: ManualActionManualTicket,
+				TicketSystemID: "1", TicketFlowID: "flow",
+			})
+			if err != nil || response.DisposalStatus != DisposalStatusTicket || policyReads != 0 {
+				t.Fatalf("submission: %+v, %v, policy reads %d", response, err, policyReads)
+			}
+			policy = closeOnFinish
+			callback := CallbackEvent{BKTenantID: "tenant", Provider: "kac", ExternalID: "ticket-a", EventID: "done", Status: "succeeded"}
+			settled, err := orch.HandleCallback(t.Context(), callback)
+			wantStatus, wantClose := DisposalStatusManual, 0
+			if closeOnFinish {
+				wantStatus, wantClose = DisposalStatusTicketClosed, 1
+			}
+			if err != nil || settled.DisposalStatus != wantStatus || len(closer.cmds) != wantClose {
+				t.Fatalf("settlement: %+v, %v, closes %d", settled, err, len(closer.cmds))
+			}
+			policy = !closeOnFinish
+			callback.EventID = "another-delivery"
+			if _, err := orch.HandleCallback(t.Context(), callback); err != nil || len(closer.cmds) != wantClose || policyReads != 1 {
+				t.Fatalf("repeat: %v, closes %d, policy reads %d", err, len(closer.cmds), policyReads)
+			}
+		})
+	}
 }
 
 func TestOrchestratorAutoCloseAndIdempotentFreeze(t *testing.T) {

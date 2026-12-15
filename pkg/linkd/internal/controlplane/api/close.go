@@ -18,6 +18,7 @@ import (
 	"linkd/internal/domain"
 	"linkd/internal/lifecycle"
 	lifecycleprocess "linkd/internal/lifecycle/process"
+	"linkd/internal/store"
 )
 
 // AlertCloser 仅接受显式关闭命令；领域状态变更不在 HTTP 层实现。
@@ -54,7 +55,7 @@ func (a *API) closeAlert(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid close command", http.StatusBadRequest)
 		return
 	}
-	result, err := a.AlertCloser.CloseAlert(r.Context(), input.command(r.PathValue("id")))
+	result, err := a.AlertCloser.CloseAlert(store.WithSearchVisibility(r.Context()), input.command(r.PathValue("id")))
 	if err != nil {
 		var classified *lifecycleprocess.CloseError
 		if errors.As(err, &classified) {

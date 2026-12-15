@@ -33,7 +33,7 @@ type PolicyEvaluator interface {
 
 // AssigneeResolver 将值班组、用户、用户组和部门选择器实时解析为当前处理人列表。
 type AssigneeResolver interface {
-	ResolveAssignees(ctx context.Context, tenantID string, selector AssigneeSelector, at time.Time) ([]string, error)
+	ResolveAssignees(ctx context.Context, tenantID, alertID string, selector AssigneeSelector, at time.Time) ([]string, error)
 }
 
 // CloseAlertClient 向 Lifecycle 提交单向关闭告警指令。
@@ -69,7 +69,7 @@ type LeaseManager interface {
 type DirectAssigneeResolver struct{}
 
 // ResolveAssignees 展开并去重静态选人标识。
-func (DirectAssigneeResolver) ResolveAssignees(_ context.Context, _ string, selector AssigneeSelector, _ time.Time) ([]string, error) {
+func (DirectAssigneeResolver) ResolveAssignees(_ context.Context, _, _ string, selector AssigneeSelector, _ time.Time) ([]string, error) {
 	seen := make(map[string]struct{})
 	out := make([]string, 0, len(selector.Users)+len(selector.DutyGroups)+len(selector.Groups)+len(selector.Departments))
 	appendUnique := func(prefix string, items []string) {

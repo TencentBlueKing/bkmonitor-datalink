@@ -27,13 +27,16 @@ func WithAlertChangePublisher(publisher AlertChangePublisher) ProcessorOption {
 	return func(p *Processor) { p.publisher = publisher }
 }
 
-func (p *Processor) publishChange(ctx context.Context, a domain.Alert, cause AlertChangeCause, ready bool) {
+func (p *Processor) publishChange(ctx context.Context, a domain.Alert, cause AlertChangeCause, ready bool, outcome ProcessOutcome) {
 	if p.publisher == nil {
 		return
 	}
 	started := time.Now()
 	defer func() { store.ObserveBatchPhase(ctx, "member.enqueue", time.Since(started)) }()
 	change := domain.NewAlertChange(a, domain.AlertActionCause{Type: cause.Type, ID: cause.ID}, ready)
+	if outcome == OutcomeAlertCreated || (outcome == OutcomeAlertRotated && a.Status == domain.AlertStatusActive) {
+		change.CreationID = cause.ID
+	}
 	if err := p.publisher.Publish(ctx, change); err != nil {
 		p.logger.WarnContext(ctx, "alert change enqueue failed", "module", "lifecycle", "operation", "publish_change", "error", err, "event_source_id", a.EventSourceID, "bk_tenant_id", a.BKTenantID, "alert_id", a.AlertID, "cause_id", cause.ID, "error_code", "queue_publish_failed")
 	}
@@ -52,7 +55,7 @@ func (p *Processor) publishCloseChanges(ctx context.Context, alerts []domain.Ale
 			if commands[i].OperatorKind == domain.OperatorKindSystem {
 				kind = AlertChangeCauseSystemOperation
 			}
-			p.publishChange(ctx, a, AlertChangeCause{Type: kind, ID: commands[i].OperationID}, a.Admission.AdmittedAt != nil)
+			p.publishChange(ctx, a, AlertChangeCause{Type: kind, ID: commands[i].OperationID}, a.Admission.AdmittedAt != nil, OutcomeAlertClosed)
 		}
 		return
 	}

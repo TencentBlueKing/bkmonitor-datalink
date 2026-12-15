@@ -120,6 +120,107 @@ func (v staticCallbackVerifier) Verify(r *http.Request, _ []byte) error {
 	return nil
 }
 
+func TestCallbackWaitsForStepAndSettlesOnReplay(t *testing.T) {
+	ctx := t.Context()
+	memory := storage.NewMemoryStore()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "tenant", AlertID: "alert", Status: "active"})
+	orch, err := NewOrchestrator(OrchestratorDependencies{Store: memory, Alerts: alerts, Updater: alerts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := CallbackEvent{BKTenantID: "tenant", Provider: "itsm", ExternalID: "INC-1", EventID: "done", Status: "succeeded"}
+	first, err := orch.HandleCallback(ctx, event)
+	if err != nil || !first.Pending || first.Duplicate {
+		t.Fatalf("early callback = %+v, %v", first, err)
+	}
+	if _, _, err := memory.FreezeDecision(ctx, storage.ExecuteDecisionRecord{
+		BKTenantID: "tenant", AlertID: "alert", ActionID: "create", Action: string(ActionCreateTicket),
+		Status: DecisionStatusRunning, Matched: true,
+		FrozenPlanJSON: `{"matched":true,"rule":{"action":"create_ticket"}}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := memory.CreateStepExecution(ctx, storage.StepExecutionRecord{
+		BKTenantID: "tenant", AlertID: "alert", ActionID: "create", StepID: "ticket", OperationID: "op",
+		ActionType: string(ActionCreateTicket), Status: StepStatusRunning, ExternalProvider: "itsm", ExternalID: "INC-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	worker := &CallbackWorker{orch: orch}
+	if count, err := worker.RunOnce(ctx, time.Now()); err != nil || count != 1 {
+		t.Fatalf("callback recovery processed %d: %v", count, err)
+	}
+	final, err := orch.HandleCallback(ctx, event)
+	if err != nil || final.Pending || !final.Duplicate || final.StepID != "ticket" {
+		t.Fatalf("settled callback = %+v, %v", final, err)
+	}
+}
+
+func TestDispositionOwnerFence(t *testing.T) {
+	ctx := t.Context()
+	store := storage.NewMemoryStore()
+	alerts := newFakeAlertStore(AlertView{BKTenantID: "t1", AlertID: "alert", Status: "active"})
+	orch, err := NewOrchestrator(OrchestratorDependencies{
+		Store: store, Alerts: alerts, Updater: alerts, OwnershipMode: OwnershipModeDual,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := internaltoken.New("test-secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewHTTPHandler(orch, HTTPHandlerOptions{InternalTokens: tokens})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, url, payload, user string, wantStatus int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, method, url, strings.NewReader(payload))
+		if user != "" {
+			token, err := tokens.Sign(user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(internaltoken.HeaderName, token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != wantStatus {
+			t.Fatalf("%s %s got %d, want %d; body %s", method, url, rec.Code, wantStatus, rec.Body.String())
+		}
+		return rec
+	}
+	request(http.MethodPut, dispositionOwnerPath, `{"bk_tenant_id":"t1","alert_id":"alert","owner":"linkd"}`, "", http.StatusUnauthorized)
+	request(http.MethodPut, dispositionOwnerPath, `{"bk_tenant_id":"t1","alert_id":"alert","owner":"linkd"}`, "other", http.StatusUnauthorized)
+	trigger := TriggerRequest{BKTenantID: "t1", AlertID: "alert", ActionID: "trigger"}
+	if _, err := orch.HandleTrigger(ctx, trigger); !errors.Is(err, ErrOwnershipPending) {
+		t.Fatalf("unbound trigger: %v", err)
+	}
+	const command = `{"bk_tenant_id":"t1","alert_id":"alert","operation_id":"op","operator":"alice","action":"claim"}`
+	request(http.MethodPost, "/internal/handle/disposition-operation", command, "kac", http.StatusServiceUnavailable)
+	request(http.MethodPut, dispositionOwnerPath, `{"bk_tenant_id":"t1","alert_id":"alert","owner":"kac"}`, "kac", http.StatusOK)
+	request(http.MethodPut, dispositionOwnerPath, `{"bk_tenant_id":"t1","alert_id":"alert","owner":"linkd"}`, "kac", http.StatusOK)
+	for tenant, want := range map[string]string{"t1": OwnerKAC, "t2": ""} {
+		rec := request(http.MethodGet, dispositionOwnerPath+"?bk_tenant_id="+tenant+"&alert_id=alert", "", "kac", http.StatusOK)
+		var response struct {
+			Owner string `json:"owner"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil || response.Owner != want {
+			t.Fatalf("tenant %s: owner %q, want %q, error %v", tenant, response.Owner, want, err)
+		}
+	}
+	request(http.MethodPost, "/internal/handle/disposition-operation", command, "kac", http.StatusConflict)
+	result, err := orch.HandleTrigger(ctx, trigger)
+	if err != nil || !result.OwnedByOther {
+		t.Fatalf("KAC-owned alert was not skipped: %+v, %v", result, err)
+	}
+	view, err := alerts.GetAlertView(ctx, "t1", "alert")
+	if err != nil || view.Disposal != nil {
+		t.Fatalf("KAC-owned alert was mutated: %+v, %v", view, err)
+	}
+}
+
 func TestHTTPHandlerEndpoints(t *testing.T) {
 	ctx := context.Background()
 	tk, err := internaltoken.New("http-internal-secret", nil)

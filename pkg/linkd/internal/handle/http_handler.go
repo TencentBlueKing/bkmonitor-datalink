@@ -20,6 +20,9 @@ import (
 
 const defaultHTTPMaxBodyBytes int64 = 1 << 20
 
+const dispositionOwnerPath = "/internal/handle/disposition-owner"
+const failedHealPath = "/internal/handle/failed-heal"
+
 // CallbackVerifier 校验外部系统回调请求的签名或可信身份。
 type CallbackVerifier interface {
 	Verify(r *http.Request, rawBody []byte) error
@@ -60,6 +63,9 @@ func NewHTTPHandler(orch *Orchestrator, opts HTTPHandlerOptions) (*HTTPHandler, 
 		mux:              http.NewServeMux(),
 	}
 	h.mux.HandleFunc("POST /internal/handle/disposition-operation", h.handleDispositionOperation)
+	h.mux.HandleFunc("GET "+dispositionOwnerPath, h.handleDispositionOwner)
+	h.mux.HandleFunc("PUT "+dispositionOwnerPath, h.handleDispositionOwner)
+	h.mux.HandleFunc("GET "+failedHealPath, h.handleFailedHeal)
 	h.mux.HandleFunc("POST /internal/handle/callbacks", h.handleCallback)
 	return h, nil
 }
@@ -67,6 +73,76 @@ func NewHTTPHandler(orch *Orchestrator, opts HTTPHandlerOptions) (*HTTPHandler, 
 // ServeHTTP 实现 http.Handler。
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
+}
+
+func (h *HTTPHandler) handleFailedHeal(w http.ResponseWriter, r *http.Request) {
+	if !h.requireKACToken(w, r) {
+		return
+	}
+	tenantID, alertID := r.URL.Query().Get("bk_tenant_id"), r.URL.Query().Get("alert_id")
+	form, err := h.orch.failedHealForm(r.Context(), tenantID, alertID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", "failed heal record not found")
+		} else {
+			writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "failed heal record unavailable")
+		}
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, form)
+}
+
+func (h *HTTPHandler) requireKACToken(w http.ResponseWriter, r *http.Request) bool {
+	if h.tokens == nil {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "internal token is required")
+		return false
+	}
+	username, err := h.tokens.VerifyHeader(r.Header)
+	if err != nil || username != "kac" {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid KAC internal token")
+		return false
+	}
+	return true
+}
+
+func (h *HTTPHandler) handleDispositionOwner(w http.ResponseWriter, r *http.Request) {
+	if !h.requireKACToken(w, r) {
+		return
+	}
+
+	identity := struct {
+		TenantID string `json:"bk_tenant_id"`
+		AlertID  string `json:"alert_id"`
+		Owner    string `json:"owner"`
+	}{TenantID: r.URL.Query().Get("bk_tenant_id"), AlertID: r.URL.Query().Get("alert_id")}
+	var owner string
+	var err error
+	if r.Method == http.MethodPut {
+		raw, err := readBoundedBody(w, r, h.maxBodyBytes)
+		if err != nil {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds limit")
+			return
+		}
+		identity.TenantID, identity.AlertID = "", ""
+		if err := json.Unmarshal(raw, &identity); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_json", "invalid request payload")
+			return
+		}
+		owner, err = h.orch.ownership.BindOwner(r.Context(), identity.TenantID, identity.AlertID, identity.Owner)
+		if err != nil {
+			writeOrchestratorError(w, err)
+			return
+		}
+	} else {
+		owner, err = h.orch.ownership.Owner(r.Context(), identity.TenantID, identity.AlertID)
+		if err != nil {
+			writeOrchestratorError(w, err)
+			return
+		}
+	}
+	identity.Owner = owner
+	writeJSON(w, http.StatusOK, identity)
 }
 
 func (h *HTTPHandler) handleDispositionOperation(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +224,8 @@ func writeOrchestratorError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, ErrOperationConflict), errors.Is(err, ErrInvalidStateTransition), errors.Is(err, ErrAlertAlreadyClosed):
 		writeJSONError(w, http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, ErrOwnershipPending), errors.Is(err, ErrOperationPending):
+		writeJSONError(w, http.StatusServiceUnavailable, "result_pending", err.Error())
 	case errors.Is(err, ErrLeaseBusy):
 		writeJSONError(w, http.StatusServiceUnavailable, "lease_busy", err.Error())
 	default:

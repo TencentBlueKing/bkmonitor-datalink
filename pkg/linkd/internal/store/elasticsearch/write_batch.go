@@ -356,6 +356,10 @@ func (b *WriteBatchTransport) run(queue <-chan *batchCall, wait time.Duration) {
 			}
 		}
 	}()
+	// 读写队列独立观察合批机会。上一批只有一个调用，且当前也只有它自己
+	// 占用 slot 时，只收集就绪项，避免同一指纹的串行步骤逐次等待完整窗口。
+	// slot 数只是调度提示，不参与准入、确认或取消。并发恢复时仍使用原窗口。
+	previousSingle := false
 	for {
 		var first *batchCall
 		select {
@@ -372,7 +376,11 @@ func (b *WriteBatchTransport) run(queue <-chan *batchCall, wait time.Duration) {
 		if first.read {
 			size += len(`{"docs":[]}`) - 1
 		}
-		timer := time.NewTimer(max(0, wait-time.Since(first.queued)))
+		window := wait
+		if previousSingle && len(b.slots) == 1 {
+			window = 0
+		}
+		timer := time.NewTimer(max(0, window-time.Since(first.queued)))
 	collect:
 		for count < b.config.MaxOperations && size < b.config.MaxBytes {
 			// 先非阻塞地合入已经就绪的操作。等待期限只限制等待新项，不能让已到期
@@ -403,11 +411,12 @@ func (b *WriteBatchTransport) run(queue <-chan *batchCall, wait time.Duration) {
 			}
 		}
 		timer.Stop()
+		previousSingle = len(calls) == 1
 		if count >= b.config.MaxOperations {
 			reason = "operations"
 		} else if size >= b.config.MaxBytes {
 			reason = "bytes"
-		} else if wait == 0 {
+		} else if window == 0 {
 			reason = "ready"
 		}
 		collectedAt := time.Now()

@@ -16,10 +16,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"testing/synctest"
 )
 
 func newTestWriteBatch(t *testing.T, transport Transport, modify func(*WriteBatchConfig)) *WriteBatchTransport {
@@ -210,6 +213,75 @@ func TestWriteBatchDeadlineAndIndependentReads(t *testing.T) {
 	if time.Since(started) < 100*time.Millisecond {
 		t.Fatal("partial write batch sent before deadline")
 	}
+}
+
+// 同一指纹串行处理，每次等待上一次的真实响应。首批探测不到同伴后，
+// 后续单独到达的请求不应在每个 CAS/GET 上继续付满额收集等待。
+func TestWriteBatchSerialCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var holdRead chan struct{}
+		var writes []int
+		b := newTestWriteBatch(t, transportFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/_mget" {
+				if holdRead != nil {
+					<-holdRead
+				}
+				return batchHTTPResponse(200, []byte(`{"docs":[{"found":true}]}`)), nil
+			}
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			n := bytes.Count(body, []byte{'\n'}) / 2
+			writes = append(writes, n)
+			items := strings.TrimSuffix(strings.Repeat(`{"create":{"status":201}},`, n), ",")
+			return batchHTTPResponse(200, []byte(`{"items":[`+items+`]}`)), nil
+		}), nil)
+		perform := func(method, path string) {
+			req, err := http.NewRequestWithContext(t.Context(), method, path, strings.NewReader("{}"))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			resp, err := b.Perform(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = resp.Body.Close()
+		}
+		const read = "/events/_doc/a?realtime=true"
+		const write = "/alerts/_create/a?refresh=false"
+		for _, tc := range []struct {
+			method, path string
+			firstWait    time.Duration
+		}{
+			{http.MethodGet, read, 10 * time.Millisecond},
+			{http.MethodPut, write, 20 * time.Millisecond},
+		} {
+			for _, want := range []time.Duration{tc.firstWait, 0, 0} {
+				start := time.Now()
+				perform(tc.method, tc.path)
+				synctest.Wait()
+				if elapsed := time.Since(start); elapsed != want {
+					t.Fatalf("%s waited %v, want %v", tc.method, elapsed, want)
+				}
+			}
+		}
+		// 保持一个真实读调用在途，两个错开到达的写调用应重新合入同一批。
+		holdRead = make(chan struct{})
+		go perform(http.MethodGet, read)
+		synctest.Wait()
+		go perform(http.MethodPut, write)
+		synctest.Wait()
+		time.Sleep(time.Millisecond)
+		perform(http.MethodPut, "/alerts/_create/b?refresh=false")
+		close(holdRead)
+		synctest.Wait()
+		if !slices.Equal(writes, []int{1, 1, 1, 2}) {
+			t.Fatalf("write batch sizes %v", writes)
+		}
+	})
 }
 
 func TestWriteBatchMixedOperationsPreserveResponses(t *testing.T) {

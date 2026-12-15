@@ -224,7 +224,7 @@ func (s *Shielder) check(ctx context.Context, event domain.Event, evaluation dom
 			return result, err
 		}
 		if !verdict.Evaluated {
-			record("skipped", verdict.Reason, err)
+			record("skipped", verdict.Reason, verdict.SkipCause)
 			continue
 		}
 		if !verdict.Matched {

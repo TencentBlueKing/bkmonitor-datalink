@@ -18,6 +18,9 @@
 | `processor`、`dependencies`、`severity`、`diagnostics`、`trace` | Enrich 的处理器名、失败依赖、等级、稳定诊断，以及自定义规则/操作 ID |
 | `operation_id`、`cause_id`、`action_id`、`hook_name` | 主动关闭、输出通知、动作和 Hook 的已有调用身份 |
 
+抑制、屏蔽和合并准入遇到可降级的策略求值错误时，`Verdict.SkipCause` 在本次调用内将原因交给跳过日志。
+原因经统一日志器脱敏。持久决策和预览接口保留稳定原因码，不返回底层错误文本。
+
 日志级别与记录位置：
 
 - `ERROR`：来源任务退出、无法继续运行的故障；记录任务、来源、阶段和完整错误链。

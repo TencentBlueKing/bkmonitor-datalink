@@ -10,6 +10,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"linkd/internal/domain"
 	"linkd/internal/enrich"
 	"linkd/internal/lifecycle"
+	"linkd/internal/logging"
 	"linkd/internal/onemodel"
 	"linkd/internal/policy"
 	"linkd/internal/shieldcheck"
@@ -376,11 +378,27 @@ func TestShieldFailureSkipsNewButDoesNotReleaseExisting(t *testing.T) {
 	if !current.Alert.Shield.Active {
 		t.Fatal("existing shield vanished")
 	}
+	var output bytes.Buffer
+	logger, err := logging.New(logging.DefaultConfig(), &output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shielder.Logger = logger
 	other := shieldEvent("other", clock)
 	other.Fingerprint = "other-fp"
 	result := mustProcessAggregation(t, repo, p, other)
 	if result.Processing.PolicyDecision.Shield.Steps[0].Outcome != "skipped" || len(action.calls) != 1 {
 		t.Fatal("new policy failure did not record skip")
+	}
+	var logged struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &logged); err != nil || logged.Error != "private metadata failure" {
+		t.Fatalf("lost shield skip cause: %q %v", logged.Error, err)
+	}
+	decision, err := json.Marshal(result.Processing.PolicyDecision)
+	if err != nil || bytes.Contains(decision, []byte("private metadata failure")) {
+		t.Fatal("cause escaped into decision", err)
 	}
 }
 

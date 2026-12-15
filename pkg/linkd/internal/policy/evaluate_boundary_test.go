@@ -168,6 +168,9 @@ func TestEvaluatePreparedTargetsPreservesErrorSemantics(t *testing.T) {
 			if err != nil || result.Reason != test.reason || result.Matched != (test.err == nil) || result.Evaluated != (test.err == nil) {
 				t.Fatal("preparation changed evaluation semantics", result, err)
 			}
+			if !errors.Is(result.SkipCause, test.err) {
+				t.Fatalf("lost prepared target cause: %v", result.SkipCause)
+			}
 			if test.err == nil && (fast.membershipReads != 1 || fast.reads != 0) {
 				t.Fatal("prepared O(1) membership not used", fast.membershipReads, fast.reads)
 			}

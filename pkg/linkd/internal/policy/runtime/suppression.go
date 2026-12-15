@@ -121,7 +121,7 @@ func (s *Suppressor) Check(ctx context.Context, event domain.Event, evaluation d
 			return result, err
 		}
 		if !verdict.Evaluated {
-			appendStep("skipped", verdict.Reason, err)
+			appendStep("skipped", verdict.Reason, verdict.SkipCause)
 			continue
 		}
 		if !verdict.Matched {

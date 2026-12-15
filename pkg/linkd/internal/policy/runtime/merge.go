@@ -115,7 +115,7 @@ func (m *Merger) Check(ctx context.Context, event domain.Event, evaluation domai
 			continue
 		}
 		if !verdict.Evaluated {
-			record("skipped", verdict.Reason, err)
+			record("skipped", verdict.Reason, verdict.SkipCause)
 			continue
 		}
 		if !verdict.Matched {

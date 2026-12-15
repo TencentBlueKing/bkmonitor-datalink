@@ -47,8 +47,10 @@ type GroupMatch struct {
 }
 
 // Verdict 是无副作用的策略判定，不增加计数、不占窗口、不建立关系。
-// Evaluated=false 表示跳过，而不是普通未命中；仅包含稳定原因码和位置。
+// Evaluated=false 表示跳过。对外只返回稳定原因码和位置。
 type Verdict struct {
+	// SkipCause 仅供运行时在跳过策略的边界记录底层错误，不进入决策、预览或重试分类。
+	SkipCause error        `json:"-"`
 	Evaluated bool         `json:"evaluated"`
 	Matched   bool         `json:"matched"`
 	Reason    string       `json:"reason,omitempty"`
@@ -91,6 +93,7 @@ func EvaluateConditions(ctx context.Context, release Release, compiled *Compiled
 		result.Evaluated = false
 		result.Matched = false
 		result.Reason = reason
+		result.SkipCause = err
 		return result, nil
 	}
 	// 仅限定模型时不读取实例身份；具体目标继续要求完整身份。
@@ -219,6 +222,7 @@ func EvaluateConditions(ctx context.Context, release Release, compiled *Compiled
 				return result, err
 			}
 			result.Evaluated = false
+			result.SkipCause = errors.Join(result.SkipCause, err)
 		}
 		result.Matched = result.Matched || match.Matched
 	}
@@ -308,6 +312,7 @@ func Evaluate(ctx context.Context, release Release, compiled *Compiled, view *Fa
 		result.Evaluated = false
 		result.Matched = false
 		result.Reason = reason
+		result.SkipCause = err
 		return result, nil
 	}
 	result.GroupKey = key

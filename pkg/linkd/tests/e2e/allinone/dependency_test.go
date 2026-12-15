@@ -10,6 +10,7 @@
 package allinone_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
@@ -177,10 +178,21 @@ func (h *policyHarness) assertShieldHistory(tenant, id string) {
 					h.t.Fatal("shield history scope leak")
 				}
 				if log.OperationKind == domain.OperationKindUnshield {
-					_, before := log.Params["before_bindings"]
-					_, next := log.Params["after_bindings"]
-					if !before || !next {
-						h.t.Fatal("unshield history lost transition snapshot")
+					// 本轮进程产生 v3 流水，前后快照只在 content_params 中。
+					if string(log.Params["display_version"]) != "3" || string(log.Params["content_key"]) != `"linkd_unshield.v1"` {
+						h.t.Fatal("unexpected unshield history envelope")
+					}
+					var facts domain.JSONObject
+					if err := json.Unmarshal(log.Params["content_params"], &facts); err != nil {
+						h.t.Fatal(err)
+					}
+					var before, after []domain.ShieldBinding
+					if err := json.Unmarshal(facts["before_bindings"], &before); err != nil || len(before) == 0 {
+						h.t.Fatalf("missing bindings before release: %v", err)
+					}
+					// 这里验证全量解除。空集合可以是 null 或 []，字段缺失仍应报错。
+					if err := json.Unmarshal(facts["after_bindings"], &after); err != nil || len(after) != 0 {
+						h.t.Fatalf("unexpected bindings after release: count=%d err=%v", len(after), err)
 					}
 					return true
 				}

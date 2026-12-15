@@ -56,7 +56,7 @@ func (h *policyHarness) seedTargetCombinations() onemodel.TargetDescriptor {
 	h.t.Helper()
 	docs, nodes, members := map[string]map[string]any{}, map[string]map[string]any{}, map[string]map[string]any{}
 	for _, tenant := range []string{mixedTargetTenant, "target-combined-foreign", "target-combined-empty"} {
-		if _, err := h.metadata.ExecContext(h.ctx, "INSERT INTO metadata_space VALUES (?, 'bkcc', '2', false), (?, 'bkcc', '3', false), (?, 'bkcc', '99', true)", tenant, tenant, tenant); err != nil {
+		if _, err := h.metadata.ExecContext(h.ctx, "INSERT INTO metadata_space (bk_tenant_id, space_type_id, space_id, is_global) VALUES (?, 'bkcc', '2', false), (?, 'bkcc', '3', false), (?, 'bkcc', '99', true)", tenant, tenant, tenant); err != nil {
 			h.t.Fatal(err)
 		}
 		if _, err := h.metadata.ExecContext(h.ctx, `INSERT INTO object_model_v2 VALUES (?, 'cw-Host', 'cmdb', 'host', '{"config":[{"bk_property_id":"rank","bk_property_type":"int"},{"bk_property_id":"zone","bk_property_type":"singlechar"}]}')`, tenant); err != nil {
@@ -197,13 +197,13 @@ func (h *policyHarness) checkTargetCombinations(descriptor onemodel.TargetDescri
 		h.assertTargetShield(alerts[v.id])
 		h.expect(alerts[v.id])
 	}
+	// 全局策略不按告警的业务 ID 拒绝准入；业务 4 不在目标展开范围内，最终应在实例匹配时排除。
 	for _, v := range []struct {
-		id     string
-		biz    int
-		reason string
-	}{{"dynamic-other-business", 3, "outside_target_instances"}, {"foreign-only", 2, "outside_target_instances"}, {"unauthorized", 4, "outside_business_scope"}} {
+		id  string
+		biz int
+	}{{"dynamic-other-business", 3}, {"foreign-only", 2}, {"unauthorized", 4}} {
 		e := h.sendMixedTarget("mixed-miss-"+v.id, "mixed-miss-"+v.id, v.id, v.biz)
-		h.assertTargetStep(e, "not_matched", v.reason)
+		h.assertTargetStep(e, "not_matched", "outside_target_instances")
 		h.expect(onlyAlert(h.t, e), "firing")
 	}
 	// 最后的动态 selector 失败，不能使用前面已经命中的静态/拓扑集合。

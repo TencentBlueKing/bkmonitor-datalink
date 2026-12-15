@@ -58,7 +58,7 @@ func (h *policyHarness) seedTargetFixtures() {
 	// 不创建 dynamic_group_member_v2：若实现误依赖成员缓存，真实 SQL 会立即失败。
 	docs := map[string]map[string]any{}
 	for _, tenant := range []string{"target-dynamic", "target-topology", "target-foreign"} {
-		if _, err := h.metadata.ExecContext(h.ctx, "INSERT INTO metadata_space VALUES (?, 'bkcc', '2', false), (?, 'bkcc', '3', false)", tenant, tenant); err != nil {
+		if _, err := h.metadata.ExecContext(h.ctx, "INSERT INTO metadata_space (bk_tenant_id, space_type_id, space_id, is_global) VALUES (?, 'bkcc', '2', false), (?, 'bkcc', '3', false)", tenant, tenant); err != nil {
 			h.t.Fatal(err)
 		}
 		if _, err := h.metadata.ExecContext(h.ctx, `INSERT INTO object_model_v2 VALUES (?, 'cw-Host', 'cmdb', 'host', '{"config":[{"bk_property_id":"rank","bk_property_type":"int"},{"bk_property_id":"zone","bk_property_type":"singlechar"}]}')`, tenant); err != nil {

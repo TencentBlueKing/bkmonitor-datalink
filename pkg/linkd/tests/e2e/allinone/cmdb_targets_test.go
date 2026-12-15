@@ -122,7 +122,7 @@ func TestAllInOneCMDBTargetsE2E(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
-			if _, err := h.metadata.ExecContext(h.ctx, "INSERT INTO metadata_space VALUES ('cmdb-live','bkcc','2',false)"); err != nil {
+			if _, err := h.metadata.ExecContext(h.ctx, "INSERT INTO metadata_space (bk_tenant_id, space_type_id, space_id, is_global) VALUES ('cmdb-live','bkcc','2',false)"); err != nil {
 				t.Fatal(err)
 			}
 			for _, obj := range []string{"biz", "set", "module", "host", "service_instance"} {

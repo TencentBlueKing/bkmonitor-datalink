@@ -230,7 +230,7 @@ func configurePolicyHarness(t *testing.T, path string, env e2eEnvironment, metad
 func seedPolicyMetadata(t *testing.T, ctx context.Context, db *sql.DB) {
 	t.Helper()
 	for _, query := range []string{
-		"CREATE TABLE metadata_space (bk_tenant_id VARCHAR(64), space_type_id VARCHAR(32), space_id VARCHAR(64), is_global BOOLEAN)",
+		"CREATE TABLE metadata_space (id BIGINT AUTO_INCREMENT PRIMARY KEY, bk_tenant_id VARCHAR(64), space_type_id VARCHAR(32), space_id VARCHAR(64), is_global BOOLEAN)",
 		"CREATE TABLE object_model_v2 (bk_tenant_id VARCHAR(64), model_id VARCHAR(128), datasource VARCHAR(32), bk_cmdb_obj_id VARCHAR(64), attribute_config JSON)",
 	} {
 		if _, err := db.ExecContext(ctx, query); err != nil {
@@ -238,7 +238,7 @@ func seedPolicyMetadata(t *testing.T, ctx context.Context, db *sql.DB) {
 		}
 	}
 	for _, tenant := range []string{"clip", "other", "aggregation", "shield", "merge", "dependency-custom", "dependency-cmdb", "merge-cycle", "merge-multi", "merge-combined", "merge-capacity", "merge-scale"} {
-		if _, err := db.ExecContext(ctx, "INSERT INTO metadata_space VALUES (?, 'bkcc', '2', false)", tenant); err != nil {
+		if _, err := db.ExecContext(ctx, "INSERT INTO metadata_space (bk_tenant_id, space_type_id, space_id, is_global) VALUES (?, 'bkcc', '2', false)", tenant); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.ExecContext(ctx, `INSERT INTO object_model_v2 VALUES (?, 'cmdb.host', 'cmdb', 'host', '{"config":[]}')`, tenant); err != nil {

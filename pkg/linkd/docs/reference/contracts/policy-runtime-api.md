@@ -372,7 +372,7 @@ Kingeye Admin 的运行态、成员、控制点和请求共用两路代理及最
 不存在屏蔽流水的中间页可以继续翻页，`next` 为空才表示该轮到达末尾。ES 历史使用仓储原生快照游标，
 过期返回参数错误，客户端重新读取首页；新日志可能需要刷新后可见。
 
-本次实现写入的屏蔽变化日志在 `params` 中保留 `before_bindings`、`after_bindings` 的结构化 JSON 值，
+新写入的 [v3 屏蔽流水](policy-flow-records.md) 在 `params.content_params` 中保留 `before_bindings`、`after_bindings` 的结构化 JSON 值，
 无绑定时为 `null` 或空数组。定时检查还保存本次增加或移除的 `bindings`，保留的绑定不会生成一次虚假的新增屏蔽。
 仅复查时间变化不写屏蔽变更日志。来源恢复/关闭、人工关闭和合并父恢复时清理绑定并补齐解除日志；
 解除没有额外处置副作用。既有日志缺失这些字段时原样返回，不制造历史快照。

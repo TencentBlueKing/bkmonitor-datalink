@@ -21,6 +21,7 @@ import (
 	"linkd/internal/config"
 	"linkd/internal/consume"
 	"linkd/internal/domain"
+	"linkd/internal/lifecycle/mailbox"
 	"linkd/internal/processingerror"
 	"linkd/internal/store"
 )
@@ -30,7 +31,7 @@ type EventBatchWriter interface {
 }
 
 type MailboxWriter interface {
-	// EnqueueBatch 只执行成功前缀；首个失败后的项不得产生副作用并必须返回错误。
+	// EnqueueBatch 只执行成功前缀；首个失败后的未执行项返回 mailbox.ErrEnqueueNotAttempted。
 	// 返回值与输入逐项对应；顶层错误表示本次调用结果未知。
 	EnqueueBatch(ctx context.Context, events []domain.Event) ([]MailboxEnqueueResult, error)
 }
@@ -777,7 +778,6 @@ func (r *Runtime) enqueueLanePrefix(ctx context.Context, entries []*cleanerEntry
 			break
 		}
 		if !entry.mailbox && !entry.skipMailbox {
-			entry.mailboxAttempts++
 			events = append(events, entry.event)
 			targets = append(targets, entry)
 		}
@@ -791,6 +791,7 @@ func (r *Runtime) enqueueLanePrefix(ctx context.Context, entries []*cleanerEntry
 	if err != nil {
 		r.observeStep(ctx, "mailbox_enqueue", "failed", len(events), elapsed)
 		for _, entry := range targets {
+			entry.mailboxAttempts++
 			if !processingerror.Retryable(err) || entry.mailboxAttempts >= processingerror.MaxAttempts {
 				r.rejectEntry(ctx, entry, err, "mailbox_enqueue", "mailbox_enqueue_failed")
 			}
@@ -807,6 +808,12 @@ func (r *Runtime) enqueueLanePrefix(ctx context.Context, entries []*cleanerEntry
 	added, emitted := 0, 0
 	var firstErr error
 	for i, result := range results {
+		// 前项失败会截断 Redis 脚本，未执行的后缀既不消费重试次数也不能确认。
+		// 即使前项最终被拒绝，后缀仍须从下一批的队首首次入队。
+		if errors.Is(result.Err, mailbox.ErrEnqueueNotAttempted) {
+			break
+		}
+		targets[i].mailboxAttempts++
 		if result.Err != nil {
 			if !processingerror.Retryable(result.Err) || targets[i].mailboxAttempts >= processingerror.MaxAttempts {
 				r.rejectEntry(ctx, targets[i], result.Err, "mailbox_enqueue", "mailbox_enqueue_failed")

@@ -18,6 +18,7 @@ import (
 
 	redis "github.com/redis/go-redis/v9"
 	"linkd/internal/domain"
+	"linkd/internal/processingerror"
 )
 
 const enqueueScript = `
@@ -121,7 +122,7 @@ func (s *Store) EnqueueBatch(ctx context.Context, events []domain.Event) ([]Enqu
 	}
 	results := make([]EnqueueResult, len(events))
 	for i, event := range events {
-		results[i] = EnqueueResult{MailboxID: CorrelationKey(event.BKTenantID, event.EventSourceID, event.Fingerprint), Err: errEnqueueNotAttempted}
+		results[i] = EnqueueResult{MailboxID: CorrelationKey(event.BKTenantID, event.EventSourceID, event.Fingerprint), Err: ErrEnqueueNotAttempted}
 	}
 	for start := 0; start < len(events); {
 		if err := ctx.Err(); err != nil {
@@ -174,7 +175,9 @@ func (s *Store) EnqueueBatch(ctx context.Context, events []domain.Event) ([]Enqu
 				results[start+i].Err = nil
 				results[start+i].Signaled = value == 2
 			case -1:
-				results[start+i].Err = fmt.Errorf("mailbox pending limit reached")
+				// 仅显式配置容量且脚本在 XADD/RPUSH 前返回 -1，才确定本项未写入。
+				// 等待消费者腾出空间后可安全重试；传输失败不能据此推断执行结果。
+				results[start+i].Err = processingerror.RetryableError{Err: errors.New("mailbox pending limit reached")}
 				return results, nil
 			default:
 				results[start+i].Err = fmt.Errorf("mailbox batch operation failed")
@@ -185,7 +188,7 @@ func (s *Store) EnqueueBatch(ctx context.Context, events []domain.Event) ([]Enqu
 			return results, nil
 		}
 		start = end
-		if start < len(events) && !errors.Is(results[start].Err, errEnqueueNotAttempted) {
+		if start < len(events) && !errors.Is(results[start].Err, ErrEnqueueNotAttempted) {
 			return results, nil
 		}
 	}
@@ -196,7 +199,9 @@ const maxEnqueueOperations = 128
 
 const maxEnqueueBytes = 1 << 20
 
-var errEnqueueNotAttempted = errors.New("mailbox enqueue not attempted after earlier failure")
+// ErrEnqueueNotAttempted 表示前项失败后该项未执行，区别于已调用但传输结果未知。
+// 调用方应保留消息及其尝试预算，待前项处理完成后继续。
+var ErrEnqueueNotAttempted = errors.New("mailbox enqueue not attempted after earlier failure")
 
 func (s *Store) Peek(ctx context.Context, mailboxID string) (string, error) {
 	if strings.TrimSpace(mailboxID) == "" {

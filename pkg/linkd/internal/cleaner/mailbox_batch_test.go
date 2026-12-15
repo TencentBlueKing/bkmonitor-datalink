@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"linkd/internal/domain"
+	"linkd/internal/lifecycle/mailbox"
 	"linkd/internal/processingerror"
 )
 
@@ -32,8 +33,9 @@ func (m *prefixMailboxWriter) EnqueueBatch(_ context.Context, events []domain.Ev
 	m.calls = append(m.calls, ids)
 	results := make([]MailboxEnqueueResult, len(events))
 	if len(m.calls) == 1 {
-		for i := 1; i < len(results); i++ {
-			results[i].Err = m.failure
+		results[1].Err = m.failure
+		for i := 2; i < len(results); i++ {
+			results[i].Err = mailbox.ErrEnqueueNotAttempted
 		}
 	}
 	return results, nil
@@ -48,7 +50,7 @@ func TestCleanerMailboxBatchPreservesSuccessfulPrefix(t *testing.T) {
 	w := &prefixMailboxWriter{failure: processingerror.RetryableError{Err: processingerror.HTTPStatus(503)}}
 	r := &Runtime{session: s, mailboxes: w}
 	first := r.finishLanePrefix(t.Context(), "lane", entries, nil)
-	if first.settled != 1 || !errors.Is(first.err, w.failure) || !slices.Equal(s.confirmed, []string{"a1"}) {
+	if entries[2].mailboxAttempts != 0 || first.settled != 1 || !errors.Is(first.err, w.failure) || !slices.Equal(s.confirmed, []string{"a1"}) {
 		t.Fatalf("first=%+v confirmations=%v", first, s.confirmed)
 	}
 	second := r.finishLanePrefix(t.Context(), "lane", entries[1:], nil)
@@ -57,5 +59,35 @@ func TestCleanerMailboxBatchPreservesSuccessfulPrefix(t *testing.T) {
 	}
 	if !slices.Equal(s.confirmed, []string{"a1", "a2", "a3"}) {
 		t.Fatal(s.confirmed)
+	}
+}
+
+func TestCleanerMailboxFailureOnlyRejectsAttemptedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		attempts int
+	}{
+		{"ordinary", errors.New("invalid item"), 0},
+		{"exhausted", processingerror.RetryableError{Err: errors.New("busy")}, processingerror.MaxAttempts - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRuntimeTestSession(nil, struct{ lane, id string }{"lane", "a"}, struct{ lane, id string }{"lane", "b"}, struct{ lane, id string }{"lane", "c"})
+			entries := make([]*cleanerEntry, len(s.deliveries))
+			for i, d := range s.deliveries {
+				entries[i] = &cleanerEntry{stored: true, delivery: d, event: domain.Event{EventID: d.Message.ID}}
+			}
+			entries[1].mailboxAttempts = tc.attempts
+			w := &prefixMailboxWriter{failure: tc.err}
+			r := &Runtime{session: s, mailboxes: w}
+			first := r.finishLanePrefix(t.Context(), "lane", entries, nil)
+			if first.settled != 2 || first.err != nil || entries[1].discard == nil || !slices.Equal(s.confirmed, []string{"a", "b"}) {
+				t.Fatalf("failed prefix: %+v confirmed=%v", first, s.confirmed)
+			}
+			second := r.finishLanePrefix(t.Context(), "lane", entries[2:], nil)
+			if second.settled != 1 || second.err != nil || entries[2].discard != nil || entries[2].mailboxAttempts != 1 || len(w.calls) != 2 || !slices.Equal(w.calls[1], []string{"c"}) || !slices.Equal(s.confirmed, []string{"a", "b", "c"}) {
+				t.Fatalf("tail: %+v calls=%v confirmed=%v", second, w.calls, s.confirmed)
+			}
+		})
 	}
 }

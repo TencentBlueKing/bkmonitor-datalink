@@ -25,7 +25,7 @@ Cleaner 的成功终态包括：
 - 输入属于确定性无效数据，已得到允许确认的 Discard 结果；
 - 首次 Event 被软限流，已保存带诊断的 suppressed 终态，不进入 Mailbox。
 
-处理超时、存储错误、Mailbox 错误和确认错误都不是 Discard。
+已落库但尚未尝试入队的消息保留在 lane 中。当前消息的错误终结和确认边界见[连续前缀与部分成功](#4-连续前缀与部分成功)。
 
 ## 2. 关键抽象
 
@@ -129,7 +129,8 @@ worker:     done  slow  done  done
 - Processor Retry、Event 暂时失败或 Mailbox 暂时失败形成缺口；
 - 后续 worker 即使完成，也只能留在 reorder buffer；
 - Bulk 中 100 成功、101 暂时失败、102 成功时，可以先 Mailbox/Confirm 100；102 不得越过 101；
-- Event 已写入但 Mailbox 失败时，重试通过稳定 Event ID 收敛为幂等创建；
+- 显式设置正数 `max_pending` 时，Redis 脚本在当前项写入前报告队列满，Cleaner 只对该项退避重试，含首次最多三次。耗尽或发生普通消息错误后只终结该项。对于已落库且尚未终结的 Event，尝试写入 `rejected / mailbox_enqueue_failed`；
+- 同批返回 `ErrEnqueueNotAttempted` 的后缀尚未执行，不消耗尝试次数、不拒绝也不确认。前项完成后从首个未执行项继续，已落库的 Event 不重新创建。Redis 传输结果未知不套用队列满的重试规则；
 - Mailbox 已写入但 Confirm 失败时，重投可能再次追加同一 Event ID；Lifecycle 在第一次处理写入 Event
   终态后短路后续引用。
 

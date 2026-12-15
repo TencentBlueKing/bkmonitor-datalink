@@ -18,6 +18,7 @@ import (
 
 	redis "github.com/redis/go-redis/v9"
 	"linkd/internal/domain"
+	"linkd/internal/processingerror"
 )
 
 type batchProbeRedis struct {
@@ -61,6 +62,10 @@ func TestEnqueueBatchBoundsAndUnknownResult(t *testing.T) {
 				if (r.Err != nil) != (loseAt != 0 && i >= 128) {
 					t.Fatalf("item %d error=%v", i, r.Err)
 				}
+				// 第二片已经发出，只有第三片确定未执行。两者都不能误判为队列满。
+				if errors.Is(r.Err, ErrEnqueueNotAttempted) != (loseAt != 0 && i >= 256) || processingerror.Retryable(r.Err) {
+					t.Fatalf("item %d classified incorrectly: %v", i, r.Err)
+				}
 			}
 		})
 	}
@@ -83,6 +88,10 @@ func TestEnqueueBatchFailureStopsPrefix(t *testing.T) {
 			results, err := s.EnqueueBatch(t.Context(), events)
 			if err != nil || results[0].Err != nil || results[1].Err == nil || results[2].Err == nil {
 				t.Fatalf("results=%v error=%v", results, err)
+			}
+			wantRetry := !invalid
+			if processingerror.Retryable(results[1].Err) != wantRetry || !errors.Is(results[2].Err, ErrEnqueueNotAttempted) {
+				t.Fatalf("wrong error classification: %v", results)
 			}
 			if len(client.lists[s.eventsKey(results[2].MailboxID)]) != 0 || client.calls != 1 {
 				t.Fatal("executed after failed prefix")

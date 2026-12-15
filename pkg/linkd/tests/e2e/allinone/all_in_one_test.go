@@ -64,6 +64,7 @@ const (
 	defaultE2ETimeout      = 90 * time.Second
 	processShutdownTimeout = 20 * time.Second
 	e2eTopicPartitions     = 3
+	allInOneLogFile        = "all-in-one.log"
 )
 
 type e2eEnvironment struct {
@@ -114,19 +115,63 @@ func TestAllInOneElasticsearchE2E(t *testing.T) {
 		t.Skipf("set %s=1 to run external-service E2E", e2eEnabledEnv)
 	}
 	repoRoot := repositoryRoot(t)
-	environment := loadEnvironment(t)
-	names := newResourceNames()
 	dataset := loadGeneratedDataset(t, repoRoot)
 	expected := dataset.Expected
 	ctx, cancel := context.WithTimeout(context.Background(), defaultE2ETimeout)
 	defer cancel()
 
+	binaryPath := filepath.Join(t.TempDir(), "linkd")
+	buildLinkd(t, ctx, repoRoot, binaryPath)
+	h := startDatasetProcess(ctx, t, repoRoot, binaryPath, dataset.Config.EventSourceID, nil)
+	process, es, names, configPath := h.process, h.es, h.names, h.configPath
+	prepareDatasetBuckets(ctx, t, repoRoot, binaryPath, configPath, dataset)
+	startExtraWorkers(ctx, t, repoRoot, binaryPath, configPath, filepath.Dir(configPath), dataset.Config.EventSourceID)
+	policyReleases := publishDatasetPolicies(ctx, t, configPath, dataset)
+
+	produceDataset(ctx, t, h.broker, names.RawTopic, dataset)
+	events := waitForAcceptedEvents(ctx, t, process, es, names.EventIndex, expected)
+	assertEvents(t, events, dataset, domain.EnrichStatusSucceeded, policyReleases)
+	alerts := waitForAlertsVisible(ctx, t, process, es, names.AlertIndex, expected.Alerts)
+	assertAlerts(t, alerts, expected.Alerts)
+	logs := waitForAlertLogsVisible(ctx, t, process, es, names.AlertLogIndex, expected.OperationCounts)
+	assertAlertLogs(t, logs, expected.OperationCounts)
+	assertNoLegacyOutputs(ctx, t, h.broker, names)
+	waitForRedisDrain(ctx, t, h.redis, names)
+	verifySourceMutationCycle(ctx, t, configPath)
+
+	if err := process.stop(); err != nil {
+		t.Fatalf("gracefully stop all-in-one: %v", err)
+	}
+	t.Logf(
+		"E2E passed: backend=elasticsearch version=%s input=%d events=%d alerts=%d logs=%d stream=%s",
+		h.version,
+		expected.InputRecords,
+		len(events),
+		len(alerts),
+		len(logs),
+		names.SignalStream,
+	)
+}
+
+type datasetProcess struct {
+	process                     *linkdProcess
+	es                          *elasticsearchClient
+	redis                       *redis.Client
+	kafka                       *kgo.Client
+	names                       resourceNames
+	configPath, broker, version string
+}
+
+func startDatasetProcess(ctx context.Context, t *testing.T, repoRoot, binaryPath, sourceID string, extra map[string]string) datasetProcess {
+	t.Helper()
+	environment := loadEnvironment(t)
+	names := newResourceNames()
 	es := newElasticsearchClient(t, environment.ElasticsearchURL)
 	version := es.version(ctx, t)
 	if version != "7.17.7" {
 		t.Fatalf("Elasticsearch version = %q, want 7.17.7", version)
 	}
-	t.Cleanup(func() { cleanupElasticsearch(t, es, names) })
+	t.Cleanup(func() { cleanupPolicyElasticsearch(t, es, names) })
 
 	redisClient := redis.NewClient(&redis.Options{
 		Addr: environment.RedisAddress, Password: environment.RedisPassword, DB: environment.RedisDatabase,
@@ -135,7 +180,7 @@ func TestAllInOneElasticsearchE2E(t *testing.T) {
 		t.Fatalf("connect Redis: %v", err)
 	}
 	t.Cleanup(func() {
-		cleanupRedis(t, redisClient, names)
+		cleanupPolicyRedis(t, redisClient, names)
 		if err := redisClient.Close(); err != nil {
 			t.Logf("close Redis client: %v", err)
 		}
@@ -152,8 +197,6 @@ func TestAllInOneElasticsearchE2E(t *testing.T) {
 	})
 
 	temporaryDirectory := t.TempDir()
-	binaryPath := filepath.Join(temporaryDirectory, "linkd")
-	buildLinkd(t, ctx, repoRoot, binaryPath)
 	configPath := writeConfig(
 		t,
 		repoRoot,
@@ -161,51 +204,42 @@ func TestAllInOneElasticsearchE2E(t *testing.T) {
 		"config.elasticsearch.template.yaml",
 		environment,
 		names,
-		dataset.Config.EventSourceID,
-		nil,
+		sourceID,
+		extra,
 	)
 
 	process := startAllInOne(t, repoRoot, binaryPath, configPath, temporaryDirectory)
-	names.SignalStream = mailbox.SourceStream(names.SignalStream, names.Token, dataset.Config.EventSourceID)
+	ready := names
+	ready.SignalStream = mailbox.SourceStream(names.SignalStream, names.Token, sourceID)
 	t.Cleanup(func() {
 		if err := process.stop(); err != nil {
-			t.Logf("stop all-in-one during cleanup: %v", err)
+			t.Errorf("stop all-in-one during cleanup: %v", err)
 		}
 		if t.Failed() {
-			if data, err := os.ReadFile(process.logPath); err == nil {
-				t.Logf("all-in-one log:\n%s", data)
+			// 故障注入可能产生大量日志，只读取本轮临时目录下的最后 16 KiB。
+			logFile, err := os.OpenInRoot(temporaryDirectory, allInOneLogFile)
+			if err != nil {
+				t.Logf("open all-in-one log: %v", err)
+				return
 			}
+			defer func() { _ = logFile.Close() }()
+			size, err := logFile.Seek(0, io.SeekEnd)
+			if err != nil {
+				t.Logf("stat all-in-one log: %v", err)
+				return
+			}
+			const tailBytes = 16 << 10
+			data, err := io.ReadAll(io.NewSectionReader(logFile, max(0, size-tailBytes), tailBytes))
+			if err != nil {
+				t.Logf("read all-in-one log: %v", err)
+				return
+			}
+			t.Logf("all-in-one log tail:\n%s", data)
 		}
 	})
 	importSources(ctx, t, process, configPath)
-	waitUntilReady(ctx, t, process, es, redisClient, names)
-	prepareDatasetBuckets(ctx, t, repoRoot, binaryPath, configPath, dataset)
-	startExtraWorkers(ctx, t, repoRoot, binaryPath, configPath, temporaryDirectory, dataset.Config.EventSourceID)
-	policyReleases := publishDatasetPolicies(ctx, t, configPath, dataset)
-
-	produceDataset(ctx, t, environment.KafkaBroker, names.RawTopic, dataset)
-	events := waitForAcceptedEvents(ctx, t, process, es, names.EventIndex, expected)
-	assertEvents(t, events, dataset, policyReleases)
-	alerts := waitForAlertsVisible(ctx, t, process, es, names.AlertIndex, expected.Alerts)
-	assertAlerts(t, alerts, expected.Alerts)
-	logs := waitForAlertLogsVisible(ctx, t, process, es, names.AlertLogIndex, expected.OperationCounts)
-	assertAlertLogs(t, logs, expected.OperationCounts)
-	assertNoLegacyOutputs(ctx, t, environment.KafkaBroker, names)
-	waitForRedisDrain(ctx, t, redisClient, names)
-	verifySourceMutationCycle(ctx, t, configPath)
-
-	if err := process.stop(); err != nil {
-		t.Fatalf("gracefully stop all-in-one: %v", err)
-	}
-	t.Logf(
-		"E2E passed: backend=elasticsearch version=%s input=%d events=%d alerts=%d logs=%d stream=%s",
-		version,
-		expected.InputRecords,
-		len(events),
-		len(alerts),
-		len(logs),
-		names.SignalStream,
-	)
+	waitUntilReady(ctx, t, process, es, redisClient, ready)
+	return datasetProcess{process: process, es: es, redis: redisClient, kafka: kafkaAdmin, names: ready, configPath: configPath, broker: environment.KafkaBroker, version: version}
 }
 
 func waitForAlertsVisible(
@@ -508,29 +542,6 @@ func cleanupElasticsearch(t *testing.T, client *elasticsearchClient, names resou
 	}
 }
 
-func cleanupRedis(t *testing.T, client *redis.Client, names resourceNames) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	keys := []string{names.SignalStream}
-	var cursor uint64
-	for {
-		found, next, err := client.Scan(ctx, cursor, names.LockPrefix+"*", 100).Result()
-		if err != nil {
-			t.Logf("scan E2E Redis locks: %v", err)
-			break
-		}
-		keys = append(keys, found...)
-		cursor = next
-		if cursor == 0 {
-			break
-		}
-	}
-	if err := client.Del(ctx, keys...).Err(); err != nil {
-		t.Logf("cleanup E2E Redis keys: %v", err)
-	}
-}
-
 func newKafkaClient(t *testing.T, broker, clientID string) *kgo.Client {
 	t.Helper()
 	client, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.ClientID(clientID))
@@ -702,6 +713,13 @@ func writeConfig(
 		"{{RAW_TOPIC}}":              names.RawTopic,
 		"{{CLEANER_GROUP}}":          names.CleanerGroup,
 		"{{EVENT_SOURCE_ID}}":        eventSourceID,
+		"{{TELEMETRY}}":              "",
+		"{{WRITE_BATCH}}":            "",
+		"{{LIFECYCLE_CONCURRENCY}}":  "4",
+		"{{SIGNAL_INFLIGHT}}":        "64",
+		"{{MAILBOX_HIGH}}":           "256",
+		"{{MAILBOX_LOW}}":            "128",
+		"{{ENRICH}}":                 "",
 	}
 	for placeholder, value := range extra {
 		replacements[placeholder] = value
@@ -745,7 +763,7 @@ func startAllInOne(
 	root, binaryPath, configPath, directory string,
 ) *linkdProcess {
 	t.Helper()
-	logPath := filepath.Join(directory, "all-in-one.log")
+	logPath := filepath.Join(directory, allInOneLogFile)
 	// logPath 位于 testing.T.TempDir 创建的隔离目录中。
 	//nolint:gosec // G304: 不包含外部可控路径片段。
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -869,7 +887,16 @@ func produceDataset(ctx context.Context, t *testing.T, broker, topic string, dat
 		t.Fatal(err)
 	}
 	defer producer.Close()
+	for index, message := range datasetMessages(ctx, t, topic, dataset) {
+		if err := producer.ProduceSync(ctx, message).FirstErr(); err != nil {
+			t.Fatalf("produce generated record %d (%s): %v", index, dataset.Records[index].Scenario, err)
+		}
+	}
+}
 
+func datasetMessages(ctx context.Context, t *testing.T, topic string, dataset rawgen.Dataset) []*kgo.Record {
+	t.Helper()
+	messages := make([]*kgo.Record, 0, len(dataset.Records))
 	for index, record := range dataset.Records {
 		message := &kgo.Record{
 			Topic: topic, Key: []byte(record.KafkaKey), Value: record.Body, Timestamp: record.KafkaTimestamp,
@@ -892,14 +919,12 @@ func produceDataset(ctx context.Context, t *testing.T, broker, topic string, dat
 				},
 			}
 		}
-		result := producer.ProduceSync(ctx, message)
-		if err := result.FirstErr(); err != nil {
-			t.Fatalf("produce generated record %d (%s): %v", index, record.Scenario, err)
-		}
+		messages = append(messages, message)
 	}
 	if len(dataset.Records) != dataset.Expected.InputRecords {
 		t.Fatalf("generated record count = %d, want %d", len(dataset.Records), dataset.Expected.InputRecords)
 	}
+	return messages
 }
 
 func waitForAcceptedEvents(
@@ -1030,6 +1055,7 @@ func assertEvents(
 	t *testing.T,
 	events []storedEventView,
 	dataset rawgen.Dataset,
+	wantStatus domain.EnrichStatus,
 	expectedPolicies ...map[string]policy.Release,
 ) {
 	t.Helper()
@@ -1050,8 +1076,8 @@ func assertEvents(
 				t.Fatalf("decision used another tenant/version: %+v", ref)
 			}
 		}
-		if event.EnrichStatus != domain.EnrichStatusSucceeded || event.EnrichedAt == nil || event.EnrichConfigDigest == "" || event.EnrichConfigDigest == "unavailable" || len(event.Enrich.Evaluations) != len(event.Evaluations) {
-			t.Fatalf("Event enrichment was not persisted before completion: %s", event.EventID)
+		if event.EnrichStatus != wantStatus || event.EnrichedAt == nil || event.EnrichConfigDigest == "" || event.EnrichConfigDigest == "unavailable" || len(event.Enrich.Evaluations) != len(event.Evaluations) {
+			t.Fatalf("Event %s enrichment status=%s want=%s, evaluations=%d", event.EventID, event.EnrichStatus, wantStatus, len(event.Enrich.Evaluations))
 		}
 		if err := event.EventEnrichment.Validate(event.Evaluations); err != nil {
 			t.Fatalf("Event enrichment contract: %v", err)
@@ -1063,6 +1089,8 @@ func assertEvents(
 			t.Fatalf("Event references an unknown generated source event: %#v", event)
 		}
 		raw := rawRecord.Raw
+		// 标准来源使用同名等级映射，Event 规范化时按 severity 排序。
+		sort.Slice(raw.Evaluations, func(i, j int) bool { return raw.Evaluations[i].Severity < raw.Evaluations[j].Severity })
 		wantState := expected.EventStates[event.SourceEventID]
 		if stored.Processing.ReasonCode != expected.EventReasons[event.SourceEventID] {
 			t.Fatalf("event reason=%q want %q", stored.Processing.ReasonCode, expected.EventReasons[event.SourceEventID])
@@ -1079,8 +1107,8 @@ func assertEvents(
 			t.Fatalf("unassociated Event has related_alert_id: %#v", event)
 		}
 		if event.BKTenantID != rawRecord.BKTenantID || event.EventSourceID != dataset.Config.EventSourceID ||
-			event.Fingerprint != raw.SourceAlertID || event.Evaluations[0].Severity != raw.Evaluations[0].Severity ||
-			event.Title != raw.Title || event.Content != raw.Content || event.Evaluations[0].Action != raw.Evaluations[0].Action ||
+			event.Fingerprint != raw.SourceAlertID || !reflect.DeepEqual(event.Evaluations, raw.Evaluations) ||
+			event.Title != raw.Title || event.Content != raw.Content ||
 			!reflect.DeepEqual(event.Dimensions, raw.Dimensions) {
 			t.Fatalf("standard basic field mapping mismatch: event=%#v raw=%#v", event, raw)
 		}

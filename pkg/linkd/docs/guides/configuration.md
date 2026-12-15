@@ -82,7 +82,9 @@ lifecycle:
     max_bytes: 4194304
 ```
 
-`max_bytes` 可配置为 1～16 MiB。单批操作数 B = `min(128, max(1, floor(C / 2)))`，C 为 Lifecycle 配置并发。写和实时读默认最多收集 10ms，B=1 时不等待；数量、字节或期限任一达到即发送。操作数是 ES 文档操作数，不是 Event 数，同一 Event 的依赖步骤仍逐次等待真实结果。
+`max_bytes` 可配置为 1～16 MiB。单批操作数 B = `min(128, max(1, floor(C / 2)))`，C 为 Lifecycle 配置并发。写和实时读默认最多收集 10ms，B=1 时不等待；数量、字节或期限任一达到即发送。操作数按 ES 文档操作统计，同一 Event 的依赖步骤仍逐次等待真实结果。
+
+读写队列分别记录上一批的调用数。上一批仅有一个调用且当前只有一个合批调用在途时，队列只合并已就绪项，减少单指纹串行处理的等待。并发恢复时仍按下表的时间上限收集。该判断仅影响收集时间，不改变并发、字节预算和逐项响应。
 
 合批器执行名额与聚合名额均跟随 C，不再附加 32 个物理批次的固定封顶。聚合名额已满时原请求直接发送；直接请求仍遵循 CAS、请求字节上限和 Close/取消协议。扩大并发不会放大 10ms 收集窗口；该窗口不包含 ES 执行与响应时间。
 
@@ -269,8 +271,8 @@ enrich:
           error_rate: 0.05
 ```
 
-`fields` 是固定 JSON object，支持嵌套对象、数组和标量，默认 `{}`；全部调用成功后写入
-`Alert.enrich.processors[].test.value`，不覆盖 Alert 核心字段。配置总大小仍受每处理器 64 KiB 上限限制。
+`fields` 是固定 JSON object，默认 `{}`。成功时 `test` 把非 null 标量投影到 `labels`，对象和数组投影到 `extra_data`。
+Event 逐等级保存 `processors[].test.patches`，新建 Alert 继承所选等级的快照。配置总大小仍受每处理器 64 KiB 上限限制。
 
 | datasource 参数 | 默认 | 约束与含义 |
 | --- | --- | --- |
@@ -285,7 +287,7 @@ enrich:
 所以靠近上下界时，实际均值和标准差与配置的原始正态分布参数不同。
 错误概率针对单次调用；例如 calls=2、error_rate=0.05，忽略超时后的单次丰富失败概率约为 9.75%。
 父 Context 取消或超时优先终止等待，不产生额外后台任务；单次 datasource 超时或注入错误形成
-`test` 的 failed 空 value 信封，沿用既有 Enrich 失败隔离，不阻止后续处理器或 Alert 创建。
+`test` 的 failed 结果，补丁为空并带诊断，沿用既有 Enrich 失败隔离，不阻止后续处理器或 Alert 创建。
 父 Context 取消则终止整次 Enrich。
 
 调用通过与真实数据源相同的观测层记录 `datasource=test`、`operation=call` 的次数和耗时。
@@ -585,8 +587,9 @@ Mailbox、lease 和 Recent Alert 缓存出现读写不一致。Sentinel 负责�
 `LINKD_TEST_REDIS_SENTINEL_MASTER_NAME` 启用 Sentinel 发现集成测试；需要认证时分别补充
 `LINKD_TEST_REDIS_USERNAME/PASSWORD` 和 `LINKD_TEST_REDIS_SENTINEL_USERNAME/PASSWORD`。
 
-Lifecycle 使用单 Redis List Mailbox 保存待处理 Event ID。默认 `key_prefix=linkd:lifecycle:mailbox`、单
-Mailbox 上限 128、单次持锁最多排空 128 条。Signal Stream/Group 默认为
+Lifecycle 使用单 Redis List Mailbox 保存待处理 Event ID。默认 `key_prefix=linkd:lifecycle:mailbox`，
+未配置 `max_pending` 时为 0，不限制单 Mailbox 深度。示例 YAML 显式设置 128。单次持锁默认最多排空
+128 条，由 `max_drain_events` 独立控制。Signal Stream/Group 默认为
 `linkd:lifecycle:signals` / `linkd-lifecycle`。Signal payload 使用独立的 `schema_version` 校验；代码
 不提供其他字段名或 namespace 的兼容读取。
 
@@ -598,7 +601,8 @@ Mailbox 上限 128、单次持锁最多排空 128 条。Signal Stream/Group 默�
 
 Cleaner 同一 lane 的已落库前缀通过有界 Redis 脚本批量入 Mailbox，每次最多 128 项且参数预算
 不超过 1 MiB，超过预算顺序切片，不新增凑批等待。每项仍只在 Mailbox 从空变为非空时生成 Signal；
-首个失败之后不执行后项，已成功切片保留结果。传输失败时当前切片结果未知，重投允许重复引用，
+首个失败之后不执行后项，已成功切片保留结果。显式上限触发后的处理见 [Cleaner 连续前缀](../modules/cleaner.md#4-连续前缀与部分成功)。
+传输失败时当前切片结果未知，重投允许重复引用，
 依赖 Lifecycle 终态短路收敛；不允许以批量 Pipeline 越过失败项执行后项。Stream 当前仍按已有配置共享，
 本次不按 EventSource 拆分。Redis 脚本没有事务回滚，Signal 先于 List 追加，异常至多留下空唤醒，
 不能将已经入队的 Event 留在没有 Signal 的 Mailbox 中。

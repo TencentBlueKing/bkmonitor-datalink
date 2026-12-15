@@ -15,9 +15,9 @@ RawEventMessage(standard)
 
 [`rawgen`](../../tools/rawgen) 使用固定 seed 生成 triggered、重复投递、resolved、closed、等级升级、低等级抑制、坏消息和跨租户场景。断言覆盖稳定 Event ID、租户覆盖、时间回退、Severity mapping、`related_alert_ids`、处理 outcome、Alert 不可变继承字段、默认 close_and_create 的等级轮换，以及遗留 Kafka V1 声明被忽略。
 
-当前 rawgen 的输入为单项 evaluations；多级别组合、update_current、升级优先级及计划恢复由
-[Lifecycle 回归测试](../../../internal/lifecycle/multilevel_test.go)覆盖，不把该单元测试结果描述为真实中间件 E2E。
-下述启用策略 E2E 另覆盖 `update_current` 的真实进程链路，rawgen 基础用例仍保持原有范围。
+基础 profile 每条 Event 只有一项 evaluation。[告警丰富负载测试](#告警丰富负载测试)的 multi 组使用
+rawgen 的 `multilevel` 场景。下述启用策略 E2E 另覆盖 `update_current`，更完整的升级优先级和计划恢复组合见
+[Lifecycle 回归测试](../../../internal/lifecycle/multilevel_test.go)。
 
 每次运行使用唯一的 Elasticsearch index prefix，以及独立 Kafka topic/group 和
 Redis stream/group/mailbox/lock 前缀；结束时只清理本次资源。Raw topic 固定创建 3 个 partition，并
@@ -39,6 +39,93 @@ LINKD_E2E=1 go test -count=1 -run '^TestAllInOneElasticsearchE2E$' -v ./tests/e2
 ```
 
 连接可由 `LINKD_E2E_ELASTICSEARCH_URL`、`LINKD_E2E_REDIS_ADDRESS`、`LINKD_E2E_REDIS_PASSWORD`、`LINKD_E2E_REDIS_DATABASE`、`LINKD_E2E_KAFKA_BROKER` 覆盖；涉及外部元数据 MySQL（`resources.mysql`）的策略用例还可使用 `LINKD_E2E_MYSQL_ADDRESS`、`LINKD_E2E_MYSQL_USERNAME` 和 `LINKD_E2E_MYSQL_PASSWORD`。
+
+## 告警丰富负载测试
+
+[TestAllInOneEnrichLoadE2E](enrich_load_test.go) 启动真实的 `linkd run all-in-one`，使用本地 Elasticsearch 7.17.7、Redis 和 Kafka。
+连接地址沿用上文环境变量，默认端口依次为 9200、16379、9092。仅在来源启用[测试处理器](../../../docs/guides/configuration.md)，无需 MySQL 或外部丰富服务。
+普通单测和 `run.sh` 不启动负载测试。以下命令从 Linkd 模块根目录执行。
+
+```bash
+# 每个场景独立启动，连续三轮
+LINKD_E2E=1 go test -count=3 -timeout=25m -v ./tests/e2e/allinone \
+  -run '^TestAllInOneEnrichLoadE2E$'
+
+# 固定慢依赖，对照同指纹活跃结果复用
+LINKD_E2E=1 go test -count=1 -timeout=6m -v ./tests/e2e/allinone \
+  -run '^TestAllInOneEnrichLoadE2E$/^(slow|reuse)$'
+
+# 以相同速率输入，比较常规等待和人为制造的持续积压
+LINKD_E2E=1 go test -count=1 -timeout=7m -v ./tests/e2e/allinone \
+  -run '^TestAllInOneEnrichLoadE2E$/^(paced|backlog)$'
+
+# 只调整测试进程的 Lifecycle 并发，复测长等待负载
+LINKD_E2E=1 LINKD_E2E_ENRICH_CONCURRENCY=64 go test -count=3 -timeout=12m -v \
+  ./tests/e2e/allinone -run '^TestAllInOneEnrichLoadE2E$/^backlog$'
+
+# 纯 CPU/分配基准，不连接中间件
+go test -p=1 -run '^$' -bench '^Benchmark(EnrichLoad|EvaluationChain)$' -benchmem -count=5 \
+  ./internal/enrich/assembly ./internal/enrich
+```
+
+默认从工作区构建 Linkd。对照其他本地构建时可用 `LINKD_E2E_ENRICH_BINARY` 指定可信二进制的绝对路径。
+`LINKD_E2E_ENRICH_DIRECT=1` 仅在本轮临时配置中关闭 Lifecycle Elasticsearch 合批，直写不产生合批指标。
+`go test -race` 检查测试进程，需要检查服务时另用 `go build -race -o ./bin/linkd-race ./cmd/linkd` 并指定该二进制。
+竞态检测结果与性能样本分开记录。
+
+各组使用 3 个输入分区，Lifecycle 测试并发默认为 32，Signal 在途上限 64，单 Mailbox 显式上限和每次排空上限均为 128。
+`LINKD_E2E_ENRICH_CONCURRENCY` 可调整 Lifecycle 并发，对应的 ES 合批上限会随并发变化，Signal 在途上限固定。
+常规混合组固定 seed 42、4 个租户，共 328 条不同的 Event，额外 32 条重投和 4 条坏消息。覆盖持续触发、恢复、关闭、
+升级、低等级抑制以及跨租户同指纹。除 paced 和 backlog 外均整批投递。
+
+| 子用例 | 负载和断言 |
+| --- | --- |
+| plain / zero | 无处理器和零等待 test，检查空链与标量、数组补丁 |
+| slow / reuse | 顺序调用两次，每次 40 ms。后者启用 `reuse_on_active`，核对每个复用来源的告警 ID、租户、指纹及快照等级 |
+| large | test 额外写入含 8 KiB 字符串的嵌套对象 |
+| timeout | 单次等待 100 ms，超时 5 ms，预期 failed 且无成功补丁 |
+| error | 每次调用必报错，后续 fields 步骤仍写入标记，预期 partial。两组故障都应完成生命周期且不复用失败结果 |
+| multi | 64 组双等级触发、全级关闭并同级重开、随后恢复。核对新旧 Alert 关联与逐等级结果 |
+| hot | 同一指纹触发、连续 130 次更新、恢复，保留重投和坏消息。核对排空后的唯一告警及完整流水 |
+| paced | 混合组数量放大 6 倍，每 200 ms 投递 8 条，目标每秒 40 次投递。两次调用独立采样 20 ± 10 ms，裁剪到 0～50 ms |
+| backlog | 输入与 paced 一致，每条 Event 固定串行等待两次，每次 500 ms。用 32 个并发槽制造积压，停止投递后核对完整排空和最终结果 |
+
+`ENRICH_RESULT` 的延迟取每条独立 Event 的 `received_at → processing.processed_at`，分位数取向上取整的样本排名。
+Kafka 时间在每批投递前按毫秒写入，重投保留首次时间。吞吐分母为首次投递到最后一个处理时间戳，包含排队，排除构建、
+启动、最终提交往返和搜索刷新。另核对各输入分区提交位点、Signal lag 和 pending 归零、Mailbox 排空、
+Event 处理结果、Alert 创建快照及 AlertLog 类型与数量。Signal 峰值按约 200 ms 采样，可能遗漏短峰。
+
+`ENRICH_METRICS` 来自独立进程的 Prometheus 累计量。mean_ms 为单次 Enrich 尝试均耗时，包含结果持久化。
+es_batches 与 es_operations 仅覆盖经过合批器的物理批次与文档操作。比较时同时关注尾延迟、超过 10 秒的条数、
+拒绝或降级结果及物理请求变化。参考[本地实测基线](../../../docs/research/benchmarks/2026-12-14-enrich-load.md)。
+
+## 每秒 5000 条告警事件
+
+[TestAllInOneEnrich5000E2E](enrich_5000_test.go) 仅在设置 `LINKD_E2E=1` 和 `LINKD_E2E_5K_SECONDS` 后运行。
+使用独立的本地 Kafka、Redis 和 Elasticsearch，连接变量见上文。每轮预生成全部消息，测试时长取 1～60 秒，
+最长一轮有 30 万条输入。以下命令分别运行零等待和带模拟等待的 test 处理器。
+
+```bash
+LINKD_E2E=1 LINKD_E2E_5K_SECONDS=30 go test -count=1 -timeout=65m -v \
+  ./tests/e2e/allinone -run '^TestAllInOneEnrich5000E2E$'
+
+# 相同输入和模拟等待，提高单来源并发与 Signal 在途上限
+LINKD_E2E=1 LINKD_E2E_5K_SECONDS=30 LINKD_E2E_ENRICH_CONCURRENCY=512 \
+  go test -count=1 -timeout=35m -v ./tests/e2e/allinone -run '^TestAllInOneEnrich5000E2E$/^paced$'
+```
+
+- 默认 Lifecycle 并发 256，Signal 在途上限取并发与 64 的较大值，每批读取最多 64 条。Cleaner 背压高低水位为 2048 和 1024。
+  单来源、3 个 Kafka 分区、4 个租户。zero 和 paced 沿用上表的处理器配置，均不复用活跃告警快照。
+- 每 20 ms 发送 100 条，每批等待 Kafka 确认。每秒的输入配比为 500 条独立触发、250 组跨租户同指纹、
+  500 组恢复、500 组关闭、200 组等级轮换。按生命周期块混排，含同级更新和抑制，无重投与坏消息。
+  每秒配额对应 5,000 条独立 Event、2,400 条 Alert、5,200 条 AlertLog。rawgen 的发生时间为合成时间，延迟起点取实际 Kafka 投递时间。
+- `ENRICH_INPUT` 报告首批发送至末批确认的耗时、实际速率和最大发送滞后。首批在起点发送，短窗实际速率可能略高于目标。
+  `Kafka uncommitted` 是停发后第一次读取的未提交数，包含处理中的消息。`signal sampled peak` 按约 200 ms 采样。
+- `ENRICH_5K` 中 `drain_s` 从末批确认到观察到 Kafka 提交完成、Event 处理结果可搜索且 Redis 已排空。
+  `ENRICH_5K_RESULT` 的 `finished_at_input_end` 按落库时间戳统计末批确认前已经处理的 Event 数，
+  `tail_s` 为最后一个 `processed_at` 与末批确认的时间差。分位数和处理吞吐计算与常规组相同。
+  排空后再分页核对 Event 身份、租户、处理状态和丰富输出，核对 Alert 等级及终态和流水类型计数。
+  测试通过表示本轮对账与排空成功。评估能否持续承载目标速率时还应检查积压和尾延迟。
 
 ## 可靠 KAC 后台投递（历史验收记录）
 
@@ -367,8 +454,9 @@ LINKD_E2E=1 go test -race -count=1 -timeout=20m -v \
 业务组只在业务 2 执行，全局组受策略范围约束，拓扑分别覆盖绑定和不绑定业务的情况。
 没有业务的租户得到完整空集合，不借用其他租户；具体业务策略中的越界显式实例使解析失败。
 
-真实 Event 验证四个并集成员屏蔽、非成员/其他租户/未授权业务不匹配；最后一个动态 selector
-失败时不能使用前面的静态/拓扑命中。既有绑定复查 partial 并保留，合法空分组或空拓扑只解除
+真实 Event 验证四个并集成员屏蔽。非成员、仅在其他租户存在的实例和未纳入目标展开的业务 4 实例，
+均因 `outside_target_instances` 不匹配。最后一个动态 selector 失败时不能使用前面的静态/拓扑命中。
+既有绑定复查 partial 并保留，合法空分组或空拓扑只解除
 不再被其他 selector 选中的成员，下一条触发 Event 才准入。随后删除一个显式实例，验证整条策略
 跳过及既有屏蔽保留；恢复实例后重新读取完整目标。每后端核对七条 Kafka action，定时解除零处置。
 

@@ -33,6 +33,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"linkd/internal/config"
 	controlapi "linkd/internal/controlplane/api"
+	"linkd/internal/domain"
 	"linkd/internal/eventsource"
 	"linkd/internal/lifecycle/mailbox"
 	"linkd/internal/taskdispatch"
@@ -354,7 +355,7 @@ func TestSchedulingDrillE2E(t *testing.T) {
 		p := d.workers["all"].process
 		produceDataset(ctx, t, env.KafkaBroker, names.RawTopic, dataset)
 		events := waitForAcceptedEvents(ctx, t, p, es, names.EventIndex, dataset.Expected)
-		assertEvents(t, events, dataset)
+		assertEvents(t, events, dataset, domain.EnrichStatusSucceeded)
 		alerts := waitForAlertsVisible(ctx, t, p, es, names.AlertIndex, dataset.Expected.Alerts)
 		assertAlerts(t, alerts, dataset.Expected.Alerts)
 		logs := waitForAlertLogsVisible(ctx, t, p, es, names.AlertLogIndex, dataset.Expected.OperationCounts)
@@ -597,28 +598,38 @@ func (d *schedulingDrill) task(name string) taskdispatch.Task {
 
 func (d *schedulingDrill) scrape(w *drillWorker) string {
 	d.t.Helper()
-	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Second)
+	return scrapeMetrics(d.ctx, d.t, w.metrics)
+}
+
+func scrapeMetrics(ctx context.Context, t *testing.T, address string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+w.metrics+"/metrics", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/metrics", nil)
 	if err != nil {
-		d.t.Fatal(err)
+		t.Fatal(err)
 	}
 	response, err := http.DefaultClient.Do(req)
 	if err != nil {
-		d.t.Fatal(err)
+		t.Fatal(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
-	if err != nil {
-		d.t.Fatal(err)
+	b, err := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
+	if err != nil || response.StatusCode != http.StatusOK || len(b) > 4<<20 {
+		t.Fatalf("scrape metrics: status=%d bytes=%d err=%v", response.StatusCode, len(b), err)
 	}
 	return string(b)
 }
 
 func (d *schedulingDrill) metric(w *drillWorker, name string, labels ...string) float64 {
 	d.t.Helper()
+	return metricSum(d.t, d.scrape(w), name, labels...)
+}
+
+func metricSum(t *testing.T, body, name string, labels ...string) float64 {
+	t.Helper()
 	value := 0.0
-	for _, line := range strings.Split(d.scrape(w), "\n") {
+	for _, line := range strings.Split(body, "\n") {
 		if !strings.HasPrefix(line, name+"{") && !strings.HasPrefix(line, name+" ") {
 			continue
 		}
@@ -634,7 +645,7 @@ func (d *schedulingDrill) metric(w *drillWorker, name string, labels ...string) 
 		fields := strings.Fields(line)
 		n, err := strconv.ParseFloat(fields[len(fields)-1], 64)
 		if err != nil {
-			d.t.Fatal(err)
+			t.Fatal(err)
 		}
 		value += n
 	}

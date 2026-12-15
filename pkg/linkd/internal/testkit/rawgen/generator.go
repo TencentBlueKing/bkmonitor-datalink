@@ -31,6 +31,8 @@ const (
 	ScenarioSeverityRotation ScenarioType = "severity_rotation"
 	// ScenarioCrossTenant 使用相同来源 alert_id 在两个租户各生成一条活动告警。
 	ScenarioCrossTenant ScenarioType = "cross_tenant"
+	// ScenarioMultilevel 同时触发两级，随后全级关闭并同级重开，最后恢复新告警。
+	ScenarioMultilevel ScenarioType = "multilevel"
 
 	defaultEventSourceID = "e2e-source"
 	defaultTenantPrefix  = "tenant-load"
@@ -44,6 +46,7 @@ var supportedScenarioTypes = []ScenarioType{
 	ScenarioClosed,
 	ScenarioSeverityRotation,
 	ScenarioCrossTenant,
+	ScenarioMultilevel,
 }
 
 // ScenarioType 标识一个会产生确定生命周期形态的测试场景。
@@ -286,10 +289,12 @@ func (c Config) maxRecordEstimate() (int, error) {
 			}
 			perScenario = c.MaxUpdates + 2
 		case ScenarioSeverityRotation:
-			if c.MaxUpdates > maxRecordCount-3 {
+			if c.MaxUpdates > maxRecordCount-4 {
 				return 0, fmt.Errorf("record count exceeds %d", maxRecordCount)
 			}
-			perScenario = c.MaxUpdates + 3
+			perScenario = c.MaxUpdates + 4
+		case ScenarioMultilevel:
+			perScenario = 3
 		case ScenarioCrossTenant:
 			perScenario = 2
 		}
@@ -373,6 +378,8 @@ func (g *generator) generateScenario(scenario ScenarioType, index int) ([]Record
 		return g.rotationScenario(index, tenantID, alertID, updates)
 	case ScenarioCrossTenant:
 		return g.crossTenantScenario(index, alertID)
+	case ScenarioMultilevel:
+		return g.multilevelScenario(index, tenantID, alertID)
 	default:
 		return nil, fmt.Errorf("unsupported scenario type %q", scenario)
 	}
@@ -490,12 +497,38 @@ func (g *generator) crossTenantScenario(index int, alertID string) ([]Record, er
 	return records, nil
 }
 
+func (g *generator) multilevelScenario(index int, tenantID, alertID string) ([]Record, error) {
+	// 先给低等级，再给高等级；第二条把全级关闭放在同级触发之后，验证两次选择均不依赖数组顺序。
+	opening, err := g.eventRecord(ScenarioMultilevel, index, tenantID, alertID, "warning", domain.EventActionTriggered, time.Time{},
+		domain.EventEvaluation{Severity: "critical", Action: domain.EventActionTriggered})
+	if err != nil {
+		return nil, err
+	}
+	reopen, err := g.eventRecord(ScenarioMultilevel, index, tenantID, alertID, "critical", domain.EventActionTriggered, time.Time{},
+		domain.EventEvaluation{Severity: domain.SeverityAll, Action: domain.EventActionClosed, ActionReason: "strategy_inactive"})
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := g.eventRecord(ScenarioMultilevel, index, tenantID, alertID, "critical", domain.EventActionResolved, time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	g.addExpectedAlert(tenantID, alertID, "critical", domain.AlertStatusClosed)
+	g.addExpectedAlert(tenantID, alertID, "critical", domain.AlertStatusRecovered)
+	g.expected.OperationCounts[domain.OperationKindTrigger] += 2
+	g.expected.OperationCounts[domain.OperationKindSuppress]++
+	g.expected.OperationCounts[domain.OperationKindClose]++
+	g.expected.OperationCounts[domain.OperationKindRecover]++
+	return []Record{opening, reopen, resolved}, nil
+}
+
 func (g *generator) eventRecord(
 	scenario ScenarioType,
 	scenarioIndex int,
 	tenantID, alertID, severity string,
 	action domain.EventAction,
 	startTime time.Time,
+	additional ...domain.EventEvaluation,
 ) (Record, error) {
 	g.eventCounter++
 	sourceEventID := fmt.Sprintf("load-event-%08d", g.eventCounter)
@@ -513,7 +546,7 @@ func (g *generator) eventRecord(
 		EventID:    sourceEventID, AlertID: alertID,
 		Title:       fmt.Sprintf("%s %s", scenario, action),
 		Content:     fmt.Sprintf("generated seed=%d event=%d", g.config.Seed, g.eventCounter),
-		Evaluations: []domain.EventEvaluation{{Severity: severity, Action: action}},
+		Evaluations: append([]domain.EventEvaluation{{Severity: severity, Action: action}}, additional...),
 		Values:      domain.EventValues{},
 		Dimensions: domain.DimensionMap{
 			"host":     domain.NewStringScalar(fmt.Sprintf("host-%04d", scenarioIndex)),

@@ -127,7 +127,8 @@ make check
 [`docs/guides/pm2.md`](docs/guides/pm2.md)。
 
 `cleaner`、`lifecycle` 和 `all-in-one` 都传播 Context 取消并执行有界排空。真实 MySQL、Elasticsearch、
-Redis 和 Kafka 集成验证由 `tests/e2e/allinone` 提供，需显式配置对应环境变量。
+Redis 和 Kafka 集成验证由 [all-in-one E2E](tests/e2e/allinone/README.md) 提供，需显式配置对应环境变量。
+[告警丰富负载测试](tests/e2e/allinone/README.md#告警丰富负载测试)可重复测量混合输入、同指纹积压、多等级重开和依赖降级。
 
 ## 容器镜像
 

@@ -15,7 +15,8 @@ storage:
     database: {{REDIS_DATABASE}}
 
 lifecycle:
-  concurrency: 4
+  concurrency: {{LIFECYCLE_CONCURRENCY}}
+  {{WRITE_BATCH}}
   process_timeout_seconds: 10
   retry_max_attempts: 3
   retry_max_elapsed_seconds: 15
@@ -27,7 +28,7 @@ lifecycle:
     read_block_milliseconds: 100
     claim_min_idle_seconds: 60
     max_batch_messages: 64
-    max_inflight_messages: 64
+    max_inflight_messages: {{SIGNAL_INFLIGHT}}
     max_message_bytes: 65536
   mailbox:
     key_prefix: {{LOCK_PREFIX}}:mailbox
@@ -36,8 +37,8 @@ lifecycle:
     backpressure:
       cache_ttl_seconds: 1
       query_timeout_seconds: 1
-      high_watermark: 256
-      low_watermark: 128
+      high_watermark: {{MAILBOX_HIGH}}
+      low_watermark: {{MAILBOX_LOW}}
   lock:
     key_prefix: {{LOCK_PREFIX}}
     ttl_seconds: 15
@@ -46,6 +47,7 @@ lifecycle:
     release_timeout_seconds: 3
 event_sources:
   - event_source_id: {{EVENT_SOURCE_ID}}
+    {{ENRICH}}
     hooks:
       - name: alert-kafka
         type: kafka
@@ -73,3 +75,5 @@ event_sources:
         consumer_group: {{CLEANER_GROUP}}
         security:
           protocol: plaintext
+
+{{TELEMETRY}}

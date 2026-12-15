@@ -33,6 +33,7 @@ func TestGenerateIsDeterministicAndMatchesScenarioSemantics(t *testing.T) {
 			ScenarioRecovered:        1,
 			ScenarioSeverityRotation: 1,
 			ScenarioCrossTenant:      1,
+			ScenarioMultilevel:       1,
 		},
 		DuplicateRecords: 1,
 		InvalidRecords:   1,
@@ -51,14 +52,14 @@ func TestGenerateIsDeterministicAndMatchesScenarioSemantics(t *testing.T) {
 	if !reflect.DeepEqual(first, second) {
 		t.Fatal("same seed generated different datasets")
 	}
-	if first.Expected.InputRecords != 12 || len(first.Expected.Alerts) != 5 {
+	if first.Expected.InputRecords != 15 || len(first.Expected.Alerts) != 7 {
 		t.Fatalf("generated counts = %#v", first.Expected)
 	}
 	wantOperations := map[domain.OperationKind]int{
-		domain.OperationKindTrigger:  5,
-		domain.OperationKindRecover:  1,
-		domain.OperationKindClose:    2,
-		domain.OperationKindSuppress: 3,
+		domain.OperationKindTrigger:  7,
+		domain.OperationKindRecover:  2,
+		domain.OperationKindClose:    3,
+		domain.OperationKindSuppress: 4,
 	}
 	if !reflect.DeepEqual(first.Expected.OperationCounts, wantOperations) {
 		t.Fatalf("operation counts = %v, want %v", first.Expected.OperationCounts, wantOperations)
@@ -85,7 +86,7 @@ func TestGenerateIsDeterministicAndMatchesScenarioSemantics(t *testing.T) {
 		}
 		seenEvents[raw.SourceEventID]++
 	}
-	if validRecords != 11 || invalidRecords != 1 {
+	if validRecords != 14 || invalidRecords != 1 {
 		t.Fatalf("valid/invalid records = %d/%d", validRecords, invalidRecords)
 	}
 	duplicates := 0
@@ -170,5 +171,16 @@ func TestLoadConfigRejectsUnknownFields(t *testing.T) {
 	}
 	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("LoadConfig() error = %v, want unknown field", err)
+	}
+}
+
+func TestRotationRecordBudget(t *testing.T) {
+	cfg := Config{Counts: map[ScenarioType]int{ScenarioSeverityRotation: 1}, MaxUpdates: maxRecordCount - 4}
+	if n, err := cfg.maxRecordEstimate(); err != nil || n != maxRecordCount {
+		t.Fatalf("rotation limit: %d %v", n, err)
+	}
+	cfg.DuplicateRecords = 1
+	if _, err := cfg.maxRecordEstimate(); err == nil {
+		t.Fatal("accepted rotation over record limit")
 	}
 }

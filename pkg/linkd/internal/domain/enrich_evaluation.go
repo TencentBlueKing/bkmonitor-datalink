@@ -12,6 +12,7 @@ package domain
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"linkd/internal/jsonpath"
 )
@@ -44,33 +45,57 @@ func NewEnrichEvaluation(source *Event, evaluation EventEvaluation) (*EnrichEval
 	if err != nil {
 		return nil, err
 	}
-	document := make(map[string]any, len(original))
-	for k, v := range original {
-		document[k] = v
+	return newEventEvaluation(source, evaluation, original)
+}
+
+// ForGrade 为同一 Event 的另一个等级创建独立工作对象。只共享只读来源分支，
+// 不继承当前等级的已应用补丁、标签、撤销记录或冻结结果。
+func (s *EnrichEvaluation) ForGrade(evaluation EventEvaluation) (*EnrichEvaluation, error) {
+	if s.source == nil {
+		return nil, fmt.Errorf("evaluation has no source Event")
 	}
+	grade, err := jsonpath.Native(evaluationFields(evaluation))
+	if err != nil {
+		return nil, err
+	}
+	original := maps.Clone(s.original)
+	original["evaluation"] = grade
+	return newEventEvaluation(s.source, evaluation, original)
+}
+
+func newEventEvaluation(source *Event, evaluation EventEvaluation, original map[string]any) (*EnrichEvaluation, error) {
+	document := maps.Clone(original)
 	// 只有白名单允许修改的集合需要隔离；其他来源分支只读共享。
 	for _, k := range []string{"labels", "extra_data"} {
 		document[k] = jsonpath.Clone(original[k])
 	}
-	s, err := newEnrichEvaluation(original, document)
+	s, err := newEnrichEvaluation(document)
 	if err != nil {
 		return nil, err
 	}
-	s.source, s.evaluation = source, evaluation
+	s.source, s.evaluation, s.original = source, evaluation, original
 	return s, nil
 }
 
 // NewEnrichDocumentEvaluation 为独立规则执行/预览创建隔离工作对象。
 func NewEnrichDocumentEvaluation(original, current map[string]any) (*EnrichEvaluation, error) {
-	return newEnrichEvaluation(jsonpath.Clone(original).(map[string]any), jsonpath.Clone(current).(map[string]any))
-}
-
-func newEnrichEvaluation(original, document map[string]any) (*EnrichEvaluation, error) {
+	// 独立预览的 current 可能已经修改。按实际查询的副本计量，
+	// Clone 会将有类型的 nil 切片、映射展开为空容器。
+	original = jsonpath.Clone(original).(map[string]any)
 	m, err := jsonpath.Measure(original)
 	if err != nil {
 		return nil, err
 	}
-	s := &EnrichEvaluation{original: original, document: document, originalMeasure: m, roots: map[string]jsonpath.Measurement{}, labels: DimensionMap{}}
+	s, err := newEnrichEvaluation(jsonpath.Clone(current).(map[string]any))
+	if err != nil {
+		return nil, err
+	}
+	s.original, s.originalMeasure = original, m
+	return s, nil
+}
+
+func newEnrichEvaluation(document map[string]any) (*EnrichEvaluation, error) {
+	s := &EnrichEvaluation{document: document, roots: make(map[string]jsonpath.Measurement, len(document)), labels: DimensionMap{}}
 	s.title, _ = document["title"].(string)
 	s.content, _ = document["content"].(string)
 	s.subjectName, _ = document["subject_name"].(string)
@@ -90,7 +115,10 @@ func newEnrichEvaluation(original, document map[string]any) (*EnrichEvaluation, 
 		}
 		s.roots[key] = measured
 	}
-	if err := s.Measurement().Check(); err != nil {
+	// 初始工作视图只深拷贝了可写分支，按根字段合计即可取得原始预算，
+	// 避免再次遍历 source_raw_data。独立预览随后替换为单独计量的原始预算。
+	s.originalMeasure = s.Measurement()
+	if err := s.originalMeasure.Check(); err != nil {
 		return nil, err
 	}
 	return s, nil

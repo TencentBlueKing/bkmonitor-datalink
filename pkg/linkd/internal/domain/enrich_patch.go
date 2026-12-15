@@ -81,49 +81,54 @@ func validateEnrichParts(parts []any) error {
 
 // Validate 检查补丁结构与目标值，不依赖 Alert 生命周期状态。
 func (p EnrichPatch) Validate() error {
+	_, _, err := p.decode()
+	return err
+}
+
+// 回放复用检查时解析的目标和值，避免重复编译 JSONPath 和解码 JSON。
+// 与运行期赋值不同，回放保留已有的文本内容和数字精度。
+func (p EnrichPatch) decode() (jsonpath.Target, any, error) {
 	if p.Op != "set" {
-		return fmt.Errorf("unsupported enrich patch operation %q", p.Op)
+		return jsonpath.Target{}, nil, fmt.Errorf("unsupported enrich patch operation %q", p.Op)
 	}
-	if err := ValidateEnrichTarget(p.Path); err != nil {
-		return err
+	target, err := jsonpath.ParseTarget(p.Path)
+	if err != nil {
+		return jsonpath.Target{}, nil, err
 	}
-	if len(p.Value) == 0 || !json.Valid(p.Value) {
-		return fmt.Errorf("patch value must be present JSON")
+	parts := target.Parts()
+	if err := validateEnrichParts(parts); err != nil {
+		return jsonpath.Target{}, nil, err
 	}
-	t, _ := jsonpath.ParseTarget(p.Path)
-	parts := t.Parts()
-	var value any
-	decoder := json.NewDecoder(bytes.NewReader(p.Value))
-	decoder.UseNumber()
-	if err := decoder.Decode(&value); err != nil {
-		return err
+	if len(p.Value) == 0 {
+		return jsonpath.Target{}, nil, fmt.Errorf("patch value must be present JSON")
 	}
-	if err := jsonpath.ValidateTree(value); err != nil {
-		return err
+	value, err := jsonpath.Native(p.Value)
+	if err != nil {
+		return jsonpath.Target{}, nil, err
 	}
 	switch parts[0] {
 	case "title", "content", "subject_name":
 		text, ok := value.(string)
 		if !ok {
-			return fmt.Errorf("text patch must be a string")
+			return jsonpath.Target{}, nil, fmt.Errorf("text patch must be a string")
 		}
 		limit := 1 << 20
 		if parts[0] != "content" {
 			limit = DisplayTextMaxChars * 4
 		}
 		if len(text) > limit {
-			return fmt.Errorf("text patch exceeds field limit")
+			return jsonpath.Target{}, nil, fmt.Errorf("text patch exceeds field limit")
 		}
 	case "labels":
-		var scalar Scalar
-		if err := json.Unmarshal(p.Value, &scalar); err != nil {
-			return err
+		scalar, err := ScalarFromValue(value)
+		if err != nil {
+			return jsonpath.Target{}, nil, err
 		}
 		if err := (DimensionMap{parts[1].(string): scalar}).Validate(); err != nil {
-			return err
+			return jsonpath.Target{}, nil, err
 		}
 	}
-	return nil
+	return target, value, nil
 }
 
 // AlertDocument 创建用于规则和预览的隔离 JSON 文档；历史丰富不作为新一轮输入。
@@ -155,14 +160,8 @@ func ApplyEnrichPatches(original map[string]any, patches []EnrichPatch) (map[str
 	}
 	result := jsonpath.Clone(original).(map[string]any)
 	for _, p := range patches {
-		if err := p.Validate(); err != nil {
-			return nil, err
-		}
-		t, _ := jsonpath.ParseTarget(p.Path)
-		var v any
-		d := json.NewDecoder(bytes.NewReader(p.Value))
-		d.UseNumber()
-		if err := d.Decode(&v); err != nil {
+		t, v, err := p.decode()
+		if err != nil {
 			return nil, err
 		}
 		if err := t.Set(result, v); err != nil {
@@ -186,7 +185,7 @@ func EventDocument(event Event, evaluation EventEvaluation) (map[string]any, err
 		"subject_system": event.SubjectSystem, "subject_type": event.SubjectType, "subject_id": event.SubjectID, "subject_name": event.SubjectName,
 		"occurred_at": event.OccurredAt, "produced_at": event.ProducedAt, "received_at": event.ReceivedAt, "create_at": event.CreateAt,
 		"source_event_id": event.SourceEventID, "source_alert_id": event.SourceAlertID, "labels": event.Labels,
-		"evaluation": map[string]any{"severity": evaluation.Severity, "action": string(evaluation.Action), "action_reason": evaluation.ActionReason},
+		"evaluation": evaluationFields(evaluation),
 	}
 	if event.MergeOrigin != nil {
 		fields["merge_origin"] = event.MergeOrigin
@@ -208,4 +207,8 @@ func EventDocument(event Event, evaluation EventEvaluation) (map[string]any, err
 		}
 	}
 	return document, nil
+}
+
+func evaluationFields(evaluation EventEvaluation) map[string]any {
+	return map[string]any{"severity": evaluation.Severity, "action": string(evaluation.Action), "action_reason": evaluation.ActionReason}
 }

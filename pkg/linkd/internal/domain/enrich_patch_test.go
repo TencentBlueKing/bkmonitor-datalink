@@ -44,3 +44,31 @@ func TestEnrichPatchIsolationAndProtectedFields(t *testing.T) {
 		t.Fatal("partial commit")
 	}
 }
+
+func TestApplyEnrichPatchesPreservesJSONAndRejectsInvalidValues(t *testing.T) {
+	input := map[string]any{"extra_data": map[string]any{}}
+	patch := EnrichPatch{Op: "set", Path: "$.extra_data.n", Value: json.RawMessage("9007199254740993")}
+	out, err := ApplyEnrichPatches(input, []EnrichPatch{patch, {Op: "set", Path: "$.extra_data.empty", Value: json.RawMessage("null")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := out["extra_data"].(map[string]any)
+	if value, ok := fields["empty"]; !ok || value != nil || fields["n"] != json.Number("9007199254740993") {
+		t.Fatalf("changed JSON semantics: %v", fields)
+	}
+	for _, bad := range []EnrichPatch{
+		{Op: "set", Path: "$.extra_data.x", Value: json.RawMessage("1 2")},
+		{Op: "set", Path: "$.labels.x", Value: json.RawMessage("[]")},
+		{Op: "set", Path: "$.title", Value: json.RawMessage("false")},
+		{Op: "set", Path: "$.event_id", Value: json.RawMessage(`"new"`)},
+		{Op: "set", Path: "$.extra_data[*]", Value: json.RawMessage("null")},
+		{Op: "delete", Path: "$.extra_data.n", Value: json.RawMessage("1")},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("validated invalid patch to %s", bad.Path)
+		}
+		if _, err := ApplyEnrichPatches(input, []EnrichPatch{patch, bad}); err == nil || len(input["extra_data"].(map[string]any)) != 0 {
+			t.Fatalf("invalid or partial write to %s", bad.Path)
+		}
+	}
+}

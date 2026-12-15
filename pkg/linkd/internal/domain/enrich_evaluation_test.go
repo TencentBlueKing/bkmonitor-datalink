@@ -126,3 +126,54 @@ func TestEvaluationViewCacheIsBoundToSavedPayload(t *testing.T) {
 		t.Fatal("reused another tenant's view")
 	}
 }
+
+func TestEvaluationOriginalAndCurrentBudgets(t *testing.T) {
+	grade := EventEvaluation{Severity: "warning", Action: EventActionTriggered}
+	source := Event{Evaluations: []EventEvaluation{grade}, SourceRawData: JSONObject{
+		"nested": json.RawMessage(`{"key":["<>&",9007199254740993,null]}`),
+	}}
+	state, err := NewEnrichEvaluation(&source, grade)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := jsonpath.Measure(state.OriginalDocument())
+	if err != nil || state.Measurement() != before {
+		t.Fatalf("initial measurement: %v %v %v", state.Measurement(), before, err)
+	}
+	if err := state.Apply([]EnrichAssignment{assignmentForTest(t, "$.content", strings.Repeat("x", 600<<10))}); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]any{"original": state.OriginalDocument(), "event": state.Document()}
+	if err := state.ValidateEnvironment(env); err != nil {
+		t.Fatalf("counted updated content twice: %v", err)
+	}
+	env["lookup"] = strings.Repeat("y", 500<<10)
+	if err := state.ValidateEnvironment(env); err == nil {
+		t.Fatal("accepted oversized combined environment")
+	}
+
+	// 预览传入的两个视图可能本来就不同，不能沿用当前视图的计量。
+	original := map[string]any{"content": strings.Repeat("x", 600<<10), "items": []any(nil)}
+	current := map[string]any{"title": "short"}
+	preview, err := NewEnrichDocumentEvaluation(original, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preview.ValidateEnvironment(map[string]any{"original": original, "event": current, "lookup": env["lookup"]}); err == nil {
+		t.Fatal("underestimated original preview document")
+	}
+	// 预览副本中 nil 切片会展开为空数组，预算应按规则真正看到的视图计量。
+	exact := map[string]any{"original": preview.OriginalDocument(), "event": preview.Document(), "lookup": ""}
+	measured, err := jsonpath.Measure(exact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact["lookup"] = strings.Repeat("x", (1<<20)-measured.Bytes)
+	if err := preview.ValidateEnvironment(exact); err != nil {
+		t.Fatalf("rejected exact preview budget: %v", err)
+	}
+	source.SourceRawData["nested"] = json.RawMessage(`{"key":"` + strings.Repeat("x", 1<<20) + `"}`)
+	if _, err := NewEnrichEvaluation(&source, grade); err == nil {
+		t.Fatal("accepted oversized source document")
+	}
+}

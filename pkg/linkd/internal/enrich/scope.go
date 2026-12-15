@@ -293,6 +293,8 @@ type Scope struct {
 
 // requestCache 只在一条 Event 的串行 evaluation 之间共享，不跨 Event 或并发链复用。
 type requestCache struct {
+	// 仅供同一 Event 串行创建下一等级的工作视图，复用已解码的只读来源。
+	firstEvaluation *domain.EnrichEvaluation
 	strategyOnce    sync.Once
 	strategy        strategyResult
 	businessOnce    sync.Once
@@ -786,14 +788,17 @@ func (s *Scope) RuleSources() custom.Sources {
 
 // EvaluationState 返回本等级唯一工作对象，首次需要查询或修改时才建立动态视图。
 func (s *Scope) EvaluationState() (*domain.EnrichEvaluation, error) {
-	if s.state == nil {
-		state, err := domain.NewEnrichEvaluation(s.original, s.evaluation)
-		if err != nil {
-			return nil, err
-		}
-		s.state = state
+	if s.state != nil {
+		return s.state, nil
 	}
-	return s.state, nil
+	var err error
+	if s.firstEvaluation == nil {
+		s.state, err = domain.NewEnrichEvaluation(s.original, s.evaluation)
+		s.firstEvaluation = s.state
+	} else {
+		s.state, err = s.firstEvaluation.ForGrade(s.evaluation)
+	}
+	return s.state, err
 }
 
 // Facts 供受控内置 Processor 只读访问原始事实；需要修改的调用方使用 Event 的隔离副本。

@@ -152,3 +152,42 @@ func TestEvaluationRuntimeRollsBackRejectedProcessor(t *testing.T) {
 		})
 	}
 }
+
+func TestMultiGradeKeepsOriginalAndIsolatesNestedWrites(t *testing.T) {
+	event := testAlert()
+	event.Evaluations = append(event.Evaluations, domain.EventEvaluation{Severity: "critical", Action: domain.EventActionResolved, ActionReason: "recovered"})
+	event.SourceRawData["payload"] = json.RawMessage(`{"n":9007199254740993}`)
+	first := &testProcessor{name: "fields", fn: func(_ context.Context, scope *Scope) (ProcessorResult, error) {
+		state, err := scope.EvaluationState()
+		if err != nil {
+			return ProcessorResult{}, err
+		}
+		grade := scope.Evaluation()
+		for _, doc := range []map[string]any{state.Document(), state.OriginalDocument()} {
+			view := doc["evaluation"].(map[string]any)
+			if view["severity"] != grade.Severity || view["action"] != string(grade.Action) || view["action_reason"] != grade.ActionReason {
+				t.Fatalf("wrong grade: %v", view)
+			}
+			if doc["extra_data"].(map[string]any)["nested"].(map[string]any)["value"] != json.Number("1") || doc["labels"].(map[string]any)["grade"] != nil {
+				t.Fatal("previous grade leaked")
+			}
+		}
+		return ProcessorResult{Status: domain.EnrichStatusSucceeded, RuntimePatches: []domain.EnrichAssignment{
+			runtimeAssignment(t, "$.extra_data.nested.value", grade.Severity), runtimeAssignment(t, "$.labels.grade", grade.Severity),
+		}}, nil
+	}}
+	chain, err := NewChain([]Processor{first}, Sources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := chain.Enrich(t.Context(), Input{Event: event})
+	if err != nil || result.Status != domain.EnrichStatusSucceeded || len(result.Evaluations) != 2 {
+		t.Fatalf("status=%s err=%v", result.Status, err)
+	}
+	for severity, state := range result.Evaluations {
+		doc := state.Document()
+		if doc["labels"].(map[string]any)["grade"] != severity || doc["extra_data"].(map[string]any)["nested"].(map[string]any)["value"] != severity {
+			t.Fatalf("grade %s overwritten", severity)
+		}
+	}
+}

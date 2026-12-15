@@ -68,8 +68,34 @@ func TestMetricLastModifyTime(t *testing.T) {
 	}
 	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(int64(1)))
 	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(1.5))
-	require.Equal(t, time.Unix(maxSecond, 0), metricLastModifyTime(int64(maxSecond)))
-	require.Equal(t, time.Unix(maxSecond, 0), metricLastModifyTime(float64(maxSecond)+0.5))
+}
+
+func TestMetricLastModifyTimeUpperBound(t *testing.T) {
+	const maxUTC int64 = 253402300799
+	for _, tc := range []struct {
+		zone *time.Location
+		max  int64
+	}{
+		{time.UTC, maxUTC},
+		{time.FixedZone("UTC+8", 8*3600), maxUTC - 8*3600},
+		{time.FixedZone("UTC-8", -8*3600), maxUTC},
+	} {
+		t.Run(tc.zone.String(), func(t *testing.T) {
+			original := time.Local
+			time.Local = tc.zone
+			t.Cleanup(func() { time.Local = original })
+
+			for _, value := range []any{tc.max, float64(tc.max) + 0.5} {
+				require.Equal(t, time.Unix(tc.max, 0), metricLastModifyTime(value))
+			}
+			for _, value := range []any{tc.max + 1, float64(tc.max + 1)} {
+				before := time.Now().Truncate(time.Second)
+				got := metricLastModifyTime(value)
+				require.WithinRange(t, got, before, time.Now().Truncate(time.Second))
+				require.Zero(t, got.Nanosecond())
+			}
+		})
+	}
 }
 
 func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {

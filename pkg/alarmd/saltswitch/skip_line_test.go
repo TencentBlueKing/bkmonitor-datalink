@@ -48,7 +48,7 @@ func TestASkippedRoundSaysTheTableSwitchoverAndReadThatSkippedIt(t *testing.T) {
 			query      execution.QueryPlanFacts
 			start, end int64
 		}{planA: {test.query, -120, -60}})
-		skips.PlanSkips(context.Background(), execution.EvaluationTime(slot), frozen)
+		skips.PlanSkips(context.Background(), execution.EvaluationTime(slot), frozen, true)
 		if !reflect.DeepEqual(said, test.want) {
 			t.Errorf("%s: said %+v, want %+v", test.name, said, test.want)
 		}

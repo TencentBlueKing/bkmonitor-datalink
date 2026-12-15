@@ -223,12 +223,12 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 		return earlyNotWritten(observability.RealtimeEarlyPlanRevised), nil
 	}
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCausePeriodSlot, err)
 	}
 	read := &earlyRead{judge: judge, plan: point.Plan, series: execution.SeriesIdentityDigest(request.Record.DimensionIdentity.Digest)}
 	completion, err := judge.config.Delivery.DeliverEarly(ctx, slot.contract, slot.plan, point, read)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseDelivery, err)
 	}
 	header := read.header
 	due, found := duePlanOf(header.DuePlans, point.Plan)
@@ -237,7 +237,7 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	}
 	revision, err := realtimeperiod.HeldRevision(due.CompiledPlan)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseRevision, err)
 	}
 	if revision != point.Held.Revision {
 		return earlyNotWritten(observability.RealtimeEarlyPlanRevised), nil
@@ -254,7 +254,7 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
 	completionBindings, err := checkedCompletionBindings(&read.prepared, evaluationTime, physical, completion.CompletionBindings, nil)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseBindings, err)
 	}
 	reader := seriesInputReader{prepared: &read.prepared, streamed: read.streamed, evaluation: evaluationTime, attemptNo: read.attemptNo}
 	// Its streamed bindings whole against a query read short of whole are
@@ -262,26 +262,27 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	// PARTIAL as it settled them (complete).
 	inputs, err := reader.seriesInputs(due, read.series, physical, completionBindings, completion.PhysicalQueries)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseInputs, err)
 	}
 	var bindings []execution.NamedInputBinding
 	for _, input := range inputs {
 		bindings = append(bindings, input.Inputs...)
 	}
 	if len(inputs) == 0 || len(primaryIncompleteIn(bindings)) != 0 {
-		return realtimeperiod.EarlyVerdict{}, errors.New("alarmd worker: an early point's inputs are not whole")
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseInputs,
+			errors.New("alarmd worker: an early point's inputs are not whole"))
 	}
 	ports := judge.coordinator.ports
 	settled, err := judge.activationSettled(ctx, header, due)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseActivation, err)
 	}
 	if !settled.settled {
 		return earlyNotWritten(observability.RealtimeEarlyActivationNotSettled), nil
 	}
 	item, err := seriesStateItem(header.Contract, due, read.series, false)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseStateItem, err)
 	}
 	stateRequest := execution.StatePreflightRequest{Contract: header.Contract, Items: []execution.StatePreflightItem{item}, Unwitnessed: true}
 	loaded, err := ports.State.LoadRuntime(ctx, stateRequest)
@@ -302,17 +303,19 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	decision := judge.config.Now().Unix()
 	effective, err := PrepareEffectiveTimeFacts(ctx, header, ports.EffectiveTime, decision)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, fmt.Errorf("alarmd worker: prepare an early point's EffectiveTime facts: %w", err)
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEffectiveTime,
+			fmt.Errorf("alarmd worker: prepare an early point's EffectiveTime facts: %w", err))
 	}
 	evaluationHeader, _, err := seriesEvaluationHeader(ctx, header, ports.EffectiveTime, effective, decision,
 		[]execution.StatePreflightItem{item}, inputs[0].Kind)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation, err)
 	}
 	for _, binding := range bindings {
 		if binding.Dataset != nil {
 			if _, err := binding.Dataset.MaterializeRecordIDs(); err != nil {
-				return realtimeperiod.EarlyVerdict{}, fmt.Errorf("alarmd worker: derive an early point's record ids: %w", err)
+				return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation,
+					fmt.Errorf("alarmd worker: derive an early point's record ids: %w", err))
 			}
 		}
 	}
@@ -320,13 +323,13 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 		settled.gaps, read.hostOverlay, primaryNamedOutputs(completionNamedOutputs(completion), inputs))
 	judged, err := judge.config.Evaluator.JudgeEarly(ctx, evaluated, openNotCommitted(request.Open, view))
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, err
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation, err)
 	}
 	switch judged.Result {
 	case evaluation.EarlyAbnormal:
 		event, err := earlyAbnormalEvent(judged.Plan)
 		if err != nil {
-			return realtimeperiod.EarlyVerdict{}, err
+			return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvent, err)
 		}
 		return realtimeperiod.EarlyVerdict{Event: &event}, nil
 	case evaluation.EarlyDeferredOpenPeriod:
@@ -334,9 +337,14 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	case evaluation.EarlyNotAbnormal:
 		return earlyNotWritten(observability.RealtimeEarlyNotAbnormal), nil
 	default:
-		return realtimeperiod.EarlyVerdict{}, fmt.Errorf("alarmd worker: an early judgement came to %q", judged.Result)
+		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation,
+			fmt.Errorf("alarmd worker: an early judgement came to %q", judged.Result))
 	}
 }
+
+// earlyStep names err as the failure of the early judgement's step cause
+// (realtimeperiod.EarlyStepFailed), which the writer counts the point under.
+func earlyStep(cause string, err error) error { return realtimeperiod.EarlyStepFailed(cause, err) }
 
 // periodSlot is the Slot that reads the group's period starting at start:
 // read once a period, the group's latest asked of kept.

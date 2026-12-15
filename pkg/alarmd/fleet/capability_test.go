@@ -118,8 +118,8 @@ func TestTheMostSevereOutcomeWinsWithinAnArea(t *testing.T) {
 // without the realtime path does not have every REAL_TIME item on a line that asks its owner to act (016 section 5.4).
 func TestEveryReasonARealtimeItemIsPolledForIsAPartialSourceCellThatAsksNothing(t *testing.T) {
 	reasons := controlplane.RealtimePolledReasons()
-	if len(reasons) != 10 {
-		t.Fatalf("%d reasons a REAL_TIME item is polled for, want the ten of 016 section 5.4", len(reasons))
+	if len(reasons) != 12 {
+		t.Fatalf("%d reasons a REAL_TIME item is polled for, want the twelve of 016 sections 5.4 and 5.6", len(reasons))
 	}
 	for _, reason := range reasons {
 		class, known := ClassifyCapability(dispositionConfigNoted, reason, "PLAN")

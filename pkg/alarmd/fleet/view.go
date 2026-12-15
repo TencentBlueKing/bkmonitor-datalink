@@ -43,6 +43,9 @@ const (
 	HealthHealthy Health = "HEALTHY"
 )
 
+// Healths is every Health a view can carry.
+var Healths = []Health{HealthHealthy, HealthDegraded, HealthUnknown}
+
 // GapKind classifies why part of the deployment is unaccounted for.
 type GapKind string
 
@@ -2442,6 +2445,10 @@ type RebalanceFacts struct {
 	// 3e).
 	CapabilityHeld       int                                  `json:"capability_held,omitempty"`
 	CapabilityHeldSample []observability.CapabilityHeldSample `json:"capability_held_sample,omitempty"`
+	// Refused is the candidates the count correction looked at and did not
+	// move, by reason (scheduler.RebalanceRefusedReasons): why a round past
+	// the stop spread planned no move.
+	Refused map[string]int `json:"refused,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7): each judged Worker's sum of its Query Groups' per-Slot
 	// retained-byte peaks, who was over the share, and what moved for it.
@@ -2468,6 +2475,27 @@ type RealtimeInputFacts struct {
 	Admitted bool     `json:"admitted"`
 	Ready    int      `json:"ready"`
 	Unaware  []string `json:"unaware,omitempty"`
+	// DecodeFailing are the topics the Leader holds to polling as failing
+	// to decode, or has let back after their hold to be read in process
+	// again (016 section 5.6, REALTIME_DECODE_FAILING), by cluster and topic.
+	DecodeFailing []RealtimeDecodeFailingFacts `json:"decode_failing,omitempty"`
+}
+
+// RealtimeDecodeFailingFacts is a topic held to polling as failing to
+// decode: the reason and the workers of its latest reports, since when it
+// has failed, when its hold began and ends, the hold, how many times it
+// was let back and failed again, and while let back, since when.
+type RealtimeDecodeFailingFacts struct {
+	Cluster     string     `json:"cluster"`
+	Topic       string     `json:"topic"`
+	Reason      string     `json:"reason,omitempty"`
+	Workers     []string   `json:"workers,omitempty"`
+	Since       time.Time  `json:"since"`
+	HeldAt      time.Time  `json:"held_at"`
+	Until       time.Time  `json:"until"`
+	HoldSeconds float64    `json:"hold_seconds"`
+	Retries     int        `json:"retries"`
+	LetBackAt   *time.Time `json:"let_back_at,omitempty"`
 }
 
 // ShardAwareFacts is the Leader's split gate for the page.

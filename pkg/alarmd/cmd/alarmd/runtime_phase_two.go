@@ -38,6 +38,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
 	httpservice "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/service/http"
@@ -450,6 +451,14 @@ type phaseTwoControlRefreshResult struct {
 	// PieceSplits are the realtime Query Groups the round's publication split
 	// into more pieces (controlplane.SourceRefreshResult.PieceSplits).
 	PieceSplits []controlplane.RealtimePieceSplit
+	// SaltModes is how the round's publication split each realtime Query Group by salt or by series hash
+	// (controlplane.SourceRefreshResult.SaltModes), and Published whether the round published at all: a round that
+	// did not leaves the last publication's standing.
+	SaltModes []controlplane.RealtimeSaltMode
+	Published bool
+	// SaltSwitchovers is what the Leader's read of the tables' salt switchovers said this round (saltswitch.Health):
+	// the ones open past an hour and the records refused. Nil where the round read none.
+	SaltSwitchovers *saltswitch.Health
 	// ChangeSignalPresent and ChangeSignalAgeSeconds are the source's change
 	// marker as the round read it, delivered with the composition so the
 	// fleet can say how old the writer's content is beside what it withheld.
@@ -692,6 +701,15 @@ type phaseTwoWorkerBundleDependencies struct {
 	// nil on a worker that reads none. RealtimeForget drops what the query port knows of a group let go of.
 	RealtimeHoldings phaseTwoRealtimeHoldings
 	RealtimeForget   func(execution.QueryGroupIdentity)
+	// RealtimeDecodeFailing is the realtime topics this worker reads failing to decode, as its registration names them;
+	// nil on a worker that reads none.
+	RealtimeDecodeFailing func() []ownership.RealtimeDecodeFailing
+	// RealtimeSalt is what this worker read of each realtime topic, as its registration names it; nil on a worker
+	// that reads none.
+	RealtimeSalt func() []ownership.RealtimeSaltReading
+	// RealtimeMetricFields is the fields of each host basic topic this worker reads as a metric, as its registration
+	// names them; nil on a worker that reads none.
+	RealtimeMetricFields func() []ownership.RealtimeMetricFields
 	// FrozenPlans resolves a Slot contract to its Plans, the worker's own
 	// (newProductionFrozenExecution): what FrozenPlanAt answers a Slot peeked
 	// ahead of its Runner with, observing no freeze (016 B5, B6).
@@ -3207,6 +3225,15 @@ func (bundle *phaseTwoWorkerBundle) register(ctx context.Context, readiness owne
 		return err
 	}
 	registration.Declined = bundle.declinedRegistration()
+	if failing := bundle.dependencies.RealtimeDecodeFailing; failing != nil {
+		registration.RealtimeDecodeFailing = failing()
+	}
+	if salt := bundle.dependencies.RealtimeSalt; salt != nil {
+		registration.RealtimeSalt = salt()
+	}
+	if fields := bundle.dependencies.RealtimeMetricFields; fields != nil {
+		registration.RealtimeMetricFields = fields()
+	}
 	registration.UnreadableTimelines, registration.UnreadableTimelinesTotal = bundle.unreadableTimelinesRegistration()
 	if err := bundle.dependencies.Ownership.RegisterWorker(ctx, registration); err != nil {
 		return fmt.Errorf("phase-two register worker as %s: %w", readiness, err)
@@ -3305,13 +3332,19 @@ func phaseTwoWorkerRegistration(
 // (series-hash-pieces.v1, 016 B9 section 11, item 4) and judges absence
 // across the pieces of a split (cross-piece-no-data.v1, section 6.2): the
 // groups split by series hash are realtime groups, and its pieces' records
-// are kept in the execution store every worker has.
+// are kept in the execution store every worker has. It reads a host basic
+// table's channel too (realtime-basereport.v1, 016 section 5.6), and a group
+// split by salt (salt-pieces.v1, 016 section 4): it claims a piece's points by
+// their rows' salt, reads the partitions its pieces' salts are written to,
+// and carries a piece's state between series hash and salt pieces. A Leader
+// splits a group by salt only while every ready worker declares it, and only
+// a table salted long enough (controlplane's salt mode).
 func phaseTwoWorkerCapabilities(cfg config.Config) []string {
 	capabilities := []string{ownership.CapabilityContentScope, ownership.CapabilityShardAware, ownership.CapabilitySegmentSkip,
 		ownership.CapabilitySegmentSkipNoData, ownership.CapabilityMultiDetect, ownership.CapabilityViewAssignment}
 	if cfg.PhaseTwo.RealtimeInput.Configured() {
 		capabilities = append(capabilities, ownership.CapabilityRealtimeInput, ownership.CapabilitySeriesHashPieces,
-			ownership.CapabilityCrossPieceNoData)
+			ownership.CapabilityCrossPieceNoData, ownership.CapabilityRealtimeBasereport, ownership.CapabilitySaltPieces)
 	}
 	return capabilities
 }

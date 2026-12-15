@@ -57,6 +57,10 @@ type RealtimeInputFacts struct {
 	// PeriodSeconds is the period one Slot of the group is
 	// (RealtimePeriodSeconds).
 	PeriodSeconds uint32
+	// Partitions is the topic's partitions, P, for a group split by salt (016 section 4): what each of its pieces reads
+	// the partitions of (SaltPartitions). Zero for every other group, and left out of its encoding, so a group that is
+	// not split by salt keeps its identity whatever the topic's partitions.
+	Partitions int32 `json:",omitempty"`
 	// The metrics the group references are not here: they are its Plans'
 	// own (EvaluationPlanV2.Realtime.Metric), and change with every item
 	// added or removed, which would move the group's revision with them.
@@ -72,6 +76,8 @@ func (facts RealtimeInputFacts) Validate() error {
 		return fmt.Errorf("alarmd execution: realtime source kind %q is not one of %v", facts.SourceKind, contract.RealtimeSourceKinds())
 	case facts.PeriodSeconds != RealtimePeriodSeconds:
 		return fmt.Errorf("alarmd execution: realtime period %d s, want %d s", facts.PeriodSeconds, RealtimePeriodSeconds)
+	case facts.Partitions < 0:
+		return fmt.Errorf("alarmd execution: realtime topic of %d partitions", facts.Partitions)
 	}
 	return nil
 }

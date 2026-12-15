@@ -24,7 +24,7 @@ import (
 // skipEvery skips every due Plan of a Slot for a salt switchover.
 type skipEvery struct{}
 
-func (skipEvery) PlanSkips(_ context.Context, _ execution.EvaluationTime, frozen access.FrozenPlan,
+func (skipEvery) PlanSkips(_ context.Context, _ execution.EvaluationTime, frozen access.FrozenPlan, _ bool,
 ) map[execution.PlanIdentity]execution.ReasonCode {
 	skips := map[execution.PlanIdentity]execution.ReasonCode{}
 	for _, due := range frozen.DuePlans {

@@ -18,10 +18,8 @@ import (
 )
 
 // Lateness is L, what a partition's watermark stays behind the latest event
-// time it read (016 section 3.3): the pause a rule change
-// makes, 11.7 s at most measured, the Databus' p99 of 2.2 s and the
-// collector's p99 of 4.7 s, about 19 s, and room besides.
-const Lateness = 30 * time.Second
+// time it read (realtimeinput.Lateness, 016 section 3.3).
+const Lateness = realtimeinput.Lateness
 
 // ClockLag is Lmax: past its end and L by this, a period whose watermark has
 // not come closes by the clock, read PARTIAL, rather than waiting on a
@@ -37,6 +35,10 @@ const (
 	// PeriodPartialCoverageGap: a partition no longer holds some of its data
 	// (realtimeinput.CoverageGap).
 	PeriodPartialCoverageGap = "coverage_gap"
+	// PeriodPartialDecodeFailed: a message of a partition that could not be
+	// decoded may have held some of the period's points (a decode gap of it,
+	// realtimeinput.PartitionProgress.DecodeGaps).
+	PeriodPartialDecodeFailed = "decode_failed"
 )
 
 // Closing is whether a period may close now, why it is read PARTIAL when it
@@ -61,8 +63,11 @@ func PeriodClosing(partitions map[int32]realtimeinput.PartitionProgress, known b
 	switch {
 	case watermarkPassed(partitions, known, end, now):
 		closing.Closed = true
-		if coverageGapWithin(partitions, start, end) {
+		switch {
+		case coverageGapWithin(partitions, start, end):
 			closing.Partial = PeriodPartialCoverageGap
+		case decodeGapWithin(partitions, start, end):
+			closing.Partial = PeriodPartialDecodeFailed
 		}
 	case !now.Before(closing.ByClock):
 		closing.Closed, closing.Partial = true, PeriodPartialClosedByClock
@@ -121,6 +126,20 @@ func waitedOn(partitions map[int32]realtimeinput.PartitionProgress, known bool, 
 		}
 	}
 	return waiting, lowest
+}
+
+// decodeGapWithin is whether a message of a partition that could not be
+// decoded may have held some of [start, end): a decode gap of the partition
+// within it, an open one from its start on.
+func decodeGapWithin(partitions map[int32]realtimeinput.PartitionProgress, start, end time.Time) bool {
+	for _, partition := range partitions {
+		for _, gap := range partition.DecodeGaps {
+			if gap.From.Before(end) && (gap.To.IsZero() || gap.To.After(start)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // coverageGapWithin is whether a partition no longer holds some of

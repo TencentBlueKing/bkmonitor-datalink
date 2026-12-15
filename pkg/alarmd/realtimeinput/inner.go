@@ -69,6 +69,12 @@ type Row struct {
 	// Named holds the row's other text fields by name: the fields the rules carry from the raw message's root, such as the
 	// reporting agent's identity. The two display times Databus adds are not among them.
 	Named map[string]string
+	// Labels are a host basic row's labels (DecodeBasereport), shared by the rows one wide row is read into; nil for
+	// every other source.
+	Labels []Label
+	// Salt is the row's bk_salt, the salt the ingestion wrote it (016 section 4), nil where it has none or one of a
+	// type other than int or long: what a salt split claims the row's points by.
+	Salt *int64
 }
 
 // DecodeInner decodes one inner topic message into its rows. Databus writes an Avro object container (snappy) and carries its
@@ -117,6 +123,9 @@ func DecodeInner(value []byte) ([]Row, error) {
 	}
 	return rows, nil
 }
+
+// saltField is the row field the ingestion writes each row's salt in (016 section 4).
+const saltField = "bk_salt"
 
 // batchField is the container record's field holding a batch of rows.
 const batchField = "_value_"
@@ -399,6 +408,8 @@ func rowOf(fields map[string]any, unions map[string]bool) Row {
 			row.Dimensions = stringOf(value)
 		case "target":
 			row.Target = stringOf(value)
+		case saltField:
+			row.Salt = longOf(value)
 		default:
 			if text := stringOf(value); text != nil && !displayTimes[name] {
 				if row.Named == nil {

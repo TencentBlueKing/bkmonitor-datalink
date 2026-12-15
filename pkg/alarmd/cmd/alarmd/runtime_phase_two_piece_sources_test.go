@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func TestAPieceIsCutFromTheRealtimeGroupsBeforeThatHeldItsSeries(t *testing.T) {
 	var sources pieceSources
 	step := func(name string, plans map[execution.QueryGroupIdentity][]execution.PlanKey, want map[execution.QueryGroupIdentity][]execution.QueryGroupIdentity) {
 		t.Helper()
-		got := sources.next(1, plans)
+		got := sources.next(1, plans, nil)
 		if len(got) == 0 && len(want) == 0 {
 			return
 		}
@@ -125,12 +126,56 @@ func TestTheLeaderRoundCountsAPieceAtItsSourcesPeak(t *testing.T) {
 // piece named off it would be counted unread for nothing. Within a term it names the pieces of each re-split.
 func TestANewTermNamesNoPieceOfItsFirstPublication(t *testing.T) {
 	var sources pieceSources
-	sources.next(1, map[execution.QueryGroupIdentity][]execution.PlanKey{"rt": piecesOf(0)})
-	if cut := sources.next(2, map[execution.QueryGroupIdentity][]execution.PlanKey{"rt-0": piecesOf(0), "rt-1": piecesOf(1)}); len(cut) != 0 {
+	sources.next(1, map[execution.QueryGroupIdentity][]execution.PlanKey{"rt": piecesOf(0)}, nil)
+	if cut := sources.next(2, map[execution.QueryGroupIdentity][]execution.PlanKey{"rt-0": piecesOf(0), "rt-1": piecesOf(1)}, nil); len(cut) != 0 {
 		t.Fatalf("the first publication of a new term names %v, want none", cut)
 	}
-	cut := sources.next(2, map[execution.QueryGroupIdentity][]execution.PlanKey{"q-0": piecesOf(0), "q-1": piecesOf(1), "q-2": piecesOf(2), "q-3": piecesOf(3)})
+	cut := sources.next(2, map[execution.QueryGroupIdentity][]execution.PlanKey{"q-0": piecesOf(0), "q-1": piecesOf(1), "q-2": piecesOf(2), "q-3": piecesOf(3)}, nil)
 	if want := map[execution.QueryGroupIdentity][]execution.QueryGroupIdentity{"q-0": {"rt-0"}, "q-1": {"rt-1"}, "q-2": {"rt-0"}, "q-3": {"rt-1"}}; !reflect.DeepEqual(cut, want) {
 		t.Fatalf("a re-split within the term names %v, want %v", cut, want)
+	}
+}
+
+// splitOf is a publication's realtime Query Groups of a split of count pieces, named <prefix>-<index>.
+func splitOf(prefix string, count int) map[execution.QueryGroupIdentity][]execution.PlanKey {
+	plans := make(map[execution.QueryGroupIdentity][]execution.PlanKey, count)
+	for index := 0; index < count; index++ {
+		plans[execution.QueryGroupIdentity(fmt.Sprintf("%s-%d", prefix, index))] = piecesOf(index)
+	}
+	return plans
+}
+
+// groupsOf is the set of a split's Query Groups.
+func groupsOf(plans map[execution.QueryGroupIdentity][]execution.PlanKey) map[execution.QueryGroupIdentity]struct{} {
+	set := make(map[execution.QueryGroupIdentity]struct{}, len(plans))
+	for group := range plans {
+		set[group] = struct{}{}
+	}
+	return set
+}
+
+// A piece of a salt split is cut from the Query Groups before that held its rows (016 section 4), as a series hash
+// piece is: switched from series hash at the same count of eight, from every piece of it - a series' salt and its
+// digest are unrelated - not left uncounted for its count being the same; split again into twelve, piece 1 from
+// pieces 1 and 5 of eight, the pieces of eight its salts fall in; and back to series hash, from every salt piece.
+func TestASaltPieceIsCutFromTheGroupsBeforeThatHeldItsRows(t *testing.T) {
+	var sources pieceSources
+	hash := splitOf("hash", 8)
+	sources.next(1, hash, nil)
+	salt := splitOf("salt", 8)
+	cut := sources.next(1, salt, groupsOf(salt))
+	allHash := []execution.QueryGroupIdentity{"hash-0", "hash-1", "hash-2", "hash-3", "hash-4", "hash-5", "hash-6", "hash-7"}
+	if len(cut) != 8 || !reflect.DeepEqual(cut["salt-3"], allHash) {
+		t.Fatalf("salt pieces switched from series hash at eight: %v, want each cut from every series hash piece", cut)
+	}
+	twelve := splitOf("twelve", 12)
+	cut = sources.next(1, twelve, groupsOf(twelve))
+	if want := []execution.QueryGroupIdentity{"salt-1", "salt-5"}; !reflect.DeepEqual(cut["twelve-1"], want) {
+		t.Fatalf("piece 1 of twelve cut from %v, want %v", cut["twelve-1"], want)
+	}
+	back := splitOf("back", 2)
+	cut = sources.next(1, back, nil)
+	if got := cut["back-0"]; len(got) != 12 {
+		t.Fatalf("a series hash piece back from twelve salt pieces cut from %v, want all twelve", got)
 	}
 }

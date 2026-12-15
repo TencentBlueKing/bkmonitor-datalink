@@ -257,6 +257,27 @@ var (
 	}
 )
 
+// QueryContractReasons are the codes the worker refuses a query by on one of
+// alarmd's own contracts - a named input, the completion's, an evaluation's -
+// each the reason of the query's query_completed line: two raw series of one
+// key are STREAMED_NAMED_INPUT_DUPLICATE. They are the worker's own constants,
+// repeated here because this package is the vocabulary's owner and cannot
+// import the worker; a test on the worker side keeps the two in step. The line
+// and the log limiter keep each exact; a metric folds them into
+// contract_deterministic, so they add no series.
+var QueryContractReasons = []ReasonCode{
+	"COMPLETION_BEFORE_BEGIN", "COMPLETION_INVALID", "COMPLETION_BINDING_MISMATCH", "COMPLETION_BINDING_PHYSICAL_MISMATCH",
+	"DUPLICATE_COMPLETION_BINDING", "STREAMED_BINDING_MISMATCH", "STREAMED_BINDING_FULL_MISMATCH", "STREAMED_BINDING_PARTIAL_MISMATCH",
+	"INVALID_COMPLETENESS", "DUE_PLAN_RESULT_MISSING", "NO_SERIES_PLAN_RESULT_INVALID", "COMPLETION_ONLY_REQUIREMENT_MISSING",
+	"COMPLETION_ONLY_EXACT_SET_INVALID", "NAMED_INPUT_EXACT_SET_INVALID", "PHYSICAL_COMPLETION_MISSING", "PHYSICAL_COMPLETENESS_INVALID",
+	"REQUIREMENT_QUERY_AMBIGUOUS", "REQUIREMENT_QUERY_MISSING", "SERIES_BEFORE_BEGIN", "SERIES_BATCH_INVALID",
+	"SERIES_BATCH_NOT_SINGLE_SERIES", "SERIES_BINDING_OUTSIDE_REQUIREMENTS", "SERIES_BINDING_DUPLICATE", "SERIES_BINDING_MISMATCH",
+	"SERIES_RECORD_OUTSIDE_WINDOW", "STREAMED_NAMED_INPUT_DUPLICATE", "STREAMED_NAMED_INPUT_FOLD_INVALID", "EVALUATION_FAILED",
+	"EVALUATION_RESULT_INVALID",
+}
+
+var queryContractReasonSet = makeReasonSet(QueryContractReasons)
+
 // ValidQueryFailureCode reports whether code matches ^[A-Z][A-Z0-9_]{0,63}$.
 // The grammar keeps codes to bounded enums (UQ status codes, contract codes)
 // and rejects URLs, messages and other free text.

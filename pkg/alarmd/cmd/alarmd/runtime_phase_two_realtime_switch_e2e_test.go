@@ -62,6 +62,12 @@ type switchReader struct {
 	offset     int64
 	maxEventMs int64
 	behind     bool
+	// hostBasic has each message be a host basic table's, one wide row a host, read by the decoder the reader was
+	// opened with: the rows handed over are what it decodes.
+	hostBasic bool
+	decode    realtimeinput.Decoder
+	// disks has each host be a disk of one target (realtimeSwitchSeries).
+	disks bool
 }
 
 // fallBehind has the reader report its partition behind its high watermark from now on.
@@ -83,7 +89,13 @@ func (reader *switchReader) Progress(time.Time, time.Duration) map[int32]realtim
 	return map[int32]realtimeinput.PartitionProgress{0: {MaxEventTimeMs: reader.maxEventMs, CaughtUp: !reader.behind, Ready: true}}
 }
 
-func (reader *switchReader) RefreshPartitions() error { return nil }
+func (reader *switchReader) RefreshPartitions() error     { return nil }
+func (reader *switchReader) ForgetDecodeGaps(time.Time)   {}
+func (reader *switchReader) ListedPartitions() int32      { return 1 }
+func (reader *switchReader) SetPartitions(map[int32]bool) {}
+func (reader *switchReader) DecodeFailing(time.Time) (realtimeinput.DecodeFailing, bool) {
+	return realtimeinput.DecodeFailing{}, false
+}
 
 func (reader *switchReader) Close() error { return nil }
 
@@ -96,12 +108,21 @@ func (reader *switchReader) point(value float64, eventMs int64) {
 		reader.maxEventMs = eventMs
 	}
 	handle, hosts, vmLabels := reader.handle, reader.hosts, reader.vmLabels
+	hostBasic, decode, disks := reader.hostBasic, reader.decode, reader.disks
 	reader.mu.Unlock()
+	if hostBasic {
+		rows, err := decode.Decode(hostBasicSwitchMessage(hosts, value, eventMs))
+		handle(realtimeinput.Message{Partition: 0, Offset: offset, CreateTime: time.UnixMilli(eventMs), Rows: rows, Err: err})
+		return
+	}
 	rows := make([]realtimeinput.Row, 0, len(hosts))
 	for _, host := range hosts {
 		metric, dimensions, value, eventMs := "usage", `{"host":"`+host+`"}`, value, eventMs
 		if vmLabels {
 			dimensions = `{"host":"` + host + `","bk_cmdb_level":"","bk_supplier_id":0}`
+		}
+		if disks {
+			dimensions = `{"disk_name":"` + host + `","model_id":"cw-Host","model_inst_id":"8"}`
 		}
 		rows = append(rows, realtimeinput.Row{Metric: &metric, Value: &value, EventTimeMs: &eventMs, Dimensions: &dimensions})
 	}
@@ -126,6 +147,11 @@ type realtimeSwitchFull struct {
 	// VictoriaMetrics adds to a series as an unaggregated query returns it, beside the series' own.
 	hosts    []string
 	vmLabels bool
+	// hostBasic has the table's channel be a host basic table's, its reader handing over host basic messages.
+	hostBasic bool
+	// disks has each host be a disk of one target, the query service answering its series by the target identity and
+	// the disk (realtimeSwitchSeries).
+	disks bool
 	// salted has the query service answer each series of vmLabels with the salt label too, as a salted table's.
 	salted atomic.Bool
 	// lines are the Worker's observations that are not a success, for the diagnosis.
@@ -160,15 +186,38 @@ func openRealtimeSwitchFull(t *testing.T, applying bool) *realtimeSwitchFull {
 // VictoriaMetrics' own labels too when vmLabels is set.
 func openRealtimeSwitchFullOf(t *testing.T, applying bool, hosts []string, vmLabels bool) *realtimeSwitchFull {
 	t.Helper()
+	return openRealtimeSwitchFullWith(t, applying, hosts, vmLabels, false)
+}
+
+// openRealtimeSwitchFullWith is openRealtimeSwitchFullOf, the table a host basic one where hostBasic is set.
+func openRealtimeSwitchFullWith(t *testing.T, applying bool, hosts []string, vmLabels, hostBasic bool) *realtimeSwitchFull {
+	t.Helper()
+	return openRealtimeSwitchFullOver(t, applying, switchStrategyDocument(t), realtimeSwitchSeries{hosts: hosts, vmLabels: vmLabels,
+		hostBasic: hostBasic})
+}
+
+// realtimeSwitchSeries is what the query service and the topic answer the pipeline: one series per host, with
+// VictoriaMetrics' own labels too where vmLabels is set, a host basic table's where hostBasic is; or, where disks is
+// set, one series per host taken as a disk of one target - model_id and model_inst_id the same, disk_name each host.
+type realtimeSwitchSeries struct {
+	hosts               []string
+	vmLabels, hostBasic bool
+	disks               bool
+}
+
+// openRealtimeSwitchFullOver opens the pipeline over document as the strategy and series as what is read.
+func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, answers realtimeSwitchSeries) *realtimeSwitchFull {
+	t.Helper()
+	hosts, vmLabels, hostBasic := answers.hosts, answers.vmLabels, answers.hostBasic
 	address, redisClient := startPhaseTwoRedis(t)
 	ctx := context.Background()
 	full := &realtimeSwitchFull{t: t, clock: &atomic.Int64{}, redis: redisClient, sink: &recordingPhaseTwoEventSink{},
-		hosts: hosts, vmLabels: vmLabels}
+		hosts: hosts, vmLabels: vmLabels, hostBasic: hostBasic, disks: answers.disks}
 	full.polled.Store(float64(0))
 	full.clock.Store(phaseTwoQueryableSlotBoundary())
 	now := func() time.Time { return time.Unix(full.clock.Load(), 0) }
 	for key, value := range map[string]any{"alarm-config.strategy_ids": "[" + switchStrategy + "]",
-		"alarm-config.strategy_" + switchStrategy: switchStrategyDocument(t)} {
+		"alarm-config.strategy_" + switchStrategy: document} {
 		if err := redisClient.Set(ctx, key, value, 0).Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -193,6 +242,10 @@ func openRealtimeSwitchFullOf(t *testing.T, applying bool, hosts []string, vmLab
 		series := make([]string, 0, len(full.hosts))
 		for index, host := range full.hosts {
 			keys, values := `"host"`, `"`+host+`"`
+			if full.disks {
+				// A host model's plugin metric, a series a disk: the target identity and the disk.
+				keys, values = `"disk_name","model_id","model_inst_id"`, `"`+host+`","cw-Host","8"`
+			}
 			if full.vmLabels {
 				// An unaggregated query's series as the service returns it: every label of the series, those
 				// VictoriaMetrics adds among them, and the two the platform leaves out of a REAL_TIME item's dimensions.
@@ -250,15 +303,16 @@ func openRealtimeSwitchFullOf(t *testing.T, applying bool, hosts []string, vmLab
 				full.lines = append(full.lines, observation)
 				full.linesMu.Unlock()
 			}),
-			OpenRealtimeReader: func(cluster, topic string, _ func() time.Time, handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
+			OpenRealtimeReader: func(cluster, topic string, _ func() time.Time, decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
 				if cluster != switchCluster || topic != switchTopic {
 					t.Errorf("a reader of %s/%s, want %s/%s", cluster, topic, switchCluster, switchTopic)
 				}
-				reader := &switchReader{handle: handle, hosts: full.hosts, vmLabels: full.vmLabels}
+				reader := &switchReader{handle: handle, hosts: full.hosts, vmLabels: full.vmLabels, hostBasic: full.hostBasic, decode: decode,
+					disks: full.disks}
 				full.reader.Store(reader)
 				return reader, nil
 			},
-			OpenRealtimeCatchUp: func(string, string, time.Time, map[int32]realtimeinput.Position, func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
+			OpenRealtimeCatchUp: func(string, string, time.Time, map[int32]realtimeinput.Position, realtimeinput.Decoder, func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
 				t.Error("a catch-up opened: the reader places no partition for a group taken over")
 				return nil, context.Canceled
 			}})
@@ -284,7 +338,11 @@ func (full *realtimeSwitchFull) channel(applying bool) {
 	if applying {
 		items = `[{"strategy_id":` + switchStrategy + `,"item_id":11,"query_md5":"g1-full-query-md5"}]`
 	}
-	record := `{"topic":"` + switchTopic + `","kafka_cluster":"` + switchCluster + `","schema_version":1,"source_kind":"custom_report",` +
+	kind := contract.RealtimeSourceCustomReport
+	if full.hostBasic {
+		kind = contract.RealtimeSourceBasereport
+	}
+	record := `{"topic":"` + switchTopic + `","kafka_cluster":"` + switchCluster + `","schema_version":1,"source_kind":"` + kind + `",` +
 		`"phase":"Ok","applied_items":` + items + `,"applied_at":1700000000,"refused_items":[]}`
 	if err := full.redis.HSet(context.Background(), "alarm-config.realtime_channels", "__schema__", "1", "tenant-a|system.cpu", record).Err(); err != nil {
 		full.t.Fatal(err)

@@ -174,9 +174,11 @@ type FrozenPlan struct {
 // (alarmd 016 section 5.7: an input of it reads across a table's salt
 // switchover). Their consumers are bound unavailable under that reason,
 // Plan-local, as a readiness-invalid consumer is, and no query is sent for
-// them alone.
+// them alone. count is an attempt's own decision, the one counted and said on
+// a line; a Slot planned again within the attempt, or supplemented, takes the
+// decision alone.
 type PlanSkips interface {
-	PlanSkips(ctx context.Context, evaluationTime execution.EvaluationTime, frozen FrozenPlan,
+	PlanSkips(ctx context.Context, evaluationTime execution.EvaluationTime, frozen FrozenPlan, count bool,
 	) map[execution.PlanIdentity]execution.ReasonCode
 }
 
@@ -288,6 +290,18 @@ func NewSource(
 	return &Source{plans: plans, provider: provider, permits: permits, config: config, now: now, wait: waitContext}, nil
 }
 
+// planSkips is the due Plans of the Slot contract freezes that its reads do not read this round, each with why
+// (PlanSkips): one decision for a Slot's read, its supplement and the read the lookback plans it again by; nil where
+// no skips are configured.
+func (source *Source) planSkips(ctx context.Context, contract execution.FrozenExecutionContractRef, frozen FrozenPlan,
+	count bool,
+) map[execution.PlanIdentity]execution.ReasonCode {
+	if source.config.PlanSkips == nil {
+		return nil
+	}
+	return source.config.PlanSkips.PlanSkips(ctx, contract.Slot.EvaluationTime, frozen, count)
+}
+
 func (source *Source) Execute(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer) (execution.QueryExecutionCompletion, error) {
 	if source == nil || consumer == nil {
 		return execution.QueryExecutionCompletion{}, errors.New("alarmd access: initialized source and consumer are required")
@@ -316,9 +330,7 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, fmt.Errorf("alarmd access: resolve frozen plan: %w", err)
 	}
-	if source.config.PlanSkips != nil {
-		frozen.Skips = source.config.PlanSkips.PlanSkips(ctx, request.Contract.Slot.EvaluationTime, frozen)
-	}
+	frozen.Skips = source.planSkips(ctx, request.Contract, frozen, true)
 	prepared, err := prepare(request.Contract, frozen, source.config.MinReadyDelay, request.Operation != execution.OperationNormal, source.config.LiveReserve)
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, err
@@ -389,6 +401,7 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 				if err != nil {
 					return execution.QueryExecutionCompletion{}, err
 				}
+				frozen.Skips = source.planSkips(ctx, request.Contract, frozen, false)
 				prepared, err = prepare(request.Contract, frozen, source.config.MinReadyDelay, true, source.config.LiveReserve)
 				if err != nil {
 					return execution.QueryExecutionCompletion{}, err
@@ -403,10 +416,13 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		defer channels.Release()
 		permits = channels
 		if cleared {
+			// Planned again as it was first: the Plans the Slot skips are still skipped, the decision the attempt's
+			// first planning counted taken again uncounted.
 			frozen, err = source.plans.ResolveFrozenPlan(ctx, request.Contract)
 			if err != nil {
 				return execution.QueryExecutionCompletion{}, err
 			}
+			frozen.Skips = source.planSkips(ctx, request.Contract, frozen, false)
 			prepared, err = prepare(request.Contract, frozen, source.config.MinReadyDelay, true, source.config.LiveReserve)
 			if err != nil {
 				return execution.QueryExecutionCompletion{}, err
@@ -765,6 +781,12 @@ func completeBudgetExhaustedQueries(
 	attemptNo uint32,
 ) execution.QueryExecutionCompletion {
 	for _, query := range queries {
+		// A query whose every consumer was set aside - readiness invalid, or a Plan the Slot's skips name -
+		// completes as it would have: those consumers' reasons are theirs, not the budget's.
+		if len(query.Requirements) == 0 {
+			completion = completeReadinessInvalidQuery(completion, query, attemptNo)
+			continue
+		}
 		ref := execution.ProviderResultRef(fmt.Sprintf("%s:budget:%d", query.Spec.Digest, attemptNo))
 		completion.PhysicalQueries = append(completion.PhysicalQueries, execution.PhysicalQueryCompletion{
 			Ref: ref, PhysicalQuery: query.Spec.Digest, QueryRevision: query.Spec.PlanFacts.QueryRevision,
@@ -786,6 +808,8 @@ func completeBudgetExhaustedQueries(
 				})
 			}
 		}
+		// And the consumers it set aside keep their own reasons beside the budget's, as a query read whole does.
+		completion.CompletionBindings = append(completion.CompletionBindings, readinessInvalidBindings(query, ref, attemptNo)...)
 	}
 	completion.AllRequiredCompleted = true
 	return completion

@@ -20,6 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/state"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
@@ -201,8 +202,8 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	}); err != nil {
 		return nil, err
 	}
-	observationMemory.Reserve("timeline_cache", repository.TimelineCacheBudget)
-	observationMemory.Reserve("object_cache", repository.ObjectCacheBudget)
+	observationMemory.Reserve(memoryline.BudgetTimelineCache, repository.TimelineCacheBudget)
+	observationMemory.Reserve(memoryline.BudgetObjectCache, repository.ObjectCacheBudget)
 	repository.ConfigureObserver(observer)
 	// The cache counters are what said a decoded-timeline cache was worth
 	// building, and nothing consumed them before. The timeline occupancy joins
@@ -327,7 +328,7 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	// ready worker declares the capability: the ownership round records the
 	// ready set it reads, the source round reads the gate (readyWorkersGate).
 	readyWorkers := &readyWorkersGate{list: ownershipStore.ListReadyWorkers, now: now,
-		fresh: 2 * cfg.PhaseTwo.Control.ReconcileInterval.Duration()}
+		fresh: 2 * cfg.PhaseTwo.Control.ReconcileInterval.Duration(), observeDecodeHolds: recorder.ObserveRealtimeDecodeHolds}
 	if err := reconciler.ConfigureMultiDetectAdmission(readyWorkers.multiDetect); err != nil {
 		return nil, err
 	}
@@ -335,12 +336,47 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	// applied them under an admitted realtime input; the records are read
 	// each round with the strategies (realtimeInputRound).
 	var realtimeInput *realtimeInputRound
+	// What the Leader reads of the tables' salt switchovers, for the fleet to name the ones open past an hour and the
+	// records refused (016 section 5.7): the same reader the salt the groups are split by is read on.
+	var saltSwitchovers func(context.Context, time.Time) saltswitch.Health
 	if controlClient != nil {
 		realtimeInput = newRealtimeInputRound(redisForCaller(controlClient, redisfailure.CallerStrategySource), cfg.PhaseTwo.Control.StrategyCachePrefix,
 			readyWorkers.realtimeInput, recorder.ObserveRealtimeChannelRead)
 		// The split gates on the same ready set (016 B9 section 11, 3c); the
 		// readings come with the control role's fleet store.
 		realtimeInput.pieces = readyWorkers.pieces
+		// And the salt the groups are split by, on the same ready set (016 section 4): the switchovers read on the
+		// strategy cache's connection as a worker's Slots read them, metadata waiting for this Leader's confirmation
+		// where the hash says so and the confirmations' key is configured - only then is a group split by salt - and
+		// the confirmations written each round.
+		switchovers := saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
+			cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, now, nil)
+		saltSwitchovers = switchovers.Health
+		acksKey := cfg.PhaseTwo.Control.SaltModeAcksKey
+		salt := &saltInputs{windows: switchovers.Windows,
+			acks: func(ctx context.Context) bool { return acksKey != "" && switchovers.Acks(ctx) }}
+		acks := &saltAcks{client: redisForCaller(controlClient, redisfailure.CallerStrategySource), key: acksKey,
+			windows: switchovers.Windows, salted: publishedSaltTables(repository), now: now}
+		realtimeInput.acks = func(ctx context.Context) error {
+			err := acks.write(ctx)
+			if acksKey != "" {
+				result := controlplane.RealtimeSaltAcksWriteOK
+				if err != nil {
+					result = controlplane.RealtimeSaltAcksWriteFailed
+				}
+				recorder.ObserveRealtimeSaltAcksWrite(result)
+			}
+			return err
+		}
+		realtimeInput.salt = func(ctx context.Context,
+			channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
+			workers, known := readyWorkers.ready(ctx)
+			if !known {
+				return controlplane.RealtimeSaltInput{}
+			}
+			return salt.input(ctx, workers, channels, now())
+		}
+		realtimeInput.now = now
 		if err := reconciler.ConfigureRealtimeInput(realtimeInput.read); err != nil {
 			return nil, err
 		}
@@ -458,7 +494,8 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		Observer: observer,
 		Recorder: recorder,
 		Now:      now, MaxReplayAge: cfg.PhaseTwo.Scheduler.MaxReplayAge.Duration(),
-		Close: closeControl,
+		SaltSwitchovers: saltSwitchovers,
+		Close:           closeControl,
 	})
 	if err != nil {
 		return nil, err

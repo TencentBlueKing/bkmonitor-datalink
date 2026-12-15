@@ -101,6 +101,87 @@ const (
 	RealtimeEarlySlotApplied = "slot_applied"
 )
 
+// Why a point the early writer counted judge_failed or refused_no_lease went so
+// (alarmd_realtime_early_failures_total, 016 B5 section 9.5): which step of
+// the judgement failed, as the judge names it, or how the lease refused the
+// write. The sets are closed; an error that names no step is other.
+const (
+	// RealtimeEarlyCausePeriodSlot: the Slot of the point's period - its
+	// frozen Plan - could not be read.
+	RealtimeEarlyCausePeriodSlot = "period_slot"
+	// RealtimeEarlyCauseDelivery: the point's record could not be delivered
+	// as its period's Slot delivers it.
+	RealtimeEarlyCauseDelivery = "delivery"
+	// RealtimeEarlyCauseRevision: the Plan's revision could not be read
+	// from its compiled Plan.
+	RealtimeEarlyCauseRevision = "revision"
+	// RealtimeEarlyCauseBindings: the delivery's bindings were not whole
+	// for the Plan's queries.
+	RealtimeEarlyCauseBindings = "bindings"
+	// RealtimeEarlyCauseInputs: the record's inputs could not be built, or
+	// were not whole.
+	RealtimeEarlyCauseInputs = "inputs"
+	// RealtimeEarlyCauseActivation: the Plan's activation could not be read.
+	RealtimeEarlyCauseActivation = "activation"
+	// RealtimeEarlyCauseStateItem: the series' State item could not be
+	// formed.
+	RealtimeEarlyCauseStateItem = "state_item"
+	// RealtimeEarlyCauseEffectiveTime: the Plan's effective time facts could
+	// not be prepared.
+	RealtimeEarlyCauseEffectiveTime = "effective_time"
+	// RealtimeEarlyCauseEvaluation: the evaluation could not be asked, or
+	// came to no result the writer knows.
+	RealtimeEarlyCauseEvaluation = "evaluation"
+	// RealtimeEarlyCauseEvent: the ABNORMAL event could not be taken from
+	// the evaluation.
+	RealtimeEarlyCauseEvent = "event"
+	// RealtimeEarlyCauseRecord: the point's record could not be formed by
+	// its facts.
+	RealtimeEarlyCauseRecord = "record"
+	// RealtimeEarlyCauseVerdict: the judge answered a reason the writer does
+	// not know, or neither an event nor a reason.
+	RealtimeEarlyCauseVerdict = "verdict"
+	// RealtimeEarlyCauseOther: an error that names none of the above.
+	RealtimeEarlyCauseOther = "other"
+	// RealtimeEarlyCauseNotHeld: the group's lease is not held here.
+	RealtimeEarlyCauseNotHeld = "not_held"
+	// RealtimeEarlyCauseConfirmRefused: the lease was past its deadline and
+	// a confirmation did not move it on: the store refused it, capped it
+	// short of now, or the lease cannot be confirmed.
+	RealtimeEarlyCauseConfirmRefused = "confirm_refused"
+	// RealtimeEarlyCauseSinkDeferred: the sink deferred the write, the lease
+	// too near its deadline for the batch.
+	RealtimeEarlyCauseSinkDeferred = "sink_deferred"
+)
+
+// RealtimeEarlyJudgeCauses is the closed set of why a point counted
+// judge_failed went so.
+func RealtimeEarlyJudgeCauses() []string {
+	return []string{RealtimeEarlyCausePeriodSlot, RealtimeEarlyCauseDelivery, RealtimeEarlyCauseRevision, RealtimeEarlyCauseBindings,
+		RealtimeEarlyCauseInputs, RealtimeEarlyCauseActivation, RealtimeEarlyCauseStateItem, RealtimeEarlyCauseEffectiveTime,
+		RealtimeEarlyCauseEvaluation, RealtimeEarlyCauseEvent, RealtimeEarlyCauseRecord, RealtimeEarlyCauseVerdict,
+		RealtimeEarlyCauseOther}
+}
+
+// RealtimeEarlyRefusalCauses is the closed set of why a point counted
+// refused_no_lease went so.
+func RealtimeEarlyRefusalCauses() []string {
+	return []string{RealtimeEarlyCauseNotHeld, RealtimeEarlyCauseConfirmRefused, RealtimeEarlyCauseSinkDeferred}
+}
+
+// RealtimeEarlyFailureCells is every (result, cause) a point the early
+// writer counted judge_failed or refused_no_lease is counted under.
+func RealtimeEarlyFailureCells() [][2]string {
+	cells := make([][2]string, 0, len(RealtimeEarlyJudgeCauses())+len(RealtimeEarlyRefusalCauses()))
+	for _, cause := range RealtimeEarlyJudgeCauses() {
+		cells = append(cells, [2]string{RealtimeEarlyJudgeFailed, cause})
+	}
+	for _, cause := range RealtimeEarlyRefusalCauses() {
+		cells = append(cells, [2]string{RealtimeEarlyRefusedNoLease, cause})
+	}
+	return cells
+}
+
 // How an early judge came by the Slot of a point's period (016 B8 section 4a): read it from the store, or kept it
 // from a point of the period before.
 const (

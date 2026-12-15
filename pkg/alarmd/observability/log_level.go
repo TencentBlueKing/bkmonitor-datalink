@@ -34,7 +34,7 @@ var warnReasons = makeReasonSet([]ReasonCode{
 	"OWNERSHIP_NOT_DESIRED", "OWNERSHIP_STALE_FENCE", "PROGRESS_BEGIN_FAILED",
 	"PROGRESS_BEGIN_REJECTED", "PROVIDER_UNAVAILABLE", "QUERY_PARTIAL", "QUERY_TIMEOUT", "QUERY_DELIVERY_TIMEOUT",
 	"QUERY_UNAVAILABLE", "READ_AHEAD_CONTEXT_ENDED", "READINESS_BUDGET_INVALID", "RECORD_TOO_LARGE", "REDIS_UNAVAILABLE",
-	"PIECE_SOURCE_UNSETTLED",
+	"PIECE_SOURCE_UNSETTLED", ReasonRealtimeEarlyJudgeFailed, ReasonRealtimeEarlyRefusedNoLease,
 	"RESOURCE_HARD_STOP", "RESOURCE_POOL_HELD_BY_OTHERS", "RESOURCE_POOL_OVER_RELEASE", "SCHEDULE_PRUNED", "SEGMENT_READ_FAILED", "SEGMENT_WRITE_FAILED", "SCHEDULE_REPAIRED", "SCHEDULE_REOPENED", "SLOT_BUDGET_EXCEEDED", "SLOT_SOURCE_RETRY",
 	"SNAPSHOT_RETENTION_INSUFFICIENT", "SNAPSHOT_RETRY_PENDING", "SNAPSHOT_UNAVAILABLE",
 	"STATE_BUDGET_EXCEEDED", "STATE_CORRUPT", "STATE_LEVEL_CONTRACT_MISMATCH", "STATE_READ_DEADLINE",
@@ -265,7 +265,8 @@ func cutoverChanged(observation Observation) bool {
 
 // roundChanged says a Control Leader round line has something new on it: the
 // round moved, rewrote or found missing something, found its segment skip
-// gate moved (SegmentSkipFacts.Changed), read the source changed,
+// gate moved (SegmentSkipFacts.Changed), refused its moves for other reasons
+// than its previous round (RebalanceFacts.RefusedChanged), read the source changed,
 // holds Query Groups draining, or found a record changed under it. Two of the
 // stages carry no facts at all on their line and never have anything new.
 func roundChanged(observation Observation) bool {
@@ -274,7 +275,7 @@ func roundChanged(observation Observation) bool {
 		facts := observation.Rebalance
 		return facts != nil && (facts.PlannedMoves > 0 || facts.PublishedMoves > 0 || facts.Conflicts > 0 || facts.Paused ||
 			facts.Placed > 0 || facts.Replaced > 0 || facts.Unfit > 0 || (facts.Bytes != nil && facts.Bytes.PublishedMoves > 0) ||
-			(facts.SegmentSkip != nil && facts.SegmentSkip.Changed))
+			(facts.SegmentSkip != nil && facts.SegmentSkip.Changed) || facts.RefusedChanged)
 	case StageAssignmentIndexRead:
 		// A worker that reads just before the Leader writes sees the previous
 		// round once: stale for one round is the ordinary race, the same

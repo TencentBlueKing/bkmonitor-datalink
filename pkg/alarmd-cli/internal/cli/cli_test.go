@@ -357,8 +357,8 @@ func TestRealStatusAndRevocationContracts(t *testing.T) {
 	store := Store{t.TempDir()}
 	_ = store.save(p, false)
 	code, result, _, _ := run(t, store, s.Client(), "", "auth", "status", "--env", p.EnvironmentID)
-	if code != 0 || objectField(result, "session")["session_id"] == nil {
-		t.Fatalf("valid status rejected: %d %v", code, result)
+	if code != 0 || objectField(result, "session")["session_id_prefix"] == nil || objectField(result, "session")["session_id"] != nil {
+		t.Fatalf("valid status rejected, or the whole session id shown: %d %v", code, result)
 	}
 	code, result, _, _ = run(t, store, s.Client(), "", "auth", "logout", "--env", p.EnvironmentID)
 	if code != 0 || result["remote_revocation_confirmed"] != true || result["local_credentials_cleared"] != true {

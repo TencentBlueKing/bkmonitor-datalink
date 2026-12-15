@@ -1792,6 +1792,17 @@ type RebalanceFacts struct {
 	// the first few with the capabilities they wait for.
 	CapabilityHeld       int                    `json:"capability_held"`
 	CapabilityHeldSample []CapabilityHeldSample `json:"capability_held_sample,omitempty"`
+	// Refused is the candidates the count correction looked at and did not
+	// move, by reason (scheduler.RebalanceRefusedReasons): a round that
+	// plans no move while the gap is past the stop spread says why here.
+	// RefusedChanged says the reasons are not the ones the previous round
+	// this process planned refused for - a refusal starting, ending or
+	// changing its reason - and the round's line is written for it, so an
+	// hour of refusals is two lines, not one a round and not none. A process
+	// that leads again after losing the term compares with its last round
+	// of the earlier term: the same reasons there write no line.
+	Refused        map[string]int `json:"refused,omitempty"`
+	RefusedChanged bool           `json:"refused_changed,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7), which runs before the count correction above.
 	Bytes *ByteConstraintFacts `json:"bytes,omitempty"`
@@ -4216,6 +4227,11 @@ func NormalizeMetricReason(component Component, reason ReasonCode, result Result
 	if metricReason, ok := contractObservationMetricReasonByCode[string(reason)]; ok {
 		return metricReason
 	}
+	// A query refused on one of alarmd's own contracts fails the same way on
+	// the same answer: exact on the line, deterministic on the metric.
+	if _, ok := queryContractReasonSet[reason]; ok {
+		return ReasonContractDeterministic
+	}
 	if component == ComponentResource {
 		if _, ok := resourceReasonSet[reason]; ok {
 			return reason
@@ -4425,6 +4441,8 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentAccess, StageRealtimeHoldWaiting}, {ComponentAccess, StageRealtimeHeld},
 	{ComponentAccess, StageRealtimeHoldRefused}, {ComponentAccess, StageRealtimeCoverageGap},
 	{ComponentAccess, StageRealtimePeriodClosed},
+	// An early point's judgement or write failed, by cause (016 B5 section 9.5).
+	{ComponentAccess, StageRealtimeEarlyFailed},
 	// A piece's sources taken up unsettled, past their deadline (016 B9 6.1).
 	{ComponentState, StageRealtimePieceSourceUnsettled},
 	// A piece's merge of several sources truncated past its Plan's bound (016 B9 6.1).
@@ -4723,7 +4741,7 @@ var allResourceReasons = joinReasons(
 // allLogReasons is every reason NormalizeReason can return: the limiter keeps
 // a bucket for each, and refuses a reason it has none for, so a catalogue
 // NormalizeReason accepts and this list leaves out has its lines dropped.
-var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, QueryContractReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 var componentStageSet = makeComponentStageSet(allComponentStages)
 var metricComponentStageSet = makeComponentStageSet(metricComponentStages)

@@ -251,6 +251,7 @@ func point(metric string, value float64, at int64, labels map[string]string) rea
 type reader struct {
 	cluster, topic string
 	from           func() time.Time
+	decode         realtimeinput.Decoder
 	handle         func(realtimeinput.Message)
 	dispatch       sync.RWMutex
 	registers      atomic.Int32
@@ -264,6 +265,63 @@ type reader struct {
 	// refreshes is how many times it was refreshed; refreshErr fails each refresh.
 	refreshes  int
 	refreshErr error
+	// forgotten is each time its decode gaps were let go of before, in order.
+	forgotten []time.Time
+	// wanted is each set of partitions it was told to read (SetPartitions), in order; nil for every one.
+	wanted []map[int32]bool
+	// listed is the partitions the topic lists, as the case sets.
+	listed int32
+	// failing is how the topic has failed to decode, and whether past the bounds, as the case sets.
+	failing     realtimeinput.DecodeFailing
+	failingPast bool
+}
+
+func (r *reader) DecodeFailing(time.Time) (realtimeinput.DecodeFailing, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failing, r.failingPast
+}
+
+// fails sets how the topic has failed to decode, and whether past the bounds.
+func (r *reader) fails(failing realtimeinput.DecodeFailing, past bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failing, r.failingPast = failing, past
+}
+
+func (r *reader) ForgetDecodeGaps(before time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.forgotten = append(r.forgotten, before)
+}
+
+// forgot is each time the reader's decode gaps were let go of before.
+func (r *reader) forgot() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]time.Time(nil), r.forgotten...)
+}
+
+func (r *reader) ListedPartitions() int32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.listed
+}
+
+func (r *reader) SetPartitions(want map[int32]bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.wanted = append(r.wanted, want)
+}
+
+// lastWanted is the partitions the reader was last told to read, and whether it was told at all.
+func (r *reader) lastWanted() (map[int32]bool, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.wanted) == 0 {
+		return nil, false
+	}
+	return r.wanted[len(r.wanted)-1], true
 }
 
 func (r *reader) RefreshPartitions() error {
@@ -326,6 +384,7 @@ type catchUpReader struct {
 	cluster, topic string
 	from           time.Time
 	stops          map[int32]realtimeinput.Position
+	decode         realtimeinput.Decoder
 	handle         func(realtimeinput.Message)
 	closed         atomic.Bool
 	done           chan struct{}
@@ -512,9 +571,11 @@ type rig struct {
 	// later is how far the fixture's clock has been moved on.
 	later     time.Duration
 	refreshes []string
-	attempts  []int
-	readers   []*reader
-	catchUps  []*catchUpReader
+	// widened is each salt widening window counted, by why.
+	widened  []string
+	attempts []int
+	readers  []*reader
+	catchUps []*catchUpReader
 	// catchUpErr fails the opening of every catch-up.
 	catchUpErr error
 	caught     []string
@@ -588,16 +649,18 @@ func newRig(t testing.TB, primeTimeout time.Duration, options ...func(*realtimer
 			contractRef, frozen := at(evaluation)
 			return contractRef, frozen, nil
 		},
-		OpenReader: func(cluster, topic string, from func() time.Time, handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
-			opened := &reader{cluster: cluster, topic: topic, from: from, handle: handle}
+		OpenReader: func(cluster, topic string, from func() time.Time, decode realtimeinput.Decoder,
+			handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
+			opened := &reader{cluster: cluster, topic: topic, from: from, decode: decode, handle: handle}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			r.readers = append(r.readers, opened)
 			return opened, nil
 		},
-		OpenCatchUp: func(cluster, topic string, from time.Time, stops map[int32]realtimeinput.Position,
+		OpenCatchUp: func(cluster, topic string, from time.Time, stops map[int32]realtimeinput.Position, decode realtimeinput.Decoder,
 			handle func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
-			opened := &catchUpReader{cluster: cluster, topic: topic, from: from, stops: stops, handle: handle, done: make(chan struct{})}
+			opened := &catchUpReader{cluster: cluster, topic: topic, from: from, stops: stops, decode: decode, handle: handle,
+				done: make(chan struct{})}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if r.catchUpErr != nil {
@@ -629,10 +692,11 @@ func newRig(t testing.TB, primeTimeout time.Duration, options ...func(*realtimer
 				r.record(&r.points, outcome)
 			}
 		},
-		ObserveWaiting: func(line realtimeruntime.Waiting) { r.mu.Lock(); r.waiting = append(r.waiting, line); r.mu.Unlock() },
-		ObserveHeld:    func(line realtimeruntime.HeldLine) { r.mu.Lock(); r.held = append(r.held, line); r.mu.Unlock() },
-		ObserveRefused: func(line realtimeruntime.Refused) { r.mu.Lock(); r.refused = append(r.refused, line); r.mu.Unlock() },
-		ObserveRefresh: func(result string) { r.record(&r.refreshes, result) },
+		ObserveWaiting:   func(line realtimeruntime.Waiting) { r.mu.Lock(); r.waiting = append(r.waiting, line); r.mu.Unlock() },
+		ObserveHeld:      func(line realtimeruntime.HeldLine) { r.mu.Lock(); r.held = append(r.held, line); r.mu.Unlock() },
+		ObserveRefused:   func(line realtimeruntime.Refused) { r.mu.Lock(); r.refused = append(r.refused, line); r.mu.Unlock() },
+		ObserveRefresh:   func(result string) { r.record(&r.refreshes, result) },
+		ObserveSaltWiden: func(reason string) { r.record(&r.widened, reason) },
 		Clusters: func(cluster string) bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()

@@ -676,6 +676,31 @@ func (projection *byteProjection) relieves(to, from string, queryGroup execution
 	return projection.known[to]+peak < projection.known[from] && projection.readings.shareFits(to, peak)
 }
 
+// refusal is why the count correction may not move the Query Group from one
+// Worker to another under the projection, "" when it may: it fits the
+// destination, or every judged Worker is over the line and the move relieves
+// the source. The reason is the first that holds of the share, the term's
+// first hour, the line, the landing and the relief, in the order relieves
+// asks them.
+func (projection *byteProjection) refusal(to, from string, queryGroup execution.QueryGroupIdentity) string {
+	if projection.fits(to, queryGroup) || projection.relieves(to, from, queryGroup) {
+		return ""
+	}
+	peak, _ := projection.peakOf(queryGroup)
+	switch {
+	case !projection.readings.shareFits(to, peak):
+		return RebalanceRefusedByteShare
+	case projection.readings.held():
+		return RebalanceRefusedByteHeld
+	case !projection.allOver:
+		return RebalanceRefusedByteOverLine
+	case projection.readings.Arrived[queryGroup]:
+		return RebalanceRefusedByteLanding
+	default:
+		return RebalanceRefusedByteNotRelieving
+	}
+}
+
 // leave takes the Query Group's projected peak off the Worker it moves
 // from, under occupancy: its share of that Worker's high-water goes with it
 // as the Leader accounts a departure. Under the sum of peaks the Worker it

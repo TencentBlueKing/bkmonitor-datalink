@@ -50,6 +50,29 @@ const (
 	codeEvaluationResultInvalid           = "EVALUATION_RESULT_INVALID"
 )
 
+// contractCodes are the codes above: a query refused by one of them takes it
+// for its line's reason (observability.QueryContractReasons, the catalogue's
+// copy, kept in step by a test). Any other code a contract error carries - an
+// inner error's - is on the line's facts, its reason internal_unknown.
+var contractCodes = []string{
+	codeCompletionBeforeBegin, codeCompletionInvalid, codeCompletionBindingMismatch, codeCompletionBindingPhysicalMismatch,
+	codeDuplicateCompletionBinding, codeStreamedBindingMismatch, codeStreamedBindingFullMismatch, codeStreamedBindingPartialMismatch,
+	codeInvalidCompleteness, codeDuePlanResultMissing, codeNoSeriesPlanResultInvalid, codeCompletionOnlyRequirementMissing,
+	codeCompletionOnlyExactSetInvalid, codeNamedInputExactSetInvalid, codePhysicalCompletionMissing, codePhysicalCompletenessInvalid,
+	codeRequirementQueryAmbiguous, codeRequirementQueryMissing, codeSeriesBeforeBegin, codeSeriesBatchInvalid,
+	codeSeriesBatchNotSingleSeries, codeSeriesBindingOutsideRequirements, codeSeriesBindingDuplicate, codeSeriesBindingMismatch,
+	codeSeriesRecordOutsideWindow, codeStreamedNamedInputDuplicate, codeStreamedNamedInputFoldInvalid, codeEvaluationFailed,
+	codeEvaluationResultInvalid,
+}
+
+var contractCodeSet = func() map[string]bool {
+	set := make(map[string]bool, len(contractCodes))
+	for _, code := range contractCodes {
+		set[code] = true
+	}
+	return set
+}()
+
 // queryContractError is a typed worker failure. It keeps the historical error
 // text (and the wrapped cause when there is one) and exposes the bounded
 // category/code pair that is safe to log.
@@ -155,6 +178,14 @@ func (coordinator *SlotExecutionCoordinator) observeQueryFailure(ctx context.Con
 		// A host-placed series whose alert identity no CMDB index could read
 		// yet: the query's own word, not an internal error.
 		if facts.Category == observability.QueryFailureCategorySeriesIdentity {
+			reason = observability.ReasonCode(facts.Code)
+		}
+		// One of alarmd's own contracts refused the query - a named input,
+		// the completion's, an evaluation's - by a code of its own: two raw
+		// series of one key are STREAMED_NAMED_INPUT_DUPLICATE, not an
+		// internal error without a name. Only the codes this package names
+		// are taken, each one the catalogue keeps.
+		if contractCategory(facts.Category) && contractCodeSet[facts.Code] {
 			reason = observability.ReasonCode(facts.Code)
 		}
 	}
@@ -673,4 +704,10 @@ func unexplainedOutcomeFacts(
 		Code:     "UNEXPLAINED_OUTCOME",
 		Detail:   detail,
 	}
+}
+
+// contractCategory is a query failure category of alarmd's own contracts, whose codes name the contract broken.
+func contractCategory(category string) bool {
+	return category == observability.QueryFailureCategoryNamedInput || category == observability.QueryFailureCategoryCompletionContract ||
+		category == observability.QueryFailureCategoryEvaluation
 }

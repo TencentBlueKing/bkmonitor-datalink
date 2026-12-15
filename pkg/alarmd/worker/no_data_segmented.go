@@ -241,7 +241,7 @@ func (stream *streamedExecution) decideNoDataRound(
 		return noDataRound{outcome: nodata.OutcomeSkippedRealtimeChannelPending}, nil
 	}
 	// A piece of a split strategy judges none of the groups spanning its
-	// pieces: piece 0 does (016 B9 6.2). A piece of one split by series hash
+	// pieces: piece 0 does (016 B9 6.2). A piece of one split by series hash or by salt
 	// remembers them and lists what it did not see, for piece 0 to read; one
 	// cut otherwise, or on a worker with nowhere to keep the pieces' records,
 	// judges and writes nothing of its no-data, its points as before. It
@@ -249,7 +249,7 @@ func (stream *streamedExecution) decideNoDataRound(
 	// (readCrossPieceConfirmations): unknown, nothing is forgotten.
 	var cross *nodata.CrossPieceTracking
 	if !due.Shard.IsZero() {
-		if due.Shard.Dimension != execution.SeriesHashDimension || stream.coordinator.ports.CrossPieces == nil {
+		if !execution.JudgesAbsenceAcrossPieces(due.Shard) || stream.coordinator.ports.CrossPieces == nil {
 			return noDataRound{outcome: nodata.OutcomeSkippedPieceUnsupported}, nil
 		}
 		tracking := stream.crossTrackingOf(due)

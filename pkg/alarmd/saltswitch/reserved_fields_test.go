@@ -11,13 +11,14 @@ package saltswitch
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
 )
 
 // A field of the hash beginning with __ is one the publisher reserves - __acks__ and __data_labels__ beside the tables'
-// records, say - and alarmd reads __schema__ alone of them: the others are neither read as a table's record nor refused
+// records, say - and alarmd reads __schema__ and __acks__ of them: none is read as a table's record nor refused
 // as one, and the tables' records read as before. A table's field that is broken - no tenant, and not reserved - is
 // still refused by name; and a hash of another schema still keeps the copy held, whatever reserved fields it has.
 func TestTheHashsReservedFieldsAreNoTablesRecords(t *testing.T) {
@@ -44,5 +45,36 @@ func TestTheHashsReservedFieldsAreNoTablesRecords(t *testing.T) {
 	windows = reader.Windows(context.Background())
 	if len(windows) != 1 || len(windows["tenant|system.cpu"]) != 1 || !reflect.DeepEqual(h.results, []string{ReadSchemaUnsupported}) {
 		t.Fatalf("windows %v, heard %v; want the copy held kept and schema_unsupported", windows, h.results)
+	}
+}
+
+// The hash says metadata waits for the Leader's confirmation before it turns salt off or changes its key where its
+// __acks__ is "1" (006 design 7.2 item 3): any other value, or none, says it does not; an absent hash says it does not;
+// a hash that fails to read keeps what the last one said.
+func TestTheHashSaysWhetherMetadataWaitsForTheLeadersConfirmation(t *testing.T) {
+	clock := time.Unix(1_700_000_000, 0)
+	hash := &fakeHash{values: map[string]string{"__schema__": "1", "__acks__": "1"}}
+	reader := readerOf(hash, &clock, &heard{})
+	ctx := context.Background()
+	if !reader.Acks(ctx) {
+		t.Fatal(`__acks__ "1": not waited for, want waited for`)
+	}
+	hash.values, hash.err = nil, errors.New("connection refused")
+	clock = clock.Add(time.Minute)
+	if !reader.Acks(ctx) {
+		t.Fatal("a read that failed: not waited for, want what the last read said kept")
+	}
+	hash.values, hash.err = map[string]string{"__schema__": "1", "__acks__": "0"}, nil
+	clock = clock.Add(time.Minute)
+	if reader.Acks(ctx) {
+		t.Fatal(`__acks__ "0": waited for, want not`)
+	}
+	hash.values = map[string]string{"__schema__": "1", "__acks__": "1"}
+	clock = clock.Add(time.Minute)
+	reader.Acks(ctx)
+	hash.values = nil
+	clock = clock.Add(time.Minute)
+	if reader.Acks(ctx) {
+		t.Fatal("an absent hash: waited for, want not")
 	}
 }

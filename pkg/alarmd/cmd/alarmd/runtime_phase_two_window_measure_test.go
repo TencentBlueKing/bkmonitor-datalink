@@ -1716,10 +1716,14 @@ type windowMeasureResult struct {
 	noDataMemoryRefused int
 	// stagesAhead, stageAheadDiffers and groupsStagedAhead are how the
 	// shape's no-data first writes staged as their windows landed ended, over
-	// every Slot of the shape: a cold shape's first write is staged.
-	stagesAhead                [4]uint64
-	stageAheadDiffers          [3]uint64
-	groupsStagedAhead          uint64
+	// every Slot of the shape: a cold shape's first write is staged where
+	// its Slot is cut into windows.
+	stagesAhead       [4]uint64
+	stageAheadDiffers [3]uint64
+	groupsStagedAhead uint64
+	// noDataHashKeysAfter is the no-data memory's keys after the measured
+	// Slot of a cold shape: its first write landed where there are any.
+	noDataHashKeysAfter        int
 	batches, events            int64
 	keptRuns, outside          uint64
 	witnessItems, witnessBytes float64
@@ -1870,11 +1874,26 @@ func TestMeasureWindowedSlotsOnAGridReplica(t *testing.T) {
 			t.Logf("shape=%s no_data_stage_ahead carried=%d differs=%d discarded=%d stopped=%d differs_by=%v groups_staged=%d",
 				shape, measured.stagesAhead[0], measured.stagesAhead[1], measured.stagesAhead[2], measured.stagesAhead[3],
 				measured.stageAheadDiffers, measured.groupsStagedAhead)
-			if shape.cold && (measured.stagesAhead[0] == 0 || measured.stagesAhead[1] != 0) {
-				// The production bundle's first write of a cold shape is
-				// staged as its windows land and carried by its statement.
-				t.Errorf("shape %s: the first write staged ahead ended %v (differs %v), want it carried and none written whole",
-					shape, measured.stagesAhead, measured.stageAheadDiffers)
+			switch {
+			case !shape.cold:
+			case measured.usage.Windows > 0:
+				// A cold shape's Slot cut into windows stages its first
+				// write as the windows land, carried by its statement.
+				if measured.stagesAhead[0] == 0 || measured.stagesAhead[1] != 0 {
+					t.Errorf("shape %s: cut into %d windows, the first write staged ahead ended %v (differs %v), want it carried and none written whole",
+						shape, measured.usage.Windows, measured.stagesAhead, measured.stageAheadDiffers)
+				}
+			default:
+				// A Slot not cut into windows stages nothing ahead: its
+				// first write goes whole with its statement, and lands.
+				if measured.stagesAhead != [4]uint64{} {
+					t.Errorf("shape %s: not cut into windows, the first write staged ahead ended %v, want nothing staged ahead",
+						shape, measured.stagesAhead)
+				}
+				if measured.noDataMemoryRefused != 0 || measured.noDataHashKeysAfter == 0 {
+					t.Errorf("shape %s: not cut into windows, the first write had %d no-data memories refused and left %d no-data memory keys, want none refused and some written",
+						shape, measured.noDataMemoryRefused, measured.noDataHashKeysAfter)
+				}
 			}
 			if measured.completed && measured.result != string(observability.ResultSuccess) {
 				t.Errorf("shape %s: the measured Slot ended %s/%s", shape, measured.result, measured.reason)
@@ -2247,6 +2266,9 @@ func measureWindowedShape(t *testing.T, shape windowMeasureShape) windowMeasureR
 	measured.commands, redisCPUAfter = windowMeasureRedisCommands(ctx, redisClient)
 	measured.redisCPU = redisCPUAfter - redisCPUBefore
 	measured.redisUsedAfter, measured.redisKeysAfter = windowMeasureRedisMemory(ctx, redisClient)
+	if shape.cold {
+		measured.noDataHashKeysAfter = countNoDataMemory(ctx, t, redisClient)
+	}
 	measured.redisSent = windowMeasureMetricSum(recorder, "alarmd_redis_bytes_total",
 		map[string]string{"direction": "sent"}) - sentBefore
 	measured.redisReceived = windowMeasureMetricSum(recorder, "alarmd_redis_bytes_total",
@@ -2363,6 +2385,23 @@ func TestMeasureDimensionRepetitionForInterning(t *testing.T) {
 		t.Logf("shape=%s series=%d value_bytes=%d interned_saves=%d (%d a series) name_saves=%d (%d a series)",
 			shape.name, shape.series, total, saved, saved/uint64(shape.series), names, names/uint64(shape.series))
 	}
+}
+
+// countNoDataMemory is the no-data memory's keys, its hashes and their
+// shards: what a first write leaves where it landed.
+func countNoDataMemory(ctx context.Context, t *testing.T, client *redis.Client) int {
+	t.Helper()
+	count := 0
+	for _, pattern := range []string{"*:nodata-hash:*", "*:nodata-hash-shard:*"} {
+		iter := client.Scan(ctx, 0, pattern, 1000).Iterator()
+		for iter.Next(ctx) {
+			count++
+		}
+		if err := iter.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return count
 }
 
 // forgetNoDataMemory deletes every no-data memory the warm-up Slots wrote,

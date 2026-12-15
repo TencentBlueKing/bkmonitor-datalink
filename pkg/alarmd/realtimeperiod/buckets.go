@@ -685,6 +685,19 @@ func (buckets *PeriodBuckets) Commit(queryGroup execution.QueryGroupIdentity, pe
 	}
 }
 
+// UncommittedFrom is the start of the group's first period not committed:
+// the later of where it was taken over from and past the latest period a
+// Slot said committed. False for a group not held.
+func (buckets *PeriodBuckets) UncommittedFrom(queryGroup execution.QueryGroupIdentity) (time.Time, bool) {
+	group := buckets.group(queryGroup)
+	if group == nil {
+		return time.Time{}, false
+	}
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	return time.Unix(max(group.committedBefore, group.committedThrough), 0), true
+}
+
 // Early is the queue of early points (016 section 3.4).
 func (buckets *PeriodBuckets) Early() <-chan EarlyPoint { return buckets.early }
 

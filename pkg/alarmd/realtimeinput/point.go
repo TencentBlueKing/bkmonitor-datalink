@@ -110,6 +110,10 @@ type Point struct {
 	// CreateTimeMs is the Kafka timestamp of the message the point was read from, zero when not known: what the
 	// input-to-event latency is counted from (016 B8 section 4).
 	CreateTimeMs int64
+	// Salt is the bk_salt of the row the point was read from where Salted (016 section 4): what a group split by salt
+	// claims it by. It is no label of the series.
+	Salt   int64
+	Salted bool
 }
 
 // Identity is the series identity: the metric and its labels, each part length-prefixed so no value can stand for a
@@ -136,7 +140,8 @@ func writePart(out *strings.Builder, part string) {
 // bizid, bk_cloud_id from cloudid, and for the flat format bk_agent_id and bk_host_id), and its target's group_info entries
 // over both: the flat format makes one series per entry and none for a row without one; the nested format lays every
 // entry over the one series in order, and without an entry takes bk_biz_id from the first bk_cmdb_level, keeping a
-// reported ip dimension as _user_tmp_ip_.
+// reported ip dimension as _user_tmp_ip_. A host basic row (DecodeBasereport) is one point, its labels those its decoder
+// read.
 func Project(kind string, row Row) ([]Point, error) {
 	if kind == contract.RealtimeSourceUnresolved {
 		return nil, ErrSourceKindUnresolved
@@ -147,6 +152,11 @@ func Project(kind string, row Row) ([]Point, error) {
 	base, err := pointOf(row)
 	if err != nil {
 		return nil, err
+	}
+	if kind == contract.RealtimeSourceBasereport {
+		// Its labels are the series' as VictoriaMetrics keeps them already, read by its decoder (DecodeBasereport).
+		base.Labels = row.Labels
+		return []Point{base}, nil
 	}
 	dimensions, err := objectOf(row.Dimensions)
 	if err != nil {
@@ -225,7 +235,11 @@ func pointOf(row Row) (Point, error) {
 	case row.EventTimeMs == nil || *row.EventTimeMs <= 0:
 		return Point{}, &BadPoint{Reason: BadPointTimeMissing}
 	}
-	return Point{Metric: *row.Metric, Value: *row.Value, EventTimeMs: *row.EventTimeMs}, nil
+	point := Point{Metric: *row.Metric, Value: *row.Value, EventTimeMs: *row.EventTimeMs}
+	if row.Salt != nil {
+		point.Salt, point.Salted = *row.Salt, true
+	}
+	return point, nil
 }
 
 // objectOf reads a JSON object's members as label values: a string as its text, any other value as its JSON text as

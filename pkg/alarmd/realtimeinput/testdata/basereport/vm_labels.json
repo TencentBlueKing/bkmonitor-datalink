@@ -1,0 +1,311 @@
+{
+ "series": {
+  "cpu_detail": [
+   {
+    "__name__": "usage_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "device_name": "cpu0",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "usage_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "device_name": "cpu0",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "cpu_summary": [
+   {
+    "__name__": "usage_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "device_name": "cpu-total",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "usage_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "device_name": "cpu-total",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "disk": [
+   {
+    "__name__": "in_use_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "device_name": "/dev/vdb1",
+    "device_type": "ext4",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11",
+    "mount_point": "/data"
+   },
+   {
+    "__name__": "in_use_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "device_name": "/dev/vdb1",
+    "device_type": "ext4",
+    "hostname": "host-demo-2",
+    "mount_point": "/data"
+   }
+  ],
+  "env": [
+   {
+    "__name__": "procs_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11",
+    "timezone": "8"
+   },
+   {
+    "__name__": "procs_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "hostname": "host-demo-2",
+    "timezone": "8"
+   }
+  ],
+  "inode": [
+   {
+    "__name__": "in_use_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "device_name": "/dev/vdb1",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11",
+    "mountpoint": "/data"
+   },
+   {
+    "__name__": "in_use_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "device_name": "/dev/vdb1",
+    "hostname": "host-demo-2",
+    "mountpoint": "/data"
+   }
+  ],
+  "io": [
+   {
+    "__name__": "r_s_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "device_name": "vdb",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "r_s_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "device_name": "vdb",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "load": [
+   {
+    "__name__": "load5_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "load5_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "mem": [
+   {
+    "__name__": "pct_used_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "pct_used_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "net": [
+   {
+    "__name__": "speed_packets_recv_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "device_name": "eth0",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "speed_packets_recv_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "device_name": "eth0",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "netstat": [
+   {
+    "__name__": "cur_tcp_estab_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "cur_tcp_estab_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "hostname": "host-demo-2"
+   }
+  ],
+  "swap": [
+   {
+    "__name__": "pct_used_value",
+    "bk_agent_id": "0:agent-demo-1",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "101",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "101",
+    "bk_target_ip": "192.0.2.11",
+    "hostname": "host-demo-1",
+    "ip": "192.0.2.11"
+   },
+   {
+    "__name__": "pct_used_value",
+    "bk_agent_id": "0:agent-demo-2",
+    "bk_biz_id": "2",
+    "bk_cloud_id": "0",
+    "bk_host_id": "102",
+    "bk_supplier_id": "0",
+    "bk_target_cloud_id": "0",
+    "bk_target_host_id": "102",
+    "hostname": "host-demo-2"
+   }
+  ]
+ },
+ "source": "Label names VictoriaMetrics stored for the eleven host basic tables, read through unify-query on a test deployment (one field of each table, every series of three minutes): each distinct set of labels with a value is a series here, with made-up values. A label whose value is empty is not stored. __name__ is the field with _value appended; result_table_id and db, which the ingestion adds and the identity leaves out, are removed here."
+}

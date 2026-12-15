@@ -201,7 +201,8 @@ func (ledger *CostLedger) occupancyLocked(
 	// and every registration on every deployment carries them (no Worker on
 	// the rebalance line without them): a new term then reads what left from
 	// the Workers, not from a ledger only its predecessor had. It depends on
-	// a design change made apart; until then the hold stays.
+	// a design change made apart, not made yet - no high-water reading
+	// carries the bytes of the Query Groups that left - so the hold stays.
 	readings.HoldByteMoves = moving.began.IsZero() || moving.held == nil || now.Sub(moving.began) < InFlightWindow
 	if !moving.began.IsZero() {
 		readings.TermAge = now.Sub(moving.began)

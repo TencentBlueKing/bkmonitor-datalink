@@ -49,6 +49,7 @@ func TestEveryScriptOfTheBinaryHasItsName(t *testing.T) {
 		"ownership_worker_session_acquire", "ownership_worker_session_read", "ownership_worker_session_release", "ownership_worker_session_renew",
 		"query_cooldown_save",
 		"rollout_create", "rollout_put", "rollout_read", "rollout_release", "rollout_take",
+		"salt_mode_acks_write",
 		"sre_node_cancel", "sre_node_create", "sre_node_dispatch", "sre_node_replace",
 		"state_apply_hash_delta", "state_compare_and_set", "state_discard_staged_hash", "state_fenced_batch_write",
 		"state_record_hash_field", "state_remove_staged_fields", "state_renew_if_below", "state_seal_staged_in_place",

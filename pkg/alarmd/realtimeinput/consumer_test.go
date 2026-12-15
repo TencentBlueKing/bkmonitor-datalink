@@ -142,7 +142,8 @@ func TestTheReaderAssignsEveryPartitionByTimeWithoutAGroupOrACommit(t *testing.T
 		t.Fatalf("partition 1 progress %+v, want placed at its end and caught up", progress[1])
 	}
 	snapshot := counts.Snapshot()
-	if snapshot.Seeks[realtimeinput.SeekAtTime] != 1 || snapshot.Seeks[realtimeinput.SeekPastEnd] != 1 || snapshot.Decoded != 2 {
+	if snapshot.Seeks[realtimeinput.SeekAtTime] != 1 || snapshot.Seeks[realtimeinput.SeekPastEnd] != 1 ||
+		snapshot.Decoded[realtimeinput.DecoderInner] != 2 {
 		t.Fatalf("counts %+v", snapshot)
 	}
 	if sent := groupRequests(broker); len(sent) != 0 {
@@ -250,7 +251,8 @@ func TestAMessageThatDoesNotDecodeIsHandedOverWithItsReasonAndCounted(t *testing
 	if !errors.As(messages[0].Err, &failure) || failure.Reason != realtimeinput.DecodeNotAvroContainer || len(messages[0].Rows) != 0 {
 		t.Fatalf("message %+v", messages[0])
 	}
-	if counts.Snapshot().Failed[realtimeinput.DecodeNotAvroContainer] != 1 || counts.Snapshot().Decoded != 0 {
+	if counts.Snapshot().Failed[realtimeinput.DecoderInner][realtimeinput.DecodeNotAvroContainer] != 1 ||
+		counts.Snapshot().Decoded[realtimeinput.DecoderInner] != 0 {
 		t.Fatalf("counts %+v", counts.Snapshot())
 	}
 }

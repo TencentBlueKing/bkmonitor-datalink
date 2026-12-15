@@ -972,7 +972,7 @@ func openProductionPhaseTwoBundleAssembly(
 	if err := recorder.BindComputeCost(workerCosts.ComputeCost); err != nil {
 		return nil, err
 	}
-	observationMemory.Reserve("retained", func() (uint64, uint64) {
+	observationMemory.Reserve(memoryline.BudgetRetained, func() (uint64, uint64) {
 		held := worker.RetainedReserved(coordinator)
 		return workerCosts.RetainedReservation(cfg.PhaseTwo.Coordinator.MaxRetainedBytes, held), held
 	})
@@ -1372,17 +1372,20 @@ func openProductionPhaseTwoBundleAssembly(
 		return fleetTracker.SeriesMatchedIn(held, phaseTwoMaxSupportedEvaluationInterval)
 	}
 	bundle, err = newPhaseTwoWorkerBundle(phaseTwoWorkerBundleDependencies{
-		RealtimeHoldings:  realtime.holdings(),
-		RealtimeForget:    realtime.forget,
-		FrozenPlans:       frozen,
-		Flights:           flights,
-		LiveReserve:       liveReserve,
-		Lookback:          lookbackEngine,
-		ReadHolds:         readHolds,
-		ActivationBlocked: repository.ActivationBlockedReading,
-		ActivationSkipped: repository.SkippedTimelinesReading,
-		ActivationHeader:  repository.ActivationHeaderReading,
-		Config:            cfg, Health: health, Control: control, Ownership: productionOwnership,
+		RealtimeHoldings:      realtime.holdings(),
+		RealtimeForget:        realtime.forget,
+		RealtimeDecodeFailing: realtime.decodeFailing(),
+		RealtimeSalt:          realtime.saltReadings(),
+		RealtimeMetricFields:  realtime.metricFields(),
+		FrozenPlans:           frozen,
+		Flights:               flights,
+		LiveReserve:           liveReserve,
+		Lookback:              lookbackEngine,
+		ReadHolds:             readHolds,
+		ActivationBlocked:     repository.ActivationBlockedReading,
+		ActivationSkipped:     repository.SkippedTimelinesReading,
+		ActivationHeader:      repository.ActivationHeaderReading,
+		Config:                cfg, Health: health, Control: control, Ownership: productionOwnership,
 		Recorder: recorder, Observer: observer, TargetFlow: targetFlow, Now: external.Now,
 		FleetAPI: fleetAPI, PublicSurfaceRestricted: publicRestricted,
 		NoDataCloseAPI:        noDataCloseAPIOf(core.NoDataCloses, external.Now),

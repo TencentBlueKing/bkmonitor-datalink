@@ -148,6 +148,11 @@ type SourceRefreshResult struct {
 	// A round that lost it carries none, and the next decides again from the
 	// winner's.
 	PieceSplits []RealtimePieceSplit
+	// SaltModes is how this round's publication split each realtime Query
+	// Group in more than one piece, or held out of salt mode, by salt or by
+	// series hash and why (RealtimeSaltMode, 016 section 4): set as
+	// PieceSplits is.
+	SaltModes []RealtimeSaltMode
 }
 
 // sourceRoundMemory is what this reconciler last read from the source, kept
@@ -804,7 +809,8 @@ func (reconciler *SourceReconciler) publish(
 		}
 		reconciler.rememberLastGood(snapshot.Publication, catalog)
 		return SourceRefreshResult{Status: status, Observation: catalog.ObservationID,
-			Publication: snapshot.Publication, RealtimeSwitches: reconciler.switchRealtimeRoutes(catalog), PieceSplits: catalog.pieceSplits}, nil
+			Publication: snapshot.Publication, RealtimeSwitches: reconciler.switchRealtimeRoutes(catalog), PieceSplits: catalog.pieceSplits,
+			SaltModes: catalog.saltModes}, nil
 	}
 	if activationErr != nil && !errors.Is(activationErr, ErrActivationUnavailable) {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitActivation, activationErr)
@@ -829,7 +835,7 @@ func (reconciler *SourceReconciler) publish(
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitPublish, err)
 	}
 	return SourceRefreshResult{Status: status, Observation: catalog.ObservationID, Publication: snapshot.Publication,
-		RealtimeSwitches: reconciler.switchRealtimeRoutes(catalog), PieceSplits: catalog.pieceSplits}, nil
+		RealtimeSwitches: reconciler.switchRealtimeRoutes(catalog), PieceSplits: catalog.pieceSplits, SaltModes: catalog.saltModes}, nil
 }
 
 func (reconciler *SourceReconciler) loadCurrent(ctx context.Context) (*PublishedSnapshot, *SourceAuditState, error) {

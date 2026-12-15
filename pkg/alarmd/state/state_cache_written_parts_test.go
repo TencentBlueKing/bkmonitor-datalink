@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/racedetector"
 )
 
 // A value written with the frame its admission encoded - as a Slot's writes
@@ -122,6 +123,9 @@ func TestTheEncodersPartsChargeHoldsWhatTheyTakeOfTheHeap(t *testing.T) {
 // parts makes at least as many fewer allocations than without them as a
 // parse of its frame makes.
 func TestAValueWrittenWithItsPartsIsNotParsedBackOutOfItsBytes(t *testing.T) {
+	if racedetector.Enabled {
+		t.Skip("the race detector changes how many allocations are made")
+	}
 	now := time.Unix(1_700_000_000, 0)
 	cache := newStateCache(1<<20, time.Minute, func() time.Time { return now })
 	cache.applied(writtenEntry(t, second, 0, now), nil)

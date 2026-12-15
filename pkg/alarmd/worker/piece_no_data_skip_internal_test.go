@@ -30,7 +30,8 @@ func TestAPieceOfASplitStrategySkipsItsNoDataByName(t *testing.T) {
 	open := execution.NoDataGroupMemory{GroupKey: groupKey, LastSeen: evaluation - 300, FirstAbsent: evaluation - 240}
 	host := execution.ShardRef{Dimension: "bk_host_id", Index: 1, Count: 2, MatcherDigest: strings.Repeat("d", 64)}
 	for name, shard := range map[string]execution.ShardRef{
-		"unsplit": {}, "cut by its series' digest": execution.SeriesHashShard(1, 2), "cut by a host key": host,
+		"unsplit": {}, "cut by its series' digest": execution.SeriesHashShard(1, 2), "cut by its rows' salt": execution.SaltShard(5, 12),
+		"cut by a host key": host,
 	} {
 		due := plan
 		due.Shard = shard
@@ -54,9 +55,11 @@ func TestAPieceOfASplitStrategySkipsItsNoDataByName(t *testing.T) {
 				name, decided.outcome, len(decided.series), decided.mutation != nil)
 		}
 	}
-	// On a worker keeping the pieces' records, a piece of a split by series hash remembers and lists its groups and
-	// says nothing (016 B9 section 6.2, item 2): the group absent here is listed; a piece cut by a host key still skips.
-	for name, shard := range map[string]execution.ShardRef{"cut by its series' digest": execution.SeriesHashShard(1, 2), "cut by a host key": host} {
+	// On a worker keeping the pieces' records, a piece of a split by series hash or by salt remembers and lists its
+	// groups and says nothing (016 B9 section 6.2, item 2; 016 section 4): the group absent here is listed; a piece cut
+	// by a host key still skips.
+	for name, shard := range map[string]execution.ShardRef{"cut by its series' digest": execution.SeriesHashShard(1, 2),
+		"cut by its rows' salt": execution.SaltShard(5, 12), "cut by a host key": host} {
 		due := plan
 		due.Shard = shard
 		stream := noDataWiredStream(t, due, &horizonNoDataStore{groups: []execution.NoDataGroupMemory{open}, present: open.LastSeen})
@@ -68,7 +71,7 @@ func TestAPieceOfASplitStrategySkipsItsNoDataByName(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if shard.Dimension != execution.SeriesHashDimension {
+		if shard == host {
 			if decided.outcome != nodata.OutcomeSkippedPieceUnsupported || decided.cross != nil {
 				t.Errorf("%s on a worker keeping the records: %q, cross %v, want SKIPPED_PIECE_UNSUPPORTED", name, decided.outcome, decided.cross)
 			}

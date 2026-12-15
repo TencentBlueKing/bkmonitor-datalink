@@ -40,6 +40,7 @@ import (
 	"math"
 	"runtime"
 	runtimemetrics "runtime/metrics"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -78,6 +79,24 @@ const (
 // Consumers is every consumer, in the order they are reported.
 var Consumers = []Consumer{ConsumerCostSummary, ConsumerCostProjection, ConsumerSeriesSampler, ConsumerLookback, ConsumerFleetRounds,
 	ConsumerFleetRestore, ConsumerDiagnosisProgress, ConsumerFleetView}
+
+// BudgetName names a detection budget the line leaves room for, as its reading and the metrics report it. Budgets is
+// every one; outside this package only those names or the zero name can be written, so a budget the metrics do not
+// bound cannot be reserved: the zero name is refused, and the production assembly is tested to reserve exactly Budgets.
+type BudgetName struct{ name string }
+
+// String is the name as a reading reports it.
+func (name BudgetName) String() string { return name.name }
+
+// The detection budgets: what the owned Query Groups retain, the decoded timeline cache and the object cache.
+var (
+	BudgetRetained      = BudgetName{"retained"}
+	BudgetTimelineCache = BudgetName{"timeline_cache"}
+	BudgetObjectCache   = BudgetName{"object_cache"}
+)
+
+// Budgets is every detection budget's name, in the order they are reported.
+var Budgets = []BudgetName{BudgetRetained, BudgetTimelineCache, BudgetObjectCache}
 
 // Budget is one detection budget as the line reads it: its size - the most
 // it can come to hold, a cache's working set rather than its ceiling - and
@@ -211,15 +230,19 @@ func sampleValue(sample runtimemetrics.Sample) uint64 {
 	return sample.Value.Uint64()
 }
 
-// Reserve leaves room for one more detection budget, reported under name.
-func (line *Line) Reserve(name string, budget Budget) {
+// Reserve leaves room for one more detection budget, reported under name; a name not of Budgets is not reserved.
+func (line *Line) Reserve(name BudgetName, budget Budget) {
 	if line == nil || budget == nil {
 		return
 	}
 	line.mu.Lock()
+	if !slices.Contains(Budgets, name) {
+		line.mu.Unlock()
+		return
+	}
 	size, held := budget()
 	line.budgets = append(line.budgets, budget)
-	line.names = append(line.names, name)
+	line.names = append(line.names, name.String())
 	line.sizes = append(line.sizes, size)
 	line.peaks = append(line.peaks, size)
 	// Its own room only: taking every budget's room again would drop what

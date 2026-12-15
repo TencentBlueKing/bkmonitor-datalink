@@ -59,11 +59,24 @@ func promQLTableOf(name string) (string, bool) {
 	return strings.ToLower(parts[1] + "." + parts[2]), true
 }
 
+// promQLDataLabelOf is the data label a selector of the metric named reads, lower case: the middle of
+// bkmonitor:<data label>:<metric>, the one way a PromQL name says one; empty for any other name.
+func promQLDataLabelOf(name string) string {
+	parts := strings.Split(name, ":")
+	if len(parts) != 3 || parts[0] != "bkmonitor" || promQLMetricRoute(name) != promQLRouteTable {
+		return ""
+	}
+	return strings.ToLower(parts[1])
+}
+
 // PromQLRead is a selector of a PromQL expression as a salt switchover is judged against it: the table it reads, as
 // PromQLTables names it, empty where its name says none, and how far its read reaches from the window the expression
 // is evaluated over (Interval).
 type PromQLRead struct {
 	Table string
+	// DataLabel is the data label it reads, lower case, where it names one rather than a table: a selector of a metric
+	// named bkmonitor:<data label>:<metric>, or a query clause whose table id has no database. Empty otherwise.
+	DataLabel string
 	// extents are how its read reaches: the selector's own first, then each subquery around it, inside out.
 	extents []promQLExtent
 }
@@ -288,7 +301,7 @@ func PromQLReads(expression string) ([]PromQLRead, bool) {
 	for _, selector := range selectors {
 		table, readsTables := promQLTableOf(selector.name)
 		if readsTables {
-			reads = append(reads, PromQLRead{Table: table, extents: selector.extents})
+			reads = append(reads, PromQLRead{Table: table, DataLabel: promQLDataLabelOf(selector.name), extents: selector.extents})
 		}
 	}
 	return reads, true

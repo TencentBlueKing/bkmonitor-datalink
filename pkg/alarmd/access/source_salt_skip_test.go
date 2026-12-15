@@ -21,7 +21,7 @@ import (
 // planSkips skips the Plans it names, each for its reason, whatever the Slot.
 type planSkips map[execution.PlanIdentity]execution.ReasonCode
 
-func (skips planSkips) PlanSkips(context.Context, execution.EvaluationTime, FrozenPlan) map[execution.PlanIdentity]execution.ReasonCode {
+func (skips planSkips) PlanSkips(context.Context, execution.EvaluationTime, FrozenPlan, bool) map[execution.PlanIdentity]execution.ReasonCode {
 	return skips
 }
 
@@ -105,4 +105,181 @@ func TestASkippedPlanIsBoundUnavailableUnderItsReasonAndItsQueryNotSentForIt(t *
 			t.Fatalf("skipped Plan's binding %+v; want it unavailable under %s", binding, skip)
 		}
 	})
+}
+
+// A supplement of a Slot, and the read the lookback plans a handed-over Slot again by, skip the Plans its skips name
+// as the Slot's own read did (alarmd 016 section 5.7): a late series of a Plan the switchover kept from being read at
+// T is not evaluated at T on a read that reaches across the switchover. The Plan's consumers are bound unavailable
+// under the skip's reason, Plan-local, nothing of the kept read is replayed for it, and no query is planned for it
+// alone.
+func TestASupplementSkipsThePlansItsSlotsSkipsName(t *testing.T) {
+	skip := execution.ReasonCode(contract.ReasonSaltSwitchover)
+	contractRef, frozen := frozenExecution(t)
+	plan := frozen.DuePlans[0].Identity
+	source, permits, provider := supplementSource(t, frozen, Config{PlanSkips: planSkips{plan: skip}})
+	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot}
+	consumer := &recordingConsumer{}
+	completion, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
+	}, consumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.replays != 0 || len(consumer.batches) != 0 || len(permits.attempts) != 0 || len(provider.attempts) != 0 {
+		t.Fatalf("replays %d, batches %d, permits %d, queries %d; want nothing replayed or sent for the skipped Plan",
+			kept.replays, len(consumer.batches), len(permits.attempts), len(provider.attempts))
+	}
+	binding := completionBindingsByPlan(t, completion)[plan]
+	if binding.ReasonCode != skip || binding.Completeness != execution.CompletenessUnavailable ||
+		binding.Disposition != execution.AccessUnavailable || binding.ImpactScope != execution.ImpactPlan {
+		t.Fatalf("binding %+v; want the Plan unavailable under %s", binding, skip)
+	}
+	if _, specs, err := source.PlannedExecution(context.Background(), contractRef); err != nil || len(specs) != 0 {
+		t.Fatalf("planned %d queries (%v); want none for the skipped Plan alone", len(specs), err)
+	}
+}
+
+// clearingPermits hands recovery channels over the way a full pool does: the waiter's beforeWait is called first,
+// letting go of what the execution had prepared, so the execution plans its Slot again once it has them.
+type clearingPermits struct{ *recordingQueryPermits }
+
+func (permits clearingPermits) AcquireRecoveryChannels(ctx context.Context, slot execution.SlotIdentity,
+	operation execution.Operation, deadline time.Time, maximum int, beforeWait func(),
+) (RecoveryChannels, error) {
+	if beforeWait != nil {
+		beforeWait()
+	}
+	return permits.recordingQueryPermits.AcquireRecoveryChannels(ctx, slot, operation, deadline, maximum, beforeWait)
+}
+
+// A recovery that waited for its channels plans its Slot again with the Slot's skips: the Plan they name is still not
+// read and its consumers are bound unavailable under the skip's reason (alarmd 016 section 5.7), not read across the
+// switchover because the plan was made again without them.
+func TestARecoveryThatWaitedForChannelsKeepsItsSlotsSkips(t *testing.T) {
+	skip := execution.ReasonCode(contract.ReasonSaltSwitchover)
+	contractRef, frozen := frozenExecution(t)
+	plan := frozen.DuePlans[0].Identity
+	provider := &fakeProvider{}
+	permits := clearingPermits{&recordingQueryPermits{}}
+	source, err := NewSource(staticFrozenPlan{plan: frozen}, provider, permits,
+		Config{MinReadyDelay: time.Second, PlanSkips: planSkips{plan: skip}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.now = func() time.Time { return time.UnixMilli(2_000_000_000_000) }
+	source.wait = func(context.Context, time.Duration) error { return nil }
+	completion, err := source.Execute(context.Background(), execution.QueryExecutionRequest{
+		Contract: contractRef, Operation: execution.OperationReplay, AttemptNo: 2,
+	}, &recordingConsumer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(provider.attempts) != 0 {
+		t.Fatalf("queried %d times; want the skipped Plan not read once the Slot was planned again", len(provider.attempts))
+	}
+	if binding := completionBindingsByPlan(t, completion)[plan]; binding.ReasonCode != skip ||
+		binding.Completeness != execution.CompletenessUnavailable || binding.ImpactScope != execution.ImpactPlan {
+		t.Fatalf("binding %+v; want the Plan unavailable under %s", binding, skip)
+	}
+}
+
+// countingSkips skips the Plans of skips, as planSkips does, and records each decision's count flag.
+type countingSkips struct {
+	skips  planSkips
+	counts []bool
+}
+
+func (counting *countingSkips) PlanSkips(ctx context.Context, at execution.EvaluationTime, frozen FrozenPlan, count bool,
+) map[execution.PlanIdentity]execution.ReasonCode {
+	counting.counts = append(counting.counts, count)
+	return counting.skips.PlanSkips(ctx, at, frozen, count)
+}
+
+func countedOf(counts []bool) int {
+	counted := 0
+	for _, count := range counts {
+		if count {
+			counted++
+		}
+	}
+	return counted
+}
+
+// A Slot's skips are counted, and said on a line, once an attempt - its first planning - however often the attempt
+// plans it again: a recovery that waited for its channels takes the decision again, uncounted, and a supplement and the
+// read the lookback plans it again by take it uncounted too (016 section 5.7). The rounds counter reads an attempt of a
+// polled round, not a planning.
+func TestASlotsSkipsAreCountedOnceAnAttemptAndNotForASupplement(t *testing.T) {
+	skip := execution.ReasonCode(contract.ReasonSaltSwitchover)
+	t.Run("a recovery planned again after its channels", func(t *testing.T) {
+		contractRef, frozen := frozenExecution(t)
+		skips := &countingSkips{skips: planSkips{frozen.DuePlans[0].Identity: skip}}
+		source, err := NewSource(staticFrozenPlan{plan: frozen}, &fakeProvider{}, clearingPermits{&recordingQueryPermits{}},
+			Config{MinReadyDelay: time.Second, PlanSkips: skips})
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.now = func() time.Time { return time.UnixMilli(2_000_000_000_000) }
+		source.wait = func(context.Context, time.Duration) error { return nil }
+		if _, err := source.Execute(context.Background(), execution.QueryExecutionRequest{
+			Contract: contractRef, Operation: execution.OperationReplay, AttemptNo: 2,
+		}, &recordingConsumer{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(skips.counts) != 2 || countedOf(skips.counts) != 1 || !skips.counts[0] {
+			t.Fatalf("decisions %v; want two, the first planning's counted alone", skips.counts)
+		}
+	})
+	t.Run("a supplement and its planned read", func(t *testing.T) {
+		contractRef, frozen := frozenExecution(t)
+		skips := &countingSkips{skips: planSkips{frozen.DuePlans[0].Identity: skip}}
+		source, _, _ := supplementSource(t, frozen, Config{PlanSkips: skips})
+		kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot}
+		if _, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+			Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
+		}, &recordingConsumer{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := source.PlannedExecution(context.Background(), contractRef); err != nil {
+			t.Fatal(err)
+		}
+		if len(skips.counts) != 2 || countedOf(skips.counts) != 0 {
+			t.Fatalf("decisions %v; want two, neither counted", skips.counts)
+		}
+	})
+}
+
+// expiringPermits waits for recovery channels until the recovery deadline passes, its ctx still live.
+type expiringPermits struct{ *recordingQueryPermits }
+
+func (expiringPermits) AcquireRecoveryChannels(context.Context, execution.SlotIdentity, execution.Operation, time.Time, int,
+	func(),
+) (RecoveryChannels, error) {
+	return nil, context.DeadlineExceeded
+}
+
+// A recovery whose wait for channels ran out completes every query budget exhausted, except a Plan its Slot's skips
+// name: that one completes unavailable under the skip's reason, Plan-local, as the attempt's first planning bound it
+// (alarmd 016 section 5.7) - neither read across the switchover as budget exhausted nor left without a binding.
+func TestARecoveryWhoseChannelsRanOutKeepsItsSlotsSkips(t *testing.T) {
+	skip := execution.ReasonCode(contract.ReasonSaltSwitchover)
+	contractRef, frozen := frozenExecution(t)
+	plan := frozen.DuePlans[0].Identity
+	source, err := NewSource(staticFrozenPlan{plan: frozen}, &fakeProvider{}, expiringPermits{&recordingQueryPermits{}},
+		Config{MinReadyDelay: time.Second, PlanSkips: planSkips{plan: skip}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.now = func() time.Time { return time.UnixMilli(2_000_000_000_000) }
+	source.wait = func(context.Context, time.Duration) error { return nil }
+	completion, err := source.Execute(context.Background(), execution.QueryExecutionRequest{
+		Contract: contractRef, Operation: execution.OperationReplay, AttemptNo: 2,
+	}, &recordingConsumer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding, found := completionBindingsByPlan(t, completion)[plan]; !found || binding.ReasonCode != skip ||
+		binding.Completeness != execution.CompletenessUnavailable || binding.ImpactScope != execution.ImpactPlan {
+		t.Fatalf("binding %+v (found %t); want the Plan unavailable under %s", binding, found, skip)
+	}
 }

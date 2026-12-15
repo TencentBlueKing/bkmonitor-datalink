@@ -83,7 +83,7 @@ func (apply *slotApply) noteGapStated(plan execution.PlanIdentity) {
 // of its groups spanning pieces (016 B9 6.1, item 3, point 4): its memory now holds where each absence began, and a
 // later split of the generation would otherwise take a group over again from an entry of long ago. A clear that fails
 // leaves the sources unconsumed, heard, for the next round to clear again. True where there is nothing to clear or it
-// cleared: a piece, a Plan judging no absence, sources not pieces of a split by series hash.
+// cleared: a piece, a Plan judging no absence, sources not pieces of a split by series hash or by salt.
 func (apply *slotApply) clearJoinedSplit(ctx context.Context, due execution.DuePlan) bool {
 	if !due.Shard.IsZero() || due.ShardSources == nil || len(due.ShardSources.Levels) == 0 || apply.coordinator == nil {
 		return true
@@ -94,7 +94,7 @@ func (apply *slotApply) clearJoinedSplit(ctx context.Context, due execution.DueP
 	}
 	var pieces []execution.CrossPieceIdentity
 	for _, source := range due.ShardSources.Levels[0] {
-		if source.Shard != nil && source.Shard.Dimension == execution.SeriesHashDimension {
+		if source.Shard != nil && execution.JudgesAbsenceAcrossPieces(*source.Shard) {
 			pieces = append(pieces, execution.CrossPieceIdentity{Plan: due.Identity, StateGeneration: due.StateGeneration, Shard: *source.Shard})
 		}
 	}

@@ -38,6 +38,12 @@ type RealtimeItemV2 struct {
 	Conditions [][]RealtimeConditionV2 `json:"conditions,omitempty"`
 }
 
+// Field is the field of a row the item's metric is read from, and what a row read of it is named: a host basic
+// table's wide row has a field of each metric by its name, read into a row of that name (realtimeinput.DecodeBasereport).
+// The worker reads the fields its items name by it and the Leader judges by it whether a topic's schemas give an
+// item's metric (REALTIME_FIELD_UNSUPPORTED), so the two name a field alike.
+func (item RealtimeItemV2) Field() string { return item.Metric }
+
 // RealtimeItemKey is a strategy item as the channel record's applied and
 // refused items name it: its strategy, the item, and the item's query
 // digest. An item whose query changed is another key until the table's

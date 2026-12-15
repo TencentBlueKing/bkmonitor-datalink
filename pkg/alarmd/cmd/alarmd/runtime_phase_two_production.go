@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/tracing"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/viewstream"
@@ -407,6 +409,9 @@ type productionPhaseTwoControlDependencies struct {
 	// Nil Now means the wall clock; zero MaxReplayAge never retires by age.
 	Now          func() time.Time
 	MaxReplayAge time.Duration
+	// SaltSwitchovers is what the Leader reads of the tables' salt switchovers each round, for the fleet to name the
+	// ones open past an hour and the records refused (016 section 5.7); nil reads none.
+	SaltSwitchovers func(ctx context.Context, now time.Time) saltswitch.Health
 
 	// ControlCandidate is a process without the control role that stands as
 	// a fallback Control Leader candidate: its rounds refresh and publish
@@ -418,6 +423,11 @@ type productionPhaseTwoControl struct {
 	dependencies  productionPhaseTwoControlDependencies
 	renewMu       sync.Mutex
 	renewDegraded bool
+	// salted is the realtime Query Groups this process's last successful publication split by salt, known once one
+	// was: what the next is compared with (observeRealtimeSaltModes).
+	saltMu      sync.Mutex
+	salted      map[execution.QueryGroupIdentity]bool
+	saltedKnown bool
 }
 
 func (runtime *productionPhaseTwoControl) recordControlFactRead(fact string) {
@@ -510,6 +520,7 @@ func (runtime *productionPhaseTwoControl) LoadActive(
 	if runtime.dependencies.Reconciler != nil {
 		runtime.dependencies.Reconciler.ForgetTerm()
 	}
+	runtime.forgetSaltModes()
 	state, err := runtime.dependencies.Repository.LoadActivationHead(ctx)
 	if err != nil {
 		reason := "read_failed"
@@ -564,6 +575,17 @@ func (runtime *productionPhaseTwoControl) refresh(
 		}
 		runtime.observeCurrentObjectRenewal(ctx, runtime.renewCurrentObjects(ctx))
 	}()
+	// What the Leader's read of the tables' salt switchovers says, whatever became of the round: it is the hash's,
+	// not the Catalog's (016 section 5.7). A round called off reads nothing.
+	if read := runtime.dependencies.SaltSwitchovers; read != nil {
+		defer func() {
+			if calledOff(ctx) {
+				return
+			}
+			health := read(ctx, runtime.dependencies.Now())
+			refreshResult.SaltSwitchovers = &health
+		}()
+	}
 	result, err := runtime.dependencies.Reconciler.Refresh(
 		ctx, runtime.dependencies.Source, runtime.dependencies.Planner,
 	)
@@ -598,6 +620,9 @@ func (runtime *productionPhaseTwoControl) refresh(
 	}
 	runtime.observeRealtimeSwitches(ctx, result.RealtimeSwitches)
 	runtime.observeRealtimePieceSplits(ctx, result.PieceSplits)
+	if result.Status == controlplane.SourceRefreshPublished {
+		runtime.observeRealtimeSaltModes(result.SaltModes)
+	}
 	// A round that returned, under any status, is a success of the source
 	// refresh, and its time is persisted: the age of the last success is
 	// then a difference between that fact and the clock, which survives this
@@ -617,6 +642,7 @@ func (runtime *productionPhaseTwoControl) refresh(
 	// returns, and a reader asking which data sources are running must not
 	// get an answer that depends on which one the round took.
 	composition, pieceSplits := result.Composition, result.PieceSplits
+	saltModes, published := result.SaltModes, result.Status == controlplane.SourceRefreshPublished
 	changeSignalPresent, changeSignalAge := result.ChangeSignalPresent, result.ChangeSignalAgeSeconds
 	defer func() {
 		// Delivered whenever this round composed a Catalog, not only when the
@@ -640,6 +666,7 @@ func (runtime *productionPhaseTwoControl) refresh(
 		// The splits the publication made, whatever became of the activation
 		// after it: the publication is what split them.
 		refreshResult.PieceSplits = pieceSplits
+		refreshResult.SaltModes, refreshResult.Published = saltModes, published
 	}()
 	// Which strategies are behind the counts, once per change. Written here
 	// rather than at each return for the same reason the composition is: the
@@ -1478,6 +1505,10 @@ type productionPhaseTwoOwnership struct {
 	// fleet snapshot this replica publishes. Nil until this process has
 	// planned a round, which only a Leader does.
 	lastRebalance *fleet.RebalanceFacts
+	// lastRefused is the reasons the latest round's count correction
+	// refused candidates for, sorted and joined: a round whose reasons
+	// differ writes its rebalance line (RefusedChanged).
+	lastRefused string
 	// segmentSkipGate is the segment skip gate this Leader's latest round
 	// found (segmentSkipGateChanged).
 	segmentSkipGate segmentSkipGate
@@ -1668,7 +1699,7 @@ func (runtime *productionPhaseTwoOwnership) readRealtimePlacement(ctx context.Co
 	runtime.dependencies.RealtimePlacement.replace(groups)
 	// The pieces of a re-split, read off this publication and the one read
 	// before it, are counted at their sources' peaks until they have run.
-	runtime.dependencies.Costs.Cut(runtime.pieceSources.next(term, groups.Plans))
+	runtime.dependencies.Costs.Cut(runtime.pieceSources.next(term, groups.Plans, groups.Salt))
 }
 
 // contentScopesFor is the round's content policy. Declaring needs the
@@ -2231,6 +2262,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 		ReplacedFromSessionHolders: settlement.ReplacedFromSessionHolders, Unfit: settlement.Unfit,
 		DeclinedEverywhere: settlement.DeclinedEverywhere, DeclinedEverywhereSample: declinedEverywhereSamples(settlement),
 		CapabilityHeld: settlement.CapabilityHeld, CapabilityHeldSample: capabilityHeldSamples(settlement),
+		Refused:    plan.Refused,
 		Bytes:      byteConstraintFacts(bytePlan, byteOutcome),
 		ShardAware: &observability.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware},
 	}
@@ -2241,6 +2273,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	if skip.Asked || skip.Withdrawn > 0 || skip.Failed > 0 || skip.Changed {
 		facts.SegmentSkip = &skip
 	}
+	facts.RefusedChanged = runtime.refusedChanged(plan.Refused)
 	workerIDs := make([]string, 0, len(plan.Owned))
 	for workerID := range plan.Owned {
 		workerIDs = append(workerIDs, workerID)
@@ -2269,6 +2302,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 		Replaced: settlement.Replaced, Deferred: settlement.Deferred, Unplaceable: settlement.Unplaceable,
 		DeclinedEverywhere: settlement.DeclinedEverywhere, DeclinedEverywhereSample: declinedEverywhereSamples(settlement),
 		CapabilityHeld: settlement.CapabilityHeld, CapabilityHeldSample: capabilityHeldSamples(settlement),
+		Refused: plan.Refused,
 	}
 	if len(plan.Moves) > 0 {
 		// The pair the round chose, from the round's own first move rather
@@ -2278,11 +2312,38 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	published.Bytes = fleetByteConstraintFacts(bytePlan, byteOutcome)
 	published.ShardAware = &fleet.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware}
 	published.RealtimeInput = &fleet.RealtimeInputFacts{Admitted: realtimeGate.Admitted, Ready: realtimeGate.Ready,
-		Unaware: append([]string(nil), realtimeGate.Unaware...)}
+		Unaware: append([]string(nil), realtimeGate.Unaware...), DecodeFailing: runtime.dependencies.ReadyWorkers.decodeFailingFacts()}
 	published.SegmentSkip = facts.SegmentSkip
 	runtime.mu.Lock()
 	runtime.lastRebalance = published
 	runtime.mu.Unlock()
+}
+
+// refusedChanged records the reasons this round refused candidates for and
+// says whether they differ from the previous round's.
+func (runtime *productionPhaseTwoOwnership) refusedChanged(refused map[string]int) bool {
+	reasons := refusedReasons(refused)
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	changed := reasons != runtime.lastRefused
+	runtime.lastRefused = reasons
+	return changed
+}
+
+// refusedReasons is the reasons a round refused candidates for, sorted and
+// joined: what RefusedChanged compares round to round. The counts are left
+// out on purpose - they move with every round's moves - so a refusal that
+// goes on for the same reason is one line when it starts and one when it
+// ends.
+func refusedReasons(refused map[string]int) string {
+	reasons := make([]string, 0, len(refused))
+	for reason, count := range refused {
+		if count > 0 {
+			reasons = append(reasons, reason)
+		}
+	}
+	sort.Strings(reasons)
+	return strings.Join(reasons, ",")
 }
 
 // byteConstraintFacts is one round's byte-constraint planning for the log
@@ -3886,6 +3947,51 @@ func (runtime *productionPhaseTwoControl) observeRealtimeSwitches(ctx context.Co
 		Result: observability.ResultSuccess, Operation: observability.OperationTransition,
 		RealtimeRoutes: &observability.RealtimeRouteFacts{Realtime: switches.Realtime, Polled: switches.Polled},
 	})
+}
+
+// observeRealtimeSaltModes sets, from a successful publication, how many realtime Query Groups it splits by salt and
+// how many it holds by why, and counts each group split by salt that the publication before was not, and each no
+// longer split by salt that was, by why (016 section 4). The first publication of a term only sets them: what was
+// split before this process took the Leader's place is not known (forgetSaltModes).
+func (runtime *productionPhaseTwoControl) observeRealtimeSaltModes(modes []controlplane.RealtimeSaltMode) {
+	recorder := runtime.dependencies.Recorder
+	salted := map[execution.QueryGroupIdentity]bool{}
+	held := map[string]int{}
+	reasons := map[execution.QueryGroupIdentity]string{}
+	for _, mode := range modes {
+		if mode.Partitions > 0 {
+			salted[mode.QueryGroup] = true
+		}
+		if mode.Reason != "" {
+			held[mode.Reason]++
+		}
+		reasons[mode.QueryGroup] = mode.Reason
+	}
+	recorder.SetRealtimeSaltModes(len(salted), held)
+	runtime.saltMu.Lock()
+	defer runtime.saltMu.Unlock()
+	if runtime.saltedKnown {
+		for group := range salted {
+			if !runtime.salted[group] {
+				recorder.ObserveRealtimeSaltEntered()
+			}
+		}
+		for group := range runtime.salted {
+			if reason, present := reasons[group]; present && !salted[group] {
+				recorder.ObserveRealtimeSaltLeft(reason)
+			}
+		}
+	}
+	runtime.salted, runtime.saltedKnown = salted, true
+}
+
+// forgetSaltModes forgets the groups this process's last publication split by salt: it runs as a follower, and the
+// first publication of its next term, if any, only sets the gauges - what was split between its terms another Leader
+// published.
+func (runtime *productionPhaseTwoControl) forgetSaltModes() {
+	runtime.saltMu.Lock()
+	defer runtime.saltMu.Unlock()
+	runtime.salted, runtime.saltedKnown = nil, false
 }
 
 // observeRealtimePieceSplits counts each realtime Query Group a successful publication split into more pieces, and

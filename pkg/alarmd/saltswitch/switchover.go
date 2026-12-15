@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,10 +38,17 @@ const Suffix = ".salt_switchovers"
 const (
 	schemaField = "__schema__"
 	schema      = "1"
-	// reservedPrefix begins the fields the publisher reserves beside the tables' records. alarmd reads __schema__ alone
-	// of them and leaves the others - __acks__, __data_labels__ - unread: none is a table's record, read or refused as
-	// one. The salt mode reads __acks__ when it comes.
+	// reservedPrefix begins the fields the publisher reserves beside the tables' records. alarmd reads __schema__,
+	// __acks__ and __data_labels__ of them and leaves the others unread: none is a table's record, read or refused as
+	// one.
 	reservedPrefix = "__"
+	// dataLabelsField lists the data labels the publisher resolved, <tenant>|<data label> lower case, a JSON array:
+	// each has a field of its own, the union of the switchovers of the tables it resolves to, where any has one, and
+	// none where none has. A label it does not list is not resolved.
+	dataLabelsField = "__data_labels__"
+	// acksField is "1" where metadata waits for the Leader's confirmation before it turns a table's salt off or
+	// changes its key (006 design 7.2 item 3): only then may a group be split by salt.
+	acksField = "__acks__"
 	// vmLookbackSeconds is how far before a query's window VM may still read a series' last sample, its default
 	// lookback, which a series no longer written stays visible for: the reach of a query whose own cannot be read
 	// (controlplane.PromQLRead, QueryClauseReads).
@@ -157,6 +165,15 @@ type Reader struct {
 	read   bool
 	readAt time.Time
 	tables map[string][]Window
+	acks   bool
+	// labels are the data labels the hash last read lists, nil where it lists none - a publisher that resolves none,
+	// or a list that does not read.
+	labels map[string]bool
+	// malformed are the fields the read that made the copy refused (record_malformed), in order; copyAt when that
+	// read was, and lastRead what the latest read came to (ReadResults).
+	malformed []string
+	copyAt    time.Time
+	lastRead  string
 }
 
 // NewReader is a Reader of <prefix>.salt_switchovers; observe hears what each read came to, and each table's record
@@ -165,6 +182,16 @@ func NewReader(client HashReader, prefix string, interval time.Duration, now fun
 	observe func(result, table string),
 ) *Reader {
 	return &Reader{client: client, key: prefix + Suffix, interval: interval, now: now, observe: observe}
+}
+
+// Acks is whether metadata waits for the Leader's confirmation before it turns salt off or changes its key, as the
+// hash last read says (__acks__); false for a hash absent or not yet read, kept as it was for one that failed to read.
+// Read again where the copy is older than the interval.
+func (reader *Reader) Acks(ctx context.Context) bool {
+	reader.Windows(ctx)
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	return reader.acks
 }
 
 // Windows is the switchovers held, by <tenant>|<table>, read again where the copy is older than the interval.
@@ -185,14 +212,35 @@ func (reader *Reader) refresh(ctx context.Context) {
 	switch {
 	case err != nil:
 		reader.heard(ReadFailed, "")
+		reader.lastRead = ReadFailed
 		return
 	case len(values) == 0:
 		reader.heard(ReadAbsent, "")
-		reader.tables = nil
+		reader.tables, reader.acks, reader.labels, reader.malformed = nil, false, nil, nil
+		reader.copyAt, reader.lastRead = reader.readAt, ReadAbsent
 		return
 	case values[schemaField] != schema:
 		reader.heard(ReadSchemaUnsupported, "")
+		reader.lastRead = ReadSchemaUnsupported
 		return
+	}
+	reader.acks = values[acksField] == "1"
+	reader.labels = nil
+	var malformed []string
+	refuse := func(field string) {
+		malformed = append(malformed, field)
+		reader.heard(RecordMalformed, field)
+	}
+	if listed, found := values[dataLabelsField]; found {
+		var labels []string
+		if err := json.Unmarshal([]byte(listed), &labels); err != nil {
+			refuse(dataLabelsField)
+		} else {
+			reader.labels = make(map[string]bool, len(labels))
+			for _, label := range labels {
+				reader.labels[label] = true
+			}
+		}
 	}
 	tables := make(map[string][]Window, len(values))
 	for field, value := range values {
@@ -201,7 +249,7 @@ func (reader *Reader) refresh(ctx context.Context) {
 		}
 		tenant, table, named := strings.Cut(field, "|")
 		if !named || tenant == "" || table == "" {
-			reader.heard(RecordMalformed, field)
+			refuse(field)
 			continue
 		}
 		field = tenant + "|" + strings.ToLower(table)
@@ -209,27 +257,83 @@ func (reader *Reader) refresh(ctx context.Context) {
 		if !whole {
 			// Not read at all: the copy held of it, as a hash that does not read keeps the one held; none held, the
 			// table has no switchover this process knows of, and the refusal says so.
-			reader.heard(RecordMalformed, field)
+			refuse(field)
 			if held, kept := reader.tables[field]; kept {
 				tables[field] = held
 			}
 			continue
 		}
 		if refused > 0 {
-			reader.heard(RecordMalformed, field)
+			refuse(field)
 		}
 		if len(windows) > 0 {
 			tables[field] = windows
 		}
 	}
 	reader.heard(ReadOK, "")
-	reader.tables = tables
+	sort.Strings(malformed)
+	reader.tables, reader.malformed = tables, malformed
+	reader.copyAt, reader.lastRead = reader.readAt, ReadOK
 }
 
 func (reader *Reader) heard(result, table string) {
 	if reader.observe != nil {
 		reader.observe(result, table)
 	}
+}
+
+// OpenLongAfter is how long a table's switchover may stay open - its to not written - before the fleet names it (016
+// section 5.7): a polled Plan reading the table is skipped every round while it is, its alerts silent, so a publisher
+// that never writes the to is told from a table still switching.
+const OpenLongAfter = time.Hour
+
+// Open is a table's switchover held open: the table, by <tenant>|<table>, its kind and its from, in seconds.
+type Open struct {
+	Table string
+	Kind  string
+	From  int64
+}
+
+// Health is what the copy held says that the fleet names: each table whose switchover has been open for longer than
+// OpenLongAfter, and each field the read that made the copy refused (record_malformed), both in order.
+type Health struct {
+	OpenLong  []Open
+	Malformed []string
+	// ReadAt is when the read that made the copy was, zero before any; LastRead what the latest read came to
+	// (ReadResults), empty before any. A read failed, or of another schema, keeps the copy: ReadAt says how old it is.
+	ReadAt   time.Time
+	LastRead string
+}
+
+// Health is the copy held as the fleet names it at now, read again where it is older than the interval. A table with
+// more than one switchover open is named by its earliest.
+func (reader *Reader) Health(ctx context.Context, now time.Time) Health {
+	windows := reader.Windows(ctx)
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	health := Health{Malformed: slices.Clone(reader.malformed), ReadAt: reader.copyAt, LastRead: reader.lastRead}
+	before := now.Add(-OpenLongAfter).Unix()
+	for table, list := range windows {
+		open, found := Open{}, false
+		for _, window := range list {
+			if window.To == 0 && window.From < before && (!found || window.From < open.From) {
+				open, found = Open{Table: table, Kind: window.Kind, From: window.From}, true
+			}
+		}
+		if found {
+			health.OpenLong = append(health.OpenLong, open)
+		}
+	}
+	sort.Slice(health.OpenLong, func(i, j int) bool { return health.OpenLong[i].Table < health.OpenLong[j].Table })
+	return health
+}
+
+// held is the switchovers held, by <tenant>|<table> (Windows), and the data labels the hash lists.
+func (reader *Reader) held(ctx context.Context) (map[string][]Window, map[string]bool) {
+	windows := reader.Windows(ctx)
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	return windows, reader.labels
 }
 
 // Skips decides which due Plans of a Slot are not read this round for a salt switchover (access.PlanSkips).
@@ -258,15 +362,18 @@ var _ access.PlanSkips = (*Skips)(nil)
 // PlanSkips is the due Plans an input of which reads across a switchover of a table it reads, each to complete
 // SALT_SWITCHOVER. An input reads over its provider window - the Slot's own, or a period before it, or a day or a week
 // before it for a history its algorithm compares with, so a switchover is read across again that far after it - and
-// back from it as far as its query reaches (readSpans). A Plan's tables are those its inputs' queries read; where an
-// input reads tables not all known - a PromQL selector or a query clause naming a data label - the Plan is held to
-// every switchover of its tenant.
+// back from it as far as its query reaches (readSpans). A Plan's tables are those its inputs' queries read, a data label
+// the hash lists for its tenant read as its own field, the union of its tables' switchovers (016 section 5.7); where an
+// input reads tables not all known - a PromQL selector or a query clause naming a data label not listed, or a name that
+// says no table - the Plan is held to every switchover of its tenant. Only a counted decision, an attempt's own, is
+// heard (Observe) and said on a line (Skipped).
 func (skips *Skips) PlanSkips(ctx context.Context, evaluationTime execution.EvaluationTime, frozen access.FrozenPlan,
+	count bool,
 ) map[execution.PlanIdentity]execution.ReasonCode {
 	if skips == nil || skips.Reader == nil {
 		return nil
 	}
-	held := skips.Reader.Windows(ctx)
+	held, labels := skips.Reader.held(ctx)
 	if len(held) == 0 {
 		return nil
 	}
@@ -289,14 +396,15 @@ func (skips *Skips) PlanSkips(ctx context.Context, evaluationTime execution.Eval
 			if result := decided[plan].result; result == RoundSkipped || result == RoundSkippedTenant {
 				continue
 			}
-			if decided1 := decide(spans, reachKnown, held, byTenant[plan.TenantID], plan.TenantID); decided1.result != "" {
+			if decided1 := decide(resolve(spans, labels, plan.TenantID), reachKnown, held, byTenant[plan.TenantID],
+				plan.TenantID); decided1.result != "" {
 				decided[plan] = decided1
 			}
 		}
 	}
 	var skipped map[execution.PlanIdentity]execution.ReasonCode
 	for plan, decided1 := range decided {
-		if skips.Observe != nil {
+		if count && skips.Observe != nil {
 			skips.Observe(decided1.result)
 		}
 		if decided1.result == RoundUnresolved {
@@ -306,7 +414,7 @@ func (skips *Skips) PlanSkips(ctx context.Context, evaluationTime execution.Eval
 			skipped = map[execution.PlanIdentity]execution.ReasonCode{}
 		}
 		skipped[plan] = execution.ReasonCode(contract.ReasonSaltSwitchover)
-		if skips.Skipped != nil {
+		if count && skips.Skipped != nil {
 			skips.Skipped(Skip{Plan: plan, EvaluationTime: evaluationTime, Result: decided1.result, Table: decided1.table,
 				Switchover: decided1.switchover, ReadStart: decided1.read.start, ReadEnd: decided1.read.end})
 		}
@@ -324,10 +432,31 @@ type decision struct {
 }
 
 // span is a table an input reads and the seconds it reads it over, [start, end]; a table empty is tables not all
-// known, the input held to every switchover of its tenant over those seconds.
+// known, the input held to every switchover of its tenant over those seconds. label is the data label a span of tables
+// not known names, where it names one.
 type span struct {
 	table      string
+	label      string
 	start, end int64
+}
+
+// resolve is spans with each naming a data label the publisher lists for tenant read as the label's field, which
+// holds the switchovers of the tables it resolves to.
+func resolve(spans []span, labels map[string]bool, tenant string) []span {
+	var resolved []span
+	for index, read := range spans {
+		if read.table != "" || read.label == "" || !labels[tenant+"|"+read.label] {
+			continue
+		}
+		if resolved == nil {
+			resolved = slices.Clone(spans)
+		}
+		resolved[index].table = read.label
+	}
+	if resolved == nil {
+		return spans
+	}
+	return resolved
 }
 
 // readSpans is what an input reads where its provider window is [start, end], and whether how far back it reads is
@@ -342,7 +471,7 @@ func readSpans(facts execution.QueryPlanFacts, start, end int64) ([]span, bool) 
 			spans := make([]span, 0, len(reads))
 			for _, read := range reads {
 				from, to := read.Interval(start, end)
-				spans = append(spans, span{table: read.Table, start: from, end: to})
+				spans = append(spans, span{table: read.Table, label: read.DataLabel, start: from, end: to})
 			}
 			return spans, true
 		}
@@ -353,7 +482,7 @@ func readSpans(facts execution.QueryPlanFacts, start, end int64) ([]span, bool) 
 		spans := make([]span, 0, len(reads))
 		for _, read := range reads {
 			from, to := read.Interval(start, end)
-			spans = append(spans, span{table: read.Table, start: from, end: to})
+			spans = append(spans, span{table: read.Table, label: read.DataLabel, start: from, end: to})
 		}
 		return spans, true
 	}

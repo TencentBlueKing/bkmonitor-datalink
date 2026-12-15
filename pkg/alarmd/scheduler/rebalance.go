@@ -62,6 +62,36 @@ const RebalanceStopSpreadPercent = rebalanceStopSpreadPercent
 // the bound holds per pair. Exported for the reader that reports a plan.
 const RebalanceConvergenceRounds = rebalanceHandoverFraction / 2
 
+// Why a rebalance round did not move a candidate it looked at, a closed set.
+// Ineligible and declined are the destination's; the rest are the byte
+// projection's (decision-020 section 5.7): the Query Group's peak is past
+// the destination's share; the destination is over the line and the term is
+// in its first hour, when no move is made on the ground that it relieves
+// (HoldByteMoves); the destination is over the line and no move is judged
+// on relief - not every judged Worker is over, or the round judges by the
+// sum of peaks (peak_sum), which never does, so there byte_over_line is the
+// answer even with every Worker over; every one is over under occupancy,
+// and the Query Group is still landing; or every one is, and the move would
+// not leave the destination below the source.
+const (
+	RebalanceRefusedIneligible       = "ineligible"
+	RebalanceRefusedDeclined         = "declined"
+	RebalanceRefusedByteShare        = "byte_share"
+	RebalanceRefusedByteHeld         = "byte_held"
+	RebalanceRefusedByteOverLine     = "byte_over_line"
+	RebalanceRefusedByteLanding      = "byte_landing"
+	RebalanceRefusedByteNotRelieving = "byte_not_relieving"
+)
+
+// RebalanceRefusedReasons is the closed set above, for a reader that checks
+// a reason it is given.
+func RebalanceRefusedReasons() []string {
+	return []string{
+		RebalanceRefusedIneligible, RebalanceRefusedDeclined, RebalanceRefusedByteShare, RebalanceRefusedByteHeld,
+		RebalanceRefusedByteOverLine, RebalanceRefusedByteLanding, RebalanceRefusedByteNotRelieving,
+	}
+}
+
 // RebalanceMove names one Assignment a rebalance round would move, from
 // its current desired owner to the worker the round chose.
 type RebalanceMove struct {
@@ -86,6 +116,15 @@ type RebalancePlan struct {
 	Batch        int
 	Owned        map[string]int
 	Moves        []RebalanceMove
+	// Refused is the candidates the round looked at and did not move, by
+	// reason (RebalanceRefusedReasons); nil when it refused none. The round
+	// stops looking once its moves reach the batch, so a round that moved
+	// none while the gap is past the stop spread has every candidate here:
+	// the answer to why it planned nothing. The one round past the stop
+	// spread that plans nothing with Refused nil is one whose own
+	// re-placements spent the batch (within is zero): Replaced on the same
+	// line against Batch says so.
+	Refused map[string]int
 }
 
 // PlanRebalance computes the moves one rebalance round publishes given the
@@ -202,12 +241,15 @@ func (router *Router) PlanRebalanceWithin(
 			break
 		}
 		if router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, destination, at) {
+			plan.refuse(RebalanceRefusedIneligible)
 			continue
 		}
 		if destination.Declines(queryGroup) {
+			plan.refuse(RebalanceRefusedDeclined)
 			continue
 		}
-		if !projection.fits(least, queryGroup) && !projection.relieves(least, most, queryGroup) {
+		if reason := projection.refusal(least, most, queryGroup); reason != "" {
+			plan.refuse(reason)
 			continue
 		}
 		projection.land(queryGroup, least)
@@ -215,6 +257,14 @@ func (router *Router) PlanRebalanceWithin(
 		plan.Moves = append(plan.Moves, RebalanceMove{QueryGroup: queryGroup, From: most, To: least})
 	}
 	return plan
+}
+
+// refuse counts one candidate the round did not move, by reason.
+func (plan *RebalancePlan) refuse(reason string) {
+	if plan.Refused == nil {
+		plan.Refused = map[string]int{}
+	}
+	plan.Refused[reason]++
 }
 
 // rebalanceBatch is the per-round bound for a fleet of assigned Query

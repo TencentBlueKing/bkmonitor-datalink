@@ -20,7 +20,8 @@ import (
 
 // shapeIdentityGoldenShapes are one-item strategies of the shapes a change to how a REAL_TIME item is identified must
 // leave where they are - a threshold with and without grouping, several metrics, PromQL, a REAL_TIME item grouped by
-// its agg_dimension - and the REAL_TIME item of no agg_dimension, the one shape it moves.
+// its agg_dimension - and the REAL_TIME items of no agg_dimension and of the target identity alone (016 B11), the
+// shapes it moves.
 var shapeIdentityGoldenShapes = []struct {
 	name, expression, queryConfigs string
 }{
@@ -41,6 +42,9 @@ var shapeIdentityGoldenShapes = []struct {
 	{"REAL_TIME", "a", `{"data_source_label":"bk_monitor","data_type_label":"time_series","metric_field":"usage","alias":"a",` +
 		`"agg_method":"REAL_TIME","agg_interval":60,"agg_dimension":[],"agg_condition":[],"result_table_id":"system.cpu",` +
 		`"functions":[]}`},
+	{"REAL_TIME target identity", "a", `{"data_source_label":"bk_monitor","data_type_label":"time_series","metric_field":"usage",` +
+		`"alias":"a","agg_method":"REAL_TIME","agg_interval":60,"agg_dimension":["model_inst_id","model_id"],"agg_condition":[],` +
+		`"result_table_id":"system.cpu","functions":[]}`},
 }
 
 // shapeIdentityGolden is each shape's Query Group identity and state generation, pinned. A change that moves one says so
@@ -60,6 +64,11 @@ var shapeIdentityGolden = map[string][2]string{
 	// labels it excludes in its dataset contract, so its Query Group and its generation are new and no State of the
 	// series it collapsed into one is read again.
 	"REAL_TIME": {"3d17b5d73c44ba4d10e8238a592aa468ef4bdbcdc1acf3a5edcc436dc0fd2821",
+		"6c7ebd16ab48cdc457355c7004e15ca8d9ffd67e5a2505ae0dd17e22b96f08cc"},
+	// Moved once, as the REAL_TIME item of no agg_dimension was: grouped by the target identity alone, a host model's
+	// plugin item is identified by all its labels too, and no State of the series it collapsed into one - its target's
+	// disks - is read again (016 B11).
+	"REAL_TIME target identity": {"d4efba50d91d0525aaffa151bb4261009797ca18a9c5dd8eb29e89f9584f9093",
 		"6c7ebd16ab48cdc457355c7004e15ca8d9ffd67e5a2505ae0dd17e22b96f08cc"},
 }
 
@@ -110,8 +119,9 @@ func TestEachShapeKeepsItsQueryGroupAndStateGeneration(t *testing.T) {
 	}
 }
 
-// A REAL_TIME item of no agg_dimension is identified by all its labels but those it leaves out, its dimensions
-// dynamic; a REAL_TIME item grouped by its agg_dimension, and every other shape, is identified as it was.
+// A REAL_TIME item of no agg_dimension, or of the target identity alone (016 B11), is identified by all its labels but
+// those it leaves out, its dimensions dynamic; a REAL_TIME item grouped by another agg_dimension, and every other shape,
+// is identified as it was.
 func TestARealTimeItemOfNoGroupingIsIdentifiedByAllItsLabels(t *testing.T) {
 	compiler, err := NewLegacyPrimaryQueryCompiler("uq-primary-v1", "Asia/Shanghai", LegacyQueryRuntimeFacts{})
 	if err != nil {
@@ -130,8 +140,9 @@ func TestARealTimeItemOfNoGroupingIsIdentifiedByAllItsLabels(t *testing.T) {
 			t.Fatalf("%s: %v", shape.name, err)
 		}
 		dataset := facts.Normalization.DatasetContract
-		wantDynamic, wantExcluded := shape.name == "REAL_TIME" || shape.name == "PromQL", []string(nil)
-		if shape.name == "REAL_TIME" {
+		perLabelSet := shape.name == "REAL_TIME" || shape.name == "REAL_TIME target identity"
+		wantDynamic, wantExcluded := perLabelSet || shape.name == "PromQL", []string(nil)
+		if perLabelSet {
 			wantExcluded = []string{"__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
 		}
 		if dataset.DynamicDimensions != wantDynamic || !slices.Equal(dataset.DynamicDimensionsExclude, wantExcluded) {
@@ -156,7 +167,7 @@ func TestEachShapeKeepsTheGroupingDigestItsAlertsCarry(t *testing.T) {
 	}
 	const byIP, byNothing = "1f99f60df760995e0e77a1169a328a0d", "d751713988987e9331980363e24189ce"
 	want := map[string]string{"threshold": byIP, "threshold without grouping": byNothing, "several metrics": byIP,
-		"REAL_TIME grouped": byIP, "REAL_TIME": ""}
+		"REAL_TIME grouped": byIP, "REAL_TIME": "", "REAL_TIME target identity": ""}
 	for index, shape := range shapeIdentityGoldenShapes {
 		if shape.name == "PromQL" {
 			// A PromQL query names no metric_id: its Plans freeze no facts.

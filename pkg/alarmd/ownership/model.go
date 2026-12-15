@@ -136,6 +136,64 @@ type WorkerRegistration struct {
 	// the timeline as it is until a cutover reads it.
 	UnreadableTimelines      []string `json:"unreadable_timelines,omitempty"`
 	UnreadableTimelinesTotal int      `json:"unreadable_timelines_total,omitempty"`
+	// RealtimeDecodeFailing names the realtime topics this worker reads whose
+	// every message has failed to decode since one last did, past the bounds
+	// (realtimeinput.DecodeFailing, 016 section 5.6): a leader holds each to
+	// polling, REALTIME_DECODE_FAILING, for a hold. One entry at most for each
+	// topic the worker reads. Absent from a binary that does not report, and
+	// ignored by a leader from before it: either way the items are read in
+	// process and their periods PARTIAL, as before.
+	RealtimeDecodeFailing []RealtimeDecodeFailing `json:"realtime_decode_failing,omitempty"`
+	// RealtimeSalt is what this worker read of each realtime topic it reads, for the Leader to split a group by salt
+	// on (016 section 4): the partitions its shared reader lists, and how many rows it read with a salt and without,
+	// counted since it started. Absent from a binary that does not report: a Leader then splits no group by salt.
+	RealtimeSalt []RealtimeSaltReading `json:"realtime_salt,omitempty"`
+	// RealtimeMetricFields is, for each host basic topic this worker reads, the fields every schema its messages were
+	// written by over the last window reads as a metric (016 section 5.6): a Leader polls a strategy whose metric is
+	// not one of them rather than have every message of the topic refused. A topic it has read no message of, or one
+	// left out (RealtimeMetricFieldsOmittedReasons), is not listed; absent from a binary that does not report: either
+	// way the Leader holds no strategy for it.
+	RealtimeMetricFields []RealtimeMetricFields `json:"realtime_metric_fields,omitempty"`
+}
+
+// RealtimeMetricFields is the fields of a host basic topic's rows a strategy's metric may be read from, sorted.
+type RealtimeMetricFields struct {
+	Cluster string   `json:"cluster"`
+	Topic   string   `json:"topic"`
+	Fields  []string `json:"fields"`
+}
+
+// Why a topic's metric fields are left out of a registration, the closed set RealtimeMetricFieldsOmittedReasons lists:
+// too_many_fields, more than the worker reports of one topic; registration_bytes, the registration's room for them
+// spent on the topics before it.
+const (
+	RealtimeMetricFieldsTooMany           = "too_many_fields"
+	RealtimeMetricFieldsRegistrationBytes = "registration_bytes"
+)
+
+// RealtimeMetricFieldsOmittedReasons is the closed set of why a topic's metric fields are left out of a registration.
+func RealtimeMetricFieldsOmittedReasons() []string {
+	return []string{RealtimeMetricFieldsTooMany, RealtimeMetricFieldsRegistrationBytes}
+}
+
+// RealtimeSaltReading is what a worker read of a realtime topic: its cluster and name, the partitions its shared
+// reader lists, and the rows it read with a bk_salt and without, since the worker started.
+type RealtimeSaltReading struct {
+	Cluster    string `json:"cluster"`
+	Topic      string `json:"topic"`
+	Partitions int32  `json:"partitions,omitempty"`
+	Salted     uint64 `json:"salted,omitempty"`
+	Unsalted   uint64 `json:"unsalted,omitempty"`
+}
+
+// RealtimeDecodeFailing is a realtime topic a worker reads failing to decode:
+// its cluster and name, the latest message's reason, and when the first of
+// the messages in a row was read.
+type RealtimeDecodeFailing struct {
+	Cluster string    `json:"cluster"`
+	Topic   string    `json:"topic"`
+	Reason  string    `json:"reason,omitempty"`
+	Since   time.Time `json:"since"`
 }
 
 // DeclinedQueryGroup is one Query Group a worker declines, and the stage its
@@ -322,13 +380,6 @@ const CapabilityContentScope = "content-scope.v1"
 // The gate is a runtime fact, not a release discipline.
 const CapabilityShardAware = "shard-aware.v1"
 
-// ShardSplitHeld is the word for a split the Leader was asked for and did not
-// publish because a ready worker does not declare CapabilityShardAware. It
-// names the replica; the count of them on a fleet that asked for no split
-// is zero, which is the reading a rollout is judged by.
-// RETIRE(0.7): 无产生方，里程碑死代码清点时删
-const ShardSplitHeld = "SHARD_SPLIT_HELD"
-
 // CapabilityGate is a fleet contract's answer for one ready set
 // (capabilityGate): the split contract's, the realtime input's.
 type CapabilityGate struct {
@@ -436,6 +487,17 @@ func RealtimeInputAdmission(workers []WorkerRegistration) CapabilityGate {
 	return capabilityGate(workers, CapabilityRealtimeInput)
 }
 
+// CapabilityRealtimeBasereport is reading a host basic table's channel (016 section 5.6): a worker that declares it
+// decodes its wide rows and projects each referenced field to a point. A worker that reads realtime input without it
+// refuses those rows, so a Leader reads such a table's items in process only while every ready worker declares it.
+const CapabilityRealtimeBasereport = "realtime-basereport.v1"
+
+// RealtimeBasereportAdmission decides, for a ready set, whether a host basic table's realtime items may be read in
+// process: every ready worker declares CapabilityRealtimeBasereport.
+func RealtimeBasereportAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilityRealtimeBasereport)
+}
+
 // CapabilityCrossPieceNoData is judging absence across the pieces of a split strategy (016 B9 6.2): a worker that
 // declares it writes each piece's no-data record and judges the groups spanning pieces on piece 0. A Query Group whose
 // Plan is such a piece and detects no-data is placed only on a worker declaring it; a worker that does not skips that
@@ -455,6 +517,18 @@ const CapabilitySeriesHashPieces = "series-hash-pieces.v1"
 // every ready worker declares CapabilitySeriesHashPieces.
 func SeriesHashPiecesAdmission(workers []WorkerRegistration) CapabilityGate {
 	return capabilityGate(workers, CapabilitySeriesHashPieces)
+}
+
+// CapabilitySaltPieces is reading a realtime Query Group split by salt piece by piece (016 section 4): a worker that
+// declares it claims a piece's points by their rows' salt, reads the partitions its pieces' salts are written to, and
+// carries a piece's state between series hash and salt pieces. A Leader splits a group by salt only while every ready
+// worker declares it.
+const CapabilitySaltPieces = "salt-pieces.v1"
+
+// SaltPiecesAdmission decides, for a ready set, whether a realtime Query Group may be split by salt: every ready
+// worker declares CapabilitySaltPieces.
+func SaltPiecesAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilitySaltPieces)
 }
 
 // CrossPieceNoDataAdmission decides, for a ready set, whether a Query Group a Plan of which detects no-data may be

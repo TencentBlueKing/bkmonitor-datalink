@@ -201,7 +201,7 @@ func TestAPlanIsSkippedWhereItsReadCrossesASwitchoverOfItsTable(t *testing.T) {
 			query      execution.QueryPlanFacts
 			start, end int64
 		}{planA: {table("system.cpu_summary"), -120, -60}, planB: {table("system.mem"), -120, -60}})
-		got := skips.PlanSkips(context.Background(), execution.EvaluationTime(slot), frozen)
+		got := skips.PlanSkips(context.Background(), execution.EvaluationTime(slot), frozen, true)
 		want := map[execution.PlanIdentity]execution.ReasonCode(nil)
 		if test.skip {
 			want = map[execution.PlanIdentity]execution.ReasonCode{planA: skip}
@@ -237,7 +237,7 @@ func TestAHistoryReadIsSkippedOnEachDayItReachesBackToTheSwitchover(t *testing.T
 	} {
 		h := &heard{}
 		got := skipsOver(t, map[string]string{"tenant|system.cpu_summary": record}, h).PlanSkips(context.Background(),
-			execution.EvaluationTime(test.slot), history(test.days))
+			execution.EvaluationTime(test.slot), history(test.days), true)
 		if skipped := got[planA] != ""; skipped != test.skip {
 			t.Errorf("%s: skipped %t, want %t", test.name, skipped, test.skip)
 		}
@@ -281,7 +281,7 @@ func TestAPlanIsHeldToItsTablesOrWhereTheyAreNotAllKnownToItsTenant(t *testing.T
 			query      execution.QueryPlanFacts
 			start, end int64
 		}{planA: {test.query, -120, -60}})
-		got := skipsOver(t, test.values, h).PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen)
+		got := skipsOver(t, test.values, h).PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen, true)
 		if skipped := got[planA] != ""; skipped != test.skip || !reflect.DeepEqual(h.results, test.heard) {
 			t.Errorf("%s: skipped %t, heard %v; want %t, %v", test.name, skipped, h.results, test.skip, test.heard)
 		}
@@ -299,7 +299,7 @@ func TestNoSwitchoverHeldSkipsNothing(t *testing.T) {
 		query      execution.QueryPlanFacts
 		start, end int64
 	}{planA: {table("system.cpu_summary"), -120, -60}})
-	if got := skips.PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen); got != nil || len(h.results) != 0 {
+	if got := skips.PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen, true); got != nil || len(h.results) != 0 {
 		t.Fatalf("skipped %v, heard %v; want nothing", got, h.results)
 	}
 }
@@ -321,8 +321,94 @@ func TestAPlanSkippedForOneInputIsSkippedWhateverItsOthersComeTo(t *testing.T) {
 			LogicalQueryRef: input.ref, RelativeWindow: execution.RelativeQueryWindow{StartOffsetSeconds: input.start, EndOffsetSeconds: input.end},
 			Consumers: []execution.DataRequirementConsumer{{Consumer: execution.ConsumerRef{Plan: planA}}}})
 	}
-	got := skips.PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen)
+	got := skips.PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen, true)
 	if got[planA] != execution.ReasonCode(contract.ReasonSaltSwitchover) || !reflect.DeepEqual(h.results, []string{RoundSkipped}) {
 		t.Fatalf("skipped %v, heard %v; want the Plan skipped, heard once", got, h.results)
+	}
+}
+
+// A Plan whose input names a data label - a query clause's table id with no database, or a PromQL metric named
+// bkmonitor:<data label>:<metric> - is held to the switchovers of the tables it resolves to where the publisher lists
+// the label (__data_labels__, its field <tenant>|<data label> the union of those tables' switchovers): skipped where its
+// read crosses one, by the label's field; read as any other where the label is listed with no field of its own - it
+// resolves to tables with none. A label the publisher does not list for the Plan's tenant, or a hash of a publisher
+// that lists none, holds the Plan to every switchover of its tenant as before. A label is matched whatever its case.
+func TestAPlanNamingADataLabelIsHeldToTheTablesItResolvesTo(t *testing.T) {
+	promql := func(expression string) execution.QueryPlanFacts {
+		return execution.QueryPlanFacts{PromQL: &execution.PromQLQuery{Expression: expression}}
+	}
+	enable := `[{"applied":true,"from":1795759200,"kind":"enable","to":1795759320}]`
+	published := map[string]string{
+		"__data_labels__": `["tenant|k8s","tenant|quiet","tenant|shared","other|elsewhere"]`,
+		"tenant|2_a.base": enable,
+		"tenant|2_b.base": `[{"applied":false,"from":1795759500,"kind":"rekey","to":null}]`,
+		"tenant|k8s":      enable,
+		"tenant|shared":   `[{"applied":true,"from":1795759200,"kind":"enable","to":1795759320},{"applied":false,"from":1795759500,"kind":"rekey","to":null}]`,
+	}
+	unlisted := map[string]string{}
+	for field, value := range published {
+		if field != "__data_labels__" {
+			unlisted[field] = value
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		query  execution.QueryPlanFacts
+		values map[string]string
+		table  string
+		heard  []string
+	}{
+		{"a clause on a label switching", table("k8s"), published, "tenant|k8s", []string{RoundSkipped}},
+		{"a clause on a label switching, cased otherwise", table("K8S"), published, "tenant|k8s", []string{RoundSkipped}},
+		{"a selector of a label switching", promql(`sum(rate(bkmonitor:k8s:usage[1m]))`), published, "tenant|k8s", []string{RoundSkipped}},
+		{"a clause on a label listed with no field", table("quiet"), published, "", nil},
+		{"a selector of a label listed with no field", promql(`sum(rate(bkmonitor:quiet:usage[1m]))`), published, "", nil},
+		{"a clause on a label not listed", table("unlisted"), published, "tenant|2_a.base", []string{RoundSkippedTenant}},
+		{"a clause on a label of another tenant's list", table("elsewhere"), published, "tenant|2_a.base", []string{RoundSkippedTenant}},
+		{"a clause on a label, the hash listing none", table("k8s"), unlisted, "tenant|2_a.base", []string{RoundSkippedTenant}},
+	} {
+		h := &heard{}
+		frozen := frozenOf(map[execution.PlanIdentity]struct {
+			query      execution.QueryPlanFacts
+			start, end int64
+		}{planA: {test.query, -120, -60}})
+		values := map[string]string{}
+		for field, value := range test.values {
+			values[field] = value
+		}
+		skips := skipsOver(t, values, h)
+		var said []Skip
+		skips.Skipped = func(skip Skip) { said = append(said, skip) }
+		got := skips.PlanSkips(context.Background(), execution.EvaluationTime(1_795_759_300), frozen, true)
+		if skipped := got[planA] != ""; skipped != (test.table != "") || !reflect.DeepEqual(h.results, test.heard) {
+			t.Errorf("%s: skipped %t, heard %v; want %t, %v", test.name, skipped, h.results, test.table != "", test.heard)
+			continue
+		}
+		if test.table != "" && (len(said) != 1 || said[0].Table != test.table) {
+			t.Errorf("%s: said %+v, want skipped for %s", test.name, said, test.table)
+		}
+	}
+}
+
+// A decision taken uncounted - a Slot planned again within its attempt, or supplemented - skips what the counted one
+// skips and says nothing: no round result is heard and no skipped line is written, so an attempt of a polled round is
+// counted once however often it is planned (016 section 5.7).
+func TestADecisionTakenUncountedSkipsAlikeAndSaysNothing(t *testing.T) {
+	h := &heard{}
+	skips := skipsOver(t, map[string]string{"tenant|system.cpu_summary": `[{"kind":"enable","from":9900,"to":9960,"applied":true}]`}, h)
+	lines := 0
+	skips.Skipped = func(Skip) { lines++ }
+	frozen := frozenOf(map[execution.PlanIdentity]struct {
+		query      execution.QueryPlanFacts
+		start, end int64
+	}{planA: {table("system.cpu_summary"), -120, -60}})
+	uncounted := skips.PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen, false)
+	if len(h.results) != 0 || lines != 0 {
+		t.Fatalf("uncounted: heard %v and %d lines; want nothing said", h.results, lines)
+	}
+	counted := skips.PlanSkips(context.Background(), execution.EvaluationTime(10_000), frozen, true)
+	if !reflect.DeepEqual(uncounted, counted) || len(counted) != 1 || len(h.results) != 1 || lines != 1 {
+		t.Fatalf("uncounted %v, counted %v, heard %v, %d lines; want the same skip, said once by the counted one",
+			uncounted, counted, h.results, lines)
 	}
 }

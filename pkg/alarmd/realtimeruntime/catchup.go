@@ -44,16 +44,42 @@ func (runtime *Runtime) Progress(queryGroup execution.QueryGroupIdentity, cluste
 	return nil, false
 }
 
-// progress is the shared reader's progress as group reads it.
+// progress is the shared reader's progress as group reads it: of every partition, or of a piece of a group split by
+// salt, of the partitions it reads alone (heldGroup.partitions) - one the shared reader has not placed yet listed and
+// not placed, so its periods wait for it - and another's lag never holding its periods back.
 func (group *heldGroup) progress(shared map[int32]realtimeinput.PartitionProgress, now time.Time, freshness time.Duration) map[int32]realtimeinput.PartitionProgress {
 	out := make(map[int32]realtimeinput.PartitionProgress, len(shared))
-	for partition, progress := range shared {
-		out[partition] = progress
+	own := group.partitions()
+	if own == nil {
+		for partition, progress := range shared {
+			out[partition] = progress
+		}
+	} else {
+		for _, partition := range own {
+			out[partition] = shared[partition]
+		}
+	}
+	reads := func(partition int32) bool {
+		_, read := out[partition]
+		return read
 	}
 	carry := func(gaps map[int32][]realtimeinput.CoverageGap) {
 		for partition, list := range gaps {
+			if !reads(partition) {
+				continue
+			}
 			progress := out[partition]
 			progress.Carried = append(append([]realtimeinput.CoverageGap(nil), progress.Carried...), list...)
+			out[partition] = progress
+		}
+	}
+	carryDecode := func(gaps map[int32][]realtimeinput.CoverageGap) {
+		for partition, list := range gaps {
+			if !reads(partition) {
+				continue
+			}
+			progress := out[partition]
+			progress.DecodeGaps = append(append([]realtimeinput.CoverageGap(nil), progress.DecodeGaps...), list...)
 			out[partition] = progress
 		}
 	}
@@ -74,7 +100,7 @@ func (group *heldGroup) progress(shared map[int32]realtimeinput.PartitionProgres
 				results, reading = caught.reader.CatchUp(), caught.reader.Progress(now, freshness)
 			}
 			for partition := range caught.stops {
-				if _, finished := results[partition]; finished {
+				if _, finished := results[partition]; finished || !reads(partition) {
 					continue
 				}
 				// Still read by the catch-up: behind, never caught up. Waiting its turn, the catch-up has read nothing,
@@ -84,11 +110,13 @@ func (group *heldGroup) progress(shared map[int32]realtimeinput.PartitionProgres
 				out[partition] = progress
 			}
 			carry(caught.gaps(results, reading))
+			carryDecode(decodeGaps(results, reading))
 		}
 		caught.mu.Unlock()
 	}
 	group.mu.Lock()
 	carry(group.carried)
+	carryDecode(group.carriedDecode)
 	group.mu.Unlock()
 	return out
 }
@@ -115,6 +143,17 @@ func (caught *catchUp) gaps(results map[int32]realtimeinput.CatchUpResult, readi
 		}
 		if to.After(from) {
 			out[partition] = append(out[partition], realtimeinput.CoverageGap{Partition: partition, From: from, To: to})
+		}
+	}
+	return out
+}
+
+// decodeGaps are the decode gaps of each partition a catch-up finished, as it read it.
+func decodeGaps(results map[int32]realtimeinput.CatchUpResult, reading map[int32]realtimeinput.PartitionProgress) map[int32][]realtimeinput.CoverageGap {
+	out := map[int32][]realtimeinput.CoverageGap{}
+	for partition := range results {
+		if gaps := reading[partition].DecodeGaps; len(gaps) > 0 {
+			out[partition] = append([]realtimeinput.CoverageGap(nil), gaps...)
 		}
 	}
 	return out
@@ -154,12 +193,12 @@ func (runtime *Runtime) runCatchUp(read *topic, caught *catchUp) {
 	defer runtime.wg.Done()
 	defer runtime.catchUpEnded(read)
 	if caught.ctx.Err() != nil {
-		runtime.endCatchUp(caught, nil, CatchUpReleased)
+		runtime.endCatchUp(caught, nil, nil, CatchUpReleased)
 		return
 	}
 	on := readersOf([]*heldGroup{caught.group})
 	reader, err := runtime.config.OpenCatchUp(read.key.cluster, read.key.topic, caught.from, caught.stops,
-		func(message realtimeinput.Message) { runtime.handleOn(read.kind, on, message) })
+		decoderOf(read.kind, func() *readers { return on }, runtime.sawSchema(read)), func(message realtimeinput.Message) { runtime.handleOn(read.kind, on, message) })
 	if err != nil {
 		// Not opened: nothing of any partition read, each from the catch-up's start.
 		failed := map[int32]realtimeinput.CatchUpResult{}
@@ -169,7 +208,7 @@ func (runtime *Runtime) runCatchUp(read *topic, caught *catchUp) {
 		caught.mu.Lock()
 		gaps := caught.gaps(failed, nil)
 		caught.mu.Unlock()
-		runtime.endCatchUp(caught, gaps, CatchUpFailed)
+		runtime.endCatchUp(caught, gaps, nil, CatchUpFailed)
 		return
 	}
 	caught.mu.Lock()
@@ -179,12 +218,12 @@ func (runtime *Runtime) runCatchUp(read *topic, caught *catchUp) {
 	case <-reader.Done():
 	case <-caught.ctx.Done():
 		_ = reader.Close()
-		runtime.endCatchUp(caught, nil, CatchUpReleased)
+		runtime.endCatchUp(caught, nil, nil, CatchUpReleased)
 		return
 	}
 	results, reading := reader.CatchUp(), reader.Progress(runtime.config.Now(), runtime.config.Freshness)
 	caught.mu.Lock()
-	gaps := caught.gaps(results, reading)
+	gaps, decode := caught.gaps(results, reading), decodeGaps(results, reading)
 	caught.mu.Unlock()
 	result := CatchUpDone
 	for partition := range caught.stops {
@@ -192,21 +231,27 @@ func (runtime *Runtime) runCatchUp(read *topic, caught *catchUp) {
 			result = CatchUpFailed
 		}
 	}
-	runtime.endCatchUp(caught, gaps, result)
+	runtime.endCatchUp(caught, gaps, decode, result)
 	_ = reader.Close()
 }
 
-// endCatchUp carries gaps into the group's progress before the catch-up is ended, so its progress never lacks them,
-// and says and counts each and the catch-up's result.
-func (runtime *Runtime) endCatchUp(caught *catchUp, gaps map[int32][]realtimeinput.CoverageGap, result string) {
+// endCatchUp carries gaps, and the decode gaps of what the catch-up read, into the group's progress before the catch-up
+// is ended, so its progress never lacks them, and says and counts each coverage gap and the catch-up's result.
+func (runtime *Runtime) endCatchUp(caught *catchUp, gaps, decode map[int32][]realtimeinput.CoverageGap, result string) {
 	group := caught.group
-	if len(gaps) > 0 {
+	if len(gaps) > 0 || len(decode) > 0 {
 		group.mu.Lock()
-		if group.carried == nil {
-			group.carried = map[int32][]realtimeinput.CoverageGap{}
-		}
 		for partition, list := range gaps {
+			if group.carried == nil {
+				group.carried = map[int32][]realtimeinput.CoverageGap{}
+			}
 			group.carried[partition] = append(group.carried[partition], list...)
+		}
+		for partition, list := range decode {
+			if group.carriedDecode == nil {
+				group.carriedDecode = map[int32][]realtimeinput.CoverageGap{}
+			}
+			group.carriedDecode[partition] = append(group.carriedDecode[partition], list...)
 		}
 		group.mu.Unlock()
 	}
@@ -247,7 +292,7 @@ func (runtime *Runtime) catchUpEnded(read *topic) {
 	}
 	runtime.mu.Unlock()
 	for _, caught := range released {
-		runtime.endCatchUp(caught, nil, CatchUpReleased)
+		runtime.endCatchUp(caught, nil, nil, CatchUpReleased)
 	}
 	if next != nil {
 		go runtime.runCatchUp(read, next)

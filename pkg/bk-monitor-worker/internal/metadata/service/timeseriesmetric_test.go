@@ -10,14 +10,20 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	gomonkey "github.com/agiledragon/gomonkey/v2"
+	"github.com/jinzhu/gorm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/customreport"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
@@ -29,6 +35,74 @@ const (
 	testTableID  = "test_is_active.__default__"
 	testTenantID = "system"
 )
+
+func mockMetricUpdates(t *testing.T) sqlmock.Sqlmock {
+	t.Helper()
+	sqlDB, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { sqlDB.Close() })
+	db, err := gorm.Open("mysql", sqlDB)
+	require.NoError(t, err)
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFuncReturn(mysql.OpenDBSession, &mysql.DBSession{DB: db}, nil)
+	patches.ApplyGlobalVar(&config.GlobalTimeSeriesMetricExpiredSeconds, 30*24*3600)
+	return mock
+}
+
+func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	old := time.Unix(1700000000, 0)
+	bkdataTime := old.Add(24 * time.Hour)
+	redisTime := bkdataTime.Add(5 * time.Minute)
+	rows := sqlmock.NewRows([]string{"field_id", "field_name", "field_scope", "tag_list", "last_modify_time", "is_active"}).
+		AddRow(11, "requests", "a", `["target"]`, old, true).
+		AddRow(12, "requests", "b", `["target"]`, old, true).
+		AddRow(13, "recent", "default", `["target"]`, old, true)
+	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	metrics := map[string]map[string]any{
+		metricKey("requests", "a"): {"last_modify_time": bkdataTime.Unix()},
+		metricKey("requests", "b"): {"last_modify_time": float64(redisTime.Unix()) + 0.5},
+		metricKey("recent", ""):    {"last_modify_time": bkdataTime.Unix() - 1},
+	}
+	// 同一批内保留每个指标的上报时间，未满 24 小时的指标不写入。
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id WHEN ? THEN ? WHEN ? THEN ? END WHERE group_id = ? AND field_id IN (?,?)")).
+		WithArgs(11, bkdataTime, 12, redisTime, testGroupID, 11, 12).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics,
+		[]string{metricKey("requests", "a"), metricKey("requests", "b"), metricKey("recent", "")}, testGroupID, true)
+	require.NoError(t, err)
+	require.True(t, updated)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBulkUpdateMetricsByKeysPartialBatchFailure(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	old := time.Unix(1700000000, 0)
+	rows := sqlmock.NewRows([]string{"field_id", "field_name", "tag_list", "last_modify_time", "is_active"})
+	metrics := make(map[string]map[string]any)
+	var keys []string
+	for i := 0; i <= config.DefaultDBFilterSize; i++ {
+		name := fmt.Sprintf("metric_%d", i)
+		rows.AddRow(i+1, name, `["target"]`, old, true)
+		key := metricKey(name, "")
+		keys = append(keys, key)
+		metrics[key] = map[string]any{"last_modify_time": old.Add(24*time.Hour).Unix() + int64(i)}
+	}
+	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
+		WillReturnResult(sqlmock.NewResult(0, int64(config.DefaultDBFilterSize)))
+	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
+		WillReturnError(gorm.ErrInvalidTransaction)
+
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics, keys, testGroupID, true)
+	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	require.True(t, updated, "后续批次失败时仍需推送已提交的变更")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 // setupTestData 设置测试数据，返回清理函数
 func setupTestData(t *testing.T, groupID uint, metrics []customreport.TimeSeriesMetric) func() {
@@ -531,14 +605,12 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 	mocker.InitTestDBConfig("../../../bmw_test.yaml")
 	db := mysql.GetDBSession().DB
 
-	// 执行测试前，需要先注释掉 BeforeCreate，否则无法创建历史时间的TSMetrics
-
 	// 准备已有的数据
 	existingMetrics := []customreport.TimeSeriesMetric{
 		{
 			GroupID:        100376,
 			FieldName:      "active_tasks",
-			TagList:        `["target", "module", "location"]`,
+			TagList:        `["target", "module"]`,
 			LastModifyTime: time.Unix(1722970800, 0), // 2024-08-06 19:00:00 UTC
 			IsActive:       true,
 		},
@@ -568,7 +640,7 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 	metricInfoList := []map[string]any{
 		{
 			"field_name":       "active_tasks",
-			"last_modify_time": 1726728019.0, // 2024-09-19 14:40:19 UTC
+			"last_modify_time": int64(1726728019),
 			"tag_value_list": map[string]any{
 				"location": map[string]any{
 					"last_update_time": 1726728019.0,
@@ -623,8 +695,8 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 	for _, metric := range updatedMetrics {
 		switch metric.FieldName {
 		case "active_tasks":
-			// 比较时间戳是否大于已有的记录
-			assert.True(t, metric.LastModifyTime.After(existingMetrics[0].LastModifyTime))
+			// 标签和时间同时变更。
+			assert.Equal(t, int64(1726728019), metric.LastModifyTime.Unix())
 
 			// 确保 TagList 被正确反序列化为字符串数组
 			var tagList []string
@@ -634,8 +706,8 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 			// 验证 is_active 字段
 			assert.True(t, metric.IsActive, "active_tasks should be active")
 		case "backup_tasks_count":
-			// 比较时间戳是否大于已有的记录
-			assert.True(t, metric.LastModifyTime.After(existingMetrics[1].LastModifyTime))
+			// 仅时间变更。
+			assert.Equal(t, int64(1726728019), metric.LastModifyTime.Unix())
 
 			// 确保 TagList 被正确反序列化为字符串数组
 			var tagList []string

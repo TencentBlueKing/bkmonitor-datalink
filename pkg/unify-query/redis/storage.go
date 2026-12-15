@@ -48,6 +48,7 @@ type Storage struct {
 type StorageClient struct {
 	client goRedis.UniversalClient
 	prefix string
+	ids    storageIDState
 }
 
 // NewStorageClient 创建存储配置客户端
@@ -141,10 +142,17 @@ func (s *StorageClient) scanStorageKeys(ctx context.Context, pattern string) ([]
 }
 
 // GetStorageInfo 从 Redis 获取存储配置信息
-// 使用独立的 key 结构，与 Consul 保持一致
+// 使用独立的 key 结构，与 Consul 保持一致。订阅存活时按最近一次通知或扫描得到的 ID 读取，
+// 只在没有可信 ID 集合或到了兜底周期时扫描整个库，见 storageIDState。
 func (s *StorageClient) GetStorageInfo(ctx context.Context) (map[string]*Storage, error) {
 	if s.client == nil {
 		return nil, fmt.Errorf("redis client is not initialized")
+	}
+
+	plan := s.ids.plan()
+	metric.StorageRedisRead(plan.read)
+	if plan.read == metric.StorageReadByIDs {
+		return s.getStorageByIDs(ctx, plan.ids)
 	}
 
 	storageKey := s.GetStoragePath()
@@ -152,16 +160,49 @@ func (s *StorageClient) GetStorageInfo(ctx context.Context) (map[string]*Storage
 
 	keys, err := s.scanStorageKeys(ctx, pattern)
 	if err != nil {
+		s.ids.scanFailed(plan)
 		return nil, fmt.Errorf("failed to scan storage keys from redis: %w", err)
 	}
 
-	if len(keys) == 0 {
+	// 使用 FormatStorageInfo 格式化数据
+	result, err := s.FormatStorageInfo(keys, func(key string) (string, error) {
+		data, err := s.client.Get(ctx, key).Result()
+		if err != nil {
+			return "", fmt.Errorf("failed to get storage value for key %s: %w", key, err)
+		}
+		return data, nil
+	})
+	if err != nil {
+		s.ids.scanFailed(plan)
+		return nil, err
+	}
+	ids := make([]string, 0, len(result))
+	for id := range result {
+		ids = append(ids, id)
+	}
+	s.ids.scanned(plan, ids)
+	return result, nil
+}
+
+// getStorageByIDs 用一次 Pipeline 读取指定 ID 的 key；不存在的 key 按已删除跳过。
+// Redis Cluster 的 Pipeline 按 slot 分发，避免 MGET 跨 slot 失败。
+func (s *StorageClient) getStorageByIDs(ctx context.Context, ids []string) (map[string]*Storage, error) {
+	if len(ids) == 0 {
 		return make(map[string]*Storage), nil
 	}
-
-	// 使用 FormatStorageInfo 格式化数据
+	prefix := s.GetStoragePath() + ":"
+	keys := make([]string, 0, len(ids))
+	commands := make(map[string]*goRedis.StringCmd, len(ids))
+	pipe := s.client.Pipeline()
+	for _, id := range ids {
+		key := prefix + id
+		keys = append(keys, key)
+		commands[key] = pipe.Get(ctx, key)
+	}
+	// Exec 把 redis.Nil 也当作错误返回，逐条结果由 FormatStorageInfo 区分缺失与读取失败。
+	_, _ = pipe.Exec(ctx)
 	return s.FormatStorageInfo(keys, func(key string) (string, error) {
-		data, err := s.client.Get(ctx, key).Result()
+		data, err := commands[key].Result()
 		if err != nil {
 			return "", fmt.Errorf("failed to get storage value for key %s: %w", key, err)
 		}
@@ -185,7 +226,10 @@ func (s *StorageClient) WatchStorageInfo(ctx context.Context) (<-chan any, error
 		_ = pubSub.Close()
 		return nil, fmt.Errorf("failed to subscribe storage channel: %w", err)
 	}
-	msgChan := pubSub.Channel()
+	// 首个订阅确认已由 ReceiveTimeout 读走，之后再收到 Subscription 说明客户端断线后重新订阅过，
+	// 断开期间的通知已丢失。Channel() 会吞掉这类消息，所以用 ChannelWithSubscriptions。
+	msgChan := pubSub.ChannelWithSubscriptions(ctx, 100)
+	s.ids.watcherStarted()
 
 	// 转换为通用的 channel
 	// 只保留一个待处理信号：消费者重载期间的连续更新会被合并，但不会全部丢失。
@@ -193,6 +237,7 @@ func (s *StorageClient) WatchStorageInfo(ctx context.Context) (<-chan any, error
 	go func() {
 		defer pubSub.Close()
 		defer close(resultChan)
+		defer s.ids.watcherStopped()
 		for {
 			select {
 			case <-ctx.Done():
@@ -203,8 +248,20 @@ func (s *StorageClient) WatchStorageInfo(ctx context.Context) (<-chan any, error
 					log.Debugf(ctx, "[redis] storage channel closed")
 					return
 				}
-				// 当收到消息时，通知配置变更
-				log.Debugf(ctx, "[redis] received storage change notification")
+				switch m := msg.(type) {
+				case *goRedis.Message:
+					// 先记下通知里的 ID 集合，再通知消费者重载。
+					s.ids.notified(m.Payload)
+					log.Debugf(ctx, "[redis] received storage change notification")
+				case *goRedis.Subscription:
+					if m.Kind != "subscribe" {
+						continue
+					}
+					s.ids.resubscribed()
+					log.Warnf(ctx, "[redis] storage channel resubscribed, notifications may have been missed")
+				default:
+					continue
+				}
 				// 非阻塞合并通知；缓冲区已有信号时无需再入队，因为消费者会全量读取。
 				select {
 				case resultChan <- msg:

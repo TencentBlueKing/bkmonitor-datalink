@@ -237,6 +237,27 @@ func (s *TimeSeriesMetricSvc) BulkCreateMetricsByKeys(ctx context.Context, bkTen
 	return created, nil
 }
 
+// BKData 缺少更新时间时返回 int64(0)，与未提供时间一样回退到当前秒。
+func metricLastModifyTime(value any) time.Time {
+	const maxUnixSecond = 253402300799 // 9999-12-31 23:59:59 UTC
+	var lastTime time.Time
+	switch ts := value.(type) {
+	case int64:
+		if ts >= 1 && ts <= maxUnixSecond {
+			lastTime = time.Unix(ts, 0)
+		}
+	case float64:
+		if ts >= 1 && ts <= maxUnixSecond {
+			lastTime = time.Unix(int64(ts), 0)
+		}
+	}
+	// MySQL 使用 loc=Local，UTC 上限附近的时间在东时区可能已进入 10000 年。
+	if lastTime.IsZero() || lastTime.Year() > 9999 {
+		return time.Now().Truncate(time.Second)
+	}
+	return lastTime
+}
+
 // BulkUpdateMetricsByKeys 按 (field_name, field_scope) key 批量更新指标
 func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTenantId string, metricMap map[string]map[string]any, keys []string, groupId uint, isAutoDiscovery bool) (bool, error) {
 	db := mysql.GetDBSession().DB
@@ -255,30 +276,23 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 	).GroupIDEq(groupId).All(&allTSMetricList); err != nil {
 		return false, errors.Wrapf(err, "BulkUpdateMetricsByKeys: query TimeSeriesMetric group_id [%v] failed", groupId)
 	}
-	// 在内存中根据keys进行过滤
-	tsmList := make([]customreport.TimeSeriesMetric, 0, len(allTSMetricList))
-	for i := range allTSMetricList {
-		k := metricKey(allTSMetricList[i].FieldName, allTSMetricList[i].FieldScope)
-		if keySet.Contains(k) {
-			tsmList = append(tsmList, allTSMetricList[i])
-		}
-	}
 	updated := false
+	var timeOnly []*customreport.TimeSeriesMetric
 	whiteListDisabledMetricSet := mapset.NewSet[uint]()
-	for _, tsm := range tsmList {
+	for i := range allTSMetricList {
 		if err := ctx.Err(); err != nil {
 			return updated && isAutoDiscovery, err
 		}
+		tsm := &allTSMetricList[i]
 		key := metricKey(tsm.FieldName, tsm.FieldScope)
+		if !keySet.Contains(key) {
+			continue
+		}
 		metricInfo, ok := metricMap[key]
 		if !ok {
 			continue
 		}
-		lastModifyTime, ok := metricInfo["last_modify_time"].(float64)
-		if !ok {
-			lastModifyTime = float64(time.Now().Unix())
-		}
-		lastTime := time.Unix(int64(lastModifyTime), 0)
+		lastTime := metricLastModifyTime(metricInfo["last_modify_time"])
 		// 当指标是禁用的, 如果开启自动发现 则需要时间设置为 1970; 否则，跳过记录
 		isActive, ok := metricInfo["is_active"].(bool)
 		if !ok {
@@ -291,21 +305,17 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 				whiteListDisabledMetricSet.Add(tsm.FieldID)
 			}
 		}
-		// 标识是否需要更新
-		isNeedUpdate := false
-		// 先设置最后更新时间 1 天更新一次，减少对 db 的操作
-		if lastTime.Sub(tsm.LastModifyTime).Hours() >= 24 {
-			logger.Infof("BulkUpdateMetrics: group_id:[%v],last_modify_time [%v],last modify time larger than 24 hours,need update", groupId, lastModifyTime)
-			isNeedUpdate = true
+		// 上报时间与库中时间相差至少 24 小时才刷新时间字段。
+		elapsed := lastTime.Sub(tsm.LastModifyTime)
+		refreshTime := elapsed >= 24*time.Hour
+		if refreshTime {
 			tsm.LastModifyTime = lastTime
-		}
-		// NOTE: 仅当时间变更超过有效期阈值时，才进行更新
-		if lastTime.Sub(tsm.LastModifyTime).Hours() >= float64(config.GlobalTimeSeriesMetricExpiredSeconds/3600) {
-			logger.Infof("BulkUpdateMetrics: group_id:[%v],last_modify_time [%v],last modify time larger than 30 days,need update", groupId, lastModifyTime)
+		} else if elapsed.Hours() >= float64(config.GlobalTimeSeriesMetricExpiredSeconds/3600) {
 			updated = true
 		}
 
-		// 如果 tag 不一致，则进行更新
+		// 标签、启停状态或分组配置变化时，沿用逐条更新，时间随该行一起写入。
+		tagsChanged := false
 		tagList, err := s.getMetricTagFromMetricInfo(metricInfo)
 		if err != nil {
 			logger.Errorf("BulkUpdateMetrics: group_id:[%v],getMetricTagFromMetricInfo from [%#v] failed, %v", groupId, metricInfo, err)
@@ -314,15 +324,13 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 		var dbTagList []string
 		if jsonx.UnmarshalString(tsm.TagList, &dbTagList) == nil {
 			if !mapset.NewSet(dbTagList...).Equal(mapset.NewSet(tagList...)) {
-				isNeedUpdate = true
+				tagsChanged = true
 				tagListStr, _ := jsonx.MarshalString(tagList)
 				tsm.TagList = tagListStr
 			}
 		}
-		needUpdateIsActive := false
-		if tsm.IsActive != isActive {
-			isNeedUpdate = true
-			needUpdateIsActive = true
+		needUpdateIsActive := tsm.IsActive != isActive
+		if needUpdateIsActive {
 			tsm.IsActive = isActive
 		}
 		needUpdateFieldConfig := false
@@ -337,9 +345,8 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 			// 除了重新分配 scope_id，还需要重置包含 disabled=true 的字段配置。
 			tsm.FieldConfig, _ = jsonx.MarshalString(buildNewMetricConfig(tsm.FieldName))
 			needUpdateFieldConfig = true
-			isNeedUpdate = true
 		}
-		if isNeedUpdate {
+		if tagsChanged || needUpdateIsActive || needUpdateFieldConfig {
 			updateFields := []customreport.TimeSeriesMetricDBSchemaField{customreport.TimeSeriesMetricDBSchema.TagList, customreport.TimeSeriesMetricDBSchema.LastModifyTime}
 			if needUpdateIsActive {
 				updateFields = append(updateFields, customreport.TimeSeriesMetricDBSchema.IsActive)
@@ -350,13 +357,33 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 			if needUpdateFieldConfig {
 				updateFields = append(updateFields, customreport.TimeSeriesMetricDBSchema.FieldConfig)
 			}
-			if tsm.Update(db, updateFields...) != nil {
+			if err := tsm.Update(db, updateFields...); err != nil {
 				logger.Errorf("BulkUpdateMetrics:update TimeSeriesMetric group_id [%v] field_name [%s] field_scope [%s] scope_id [%v] with tag_list [%s] last_modify_time [%v] is_active [%v] failed, %v", groupId, tsm.FieldName, tsm.FieldScope, tsm.ScopeID, tsm.TagList, tsm.LastModifyTime, tsm.IsActive, err)
 				continue
 			}
 			updated = true
 			logger.Infof("BulkUpdateMetrics:updated TimeSeriesMetric group_id [%v] field_name [%s] field_scope [%s] scope_id [%v] with tag_list [%s] last_modify_time [%v] is_active [%v]", groupId, tsm.FieldName, tsm.FieldScope, tsm.ScopeID, tsm.TagList, tsm.LastModifyTime, tsm.IsActive)
+		} else if refreshTime {
+			timeOnly = append(timeOnly, tsm)
 		}
+	}
+	// 同一批指标的上报时间可能不同，按 field_id 写入各自的时间。
+	for _, chunk := range slicex.ChunkSlice(timeOnly, config.DefaultDBFilterSize) {
+		if err := ctx.Err(); err != nil {
+			return updated && isAutoDiscovery, err
+		}
+		ids := make([]uint, 0, len(chunk))
+		args := make([]any, 0, len(chunk)*2+2)
+		for _, metric := range chunk {
+			ids = append(ids, metric.FieldID)
+			args = append(args, metric.FieldID, metric.LastModifyTime)
+		}
+		query := "UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id" +
+			strings.Repeat(" WHEN ? THEN ?", len(chunk)) + " ELSE last_modify_time END WHERE group_id = ? AND field_id IN (?)"
+		if err := db.Exec(query, append(args, groupId, ids)...).Error; err != nil {
+			return updated && isAutoDiscovery, errors.Wrapf(err, "batch update last_modify_time for group_id [%v]", groupId)
+		}
+		updated = true
 	}
 	disabledList := whiteListDisabledMetricSet.ToSlice()
 	if len(disabledList) > 0 {

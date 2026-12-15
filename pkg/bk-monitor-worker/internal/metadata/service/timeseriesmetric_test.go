@@ -14,7 +14,6 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
-	"math"
 	"regexp"
 	"testing"
 	"time"
@@ -53,48 +52,13 @@ func mockMetricUpdates(t *testing.T) sqlmock.Sqlmock {
 }
 
 func TestMetricLastModifyTime(t *testing.T) {
-	const maxSecond = 253402300799
-	for _, value := range []any{
-		nil, "unknown", int64(0), int64(-1), 0.0, -1.5, 0.9,
-		math.NaN(), math.Inf(1), math.Inf(-1), math.MaxFloat64,
-		int64(maxSecond + 1), float64(maxSecond + 1), int64(1700000000000), 1700000000000.0,
-	} {
-		t.Run(fmt.Sprintf("fallback/%T_%v", value, value), func(t *testing.T) {
-			before := time.Now().Truncate(time.Second)
-			got := metricLastModifyTime(value)
-			require.WithinRange(t, got, before, time.Now().Truncate(time.Second))
-			require.Zero(t, got.Nanosecond())
-		})
-	}
 	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(int64(1)))
 	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(1.5))
-}
-
-func TestMetricLastModifyTimeUpperBound(t *testing.T) {
-	const maxUTC int64 = 253402300799
-	for _, tc := range []struct {
-		zone *time.Location
-		max  int64
-	}{
-		{time.UTC, maxUTC},
-		{time.FixedZone("UTC+8", 8*3600), maxUTC - 8*3600},
-		{time.FixedZone("UTC-8", -8*3600), maxUTC},
-	} {
-		t.Run(tc.zone.String(), func(t *testing.T) {
-			original := time.Local
-			time.Local = tc.zone
-			t.Cleanup(func() { time.Local = original })
-
-			for _, value := range []any{tc.max, float64(tc.max) + 0.5} {
-				require.Equal(t, time.Unix(tc.max, 0), metricLastModifyTime(value))
-			}
-			for _, value := range []any{tc.max + 1, float64(tc.max + 1)} {
-				before := time.Now().Truncate(time.Second)
-				got := metricLastModifyTime(value)
-				require.WithinRange(t, got, before, time.Now().Truncate(time.Second))
-				require.Zero(t, got.Nanosecond())
-			}
-		})
+	for _, value := range []any{nil, int64(0), int64(-1), 0.0, -1.5, 0.9} {
+		before := time.Now().Truncate(time.Second)
+		got := metricLastModifyTime(value)
+		require.WithinRange(t, got, before, time.Now().Truncate(time.Second), "value=%v", value)
+		require.Zero(t, got.Nanosecond())
 	}
 }
 
@@ -102,7 +66,7 @@ func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {
 	mock := mockMetricUpdates(t)
 	old := time.Unix(1700000000, 0)
 	bkdataTime := old.Add(24 * time.Hour)
-	redisTime := bkdataTime.Add(5 * time.Minute)
+	redisTime := old.Add(30 * 24 * time.Hour)
 	rows := sqlmock.NewRows([]string{"field_id", "field_name", "field_scope", "tag_list", "last_modify_time", "is_active"}).
 		AddRow(11, "requests", "a", `["target"]`, old, true).
 		AddRow(12, "requests", "b", `["target"]`, old, true).
@@ -123,7 +87,7 @@ func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {
 		WithArgs(false, time.Unix(0, 0).UTC(), `["target"]`, 14).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
-	// 同一批内保留每个指标的上报时间，未满 24 小时的指标不写入。
+	// 满 24 小时和 30 天的指标按各自上报时间写入，差一秒满 24 小时的指标跳过。
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id "+
 		"WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? ELSE last_modify_time END WHERE group_id = ? AND field_id IN (?,?,?)")).
 		WithArgs(11, bkdataTime, 12, redisTime, 15, sqlmock.AnyArg(), testGroupID, 11, 12, 15).

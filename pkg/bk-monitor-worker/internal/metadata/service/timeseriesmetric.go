@@ -240,24 +240,17 @@ func (s *TimeSeriesMetricSvc) BulkCreateMetricsByKeys(ctx context.Context, bkTen
 
 // BKData 缺少更新时间时返回 int64(0)，与未提供时间一样回退到当前秒。
 func metricLastModifyTime(value any) time.Time {
-	const maxUnixSecond = 253402300799 // 9999-12-31 23:59:59 UTC
-	var lastTime time.Time
 	switch ts := value.(type) {
 	case int64:
-		if ts > 0 && ts <= maxUnixSecond {
-			lastTime = time.Unix(ts, 0)
+		if ts > 0 {
+			return time.Unix(ts, 0)
 		}
 	case float64:
-		// Redis score 截断小数后须在 [1, maxUnixSecond] 内，先判断范围再转整数。
-		if !math.IsNaN(ts) && !math.IsInf(ts, 0) && ts >= 1 && ts < maxUnixSecond+1 {
-			lastTime = time.Unix(int64(ts), 0)
+		if ts >= 1 && !math.IsInf(ts, 0) {
+			return time.Unix(int64(ts), 0)
 		}
 	}
-	// MySQL 使用 loc=Local，UTC 上限附近的时间在东时区可能已跨入 10000 年。
-	if lastTime.IsZero() || lastTime.Year() > 9999 {
-		return time.Now().Truncate(time.Second)
-	}
-	return lastTime
+	return time.Now().Truncate(time.Second)
 }
 
 // BulkUpdateMetricsByKeys 按 (field_name, field_scope) key 批量更新指标
@@ -282,9 +275,6 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 	var timeOnly []*customreport.TimeSeriesMetric
 	whiteListDisabledMetricSet := mapset.NewSet[uint]()
 	for i := range allTSMetricList {
-		if err := ctx.Err(); err != nil {
-			return updated && isAutoDiscovery, err
-		}
 		tsm := &allTSMetricList[i]
 		key := metricKey(tsm.FieldName, tsm.FieldScope)
 		if !keySet.Contains(key) {

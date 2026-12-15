@@ -230,7 +230,7 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 			if entry.salted && entry.facts.Realtime != nil {
 				current = entry.facts.Realtime.Partitions
 			}
-			partitions, pieces, why := input.Salt.splitBySalt(entry.facts, input.Now, current, count)
+			partitions, pieces, why := input.Salt.splitBySalt(entry.facts, input.Now, current, entry.count, count)
 			if why != "" {
 				decided.saltHeld[base] = why
 			}
@@ -239,6 +239,17 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 				decided.salt[base], count = partitions, pieces
 			case entry.salted:
 				count = powerOfTwoAtLeast(count)
+			}
+			// The split is what the round publishes: none where the group keeps the pieces it has - split by salt
+			// while a soft condition fails - and the pieces its salt or series hash take where those differ from
+			// what its readings called for.
+			if split, recorded := decided.splits[base]; recorded {
+				if count <= entry.count {
+					delete(decided.splits, base)
+				} else {
+					split.To = count
+					decided.splits[base] = split
+				}
 			}
 		}
 		if count > 1 {

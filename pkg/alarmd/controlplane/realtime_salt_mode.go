@@ -103,23 +103,27 @@ func saltTableKey(facts execution.QueryPlanFacts) string {
 	return facts.TenantID + "|" + strings.ToLower(facts.Realtime.ResultTableID)
 }
 
-// splitBySalt is whether a group of facts, split by salt over current partitions - zero where it is not - and of wanted
-// pieces, is split by salt at now: its topic's partitions and its pieces where it is, with why where it keeps its
-// pieces though a soft condition fails; zero and why not otherwise (RealtimeSaltHeldReasons). Only a group its readings
-// split into more than one piece asks: a group of one piece gains nothing.
+// splitBySalt is whether a group of facts, split by salt over current partitions into published pieces - zero
+// partitions where it is not - and of wanted pieces, is split by salt at now: its topic's partitions and its pieces
+// where it is, with why where it keeps its pieces though a soft condition fails; zero and why not otherwise
+// (RealtimeSaltHeldReasons). Only a group its readings split into more than one piece asks: a group of one piece gains
+// nothing.
 //
 // The conditions are hard or soft (016 section 4). A hard one failing sends a group back by series hash at once:
 // metadata not waiting for this Leader, a switchover open, salt turned off, its P changed, too few partitions for its
 // pieces, a row read without a salt. A soft one is what a rolling restart or a new Leader fails for a while - a worker
 // not yet declaring salt-pieces.v1, the P not reported, the rows not yet seen salted for long, the switchovers or the
 // workers not read - and only keeps a group out: one split by salt keeps its pieces while it fails, up to
-// RealtimeSaltSoftHold in a row, rather than be split anew twice a restart. A group split by salt was judged salted
-// by a Leader before: one that has not seen its rows salted for long yet keeps it.
-func (salt RealtimeSaltInput) splitBySalt(facts execution.QueryPlanFacts, now time.Time, current int32, wanted int) (int32, int, string) {
+// RealtimeSaltSoftHold in a row, rather than be split anew twice a restart. It keeps the pieces it was published in,
+// however many its readings call for: those are judged once the condition holds again, by the hard ones - more than
+// any count dividing its partitions sends it back by series hash. A group split by salt was judged salted by a Leader
+// before: one that has not seen its rows salted for long yet keeps it.
+func (salt RealtimeSaltInput) splitBySalt(facts execution.QueryPlanFacts, now time.Time, current int32, published, wanted int,
+) (int32, int, string) {
 	table := salt.Tables[saltTableKey(facts)]
 	soft := func(why string) (int32, int, string) {
 		if current > 0 && (table.SoftFailingSince.IsZero() || now.Sub(table.SoftFailingSince) < RealtimeSaltSoftHold) {
-			return current, max(saltPieces(wanted, current), 1), why
+			return current, published, why
 		}
 		return 0, 0, why
 	}

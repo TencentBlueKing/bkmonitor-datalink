@@ -190,6 +190,95 @@ func TestASplitGroupIsSplitBySaltWhereItsTableAllows(t *testing.T) {
 	}
 }
 
+// A group split by salt keeps the pieces it was published in while a soft condition fails, however many its readings
+// call for (016 section 4): not one piece, its topic read whole by one worker, where they call for more than the
+// partitions; not a split anew by salt where they call for a count within them. What they call for is judged once the
+// condition holds again, or the soft hold runs out: by the hard conditions, more than any count dividing the
+// partitions sending it back by series hash at once - already where a condition after that one fails.
+func TestAGroupSplitBySaltKeepsItsPiecesWhileASoftConditionFailsThoughItsReadingsCallForMore(t *testing.T) {
+	first := defaultRealtimeStrategy(1001)
+	sources := []controlplane.SourceStrategy{first.source()}
+	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits,
+		Now: saltRound}
+	unsplit := buildRealtimeOver(t, input, nil, sources...)
+	group := realtimeGroupsOf(unsplit)[0]
+	table := group.QueryPlan.TenantID + "|" + strings.ToLower(group.QueryPlan.Realtime.ResultTableID)
+	allows := func(partitions int32) controlplane.RealtimeSaltInput {
+		return controlplane.RealtimeSaltInput{Known: true, Acks: true,
+			Tables: map[string]controlplane.RealtimeSaltTable{table: saltedTable(partitions)}}
+	}
+	onTable := func(change func(*controlplane.RealtimeSaltTable)) func(*controlplane.RealtimeSaltInput) {
+		return func(in *controlplane.RealtimeSaltInput) {
+			read := in.Tables[table]
+			change(&read)
+			in.Tables[table] = read
+		}
+	}
+	soft := map[string]func(*controlplane.RealtimeSaltInput){
+		"switchovers not read":      func(in *controlplane.RealtimeSaltInput) { in.Known = false },
+		"a worker not declaring it": func(in *controlplane.RealtimeSaltInput) { in.Unaware = []string{"worker-b"} },
+		"partitions not agreed":     onTable(func(read *controlplane.RealtimeSaltTable) { read.Partitions = 0 }),
+	}
+	for _, shape := range []struct {
+		name       string
+		partitions int32
+		// pieces is what readings calling for four split the group into by salt; the readings then call for eight.
+		pieces int
+		// past says eight is more than any count dividing the partitions: a condition read after that one - every
+		// soft one but the switchovers read - sends the group back by series hash at once.
+		past bool
+		// grown is the pieces by salt the eight called for take once the condition holds; zero where by series hash.
+		grown int
+	}{
+		{name: "P 6, its six pieces, eight called for", partitions: 6, pieces: 6, past: true},
+		{name: "P 12, its four pieces, eight called for", partitions: 12, pieces: 4, grown: 12},
+	} {
+		input.Salt = allows(shape.partitions)
+		input.SeriesPlans = map[execution.QueryGroupIdentity]controlplane.SeriesPlanReading{group.Identity: {Observed: 300_000, Bound: 100_000}}
+		salted := buildRealtimeOver(t, input, publishedAs(unsplit), sources...)
+		if dimension, count, partitions, _ := saltPiecesOf(t, salted); dimension != execution.SaltDimension ||
+			count != shape.pieces || partitions != shape.partitions {
+			t.Fatalf("%s: split %s %d, partitions %d; want %d pieces by salt", shape.name, dimension, count, partitions, shape.pieces)
+		}
+		// Its pieces' readings, summed, call for eight.
+		input.SeriesPlans = map[execution.QueryGroupIdentity]controlplane.SeriesPlanReading{}
+		for _, piece := range realtimeGroupsOf(salted) {
+			input.SeriesPlans[piece.Identity] = controlplane.SeriesPlanReading{Observed: uint64(600_000 / shape.pieces), Bound: 100_000}
+		}
+		for name, change := range soft {
+			input.Salt = allows(shape.partitions)
+			change(&input.Salt)
+			dimension, count, partitions, _ := saltPiecesOf(t, buildRealtimeOver(t, input, publishedAs(salted), sources...))
+			switch {
+			case shape.past && name != "switchovers not read" && (dimension != execution.SeriesHashDimension || count != 8):
+				t.Errorf("%s, %s: %s %d; want eight pieces by series hash at once, too few partitions", shape.name, name,
+					dimension, count)
+			case (!shape.past || name == "switchovers not read") && (dimension != execution.SaltDimension ||
+				count != shape.pieces || partitions != shape.partitions):
+				t.Errorf("%s, %s: %s %d, partitions %d; want its %d pieces by salt kept", shape.name, name, dimension, count,
+					partitions, shape.pieces)
+			}
+			ran := input.Salt.Tables[table]
+			ran.SoftFailingSince = saltRound.Add(-controlplane.RealtimeSaltSoftHold)
+			input.Salt.Tables[table] = ran
+			if dimension, count, _, _ := saltPiecesOf(t, buildRealtimeOver(t, input, publishedAs(salted), sources...)); dimension != execution.SeriesHashDimension || count != 8 {
+				t.Errorf("%s, %s for the soft hold in a row: %s %d; want eight pieces by series hash", shape.name, name,
+					dimension, count)
+			}
+		}
+		input.Salt = allows(shape.partitions)
+		dimension, count, partitions, _ := saltPiecesOf(t, buildRealtimeOver(t, input, publishedAs(salted), sources...))
+		switch {
+		case shape.grown == 0 && (dimension != execution.SeriesHashDimension || count != 8):
+			t.Errorf("%s, every condition holding: %s %d; want eight pieces by series hash, too few partitions", shape.name,
+				dimension, count)
+		case shape.grown > 0 && (dimension != execution.SaltDimension || count != shape.grown || partitions != shape.partitions):
+			t.Errorf("%s, every condition holding: %s %d, partitions %d; want %d pieces by salt", shape.name, dimension, count,
+				partitions, shape.grown)
+		}
+	}
+}
+
 // The Leader confirms a table may turn salt off or change its key (016 section 4 item 9) where a switchover doing so
 // is open, answering the latest of them: at once for a table no published group of which is split by salt, only after
 // the publication sending its groups back for one that is. An open enable asks for none. A confirmation answering the

@@ -114,12 +114,12 @@ func TestEveryReasonASplitBySaltGivesIsOneOfTheClosedSet(t *testing.T) {
 	}
 	given := map[string]bool{}
 	for _, c := range cases {
-		if _, _, why := c.input.splitBySalt(facts, now, c.current, c.wanted); why != c.want {
+		if _, _, why := c.input.splitBySalt(facts, now, c.current, c.wanted, c.wanted); why != c.want {
 			t.Errorf("a case of %s: why %q", c.want, why)
 		}
 		given[c.want] = true
 	}
-	if partitions, pieces, why := table(same).splitBySalt(facts, now, 0, 4); partitions != 8 || pieces != 4 || why != "" {
+	if partitions, pieces, why := table(same).splitBySalt(facts, now, 0, 4, 4); partitions != 8 || pieces != 4 || why != "" {
 		t.Fatalf("every condition holding: P %d, %d pieces, why %q; want 8, 4 and none", partitions, pieces, why)
 	}
 	for _, reason := range RealtimeSaltHeldReasons() {
@@ -146,14 +146,14 @@ func TestAGroupEntersSaltModeOnlyRealtimeSaltedForAfterItsSwitchoverEnded(t *tes
 				Windows:    []RealtimeSaltWindow{{Kind: kind, From: to.Unix() - 60, To: to.Unix(), Applied: true}},
 				Partitions: 8, SaltedSince: now.Add(-24 * time.Hour)}}}
 		}
-		if partitions, _, why := input(now.Add(-time.Minute)).splitBySalt(facts, now, 0, 4); partitions != 0 || why != SaltHeldSaltedShort {
+		if partitions, _, why := input(now.Add(-time.Minute)).splitBySalt(facts, now, 0, 4, 4); partitions != 0 || why != SaltHeldSaltedShort {
 			t.Fatalf("%s over a minute ago, rows salted a day: P %d, why %q; want held salted_short", kind, partitions, why)
 		}
-		if partitions, pieces, why := input(now.Add(-RealtimeSaltedFor-time.Second)).splitBySalt(facts, now, 0, 4); partitions != 8 ||
+		if partitions, pieces, why := input(now.Add(-RealtimeSaltedFor-time.Second)).splitBySalt(facts, now, 0, 4, 4); partitions != 8 ||
 			pieces != 4 || why != "" {
 			t.Fatalf("%s over past RealtimeSaltedFor: P %d, %d pieces, why %q; want split by salt", kind, partitions, pieces, why)
 		}
-		if partitions, _, why := input(now.Add(-time.Minute)).splitBySalt(facts, now, 8, 4); partitions != 8 || why != "" {
+		if partitions, _, why := input(now.Add(-time.Minute)).splitBySalt(facts, now, 8, 4, 4); partitions != 8 || why != "" {
 			t.Fatalf("%s over a minute ago, the group split by salt: P %d, why %q; want it kept", kind, partitions, why)
 		}
 	}

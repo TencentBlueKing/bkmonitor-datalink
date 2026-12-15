@@ -12,6 +12,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -237,6 +238,23 @@ func (s *TimeSeriesMetricSvc) BulkCreateMetricsByKeys(ctx context.Context, bkTen
 	return created, nil
 }
 
+// BKData 缺少更新时间时返回 int64(0)，与未提供时间一样回退到当前秒。
+func metricLastModifyTime(value any) time.Time {
+	const maxUnixSecond = 253402300799 // 9999-12-31 23:59:59 UTC
+	switch ts := value.(type) {
+	case int64:
+		if ts > 0 && ts <= maxUnixSecond {
+			return time.Unix(ts, 0)
+		}
+	case float64:
+		// Redis score 截断小数后须在 [1, maxUnixSecond] 内，先判断范围再转整数。
+		if !math.IsNaN(ts) && !math.IsInf(ts, 0) && ts >= 1 && ts < maxUnixSecond+1 {
+			return time.Unix(int64(ts), 0)
+		}
+	}
+	return time.Now().Truncate(time.Second)
+}
+
 // BulkUpdateMetricsByKeys 按 (field_name, field_scope) key 批量更新指标
 func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTenantId string, metricMap map[string]map[string]any, keys []string, groupId uint, isAutoDiscovery bool) (bool, error) {
 	db := mysql.GetDBSession().DB
@@ -271,16 +289,7 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 		if !ok {
 			continue
 		}
-		// BKData 返回 int64 秒，Redis 的 ZSet score 为 float64。
-		var lastTime time.Time
-		switch ts := metricInfo["last_modify_time"].(type) {
-		case int64:
-			lastTime = time.Unix(ts, 0)
-		case float64:
-			lastTime = time.Unix(int64(ts), 0)
-		default:
-			lastTime = time.Now().Truncate(time.Second)
-		}
+		lastTime := metricLastModifyTime(metricInfo["last_modify_time"])
 		// 当指标是禁用的, 如果开启自动发现 则需要时间设置为 1970; 否则，跳过记录
 		isActive, ok := metricInfo["is_active"].(bool)
 		if !ok {
@@ -367,7 +376,7 @@ func (s *TimeSeriesMetricSvc) BulkUpdateMetricsByKeys(ctx context.Context, bkTen
 			args = append(args, metric.FieldID, metric.LastModifyTime)
 		}
 		query := "UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id" +
-			strings.Repeat(" WHEN ? THEN ?", len(chunk)) + " END WHERE group_id = ? AND field_id IN (?)"
+			strings.Repeat(" WHEN ? THEN ?", len(chunk)) + " ELSE last_modify_time END WHERE group_id = ? AND field_id IN (?)"
 		if err := db.Exec(query, append(args, groupId, ids)...).Error; err != nil {
 			return updated && isAutoDiscovery, errors.Wrapf(err, "batch update last_modify_time for group_id [%v]", groupId)
 		}

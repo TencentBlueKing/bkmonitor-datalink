@@ -11,8 +11,10 @@ package service
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"testing"
 	"time"
@@ -50,6 +52,26 @@ func mockMetricUpdates(t *testing.T) sqlmock.Sqlmock {
 	return mock
 }
 
+func TestMetricLastModifyTime(t *testing.T) {
+	const maxSecond = 253402300799
+	for _, value := range []any{
+		nil, "unknown", int64(0), int64(-1), 0.0, -1.5, 0.9,
+		math.NaN(), math.Inf(1), math.Inf(-1), math.MaxFloat64,
+		int64(maxSecond + 1), float64(maxSecond + 1), int64(1700000000000), 1700000000000.0,
+	} {
+		t.Run(fmt.Sprintf("fallback/%T_%v", value, value), func(t *testing.T) {
+			before := time.Now().Truncate(time.Second)
+			got := metricLastModifyTime(value)
+			require.WithinRange(t, got, before, time.Now().Truncate(time.Second))
+			require.Zero(t, got.Nanosecond())
+		})
+	}
+	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(int64(1)))
+	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(1.5))
+	require.Equal(t, time.Unix(maxSecond, 0), metricLastModifyTime(int64(maxSecond)))
+	require.Equal(t, time.Unix(maxSecond, 0), metricLastModifyTime(float64(maxSecond)+0.5))
+}
+
 func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {
 	mock := mockMetricUpdates(t)
 	old := time.Unix(1700000000, 0)
@@ -58,28 +80,39 @@ func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"field_id", "field_name", "field_scope", "tag_list", "last_modify_time", "is_active"}).
 		AddRow(11, "requests", "a", `["target"]`, old, true).
 		AddRow(12, "requests", "b", `["target"]`, old, true).
-		AddRow(13, "recent", "default", `["target"]`, old, true)
+		AddRow(13, "recent", "default", `["target"]`, old, true).
+		AddRow(14, "disabled", "default", `["target"]`, time.Time{}, true).
+		AddRow(15, "missing", "default", `["target"]`, old, true)
 	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
 	metrics := map[string]map[string]any{
 		metricKey("requests", "a"): {"last_modify_time": bkdataTime.Unix()},
 		metricKey("requests", "b"): {"last_modify_time": float64(redisTime.Unix()) + 0.5},
 		metricKey("recent", ""):    {"last_modify_time": bkdataTime.Unix() - 1},
+		metricKey("disabled", ""):  {"last_modify_time": int64(0), "is_active": false},
+		metricKey("missing", ""):   {},
 	}
+	// 禁用指标单独更新，显式的 Unix 零点不应被回退值替换。
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `metadata_timeseriesmetric` SET .*is_active.*last_modify_time.*tag_list.*WHERE").
+		WithArgs(false, time.Unix(0, 0).UTC(), `["target"]`, 14).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 	// 同一批内保留每个指标的上报时间，未满 24 小时的指标不写入。
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id WHEN ? THEN ? WHEN ? THEN ? END WHERE group_id = ? AND field_id IN (?,?)")).
-		WithArgs(11, bkdataTime, 12, redisTime, testGroupID, 11, 12).
-		WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id "+
+		"WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? ELSE last_modify_time END WHERE group_id = ? AND field_id IN (?,?,?)")).
+		WithArgs(11, bkdataTime, 12, redisTime, 15, sqlmock.AnyArg(), testGroupID, 11, 12, 15).
+		WillReturnResult(sqlmock.NewResult(0, 3))
 
 	svc := &TimeSeriesMetricSvc{}
-	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics,
-		[]string{metricKey("requests", "a"), metricKey("requests", "b"), metricKey("recent", "")}, testGroupID, true)
+	keys := []string{metricKey("requests", "a"), metricKey("requests", "b"), metricKey("recent", ""),
+		metricKey("disabled", ""), metricKey("missing", "")}
+	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics, keys, testGroupID, true)
 	require.NoError(t, err)
 	require.True(t, updated)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestBulkUpdateMetricsByKeysPartialBatchFailure(t *testing.T) {
-	mock := mockMetricUpdates(t)
+func mockTwoMetricBatches(mock sqlmock.Sqlmock) (map[string]map[string]any, []string) {
 	old := time.Unix(1700000000, 0)
 	rows := sqlmock.NewRows([]string{"field_id", "field_name", "tag_list", "last_modify_time", "is_active"})
 	metrics := make(map[string]map[string]any)
@@ -92,6 +125,12 @@ func TestBulkUpdateMetricsByKeysPartialBatchFailure(t *testing.T) {
 		metrics[key] = map[string]any{"last_modify_time": old.Add(24*time.Hour).Unix() + int64(i)}
 	}
 	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	return metrics, keys
+}
+
+func TestBulkUpdateMetricsByKeysPartialBatchFailure(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	metrics, keys := mockTwoMetricBatches(mock)
 	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
 		WillReturnResult(sqlmock.NewResult(0, int64(config.DefaultDBFilterSize)))
 	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
@@ -101,6 +140,31 @@ func TestBulkUpdateMetricsByKeysPartialBatchFailure(t *testing.T) {
 	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics, keys, testGroupID, true)
 	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
 	require.True(t, updated, "后续批次失败时仍需推送已提交的变更")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+type cancelAfterMetricBatch struct {
+	driver.Result
+	cancel context.CancelFunc
+}
+
+func (r cancelAfterMetricBatch) RowsAffected() (int64, error) {
+	r.cancel()
+	return r.Result.RowsAffected()
+}
+
+func TestBulkUpdateMetricsByKeysCancelBetweenBatches(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	metrics, keys := mockTwoMetricBatches(mock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
+		WillReturnResult(cancelAfterMetricBatch{sqlmock.NewResult(0, config.DefaultDBFilterSize), cancel})
+
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(ctx, testTenantID, metrics, keys, testGroupID, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, updated)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

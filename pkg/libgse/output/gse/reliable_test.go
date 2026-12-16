@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"github.com/elastic/beats/libbeat/outputs"
 	"github.com/elastic/beats/libbeat/publisher"
 
+	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/storage"
 )
@@ -265,5 +267,122 @@ func TestCancelStartupPreemptsMakeGSE(t *testing.T) {
 	_, err = MakeGSE(nil, beat.Info{Beat: "test"}, outputs.NewNilObserver(), rawCfg)
 	if !errors.Is(err, gse.ErrClientClosed) {
 		t.Fatalf("MakeGSE after CancelStartup = %v, want ErrClientClosed", err)
+	}
+}
+
+func TestReliablePublishCloseWaitPublishDoneConcurrentNoRace(t *testing.T) {
+	for iter := 0; iter < 50; iter++ {
+		out := &Output{
+			reliableMode: true,
+			closeCh:      make(chan struct{}),
+		}
+
+		const workers = 8
+		startCh := make(chan struct{})
+		var pubWg sync.WaitGroup
+		batches := make([]*stubBatch, workers)
+		for i := 0; i < workers; i++ {
+			b := &stubBatch{}
+			batches[i] = b
+			pubWg.Add(1)
+			go func(batch *stubBatch) {
+				defer pubWg.Done()
+				<-startCh
+				_ = out.Publish(batch)
+			}(b)
+		}
+
+		close(startCh)
+		_ = out.Close()
+		if err := out.WaitPublishDone(time.Second); err != nil {
+			t.Fatalf("iter %d: WaitPublishDone failed: %v", iter, err)
+		}
+
+		// After Close() + WaitPublishDone() returns, any tracked batches must already be done
+		// and a fresh Publish must be rejected with ErrClientClosed without ACK.
+		snapAcked := make([]int64, workers)
+		for i, b := range batches {
+			snapAcked[i] = b.acked.Load()
+		}
+		pubWg.Wait()
+		for i, b := range batches {
+			if got := b.acked.Load(); got != snapAcked[i] {
+				t.Fatalf("iter %d worker %d acked changed after WaitPublishDone returned: %d -> %d", iter, i, snapAcked[i], got)
+			}
+		}
+
+		late := &stubBatch{}
+		if err := out.Publish(late); !errors.Is(err, gse.ErrClientClosed) || late.acked.Load() != 0 {
+			t.Fatalf("iter %d: late Publish err=%v acked=%d, want ErrClientClosed/0", iter, err, late.acked.Load())
+		}
+	}
+}
+
+func TestLegacyModeRejectsExplicitRateLimitAndKeepsFlowLimit(t *testing.T) {
+	rejectCases := []struct {
+		name string
+		cfg  map[string]interface{}
+	}{
+		{
+			name: "legacy_with_bytes_per_sec",
+			cfg: map[string]interface{}{
+				"endpoint":      "/tmp/nonexistent.sock",
+				"reliable_mode": false,
+				"rate_limit": map[string]interface{}{
+					"bytes_per_sec": 1024,
+				},
+			},
+		},
+		{
+			name: "legacy_with_recovery_bytes_per_sec",
+			cfg: map[string]interface{}{
+				"endpoint":      "/tmp/nonexistent.sock",
+				"reliable_mode": false,
+				"rate_limit": map[string]interface{}{
+					"recovery_bytes_per_sec": 2048,
+				},
+			},
+		},
+		{
+			name: "legacy_with_qps",
+			cfg: map[string]interface{}{
+				"endpoint":      "/tmp/nonexistent.sock",
+				"reliable_mode": false,
+				"rate_limit": map[string]interface{}{
+					"qps": 10,
+				},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawCfg, err := common.NewConfigFrom(tc.cfg)
+			if err != nil {
+				t.Fatalf("NewConfigFrom: %v", err)
+			}
+			_, err = MakeGSE(nil, beat.Info{Beat: "test"}, outputs.NewNilObserver(), rawCfg)
+			if err == nil || !strings.Contains(err.Error(), "reliable_mode=true") {
+				t.Fatalf("expected error mentioning reliable_mode=true, got: %v", err)
+			}
+		})
+	}
+
+	legacyCfg := Config{
+		ReliableMode: false,
+		FlowLimit:    1024,
+	}
+	if err := legacyCfg.Validate(); err != nil {
+		t.Fatalf("legacy flowlimit config should remain valid, got: %v", err)
+	}
+
+	reliableCfg := Config{
+		ReliableMode: true,
+		RateLimit: bkcommon.RateLimitConfig{
+			BytesPerSec: 1024,
+		},
+	}
+	if err := reliableCfg.Validate(); err != nil {
+		t.Fatalf("reliable rate_limit config should be valid, got: %v", err)
 	}
 }

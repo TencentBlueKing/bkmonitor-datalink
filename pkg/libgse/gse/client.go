@@ -178,6 +178,9 @@ func ValidateAndNormalizeConfig(c *Config) error {
 		c.StartupWaitAgent = &wait
 	}
 
+	if !c.ReliableMode && c.RateLimit.HasExplicitRateLimit() {
+		return errors.New("rate_limit requires reliable_mode=true; use flowlimit when reliable_mode=false")
+	}
 	normRateLimit, err := bkcommon.ValidateAndNormalizeRateLimit(c.LegacyFlowLimit, c.RateLimit)
 	if err != nil {
 		return err

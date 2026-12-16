@@ -10,6 +10,7 @@
 package gse
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +63,9 @@ type Config struct {
 }
 
 func (c *Config) Validate() error {
+	if !c.ReliableMode && c.RateLimit.HasExplicitRateLimit() {
+		return fmt.Errorf("rate_limit requires reliable_mode=true; use flowlimit when reliable_mode=false")
+	}
 	_, err := bkcommon.ValidateAndNormalizeRateLimit(int64(c.FlowLimit), c.RateLimit)
 	return err
 }

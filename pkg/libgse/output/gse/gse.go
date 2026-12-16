@@ -72,6 +72,7 @@ type Output struct {
 	closed    atomic.Bool
 	closeCh   chan struct{}
 	closeOnce sync.Once
+	publishMu sync.Mutex
 	publishWg sync.WaitGroup
 }
 
@@ -267,8 +268,8 @@ func MakeGSE(im outputs.IndexManager, beat beat.Info, stats outputs.Observer, cf
 		return outputs.Fail(gse.ErrClientClosed)
 	}
 
-	// 可靠模式或显式配置新版 rate_limit 时，限流统一收口到 GseClient.limiter，禁止重复限流。
-	if !output.reliableMode && !c.RateLimit.Enabled() && c.FlowLimit > 0 {
+	// 非可靠模式仍走旧版 flowlimit 限流；可靠模式统一收口到 GseClient.limiter，禁止重复限流。
+	if !output.reliableMode && c.FlowLimit > 0 {
 		output.fl = bkcommon.NewFlowLimiter(c.FlowLimit)
 		logp.Info("enable flowlimit, rate: %d", c.FlowLimit)
 	}
@@ -437,6 +438,10 @@ func (c *Output) WaitPublishDone(timeout time.Duration) error {
 	if c == nil {
 		return nil
 	}
+	// 与 ReliablePublishBatch/Close 串行同步一次，确保已通过关闭检查的调用已完成 Add(1) 再执行 Wait。
+	c.publishMu.Lock()
+	c.publishMu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
 		c.publishWg.Wait()
@@ -468,10 +473,13 @@ type frameWaiter struct {
 // ReliablePublishBatch 严格执行“完整写入 socket 后再 batch.ACK()”；
 // 关闭终态直接返回 gse.ErrClientClosed，绝不调用 batch.ACK() 或 batch.Cancelled()。
 func (c *Output) ReliablePublishBatch(batch publisher.Batch, includeMeta bool) error {
+	c.publishMu.Lock()
 	if c.closed.Load() {
+		c.publishMu.Unlock()
 		return gse.ErrClientClosed
 	}
 	c.publishWg.Add(1)
+	c.publishMu.Unlock()
 	defer c.publishWg.Done()
 
 	events := batch.Events()
@@ -697,12 +705,14 @@ func (c *Output) PublishEvent(event *publisher.Event) error {
 // Close : close gse out put
 func (c *Output) Close() error {
 	logp.Err("gse output close")
+	c.publishMu.Lock()
 	c.closed.Store(true)
 	c.closeOnce.Do(func() {
 		if c.closeCh != nil {
 			close(c.closeCh)
 		}
 	})
+	c.publishMu.Unlock()
 	if c.cli != nil {
 		c.cli.Close()
 	}

@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -610,5 +611,26 @@ func TestReliableClientFirstRetryFrameChargedAfterRecoveryActivation(t *testing.
 	}
 	if elapsed > 1200*time.Millisecond {
 		t.Fatalf("subsequent retry double-charged bytes quota, elapsed=%s", elapsed)
+	}
+}
+
+func TestReliableClientConfigRejectsRateLimitInLegacyMode(t *testing.T) {
+	cfg := Config{
+		ReliableMode: false,
+		RateLimit: bkcommon.RateLimitConfig{
+			BytesPerSec: 1024,
+		},
+	}
+	err := ValidateAndNormalizeConfig(&cfg)
+	if err == nil || !strings.Contains(err.Error(), "reliable_mode=true") {
+		t.Fatalf("expected ValidateAndNormalizeConfig error mentioning reliable_mode=true, got: %v", err)
+	}
+
+	okCfg := Config{
+		ReliableMode:    false,
+		LegacyFlowLimit: 2048,
+	}
+	if err := ValidateAndNormalizeConfig(&okCfg); err != nil {
+		t.Fatalf("legacy flowlimit client config should remain valid: %v", err)
 	}
 }

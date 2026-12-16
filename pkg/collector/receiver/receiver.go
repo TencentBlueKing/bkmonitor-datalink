@@ -86,13 +86,18 @@ func (f SkywalkingConfigFetcher) Fetch(s string) SkywalkingConfig {
 	return SkywalkingConfig{}
 }
 
-// OTPHistogramBuckets 获取本次请求的应用分桶快照；未配置时返回 nil。
-// 查询使用监控项和不带 _bucket 后缀的指标名，返回的边界只读，包含 +Inf。
-func OTPHistogramBuckets(token string) func(monitor, metric string) []float64 {
-	if apps := globalAppConfigs.Load(); apps != nil {
-		return apps.histograms[token]
+// Resolve 按令牌和服务选取同一版快照。显式空列表屏蔽应用规则，删除后恢复继承。
+func Resolve(token, serviceName string) SDKConfig {
+	apps := globalAppConfigs.Load()
+	if apps == nil {
+		return SDKConfig{}
 	}
-	return nil
+	app := apps.remote[token]
+	service, ok := app.services[serviceName]
+	if ok && len(service) == 0 {
+		return SDKConfig{}
+	}
+	return SDKConfig{defaults: app.defaults, overrides: service}
 }
 
 // New 返回 Receiver 实例
@@ -114,7 +119,7 @@ func New(conf *confengine.Config) (*Receiver, error) {
 	}
 
 	// 全局状态记录
-	globalAppConfigs.Store(loadApplicationConfigs(conf))
+	globalAppConfigs.Store(loadApplicationConfigs(conf, nil))
 	if c.Throttle.Enabled {
 		if err = throttle.Init(c.Throttle); err != nil {
 			return nil, err
@@ -147,7 +152,7 @@ func (r *Receiver) ready() {
 }
 
 func (r *Receiver) Reload(conf *confengine.Config) {
-	globalAppConfigs.Store(loadApplicationConfigs(conf))
+	globalAppConfigs.Store(loadApplicationConfigs(conf, globalAppConfigs.Load()))
 }
 
 func (r *Receiver) startRecvHttpServer() error {

@@ -6,9 +6,6 @@ traces_dataid: {{ trace_data_id | default(0) }}
 metrics_dataid: {{ metric_data_id | default(0) }}
 logs_dataid: {{ log_data_id | default(0) }}
 profiles_dataid: {{ profile_data_id | default(0) }}
-{% if otp_histogram_buckets is defined and otp_histogram_buckets %}
-otp_histogram_buckets: {{ otp_histogram_buckets | tojson }}
-{%- endif %}
 
 {% if sdk_config is defined %}
 skywalking_agent:
@@ -40,6 +37,9 @@ exporter:
 {%- endif %}
 
 default:
+{% if sdk_remote_config is defined %}
+  sdk_remote_config: {{ sdk_remote_config | tojson }}
+{%- endif %}
   processor:
 {% if apdex_config is defined %}
       - name: '{{ apdex_config.name }}'
@@ -438,7 +438,11 @@ default:
 {% if service_configs is defined %}
 service:
 {%- for service_config in service_configs %}
-  - id: '{{ service_config.unique_key }}'
+  - id: {{ service_config.unique_key | tojson }}
+{% if service_config.sdk_remote_config is defined %}
+    sdk_remote_config: {{ service_config.sdk_remote_config | tojson }}
+{%- endif %}
+{% if service_config.apdex_config is defined or service_config.sampler_config is defined %}
     processor:
 {% if service_config.apdex_config is defined %}
       - name: '{{ service_config.apdex_config.name }}'
@@ -460,6 +464,7 @@ service:
         config:
           type: '{{ service_config.sampler_config.type }}'
           sampling_percentage: {{ service_config.sampler_config.sampling_percentage }}
+{%- endif %}
 {%- endif %}
 {%- endfor %}
 {%- endif %}

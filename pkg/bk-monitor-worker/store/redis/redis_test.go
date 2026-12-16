@@ -298,3 +298,171 @@ func TestHScanFieldsReadsLargeHashWithoutReturningValues(t *testing.T) {
 	}
 	assert.Len(t, seen, 501)
 }
+
+func TestHGetSHA1HexBatchAndMissingFields(t *testing.T) {
+	instance, server := newIsolatedRedis(t)
+	const key = "space_to_result_table"
+
+	fields := make([]string, 0, 502)
+	for i := 0; i < 501; i++ {
+		field := "bkcc__" + strconv.Itoa(i)
+		server.HSet(key, field, `{"rt":{"filters":[]}}`)
+		fields = append(fields, field)
+	}
+	fields = append(fields, "bkcc__missing")
+
+	assert.Greater(t, len(fields), hgetSHA1HexBatchSize)
+	digests, err := instance.HGetSHA1Hex(key, fields...)
+	assert.NoError(t, err)
+	assert.Len(t, digests, 502)
+	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__0"])
+	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__49"])
+	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__50"])
+	assert.Equal(t, sha1Hex(`{"rt":{"filters":[]}}`), digests["bkcc__500"])
+	assert.Equal(t, "", digests["bkcc__missing"])
+}
+
+func TestHSetWithCASAndPublish(t *testing.T) {
+	const (
+		key     = "space_to_result_table"
+		field   = "bkcc__100925"
+		channel = "space_to_result_table:channel"
+	)
+
+	tests := []struct {
+		name           string
+		initialValue   string
+		hasInitial     bool
+		mutateBefore   func(server *miniredis.Miniredis)
+		newValue       string
+		wantUpdated    bool
+		wantErr        error
+		wantFinalValue string
+	}{
+		{
+			name:           "insert_when_field_initially_absent",
+			hasInitial:     false,
+			newValue:       `{"a":{"filters":[]}}`,
+			wantUpdated:    true,
+			wantFinalValue: `{"a":{"filters":[]}}`,
+		},
+		{
+			name:           "update_when_digest_matches",
+			hasInitial:     true,
+			initialValue:   `{"a":{"filters":[]}}`,
+			newValue:       `{"a":{"filters":[]},"b":{"filters":[]}}`,
+			wantUpdated:    true,
+			wantFinalValue: `{"a":{"filters":[]},"b":{"filters":[]}}`,
+		},
+		{
+			name:           "skip_when_byte_identical_and_unmodified",
+			hasInitial:     true,
+			initialValue:   `{"a":{"filters":[]}}`,
+			newValue:       `{"a":{"filters":[]}}`,
+			wantUpdated:    false,
+			wantFinalValue: `{"a":{"filters":[]}}`,
+		},
+		{
+			name:           "skip_when_json_equivalent_with_different_key_order",
+			hasInitial:     true,
+			initialValue:   `{"b": {"filters": []}, "a": {"filters": []}}`,
+			newValue:       `{"a":{"filters":[]},"b":{"filters":[]}}`,
+			wantUpdated:    false,
+			wantFinalValue: `{"b": {"filters": []}, "a": {"filters": []}}`,
+		},
+		{
+			name:         "conflict_on_fast_path_when_concurrent_writer_updated_field",
+			hasInitial:   true,
+			initialValue: `{"a":{"filters":[]}}`,
+			mutateBefore: func(server *miniredis.Miniredis) {
+				server.HSet(key, field, `{"a":{"filters":[]},"new_rt":{"filters":[]}}`)
+			},
+			newValue:       `{"a":{"filters":[]}}`,
+			wantUpdated:    false,
+			wantErr:        ErrHashFieldVersionConflict,
+			wantFinalValue: `{"a":{"filters":[]},"new_rt":{"filters":[]}}`,
+		},
+		{
+			name:         "conflict_on_update_path_when_concurrent_writer_updated_field",
+			hasInitial:   true,
+			initialValue: `{"a":{"filters":[]}}`,
+			mutateBefore: func(server *miniredis.Miniredis) {
+				server.HSet(key, field, `{"a":{"filters":[]},"new_rt":{"filters":[]}}`)
+			},
+			newValue:       `{"a":{"filters":[]},"other_rt":{"filters":[]}}`,
+			wantUpdated:    false,
+			wantErr:        ErrHashFieldVersionConflict,
+			wantFinalValue: `{"a":{"filters":[]},"new_rt":{"filters":[]}}`,
+		},
+		{
+			name:       "conflict_when_initially_absent_field_created_concurrently",
+			hasInitial: false,
+			mutateBefore: func(server *miniredis.Miniredis) {
+				server.HSet(key, field, `{"new_rt":{"filters":[]}}`)
+			},
+			newValue:       `{"old_rt":{"filters":[]}}`,
+			wantUpdated:    false,
+			wantErr:        ErrHashFieldVersionConflict,
+			wantFinalValue: `{"new_rt":{"filters":[]}}`,
+		},
+		{
+			name:         "conflict_when_field_deleted_concurrently",
+			hasInitial:   true,
+			initialValue: `{"a":{"filters":[]}}`,
+			mutateBefore: func(server *miniredis.Miniredis) {
+				server.HDel(key, field)
+			},
+			newValue:       `{"a":{"filters":[]},"b":{"filters":[]}}`,
+			wantUpdated:    false,
+			wantErr:        ErrHashFieldVersionConflict,
+			wantFinalValue: "",
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			instance, server := newIsolatedRedis(t)
+			if tc.hasInitial {
+				server.HSet(key, field, tc.initialValue)
+			}
+
+			digests, err := instance.HGetSHA1Hex(key, field)
+			assert.NoError(t, err)
+			expectedDigest := digests[field]
+
+			if tc.mutateBefore != nil {
+				tc.mutateBefore(server)
+			}
+
+			sub := instance.Client.Subscribe(context.Background(), channel)
+			t.Cleanup(func() { _ = sub.Close() })
+			_, err = sub.Receive(context.Background())
+			assert.NoError(t, err)
+
+			updated, err := instance.HSetWithCASAndPublish(key, field, expectedDigest, tc.newValue, channel, field)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantUpdated, updated)
+			assert.Equal(t, tc.wantFinalValue, server.HGet(key, field))
+
+			if tc.wantUpdated {
+				select {
+				case msg := <-sub.Channel():
+					assert.Equal(t, field, msg.Payload)
+				case <-time.After(time.Second):
+					t.Fatal("expected publish notification after CAS write")
+				}
+			} else {
+				select {
+				case msg := <-sub.Channel():
+					t.Fatalf("unexpected publish notification: %s", msg.Payload)
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+		})
+	}
+}

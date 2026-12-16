@@ -77,8 +77,9 @@ default:
   sdk_remote_config:
     rpc:
       histogram_buckets:
-        - {monitor_name: jobs, metric_name: delay, buckets: [0.25, 1, 3]}
-        - {metric_name: rpc_server_handled_seconds, buckets: [1, 2]}
+        - {scope_name: jobs, metric_name: delay, buckets: [0.25, 1, 3]}
+        - {scope_name: default, metric_name: rpc_server_handled_seconds, buckets: [1, 2]}
+        - {scope_name: other, metric_name: delay, buckets: [1]}
 service:
   - id: worker
     ` + service
@@ -87,20 +88,28 @@ service:
 	}
 	const field = "sdk_remote_config: {rpc: {histogram_buckets: "
 	const rpc = "rpc_server_handled_seconds"
-	reload(field + "[{monitor_name: jobs, metric_name: delay, buckets: [2]}]}}")
+	reload(field + "[{scope_name: jobs, metric_name: delay, buckets: [2]}]}}")
 	old := Resolve("demo", "worker")
 	custom := []float64{2, math.Inf(1)}
 	defaults := []float64{0.25, 1, 3, math.Inf(1)}
 	assert.Equal(t, custom, old.HistogramBuckets("jobs", "delay"))
-	assert.Equal(t, []float64{1, 2, math.Inf(1)}, old.HistogramBuckets("", rpc))
+	assert.Equal(t, []float64{1, math.Inf(1)}, old.HistogramBuckets("other", "delay"))
+	assert.Nil(t, old.HistogramBuckets("", rpc))
+	assert.Equal(t, []float64{1, 2, math.Inf(1)}, old.HistogramBuckets("default", rpc))
 	assert.Equal(t, defaults, Resolve("demo", "other").HistogramBuckets("jobs", "delay"))
 	assert.Nil(t, Resolve("other", "worker").HistogramBuckets("jobs", "delay"))
-	for _, bad := range []string{"invalid", "[{metric_name: unknown, buckets: [1]}]", "[{metric_name: rpc_client_handled_seconds, buckets: [3, 2]}]"} {
+	for _, bad := range []string{
+		"invalid",
+		"[{metric_name: rpc_client_handled_seconds, buckets: [1]}]",
+		"[{monitor_name: jobs, metric_name: delay, buckets: [1]}]",
+		"[{scope_name: jobs, buckets: [1]}]",
+		"[{scope_name: jobs, metric_name: delay, buckets: [3, 2]}]",
+	} {
 		reload(field + bad + "}}")
 		assert.Equal(t, custom, Resolve("demo", "worker").HistogramBuckets("jobs", "delay"))
 	}
 	reload(field + "[]}}")
-	assert.Nil(t, Resolve("demo", "worker").HistogramBuckets("", rpc))
+	assert.Nil(t, Resolve("demo", "worker").HistogramBuckets("default", rpc))
 	assert.Nil(t, Resolve("demo", "worker").HistogramBuckets("jobs", "delay"))
 	reload("processor: []")
 	assert.Equal(t, defaults, Resolve("demo", "worker").HistogramBuckets("jobs", "delay"))
@@ -110,9 +119,9 @@ service:
 
 func TestInvalidHistogramRules(t *testing.T) {
 	for _, bounds := range [][]float64{nil, {0}, {-1}, {2, 1}, {1, 1}, {math.NaN()}, {math.Inf(1)}} {
-		assert.Nil(t, compileHistogramRules([]histogramRule{{Monitor: "jobs", Metric: "delay", Buckets: bounds}}))
+		assert.Nil(t, compileHistogramRules([]histogramRule{{Scope: "jobs", Metric: "delay", Buckets: bounds}}))
 	}
-	rule := histogramRule{Monitor: "jobs", Metric: "delay", Buckets: []float64{1}}
+	rule := histogramRule{Scope: "jobs", Metric: "delay", Buckets: []float64{1}}
 	assert.Nil(t, compileHistogramRules([]histogramRule{rule, rule}))
 }
 
@@ -215,13 +224,13 @@ default:
   sdk_remote_config:
     rpc:
       histogram_buckets:
-        - {metric_name: rpc_server_handled_seconds, buckets: [%d]}
+        - {scope_name: default, metric_name: rpc_server_handled_seconds, buckets: [%d]}
 service:
   - id: worker
     sdk_remote_config:
       rpc:
         histogram_buckets:
-          - {monitor_name: jobs, metric_name: delay, buckets: [%d]}
+          - {scope_name: jobs, metric_name: delay, buckets: [%d]}
 `, token, bound, bound)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, token+".yml"), []byte(content), 0o600))
 	}
@@ -240,7 +249,7 @@ service:
 					return
 				default:
 					cfg := Resolve("alpha", "worker")
-					a, b := cfg.HistogramBuckets("", "rpc_server_handled_seconds"), cfg.HistogramBuckets("jobs", "delay")
+					a, b := cfg.HistogramBuckets("default", "rpc_server_handled_seconds"), cfg.HistogramBuckets("jobs", "delay")
 					if len(a) != 2 || len(b) != 2 || a[0] != b[0] || (a[0] != 1 && a[0] != 2) {
 						t.Errorf("mixed snapshots: %v, %v", a, b)
 						return

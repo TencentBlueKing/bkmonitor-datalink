@@ -65,7 +65,7 @@ type SkywalkingRule struct {
 }
 
 type histogramRule struct {
-	Monitor string    `config:"monitor_name"`
+	Scope   string    `config:"scope_name"`
 	Metric  string    `config:"metric_name"`
 	Buckets []float64 `config:"buckets"`
 }
@@ -75,7 +75,7 @@ type applicationConfigs struct {
 	remote     map[string]remoteConfig
 }
 
-type histogramKey struct{ monitor, metric string }
+type histogramKey struct{ scope, metric string }
 
 type histogramIndex map[histogramKey][]float64
 
@@ -89,9 +89,9 @@ type SDKConfig struct {
 	defaults, overrides histogramIndex
 }
 
-// HistogramBuckets 返回含 +Inf 的只读边界。内置指标的 monitor 为空。
-func (cfg SDKConfig) HistogramBuckets(monitor, metric string) []float64 {
-	key := histogramKey{monitor, metric}
+// HistogramBuckets 按分组和指标名返回含 +Inf 的只读边界。
+func (cfg SDKConfig) HistogramBuckets(scope, metric string) []float64 {
+	key := histogramKey{scope, metric}
 	if bounds := cfg.overrides[key]; bounds != nil {
 		return bounds
 	}
@@ -149,11 +149,8 @@ func compileHistogramRules(rules []histogramRule) histogramIndex {
 	}
 	index := make(histogramIndex, len(rules))
 	for _, rule := range rules {
-		key := histogramKey{strings.TrimSpace(rule.Monitor), strings.TrimSpace(rule.Metric)}
-		if key.metric == "" || index[key] != nil {
-			return nil
-		}
-		if key.monitor == "" && (rule.Monitor != "" || (key.metric != "rpc_client_handled_seconds" && key.metric != "rpc_server_handled_seconds")) {
+		key := histogramKey{strings.TrimSpace(rule.Scope), strings.TrimSpace(rule.Metric)}
+		if key.scope == "" || key.metric == "" || index[key] != nil {
 			return nil
 		}
 		if len(rule.Buckets) == 0 || len(rule.Buckets) > 50 {

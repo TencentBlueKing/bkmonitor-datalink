@@ -48,7 +48,8 @@ class ApplicationTemplateTest(unittest.TestCase):
                 )
 
     def test_service_clear_keeps_empty_list_without_null_processor(self):
-        default = {"rpc": {"histogram_buckets": [{"metric_name": "rpc_server_handled_seconds", "buckets": [1, 2]}]}}
+        rule = {"scope_name": "default", "metric_name": "rpc_server_handled_seconds", "buckets": [1, 2]}
+        default = {"rpc": {"histogram_buckets": [rule]}}
         clear = {"rpc": {"histogram_buckets": []}}
         for path in TEMPLATES:
             with self.subTest(template=path.name):

@@ -37,6 +37,7 @@ type mockReliableConn struct {
 	mu           sync.Mutex
 	gen          uint64
 	closed       bool
+	invalidGens  map[uint64]bool
 	reconnCalls  int
 	dialErrs     []error
 	dialHook     func(ctx context.Context)
@@ -88,12 +89,28 @@ func (m *mockReliableConn) Reconnect(ctx context.Context, failedGen uint64) (uin
 	return m.gen, nil
 }
 
+func (m *mockReliableConn) Invalidate(failedGen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.invalidGens == nil {
+		m.invalidGens = make(map[uint64]bool)
+	}
+	if failedGen == 0 || m.gen == failedGen {
+		m.invalidGens[m.gen] = true
+	}
+}
+
 func (m *mockReliableConn) WriteWithGen(b []byte) (uint64, int, error) {
 	m.mu.Lock()
 	if m.closed {
 		g := m.gen
 		m.mu.Unlock()
 		return g, 0, ErrClientClosed
+	}
+	if m.invalidGens != nil && m.invalidGens[m.gen] {
+		g := m.gen
+		m.mu.Unlock()
+		return g, 0, errNoConnection
 	}
 	g := m.gen
 	handler := m.writeHandler
@@ -451,5 +468,147 @@ func TestReliableClientUnixSocketReconnectAndCtrlPriority(t *testing.T) {
 	got := <-frames
 	if !bytes.Equal(got, largePayload) {
 		t.Fatalf("received corrupted payload len=%d, want %d", len(got), len(largePayload))
+	}
+}
+
+// TestReliableClientControlRetryPartialWriteInvalidatesConn covers P1-01:
+// when a retried GET_CONF suffers a short write on gen 2, gen 2 must be invalidated
+// so subsequent business frames cannot write onto the corrupted stream and instead
+// reconnect cleanly to gen 3 where both business data and GET_CONF complete.
+func TestReliableClientControlRetryPartialWriteInvalidatesConn(t *testing.T) {
+	var writeByGen sync.Map
+	var ctrlWrites atomic.Int32
+	conn := &mockReliableConn{
+		writeHandler: func(gen uint64, b []byte) (int, error) {
+			if gen == 2 && len(b) >= 4 && binary.BigEndian.Uint32(b[:4]) == GSE_TYPE_DYNAMIC {
+				t.Errorf("invalidated gen 2 must never receive business frame")
+			}
+			v, _ := writeByGen.LoadOrStore(gen, &atomic.Int32{})
+			v.(*atomic.Int32).Add(1)
+
+			if len(b) >= 4 && binary.BigEndian.Uint32(b[:4]) == GSE_TYPE_GET_CONF {
+				attempt := ctrlWrites.Add(1)
+				if attempt == 1 {
+					return 0, syscall.EPIPE
+				}
+				if attempt == 2 {
+					return 4, timeoutErr{}
+				}
+			}
+			return len(b), nil
+		},
+	}
+
+	cfg := Config{
+		ReliableMode:     true,
+		RetryInterval:    2 * time.Millisecond,
+		RetryMaxInterval: 5 * time.Millisecond,
+		WriteTimeout:     time.Second,
+		ReadTimeout:      time.Second,
+		Nonblock:         true,
+		MsgQueueSize:     16,
+	}
+	cli, err := NewGseClientFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewGseClientFromConfig: %v", err)
+	}
+	cli.socket = conn
+	if err := cli.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer cli.CloseSilent()
+
+	cli.RequestAgentInfoAsync()
+	payload := bytes.Repeat([]byte("B"), 1024)
+	ch, err := cli.SendWithConfirm(NewGseCommonMsg(payload, 3001, 0, 0, 0))
+	if err != nil {
+		t.Fatalf("SendWithConfirm: %v", err)
+	}
+	select {
+	case err := <-ch:
+		if err != nil {
+			t.Fatalf("business write failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for business write on gen 3")
+	}
+
+	// Ensure retried GET_CONF also gets resent completely on gen >= 3.
+	deadline := time.Now().Add(time.Second)
+	for ctrlWrites.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ctrlWrites.Load() < 3 {
+		t.Fatalf("expected GET_CONF to resend cleanly on fresh gen, got attempts=%d", ctrlWrites.Load())
+	}
+}
+
+// TestReliableClientFirstRetryFrameChargedAfterRecoveryActivation covers P2-01:
+// when steady mode is unlimited (bytes_per_sec=0) and a frame's initial write fails,
+// activating recovery rate limit charges that frame's bytes on its first retry without
+// double-charging subsequent retries.
+func TestReliableClientFirstRetryFrameChargedAfterRecoveryActivation(t *testing.T) {
+	var writes atomic.Int32
+	conn := &mockReliableConn{
+		writeHandler: func(gen uint64, b []byte) (int, error) {
+			n := writes.Add(1)
+			if n <= 2 {
+				return 0, syscall.EPIPE
+			}
+			return len(b), nil
+		},
+	}
+
+	cfg := Config{
+		ReliableMode:     true,
+		RetryInterval:    2 * time.Millisecond,
+		RetryMaxInterval: 5 * time.Millisecond,
+		WriteTimeout:     time.Second,
+		ReadTimeout:      time.Second,
+		Nonblock:         true,
+		MsgQueueSize:     16,
+		RateLimit: bkcommon.RateLimitConfig{
+			BytesPerSec:                   0,
+			RecoveryBytesPerSec:           2048,
+			BurstBytes:                    1024,
+			RecoveryExitIdleWindow:        30 * time.Second,
+			RecoveryBacklogThresholdBytes: 1024,
+			RecoveryMaxDuration:           10 * time.Minute,
+		},
+	}
+	cli, err := NewGseClientFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewGseClientFromConfig: %v", err)
+	}
+	cli.FlowLimiter().SetBacklogChecker(func() (bool, bool) { return false, true })
+	cli.socket = conn
+
+	if err := cli.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer cli.CloseSilent()
+
+	start := time.Now()
+	payload := bytes.Repeat([]byte("R"), 2048)
+	ch, err := cli.SendWithConfirm(NewGseCommonMsg(payload, 3001, 0, 0, 0))
+	if err != nil {
+		t.Fatalf("SendWithConfirm: %v", err)
+	}
+	select {
+	case err := <-ch:
+		if err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for throttled retry")
+	}
+	elapsed := time.Since(start)
+	// First burst takes 1024B (~0s), remaining ~1024B at 2048 B/s takes ~500ms;
+	// if uncharged it would finish in <50ms, if double-charged it would take ~1.5s.
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("first retry skipped recovery rate limit, elapsed=%s", elapsed)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("subsequent retry double-charged bytes quota, elapsed=%s", elapsed)
 	}
 }

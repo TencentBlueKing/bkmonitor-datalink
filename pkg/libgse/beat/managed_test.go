@@ -210,7 +210,7 @@ func TestManagedPreviewStopDefersClientAndStorage(t *testing.T) {
 	originalCloseStorage := closeStorage
 	t.Cleanup(func() { closeStorage = originalCloseStorage })
 	closeCount := 0
-	closeStorage = func() { closeCount++ }
+	closeStorage = func() error { closeCount++; return nil }
 	markStorageInited()
 
 	if err := EnableManagedPreview(); err != nil {
@@ -255,7 +255,7 @@ func TestPackageStopClosesClientBeforeStorage(t *testing.T) {
 
 	originalCloseStorage := closeStorage
 	t.Cleanup(func() { closeStorage = originalCloseStorage })
-	closeStorage = func() { order = append(order, "storage") }
+	closeStorage = func() error { order = append(order, "storage"); return nil }
 	markStorageInited()
 
 	if err := EnableManagedPreview(); err != nil {

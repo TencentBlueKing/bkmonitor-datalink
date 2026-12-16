@@ -149,6 +149,16 @@ func (c *GseClient) RequestAgentInfoAsync() {
 	}
 }
 
+func (c *GseClient) invalidateConn(failedGen uint64) {
+	if ic, ok := c.socket.(interface{ Invalidate(uint64) }); ok {
+		ic.Invalidate(failedGen)
+		return
+	}
+	if failedGen == 0 {
+		_ = c.socket.Close()
+	}
+}
+
 // flushPendingControl 在帧边界或限速等待间隙由单写协程独占写出 GET_CONF 控制帧（免业务限速）。
 func (c *GseClient) flushPendingControl() {
 	if c.isClosed() || !c.confPending.Swap(false) {
@@ -159,13 +169,24 @@ func (c *GseClient) flushPendingControl() {
 	if err == nil && n == len(data) {
 		return
 	}
-	// 连接尚未就绪或半包断开时尝试单次代次重连再补发；失败则重挂起等待下一间隙。
+	if errors.Is(err, ErrClientClosed) || c.isClosed() {
+		return
+	}
+	if n > 0 {
+		c.invalidateConn(gen)
+	}
+	// 连接尚未就绪或半包断开时尝试单次代次重连再补发；补发若仍短写或失败必须立即废弃 gen2，避免污染后续业务帧。
 	if reconnErr := c.reconnectWithGen(gen); reconnErr == nil {
-		if _, n2, err2 := c.writeWithConnSnapshot(data); err2 == nil && n2 == len(data) {
+		gen2, n2, err2 := c.writeWithConnSnapshot(data)
+		if err2 == nil && n2 == len(data) {
 			return
 		}
+		if errors.Is(err2, ErrClientClosed) || c.isClosed() {
+			return
+		}
+		c.invalidateConn(gen2)
 	}
-	if !errors.Is(err, ErrClientClosed) && !c.isClosed() {
+	if !c.isClosed() {
 		c.onWriteBlockedReliable()
 		c.confPending.Store(true)
 	}
@@ -302,19 +323,20 @@ func (c *GseClient) sendRawDataReliable(data []byte) error {
 	backoff := c.cfg.RetryInterval
 	maxBackoff := c.cfg.RetryMaxInterval
 	var attempt uint64
-	quotaPaid := false
+	var paid bkcommon.QuotaCharge
 
 	for {
 		if c.isClosed() {
 			return ErrClientClosed
 		}
 
-		// 唯一出口限速检查点：每帧在重试期间不重复扣减字节/QPS 配额。
-		if !quotaPaid && c.limiter != nil {
-			if err := c.limiter.Wait(c.quitCtx, len(data), c.confNotifyCh, c.flushPendingControl); err != nil {
+		// 唯一出口限速检查点：按维度记录已付配额，既保证重试不重复扣费，又保证切入恢复期时补扣字节配额。
+		if c.limiter != nil {
+			var err error
+			paid, err = c.limiter.WaitCharge(c.quitCtx, len(data), paid, c.confNotifyCh, c.flushPendingControl)
+			if err != nil {
 				return ErrClientClosed
 			}
-			quotaPaid = true
 		}
 
 		// 等待配额结束后再获取最新连接快照，避免代次错配。

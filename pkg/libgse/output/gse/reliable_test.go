@@ -23,6 +23,7 @@ import (
 
 	"github.com/elastic/beats/libbeat/beat"
 	"github.com/elastic/beats/libbeat/common"
+	"github.com/elastic/beats/libbeat/outputs"
 	"github.com/elastic/beats/libbeat/publisher"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
@@ -222,5 +223,47 @@ func TestReliableOutputPublishAckCloseAndReportNonBlock(t *testing.T) {
 	}
 	if b2.acked.Load() != 0 || b2.cancelled.Load() != 0 {
 		t.Fatalf("b2 acked=%d cancelled=%d on close, want 0/0", b2.acked.Load(), b2.cancelled.Load())
+	}
+}
+
+func TestWaitPublishDoneZeroTimeoutDoesNotHang(t *testing.T) {
+	out := &Output{
+		reliableMode: true,
+		closeCh:      make(chan struct{}),
+	}
+	out.publishWg.Add(1)
+	defer out.publishWg.Done()
+
+	start := time.Now()
+	err := out.WaitPublishDone(0)
+	if err == nil {
+		t.Fatal("expected WaitPublishDone(0) to return timeout error when publish is active")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("WaitPublishDone(0) blocked unexpectedly: %s", time.Since(start))
+	}
+}
+
+func TestCancelStartupPreemptsMakeGSE(t *testing.T) {
+	allowDeliver := &atomic.Bool{}
+	allowDeliver.Store(true)
+	sockPath, _, _ := startTempUnixAgent(t, allowDeliver)
+
+	rawCfg, err := common.NewConfigFrom(map[string]interface{}{
+		"endpoint":      sockPath,
+		"hostip":        "127.0.0.1",
+		"cloudid":       0,
+		"reliable_mode": true,
+	})
+	if err != nil {
+		t.Fatalf("NewConfigFrom: %v", err)
+	}
+
+	CancelStartup()
+	defer ResetStartupCancel()
+
+	_, err = MakeGSE(nil, beat.Info{Beat: "test"}, outputs.NewNilObserver(), rawCfg)
+	if !errors.Is(err, gse.ErrClientClosed) {
+		t.Fatalf("MakeGSE after CancelStartup = %v, want ErrClientClosed", err)
 	}
 }

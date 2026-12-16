@@ -120,7 +120,7 @@ func TestFreeResourceClosesStorageExactlyOnce(t *testing.T) {
 	original := closeStorage
 	t.Cleanup(func() { closeStorage = original })
 	closeCount := 0
-	closeStorage = func() { closeCount++ }
+	closeStorage = func() error { closeCount++; return nil }
 
 	markStorageInited()
 	freeResource()

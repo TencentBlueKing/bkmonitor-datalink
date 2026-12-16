@@ -160,17 +160,35 @@ func (bkb *BKBeat) signalStopRequested() {
 }
 
 // ClosePipeline 在有序停机 Stage 2 关闭 Beats pipeline（停 consumer/retryer、关 Output 与 workQueue），
-// 并在剩余预算内等待全部在途 Output.Publish 返回，确保此后不再产生任何新 ACK。
+// 并在同一共享截止时间内等待全部在途 Output.Publish 返回，避免阻塞后续收尾阶段。
 func ClosePipeline(timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
 	var closeErr error
-	start := time.Now()
+	deadline := time.Now().Add(timeout)
 	commonBKBeat.pipelineCloseOnce.Do(func() {
 		if commonBKBeat.Beat != nil && commonBKBeat.Beat.Publisher != nil {
 			if closer, ok := commonBKBeat.Beat.Publisher.(interface{ Close() error }); ok {
-				closeErr = closer.Close()
+				closeCh := make(chan error, 1)
+				go func() {
+					closeCh <- closer.Close()
+				}()
+				remainingClose := time.Until(deadline)
+				if remainingClose <= 0 {
+					closeErr = fmt.Errorf("timed out waiting for pipeline Close")
+				} else {
+					timer := time.NewTimer(remainingClose)
+					select {
+					case closeErr = <-closeCh:
+						timer.Stop()
+					case <-timer.C:
+						closeErr = fmt.Errorf("timed out waiting for pipeline Close after %s", timeout)
+					}
+				}
 			}
 		}
-		remaining := timeout - time.Since(start)
+		remaining := time.Until(deadline)
 		if waitErr := outputgse.WaitPublishDone(remaining); waitErr != nil && closeErr == nil {
 			closeErr = waitErr
 		}

@@ -76,17 +76,24 @@ type Output struct {
 }
 
 var (
-	activeOutputMu sync.RWMutex
-	activeOutput   *Output
-	pendingBacklog bkcommon.BacklogChecker
-	pendingUnblock func()
+	activeOutputMu  sync.RWMutex
+	activeOutput    *Output
+	pendingBacklog  bkcommon.BacklogChecker
+	pendingUnblock  func()
+	startupCanceled atomic.Bool
 )
+
+// ResetStartupCancel 重置启动阶段取消标记，供新一轮 beat 初始化前调用。
+func ResetStartupCancel() {
+	startupCanceled.Store(false)
+}
 
 func setActiveOutput(out *Output) {
 	activeOutputMu.Lock()
 	activeOutput = out
 	checker := pendingBacklog
 	unblock := pendingUnblock
+	canceled := startupCanceled.Load()
 	activeOutputMu.Unlock()
 
 	if out != nil && out.cli != nil {
@@ -96,6 +103,9 @@ func setActiveOutput(out *Output) {
 		if unblock != nil {
 			out.cli.SetOnUnblocked(unblock)
 		}
+	}
+	if canceled && out != nil {
+		_ = out.Close()
 	}
 }
 
@@ -161,8 +171,9 @@ func WaitPublishDone(timeout time.Duration) error {
 	return out.WaitPublishDone(timeout)
 }
 
-// CancelStartup 通知可能卡在启动期等待 agentInfo 的 GSE 输出退出。
+// CancelStartup 通知可能卡在启动期等待连接或 agentInfo 的 GSE 输出退出。
 func CancelStartup() {
+	startupCanceled.Store(true)
 	if out := getActiveOutput(); out != nil {
 		_ = out.Close()
 	}
@@ -251,6 +262,10 @@ func MakeGSE(im outputs.IndexManager, beat beat.Info, stats outputs.Observer, cf
 		closeCh:               make(chan struct{}),
 	}
 	setActiveOutput(output)
+	if startupCanceled.Load() {
+		_ = output.Close()
+		return outputs.Fail(gse.ErrClientClosed)
+	}
 
 	// 可靠模式或显式配置新版 rate_limit 时，限流统一收口到 GseClient.limiter，禁止重复限流。
 	if !output.reliableMode && !c.RateLimit.Enabled() && c.FlowLimit > 0 {
@@ -428,8 +443,12 @@ func (c *Output) WaitPublishDone(timeout time.Duration) error {
 		close(done)
 	}()
 	if timeout <= 0 {
-		<-done
-		return nil
+		select {
+		case <-done:
+			return nil
+		default:
+			return fmt.Errorf("timed out waiting for in-flight gse publish calls")
+		}
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

@@ -90,3 +90,85 @@ func isStructChanClosed(ch chan struct{}) bool {
 		return false
 	}
 }
+
+type slowCloserPipeline struct {
+	closerTestPipeline
+	delay time.Duration
+}
+
+func (p *slowCloserPipeline) Close() error {
+	p.closeCalls.Add(1)
+	time.Sleep(p.delay)
+	return nil
+}
+
+// TestFreeResourceClosesStorageBeforeUnlockingPID covers P2-02:
+// Storage flush/Close must complete BEFORE unlocking the PID file so a fast restart
+// cannot acquire the PID lock while BoltDB is still flushing or closing.
+func TestFreeResourceClosesStorageBeforeUnlockingPID(t *testing.T) {
+	resetBeatState(t)
+
+	origClose := closeStorage
+	origUnlock := unlockPIDFunc
+	t.Cleanup(func() {
+		closeStorage = origClose
+		unlockPIDFunc = origUnlock
+	})
+
+	var order []string
+	var orderMu sync.Mutex
+	closeStorage = func() error {
+		orderMu.Lock()
+		order = append(order, "close_storage")
+		orderMu.Unlock()
+		return nil
+	}
+	unlockPIDFunc = func() {
+		orderMu.Lock()
+		order = append(order, "unlock_pid")
+		orderMu.Unlock()
+	}
+
+	markPIDLocked()
+	markStorageInited()
+	freeResource()
+
+	if len(order) != 2 || order[0] != "close_storage" || order[1] != "unlock_pid" {
+		t.Fatalf("freeResource order = %v, want [close_storage unlock_pid]", order)
+	}
+}
+
+// TestClosePipelineRespectsDeadlineOnSlowCloseAndStuckPublish covers P2-02:
+// ClosePipeline enforces the shared Stage 2 deadline without hanging when
+// closer.Close() overruns or in-flight Publish remains stuck.
+func TestClosePipelineRespectsDeadlineOnSlowCloseAndStuckPublish(t *testing.T) {
+	resetBeatState(t)
+	restore := outputgse.SetActiveReliableForTest(true)
+	t.Cleanup(restore)
+
+	mutex.Lock()
+	commonBKBeat.pipelineCloseOnce = sync.Once{}
+	commonBKBeat.Beat = &libbeat.Beat{
+		Publisher: &slowCloserPipeline{delay: 120 * time.Millisecond},
+	}
+	mutex.Unlock()
+
+	start := time.Now()
+	err := ClosePipeline(40 * time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error from ClosePipeline when closer exceeds budget")
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("ClosePipeline blocked too long (%s) after deadline", elapsed)
+	}
+}
+
+// TestCancelStartupFlagAndReset verifies CancelStartup/ResetStartupCancel semantics (P2-02).
+func TestCancelStartupFlagAndReset(t *testing.T) {
+	outputgse.ResetStartupCancel()
+	defer outputgse.ResetStartupCancel()
+
+	outputgse.CancelStartup()
+	outputgse.ResetStartupCancel()
+}

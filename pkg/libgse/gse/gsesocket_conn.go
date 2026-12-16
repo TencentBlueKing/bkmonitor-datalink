@@ -184,6 +184,20 @@ func (h *lockedConnHolder) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// Invalidate 在发生短写或控制帧失败时立即按代次废弃并关闭连接，防止半包连接被后续帧复用。
+func (h *lockedConnHolder) Invalidate(failedGen uint64) {
+	h.mu.Lock()
+	var old net.Conn
+	if h.conn != nil && (failedGen == 0 || h.gen == failedGen) {
+		old = h.conn
+		h.conn = nil
+	}
+	h.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+}
+
 // Close 仅关闭当前 socket 句柄（保留供 legacy reconnect() 循环使用）。
 func (h *lockedConnHolder) Close() error {
 	h.mu.Lock()

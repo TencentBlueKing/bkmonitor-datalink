@@ -366,6 +366,12 @@ func (fl *AdaptiveFlowLimiter) OnWriteSuccess() {
 	}
 }
 
+// QuotaCharge 记录当前帧已扣减的限流维度，既避免重试重复扣费，又保证由不限速切入恢复限速时补扣字节配额。
+type QuotaCharge struct {
+	BytesPaid bool
+	QPSPaid   bool
+}
+
 // Wait 在实际写出 socket 前按当前生效速率扣除整帧配额：
 // - 支持冷启动首批积压检查；
 // - 超大单帧 (> burst_bytes) 循环分片扣减后再一次性写出；
@@ -378,6 +384,18 @@ func (fl *AdaptiveFlowLimiter) Wait(
 	ctrlNotify <-chan struct{},
 	flushCtrl func(),
 ) error {
+	_, err := fl.WaitCharge(ctx, frameBytes, QuotaCharge{}, ctrlNotify, flushCtrl)
+	return err
+}
+
+// WaitCharge 按当前激活策略扣减尚未支付的配额维度，并返回更新后的已扣费标记。
+func (fl *AdaptiveFlowLimiter) WaitCharge(
+	ctx context.Context,
+	frameBytes int,
+	paid QuotaCharge,
+	ctrlNotify <-chan struct{},
+	flushCtrl func(),
+) (QuotaCharge, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -403,18 +421,19 @@ func (fl *AdaptiveFlowLimiter) Wait(
 
 	throttledFrame := false
 
-	if qpsLim != nil {
+	if !paid.QPSPaid && qpsLim != nil {
 		waited, err := fl.waitReservation(ctx, qpsLim, 1, ctrlNotify, flushCtrl)
 		if err != nil {
-			return err
+			return paid, err
 		}
+		paid.QPSPaid = true
 		if waited > 0 {
 			throttledFrame = true
 			metricGseClientRateLimitWaitMs.Add(waited.Milliseconds())
 		}
 	}
 
-	if byteLim != nil && frameBytes > 0 {
+	if !paid.BytesPaid && byteLim != nil && frameBytes > 0 {
 		remain := int64(frameBytes)
 		if burst <= 0 {
 			burst = remain
@@ -426,7 +445,7 @@ func (fl *AdaptiveFlowLimiter) Wait(
 			}
 			waited, err := fl.waitReservation(ctx, byteLim, int(chunk), ctrlNotify, flushCtrl)
 			if err != nil {
-				return err
+				return paid, err
 			}
 			if waited > 0 {
 				throttledFrame = true
@@ -434,12 +453,13 @@ func (fl *AdaptiveFlowLimiter) Wait(
 			}
 			remain -= chunk
 		}
+		paid.BytesPaid = true
 	}
 
 	if throttledFrame {
 		metricGseClientRateLimitThrottled.Add(1)
 	}
-	return nil
+	return paid, nil
 }
 
 func (fl *AdaptiveFlowLimiter) waitReservation(

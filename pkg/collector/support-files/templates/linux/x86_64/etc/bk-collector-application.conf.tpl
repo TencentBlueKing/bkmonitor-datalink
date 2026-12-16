@@ -37,7 +37,7 @@ exporter:
 {%- endif %}
 
 default:
-{% if sdk_remote_config is defined %}
+{%- if sdk_remote_config | default({}) %}
   sdk_remote_config: {{ sdk_remote_config | tojson }}
 {%- endif %}
   processor:
@@ -438,11 +438,14 @@ default:
 {% if service_configs is defined %}
 service:
 {%- for service_config in service_configs %}
+{%- set remote = service_config.sdk_remote_config | default({}) %}
+{%- if remote %}
   - id: {{ service_config.unique_key | tojson }}
-{% if service_config.sdk_remote_config is defined %}
-    sdk_remote_config: {{ service_config.sdk_remote_config | tojson }}
+    sdk_remote_config: {{ remote | tojson }}
+{%- else %}
+  - id: '{{ service_config.unique_key }}'
 {%- endif %}
-{% if service_config.apdex_config is defined or service_config.sampler_config is defined %}
+{%- if not remote or service_config.apdex_config is defined or service_config.sampler_config is defined %}
     processor:
 {% if service_config.apdex_config is defined %}
       - name: '{{ service_config.apdex_config.name }}'

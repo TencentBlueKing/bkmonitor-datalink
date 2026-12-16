@@ -11,6 +11,7 @@ package gse
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -43,7 +44,26 @@ type GseConnection interface {
 	SetHost(host string)
 }
 
-var errNoConnection = errors.New("connection not inited")
+var (
+	errNoConnection = errors.New("connection not inited")
+	ErrClientClosed = errors.New("gse client closed")
+	ErrMsgQueueFull = errors.New("gse msg queue full")
+)
+
+type reliableConnection interface {
+	GseConnection
+	SetDialTimeout(d time.Duration)
+	DialContext(ctx context.Context) error
+	Reconnect(ctx context.Context, failedGen uint64) (uint64, error)
+	WriteWithGen(b []byte) (gen uint64, n int, err error)
+	ReadWithGen(b []byte) (gen uint64, n int, err error)
+	ClosePermanent() error
+}
+
+type sendEnvelope struct {
+	msg    GseMsg
+	doneCh chan error
+}
 
 // AgentInfo : get info from agent
 // now can get bizid, cloudid, ip

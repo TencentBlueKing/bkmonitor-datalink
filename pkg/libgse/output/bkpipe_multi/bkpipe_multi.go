@@ -10,6 +10,8 @@
 package bkpipe_multi
 
 import (
+	"fmt"
+
 	"github.com/elastic/beats/libbeat/beat"
 	"github.com/elastic/beats/libbeat/common"
 	"github.com/elastic/beats/libbeat/logp"
@@ -17,12 +19,13 @@ import (
 	"github.com/elastic/beats/libbeat/outputs/outest"
 	"github.com/elastic/beats/libbeat/publisher"
 
+	gseclient "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 )
 
 // Output gse output, for libbeat output
 type Output struct {
-	gse.Output
+	*gse.Output
 	im    outputs.IndexManager
 	beat  beat.Info
 	stats outputs.Observer
@@ -41,7 +44,7 @@ func MakeBKPipeMulti(im outputs.IndexManager, beat beat.Info, stats outputs.Obse
 		return group, err
 	}
 	output := &Output{
-		Output: *group.Clients[0].(*gse.Output),
+		Output: group.Clients[0].(*gse.Output),
 		im:     im,
 		beat:   beat,
 		stats:  stats,
@@ -56,7 +59,7 @@ func MakeBKPipeMultiWithoutCheckConn(im outputs.IndexManager, beat beat.Info, st
 		return group, err
 	}
 	output := &Output{
-		Output: *group.Clients[0].(*gse.Output),
+		Output: group.Clients[0].(*gse.Output),
 		im:     im,
 		beat:   beat,
 		stats:  stats,
@@ -71,6 +74,16 @@ func (c *Output) String() string {
 
 // Publish implement output interface
 func (c *Output) Publish(batch publisher.Batch) error {
+	if c.Output != nil && c.IsReliableMode() {
+		if c.IsClosed() {
+			return gseclient.ErrClientClosed
+		}
+		if hasCustomOutputRoute(batch.Events()) {
+			gse.MetricGsePublishFailed.Add(1)
+			return fmt.Errorf("bkpipe_multi custom outputs are not supported in reliable_mode")
+		}
+		return c.ReliablePublishBatch(batch, false)
+	}
 
 	events := batch.Events()
 	var eventsToReport []beat.Event
@@ -96,11 +109,6 @@ func (c *Output) Publish(batch publisher.Batch) error {
 			gse.MetricGsePublishDropped.Add(1)
 			continue
 		}
-
-		// Meta 信息比较冗余，先去掉
-		//if content.Meta != nil {
-		//	data.Put("@meta", content.Meta)
-		//}
 
 		data, err = c.AddEventAttachInfo(dataid, data)
 
@@ -165,8 +173,12 @@ func (c *Output) publishGseEvents(events []beat.Event) {
 	}
 }
 
-// Close gse client and all other outputs will be closed
+// Close 先关闭核心 GSE 输出，再锁外关闭自定义输出，防止被自定义输出 30s 连接锁拖垮关停预算。
 func (c *Output) Close() error {
+	var err error
+	if c.Output != nil {
+		err = c.Output.Close()
+	}
 	CloseOutputClients()
-	return c.Output.Close()
+	return err
 }

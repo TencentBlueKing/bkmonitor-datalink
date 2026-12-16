@@ -53,8 +53,9 @@ const (
 
 // ReloadChan indicates developers to reload config when new config is ready
 var (
-	ReloadChan chan bool
-	Done       chan bool
+	ReloadChan    chan bool
+	Done          chan bool
+	StopRequested chan struct{}
 )
 
 var (

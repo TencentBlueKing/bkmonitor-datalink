@@ -36,6 +36,7 @@ func resetBeatState(t *testing.T) {
 		resourceMutex.Unlock()
 
 		mutex.Lock()
+		StopRequested = make(chan struct{})
 		commonBKBeat = BKBeat{
 			Finished:    false,
 			BeaterState: BeaterBeforeOpening,

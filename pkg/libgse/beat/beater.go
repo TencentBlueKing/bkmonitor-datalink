@@ -12,9 +12,12 @@ package beat
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/elastic/beats/libbeat/beat"
 	"github.com/elastic/beats/libbeat/common"
+
+	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 )
 
 // BeaterState is beater's state
@@ -43,7 +46,9 @@ type BKBeat struct {
 
 	// finishOnce makes the teardown idempotent: the framework shutdown path
 	// and Stop may both try to finish the same beater.
-	finishOnce sync.Once
+	finishOnce        sync.Once
+	stopRequestedOnce sync.Once
+	pipelineCloseOnce sync.Once
 }
 
 var commonBKBeat = BKBeat{
@@ -146,6 +151,33 @@ func StopPublish() {
 	commonBKBeat.stopPublish()
 }
 
+func (bkb *BKBeat) signalStopRequested() {
+	bkb.stopRequestedOnce.Do(func() {
+		if StopRequested != nil {
+			close(StopRequested)
+		}
+	})
+}
+
+// ClosePipeline 在有序停机 Stage 2 关闭 Beats pipeline（停 consumer/retryer、关 Output 与 workQueue），
+// 并在剩余预算内等待全部在途 Output.Publish 返回，确保此后不再产生任何新 ACK。
+func ClosePipeline(timeout time.Duration) error {
+	var closeErr error
+	start := time.Now()
+	commonBKBeat.pipelineCloseOnce.Do(func() {
+		if commonBKBeat.Beat != nil && commonBKBeat.Beat.Publisher != nil {
+			if closer, ok := commonBKBeat.Beat.Publisher.(interface{ Close() error }); ok {
+				closeErr = closer.Close()
+			}
+		}
+		remaining := timeout - time.Since(start)
+		if waitErr := outputgse.WaitPublishDone(remaining); waitErr != nil && closeErr == nil {
+			closeErr = waitErr
+		}
+	})
+	return closeErr
+}
+
 // Stop
 func (bkb *BKBeat) Stop() {
 	if BeaterRunning != commonBKBeat.BeaterState {
@@ -162,11 +194,16 @@ func (bkb *BKBeat) Stop() {
 			return
 		}
 
+		bkb.signalStopRequested()
 		bkb.stopPublish()
 		if bkb.Done != nil {
 			close(bkb.Done)
 		}
-		freeResource()
+		// 可靠模式下不在此处提前释放 Storage 与 PID 锁，
+		// 统一交由 main.go defer beat.Stop() 在 Registrar.Stop() 返回后（Stage 4）释放。
+		if !outputgse.IsReliableMode() {
+			freeResource()
+		}
 	})
 }
 

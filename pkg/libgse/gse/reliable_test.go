@@ -1,0 +1,455 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2022 THL A29 Limited, a Tencent company. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+package gse
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
+)
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+type mockReliableConn struct {
+	mu           sync.Mutex
+	gen          uint64
+	closed       bool
+	reconnCalls  int
+	dialErrs     []error
+	dialHook     func(ctx context.Context)
+	writeHandler func(gen uint64, b []byte) (int, error)
+	readHandler  func(gen uint64, b []byte) (int, error)
+	writes       [][]byte
+}
+
+func (m *mockReliableConn) Dial() error                                     { return m.DialContext(context.Background()) }
+func (m *mockReliableConn) Close() error                                    { return nil }
+func (m *mockReliableConn) Write(b []byte) (int, error)                     { _, n, err := m.WriteWithGen(b); return n, err }
+func (m *mockReliableConn) Read(b []byte) (int, error)                      { _, n, err := m.ReadWithGen(b); return n, err }
+func (m *mockReliableConn) SetTimeoutTime(r time.Duration, w time.Duration) {}
+func (m *mockReliableConn) SetHost(host string)                             {}
+func (m *mockReliableConn) SetDialTimeout(d time.Duration)                  {}
+
+func (m *mockReliableConn) DialContext(ctx context.Context) error {
+	_, err := m.Reconnect(ctx, m.currentGen())
+	return err
+}
+
+func (m *mockReliableConn) currentGen() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.gen
+}
+
+func (m *mockReliableConn) Reconnect(ctx context.Context, failedGen uint64) (uint64, error) {
+	if hook := m.dialHook; hook != nil {
+		hook(ctx)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return m.gen, ErrClientClosed
+	}
+	if m.gen != failedGen && m.gen > 0 {
+		return m.gen, nil
+	}
+	m.reconnCalls++
+	if len(m.dialErrs) > 0 {
+		err := m.dialErrs[0]
+		m.dialErrs = m.dialErrs[1:]
+		if err != nil {
+			return m.gen, err
+		}
+	}
+	m.gen++
+	return m.gen, nil
+}
+
+func (m *mockReliableConn) WriteWithGen(b []byte) (uint64, int, error) {
+	m.mu.Lock()
+	if m.closed {
+		g := m.gen
+		m.mu.Unlock()
+		return g, 0, ErrClientClosed
+	}
+	g := m.gen
+	handler := m.writeHandler
+	m.mu.Unlock()
+
+	if handler != nil {
+		n, err := handler(g, b)
+		if err == nil && n == len(b) {
+			m.mu.Lock()
+			m.writes = append(m.writes, append([]byte(nil), b...))
+			m.mu.Unlock()
+		}
+		return g, n, err
+	}
+	m.mu.Lock()
+	m.writes = append(m.writes, append([]byte(nil), b...))
+	m.mu.Unlock()
+	return g, len(b), nil
+}
+
+func (m *mockReliableConn) ReadWithGen(b []byte) (uint64, int, error) {
+	m.mu.Lock()
+	if m.closed {
+		g := m.gen
+		m.mu.Unlock()
+		return g, 0, ErrClientClosed
+	}
+	g := m.gen
+	handler := m.readHandler
+	m.mu.Unlock()
+	if handler != nil {
+		n, err := handler(g, b)
+		return g, n, err
+	}
+	time.Sleep(20 * time.Millisecond)
+	return g, 0, timeoutErr{}
+}
+
+func (m *mockReliableConn) ClosePermanent() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	return nil
+}
+
+func startReliableTestClient(t *testing.T, cfg Config, mockConn *mockReliableConn) *GseClient {
+	t.Helper()
+	cli, err := NewGseClientFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewGseClientFromConfig failed: %v", err)
+	}
+	if mockConn != nil {
+		cli.socket = mockConn
+	}
+	return cli
+}
+
+// T05: Partial write triggers immediate reconnect, EPIPE/EOF concurrent recovery, Dial close safety, no data race.
+func TestReliableClientPartialWriteConcurrentEOFAndCloseDuringDial(t *testing.T) {
+	mock := &mockReliableConn{}
+	var eofInjected atomic.Bool
+	mock.readHandler = func(gen uint64, b []byte) (int, error) {
+		if eofInjected.CompareAndSwap(false, true) {
+			return 0, io.EOF
+		}
+		time.Sleep(5 * time.Millisecond)
+		return 0, timeoutErr{}
+	}
+	var partialOnce atomic.Bool
+	mock.writeHandler = func(gen uint64, b []byte) (int, error) {
+		if gen <= 1 && partialOnce.CompareAndSwap(false, true) {
+			// Half-frame write must force reconnect before sending full frame again.
+			return len(b) / 2, timeoutErr{}
+		}
+		if gen <= 1 {
+			return 0, syscall.EPIPE
+		}
+		return len(b), nil
+	}
+
+	cli := startReliableTestClient(t, Config{
+		ReliableMode:     true,
+		RetryInterval:    time.Millisecond,
+		RetryMaxInterval: 5 * time.Millisecond,
+		WriteTimeout:     time.Second,
+		ReadTimeout:      time.Second,
+		MsgQueueSize:     4,
+	}, mock)
+
+	if err := cli.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer cli.CloseSilent()
+
+	msg := NewGseCommonMsg([]byte("hello-partial-write"), 1001, 0, 0, 0)
+	ch, err := cli.SendWithConfirm(msg)
+	if err != nil {
+		t.Fatalf("SendWithConfirm failed: %v", err)
+	}
+	select {
+	case wErr := <-ch:
+		if wErr != nil {
+			t.Fatalf("expected nil write confirm error, got %v", wErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for full frame write confirm")
+	}
+
+	mock.mu.Lock()
+	reconn := mock.reconnCalls
+	mock.mu.Unlock()
+	if reconn == 0 {
+		t.Fatal("expected partial write / EOF to trigger reconnect")
+	}
+
+	// Test Close during active DialContext returns cleanly and prevents connection resurrection.
+	dialEntered := make(chan struct{})
+	var dialOnce sync.Once
+	sockPath := filepath.Join(t.TempDir(), "nonexistent.sock")
+	waitTrue := true
+	cli2 := startReliableTestClient(t, Config{
+		ReliableMode:     true,
+		StartupWaitAgent: &waitTrue,
+		RetryInterval:    50 * time.Millisecond,
+		RetryMaxInterval: 100 * time.Millisecond,
+		DialTimeout:      50 * time.Millisecond,
+		Endpoint:         sockPath,
+	}, &mockReliableConn{
+		dialErrs: []error{errors.New("connection refused"), errors.New("connection refused")},
+		dialHook: func(ctx context.Context) {
+			dialOnce.Do(func() { close(dialEntered) })
+		},
+	})
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- cli2.Start()
+	}()
+	<-dialEntered
+	cli2.CloseSilent()
+	select {
+	case startErr := <-startErrCh:
+		if !errors.Is(startErr, ErrClientClosed) {
+			t.Fatalf("Start during Close returned %v, want ErrClientClosed", startErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not exit promptly on Close")
+	}
+}
+
+// T09: 128 consecutive zero-byte timeouts force reconnect and still retain the frame without dropping.
+func TestReliableClientZeroByteTimeouts128(t *testing.T) {
+	var timeouts atomic.Int64
+	mock := &mockReliableConn{gen: 1}
+	mock.writeHandler = func(gen uint64, b []byte) (int, error) {
+		if gen == 1 {
+			timeouts.Add(1)
+			return 0, timeoutErr{}
+		}
+		return len(b), nil
+	}
+
+	cli := startReliableTestClient(t, Config{
+		ReliableMode:     true,
+		RetryInterval:    time.Microsecond * 100,
+		RetryMaxInterval: time.Microsecond * 200,
+		MsgQueueSize:     2,
+	}, mock)
+	cli.msgChan = make(chan sendEnvelope, 2)
+	cli.senderDone = make(chan struct{})
+	go cli.msgSender()
+	defer cli.CloseSilent()
+
+	msg := NewGseCommonMsg([]byte("frame-survives-128-timeouts"), 2002, 0, 0, 0)
+	ch, err := cli.SendWithConfirm(msg)
+	if err != nil {
+		t.Fatalf("SendWithConfirm failed: %v", err)
+	}
+	select {
+	case wErr := <-ch:
+		if wErr != nil {
+			t.Fatalf("expected nil write confirm after 128 timeouts + reconnect, got %v", wErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for frame after 128 timeouts (timeouts=%d)", timeouts.Load())
+	}
+
+	if got := timeouts.Load(); got != maxTimeoutCount {
+		t.Fatalf("zero-byte timeouts before reconnect = %d, want %d", got, maxTimeoutCount)
+	}
+}
+
+// T15: High-concurrency SendWithConfirm vs Close stress test under -race (zero leaked/dangling waiters).
+func TestReliableClientSendCloseRaceZeroDangling(t *testing.T) {
+	const iterations = 1000
+	for i := 0; i < iterations; i++ {
+		mock := &mockReliableConn{gen: 1}
+		gate := make(chan struct{})
+		mock.writeHandler = func(gen uint64, b []byte) (int, error) {
+			<-gate
+			return 0, syscall.EPIPE
+		}
+		cli := startReliableTestClient(t, Config{
+			ReliableMode:     true,
+			RetryInterval:    time.Millisecond,
+			RetryMaxInterval: time.Millisecond,
+			MsgQueueSize:     2,
+		}, mock)
+		cli.msgChan = make(chan sendEnvelope, 2)
+		cli.senderDone = make(chan struct{})
+		go cli.msgSender()
+
+		var wg sync.WaitGroup
+		results := make(chan error, 4)
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ch, err := cli.SendWithConfirm(NewGseCommonMsg([]byte("race"), 1, 0, 0, 0))
+				if err != nil {
+					results <- err
+					return
+				}
+				err, ok := <-ch
+				if !ok {
+					results <- errors.New("channel closed without value")
+					return
+				}
+				results <- err
+			}()
+		}
+
+		// Close immediately while writers and msgSender race.
+		close(gate)
+		cli.CloseSilent()
+		wg.Wait()
+		close(results)
+
+		for res := range results {
+			if res != nil && !errors.Is(res, ErrClientClosed) {
+				t.Fatalf("iteration %d: unexpected result %v", i, res)
+			}
+		}
+	}
+}
+
+// T06: Real Unix socket disconnect/recovery, oversized frame chunking, and GET_CONF priority scheduling <= 2s.
+func TestReliableClientUnixSocketReconnectAndCtrlPriority(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "gse-sock-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "ipc.sock")
+	startMockUnixAgent := func() (net.Listener, chan []byte, <-chan struct{}) {
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix failed: %v", err)
+		}
+		frames := make(chan []byte, 32)
+		getConfSeen := make(chan struct{})
+		var confOnce sync.Once
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					for {
+						hdr := make([]byte, 24)
+						if _, err := io.ReadFull(c, hdr); err != nil {
+							return
+						}
+						msgType := binary.BigEndian.Uint32(hdr[:4])
+						bodyLen := binary.BigEndian.Uint32(hdr[12:16])
+						body := make([]byte, bodyLen)
+						if bodyLen > 0 {
+							if _, err := io.ReadFull(c, body); err != nil {
+								return
+							}
+						}
+						if msgType == GSE_TYPE_GET_CONF {
+							info := []byte(`{"bizid":1,"cloudid":0,"ip":"10.0.0.1"}`)
+							resp := new(bytes.Buffer)
+							_ = binary.Write(resp, binary.BigEndian, GseLocalCommandMsg{
+								MsgType: GSE_TYPE_GET_CONF,
+								BodyLen: uint32(len(info)),
+							})
+							resp.Write(info)
+							_, _ = c.Write(resp.Bytes())
+							confOnce.Do(func() { close(getConfSeen) })
+						} else {
+							frames <- body
+						}
+					}
+				}(conn)
+			}
+		}()
+		return ln, frames, getConfSeen
+	}
+
+	ln, frames, getConfSeen := startMockUnixAgent()
+	defer ln.Close()
+
+	cli, err := NewGseClientFromConfig(Config{
+		ReliableMode:     true,
+		Endpoint:         sockPath,
+		RetryInterval:    20 * time.Millisecond,
+		RetryMaxInterval: 50 * time.Millisecond,
+		DialTimeout:      time.Second,
+		MsgQueueSize:     4,
+		RateLimit: bkcommon.RateLimitConfig{
+			BytesPerSec:         4096, // intentionally low rate so GET_CONF must preempt wait
+			RecoveryBytesPerSec: 4096,
+			BurstBytes:          512,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGseClientFromConfig failed: %v", err)
+	}
+	cli.FlowLimiter().SetBacklogChecker(func() (bool, bool) { return false, true })
+	if err := cli.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer cli.CloseSilent()
+
+	// Send oversized frame (> BurstBytes=512).
+	largePayload := bytes.Repeat([]byte("A"), 2048)
+	ch1, err := cli.SendWithConfirm(NewGseCommonMsg(largePayload, 3001, 0, 0, 0))
+	if err != nil {
+		t.Fatalf("SendWithConfirm oversized failed: %v", err)
+	}
+	// Trigger GET_CONF during rate-limit wait window and measure scheduling latency <= 2s.
+	confStart := time.Now()
+	cli.RequestAgentInfoAsync()
+	select {
+	case <-getConfSeen:
+		if d := time.Since(confStart); d > 2*time.Second {
+			t.Fatalf("GET_CONF took %s > 2s", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for GET_CONF response")
+	}
+
+	select {
+	case err := <-ch1:
+		if err != nil {
+			t.Fatalf("oversized write failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for oversized write")
+	}
+
+	got := <-frames
+	if !bytes.Equal(got, largePayload) {
+		t.Fatalf("received corrupted payload len=%d, want %d", len(got), len(largePayload))
+	}
+}

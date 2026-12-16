@@ -27,6 +27,7 @@ import (
 	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
+	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/pidfile"
 	reloader2 "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/reloader"
 	bkstorage "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/storage"
@@ -74,6 +75,7 @@ func baseInit(beatName string, version string) (*Config, error) {
 	rawconfig = nil
 	ReloadChan = make(chan bool)
 	Done = make(chan bool)
+	StopRequested = make(chan struct{})
 	commonBKBeat = BKBeat{
 		Finished:    false,
 		BeaterState: BeaterBeforeOpening,
@@ -374,6 +376,7 @@ func Stop() error {
 	// beat is actually running, and freeResource only releases resources that
 	// this process acquired. The publisher client is closed before storage in
 	// every mode; managed preview defers both until Registrar.Stop returned.
+	outputgse.CancelStartup()
 	commonBKBeat.stopPublish()
 	commonBKBeat.Stop()
 	stopReloader()

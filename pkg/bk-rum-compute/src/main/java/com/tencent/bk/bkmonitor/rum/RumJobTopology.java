@@ -15,7 +15,9 @@ import com.tencent.bk.bkmonitor.rum.metrics.MetricsPipeline;
 import com.tencent.bk.bkmonitor.rum.model.MetricSample;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.SessionDocument;
+import com.tencent.bk.bkmonitor.rum.model.SessionInput;
 import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
+import com.tencent.bk.bkmonitor.rum.model.ViewInput;
 import com.tencent.bk.bkmonitor.rum.serde.RumEventDeserializationSchema;
 import com.tencent.bk.bkmonitor.rum.serde.RumEventSerializationSchema;
 import com.tencent.bk.bkmonitor.rum.sink.elasticsearch.ElasticsearchSinkFactory;
@@ -162,14 +164,21 @@ public final class RumJobTopology {
             .uid("drop-missing-identity");
     writeMissingIdentityAuditSink(config, sessionEvents.getSideOutput(MISSING_IDENTITY_EVENTS));
 
+    int maxStringChars = config.maxStringChars();
     SingleOutputStreamOperator<SessionDocument> sessions =
         sessionEvents
-            .keyBy(event -> RumEntityKey.of(event.getSpan(), event.sessionIdForKey()))
+            .map(event -> SessionInput.from(event, maxStringChars))
+            .name("session-project-input")
+            .uid("session-project-input")
+            .keyBy(
+                input ->
+                    RumEntityKey.of(
+                        input.getBkBizId(), input.getAppName(), input.sessionIdForKey()))
             .window(sessionWindows(config))
             .allowedLateness(config.window().allowedLateness())
             .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
             .aggregate(
-                new SessionWindowFunctions.SessionAggregateFunction(config.maxStringChars()),
+                new SessionWindowFunctions.SessionAggregateFunction(maxStringChars),
                 new SessionWindowFunctions.SessionWindowFunction(emittedStateTtl(config)))
             .name(windowOperatorName("session-window", config))
             .uid("session-session-window");
@@ -218,17 +227,23 @@ public final class RumJobTopology {
   // ---- 2. View 会话窗口分支（15m 空闲 / 4h 上限 / 1m 快照 -> ES）----
 
   private static void attachViewWindowBranch(DataStream<RumEvent> events, RumJobConfig config) {
+    int maxStringChars = config.maxStringChars();
     SingleOutputStreamOperator<ViewDocument> views =
         events
             .filter(WindowInputFilters::hasViewIdAndTime)
             .name("view-filter-events")
             .uid("filter-view-events")
-            .keyBy(event -> RumEntityKey.of(event.getSpan(), event.viewId()))
+            .map(event -> ViewInput.from(event, maxStringChars))
+            .name("view-project-input")
+            .uid("view-project-input")
+            .keyBy(
+                input ->
+                    RumEntityKey.of(input.getBkBizId(), input.getAppName(), input.getViewId()))
             .window(sessionWindows(config))
             .allowedLateness(config.window().allowedLateness())
             .trigger(SessionSnapshotTrigger.of(SNAPSHOT_INTERVAL))
             .aggregate(
-                new ViewWindowFunctions.ViewAggregateFunction(config.maxStringChars()),
+                new ViewWindowFunctions.ViewAggregateFunction(maxStringChars),
                 new ViewWindowFunctions.ViewWindowFunction(emittedStateTtl(config)))
             .name(windowOperatorName("view-window", config))
             .uid("view-session-window");

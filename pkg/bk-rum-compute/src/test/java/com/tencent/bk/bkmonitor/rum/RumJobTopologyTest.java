@@ -12,7 +12,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
+import com.tencent.bk.bkmonitor.rum.model.SessionInput;
 import com.tencent.bk.bkmonitor.rum.model.Span;
+import com.tencent.bk.bkmonitor.rum.model.ViewInput;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -44,9 +46,10 @@ class RumJobTopologyTest {
     assertThat(aggregations).hasSize(2);
 
     for (StreamNode node : aggregations) {
-      // 这两个聚合算子的输入均由拓扑限定为 RumEvent，StreamNode 的查询 API 擦除了该类型。
+      boolean isSession = node.getOperatorName().startsWith("session-window(");
+      // 这两个聚合算子的输入分别由拓扑限定为 SessionInput 和 ViewInput，StreamNode 的查询 API 擦除了该类型。
       @SuppressWarnings("unchecked")
-      KeySelector<RumEvent, ?> selector = (KeySelector<RumEvent, ?>) node.getStatePartitioners()[0];
+      KeySelector<Object, ?> selector = (KeySelector<Object, ?>) node.getStatePartitioners()[0];
       Span span = new Span();
       span.setBkBizId(1);
       span.setAppName("app-a");
@@ -54,15 +57,25 @@ class RumJobTopologyTest {
       RumEvent event = new RumEvent();
       event.setSpan(span);
       event.setSessionId("shared-id");
-      Object originalKey = selector.getKey(event);
+      Object originalKey =
+          selector.getKey(isSession ? SessionInput.from(event, 512) : ViewInput.from(event, 512));
 
       span.setBkBizId(2);
-      assertThat(selector.getKey(event)).isNotEqualTo(originalKey);
+      assertThat(
+              selector.getKey(
+                  isSession ? SessionInput.from(event, 512) : ViewInput.from(event, 512)))
+          .isNotEqualTo(originalKey);
       span.setBkBizId(1);
       span.setAppName("app-b");
-      assertThat(selector.getKey(event)).isNotEqualTo(originalKey);
+      assertThat(
+              selector.getKey(
+                  isSession ? SessionInput.from(event, 512) : ViewInput.from(event, 512)))
+          .isNotEqualTo(originalKey);
       span.setAppName("app-a");
-      assertThat(selector.getKey(event)).isEqualTo(originalKey);
+      assertThat(
+              selector.getKey(
+                  isSession ? SessionInput.from(event, 512) : ViewInput.from(event, 512)))
+          .isEqualTo(originalKey);
     }
   }
 

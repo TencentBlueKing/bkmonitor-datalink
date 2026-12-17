@@ -87,10 +87,15 @@ final class WindowSupport {
 
   @Nullable
   static String initialWindowId(@Nullable RumEvent event) {
-    if (event == null || event.getEventTime() <= 0L) {
+    return event == null ? null : initialWindowId(event.getEventTime());
+  }
+
+  @Nullable
+  static String initialWindowId(long eventTime) {
+    if (eventTime <= 0L) {
       return null;
     }
-    return Long.toString(event.getEventTime() / TimeUtils.US_TO_MS);
+    return Long.toString(eventTime / TimeUtils.US_TO_MS);
   }
 
   static boolean isEarlier(

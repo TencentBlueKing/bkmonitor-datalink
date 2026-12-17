@@ -9,6 +9,7 @@ import com.tencent.bk.bkmonitor.rum.aggregation.SessionAggregate;
 import com.tencent.bk.bkmonitor.rum.aggregation.SessionAggregator;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.SessionDocument;
+import com.tencent.bk.bkmonitor.rum.model.SessionInput;
 import com.tencent.bk.bkmonitor.rum.monitoring.QpsMetrics;
 import java.time.Duration;
 import java.util.BitSet;
@@ -94,7 +95,7 @@ public final class SessionWindowFunctions {
 
   /** Session 增量聚合函数，将窗口状态从 O(N) 原始事件收敛为 O(1) 累加器。 */
   public static final class SessionAggregateFunction
-      implements AggregateFunction<RumEvent, SessionAccumulator, SessionAccumulator> {
+      implements AggregateFunction<SessionInput, SessionAccumulator, SessionAccumulator> {
     private static final long serialVersionUID = 1L;
     private final int maxStringChars;
 
@@ -108,20 +109,20 @@ public final class SessionWindowFunctions {
     }
 
     @Override
-    public SessionAccumulator add(RumEvent event, SessionAccumulator accumulator) {
+    public SessionAccumulator add(SessionInput event, SessionAccumulator accumulator) {
       if (accumulator.getDocument() == null) {
         accumulator.setDocument(new SessionAggregate(maxStringChars));
       }
       SessionAggregate doc = accumulator.getDocument();
-      if (doc.getWindowId() == null) {
-        doc.setWindowId(WindowSupport.initialWindowId(event));
+      if (doc.getWindowId() == null && event != null) {
+        doc.setWindowId(WindowSupport.initialWindowId(event.getEventTime()));
       }
       accumulator.markCreatedIfAbsent();
       SessionAggregator.add(doc, event);
       accumulator.setEventCount(accumulator.getEventCount() + 1L);
       if (event != null) {
-        String viewId = event.viewId();
-        if (!viewId.isEmpty()) {
+        String viewId = event.getViewId();
+        if (viewId != null && !viewId.isEmpty()) {
           accumulator.markView(viewId);
         }
       }

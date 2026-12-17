@@ -16,7 +16,7 @@ import java.util.Map;
 import javax.annotation.Nullable;
 
 /** RUM 事件分类规则，使用 bitmask 避免在逐条记录处理路径分配分类对象。 */
-final class RumEventClassification {
+public final class RumEventClassification {
   private static final int OTEL_ERROR_STATUS_CODE = 2;
   private static final int ACTION = 1;
   private static final int RESOURCE = 1 << 1;
@@ -28,7 +28,7 @@ final class RumEventClassification {
 
   private RumEventClassification() {}
 
-  static int classify(RumEvent event, @Nullable Map<String, Object> attributes) {
+  public static int classify(RumEvent event, @Nullable Map<String, Object> attributes) {
     Span span = event.getSpan();
     String spanType = event.normalizedSpanType();
     String spanName =

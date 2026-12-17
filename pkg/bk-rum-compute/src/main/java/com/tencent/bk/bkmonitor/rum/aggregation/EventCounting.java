@@ -36,6 +36,10 @@ enum EventCounting {
   }
 
   static void count(EventCounters target, int classification, @Nullable Span span) {
+    count(target, classification, countLinks(span));
+  }
+
+  static void count(EventCounters target, int classification, int linkCount) {
     // 同一条失败请求可同时命中资源、请求、错误和请求错误。
     if (RumEventClassification.isAction(classification)) {
       ACTION.add(target, 1);
@@ -58,8 +62,15 @@ enum EventCounting {
     if (RumEventClassification.isFrustration(classification)) {
       FRUSTRATION.add(target, 1);
     }
+    if (linkCount > 0) {
+      TRACE.add(target, linkCount);
+    }
+  }
+
+  /** 统计 span 中非空关联链接的数量，供 Shuffle 前投影复用。 */
+  public static int countLinks(@Nullable Span span) {
     if (span == null || span.getLinks() == null) {
-      return;
+      return 0;
     }
     int links = 0;
     for (SpanLink link : span.getLinks()) {
@@ -67,7 +78,7 @@ enum EventCounting {
         links++;
       }
     }
-    TRACE.add(target, links);
+    return links;
   }
 
   static void merge(EventCounters target, EventCounters source) {

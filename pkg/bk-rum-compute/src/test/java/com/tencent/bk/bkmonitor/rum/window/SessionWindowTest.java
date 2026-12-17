@@ -9,8 +9,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.SessionDocument;
+import com.tencent.bk.bkmonitor.rum.model.SessionInput;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
+import com.tencent.bk.bkmonitor.rum.model.ViewInput;
 import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
 import com.tencent.bk.bkmonitor.rum.window.SessionWindowFunctions.SessionAggregateFunction;
 import com.tencent.bk.bkmonitor.rum.window.SessionWindowFunctions.SessionWindowFunction;
@@ -32,20 +34,20 @@ class SessionWindowTest {
   @Test
   void emitsCumulativeSnapshotsAndClosesAfterInactivity() throws Exception {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<SessionDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(value -> value.getSessionId())
+    SingleOutputStreamOperator<SessionDocument> result = env.fromData(sessionInputAt(1_000))
+        .keyBy(SessionInput::getSessionId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new SessionAggregateFunction(512), new SessionWindowFunction());
     @SuppressWarnings("unchecked") // The transformation is created by the window operator above.
-    OneInputTransformation<RumEvent, SessionDocument> transformation =
-        (OneInputTransformation<RumEvent, SessionDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, SessionDocument> harness =
+    OneInputTransformation<SessionInput, SessionDocument> transformation =
+        (OneInputTransformation<SessionInput, SessionDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, SessionInput, SessionDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
-            transformation.getOperatorFactory(), RumEvent::getSessionId, Types.STRING)) {
+            transformation.getOperatorFactory(), SessionInput::getSessionId, Types.STRING)) {
       harness.open();
       harness.setProcessingTime(1_000);
-      harness.processElement(eventAt(1_000), 1_000);
+      harness.processElement(sessionInputAt(1_000), 1_000);
       harness.setProcessingTime(60_000);
       List<SessionDocument> first = harness.extractOutputValues();
       assertThat(first).hasSize(1);
@@ -55,7 +57,7 @@ class SessionWindowTest {
       assertThat(windowId).isEqualTo("1000");
       harness.getOutput().clear();
       harness.setProcessingTime(70_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       harness.setProcessingTime(120_000);
       List<SessionDocument> second = harness.extractOutputValues();
       assertThat(second).hasSize(1);
@@ -77,11 +79,11 @@ class SessionWindowTest {
       assertThat(closed.get(0).getActionCount()).isEqualTo(2);
       assertThat(closed.get(0).getWindowId()).isEqualTo(windowId);
       harness.getOutput().clear();
-      harness.processElement(eventAt(1_000), 1_000);
+      harness.processElement(sessionInputAt(1_000), 1_000);
       harness.setProcessingTime(971_000);
       assertThat(harness.extractOutputValues()).isEmpty();
-      harness.processElement(eventAt(971_000), 971_000);
-      harness.processElement(eventAt(971_100), 971_100);
+      harness.processElement(sessionInputAt(971_000), 971_000);
+      harness.processElement(sessionInputAt(971_100), 971_100);
       harness.setProcessingTime(1_020_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("971000");
@@ -94,22 +96,22 @@ class SessionWindowTest {
   @Test
   void viewAccumulatesAndClosesAfterInactivity() throws Exception {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<ViewDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(value -> value.getSpan().getAttributes().get("view.id").toString())
+    SingleOutputStreamOperator<ViewDocument> result = env.fromData(viewInputAt(1_000))
+        .keyBy(ViewInput::getViewId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new ViewAggregateFunction(512), new ViewWindowFunction());
     @SuppressWarnings("unchecked") // The transformation is created by the window operator above.
-    OneInputTransformation<RumEvent, ViewDocument> transformation =
-        (OneInputTransformation<RumEvent, ViewDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, ViewDocument> harness =
+    OneInputTransformation<ViewInput, ViewDocument> transformation =
+        (OneInputTransformation<ViewInput, ViewDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, ViewInput, ViewDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
             transformation.getOperatorFactory(),
-            value -> value.getSpan().getAttributes().get("view.id").toString(),
+            ViewInput::getViewId,
             Types.STRING)) {
       harness.open();
       harness.setProcessingTime(1_000);
-      harness.processElement(eventAt(1_000), 1_000);
+      harness.processElement(viewInputAt(1_000), 1_000);
       harness.setProcessingTime(60_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getActionCount()).isEqualTo(1);
@@ -118,7 +120,7 @@ class SessionWindowTest {
       });
       harness.getOutput().clear();
       harness.setProcessingTime(70_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(viewInputAt(70_000), 70_000);
       harness.setProcessingTime(120_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getActionCount()).isEqualTo(2);
@@ -145,28 +147,28 @@ class SessionWindowTest {
   void splitsSessionWhenEventTimeReachesMaxDuration() throws Exception {
     Duration maxDuration = Duration.ofMillis(100_000);
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<SessionDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(RumEvent::getSessionId)
+    SingleOutputStreamOperator<SessionDocument> result = env.fromData(sessionInputAt(1_000))
+        .keyBy(SessionInput::getSessionId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), maxDuration))
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new SessionAggregateFunction(512), new SessionWindowFunction());
     @SuppressWarnings("unchecked")
-    OneInputTransformation<RumEvent, SessionDocument> transformation =
-        (OneInputTransformation<RumEvent, SessionDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, SessionDocument> harness =
+    OneInputTransformation<SessionInput, SessionDocument> transformation =
+        (OneInputTransformation<SessionInput, SessionDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, SessionInput, SessionDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
-            transformation.getOperatorFactory(), RumEvent::getSessionId, Types.STRING)) {
+            transformation.getOperatorFactory(), SessionInput::getSessionId, Types.STRING)) {
       harness.open();
       harness.setProcessingTime(1_000);
-      harness.processElement(eventAt(1_000), 1_000);
-      harness.processElement(eventAt(50_000), 50_000);
+      harness.processElement(sessionInputAt(1_000), 1_000);
+      harness.processElement(sessionInputAt(50_000), 50_000);
       harness.setProcessingTime(60_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("1000");
         assertThat(value.getActionCount()).isEqualTo(2);
       });
       harness.getOutput().clear();
-      harness.processElement(eventAt(101_000), 101_000);
+      harness.processElement(sessionInputAt(101_000), 101_000);
       harness.setProcessingTime(120_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("101000");
@@ -180,21 +182,21 @@ class SessionWindowTest {
   void lateEventInsideGraceUpdatesTheClosedSession() throws Exception {
     Duration lateness = Duration.ofHours(24);
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<SessionDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(RumEvent::getSessionId)
+    SingleOutputStreamOperator<SessionDocument> result = env.fromData(sessionInputAt(1_000))
+        .keyBy(SessionInput::getSessionId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .allowedLateness(lateness)
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new SessionAggregateFunction(512), new SessionWindowFunction());
     @SuppressWarnings("unchecked")
-    OneInputTransformation<RumEvent, SessionDocument> transformation =
-        (OneInputTransformation<RumEvent, SessionDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, SessionDocument> harness =
+    OneInputTransformation<SessionInput, SessionDocument> transformation =
+        (OneInputTransformation<SessionInput, SessionDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, SessionInput, SessionDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
-            transformation.getOperatorFactory(), RumEvent::getSessionId, Types.STRING)) {
+            transformation.getOperatorFactory(), SessionInput::getSessionId, Types.STRING)) {
       harness.open();
       harness.setProcessingTime(1_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       harness.setProcessingTime(60_000);
       harness.getOutput().clear();
       long windowEnd = 70_000 + GAP_MS - 1;
@@ -206,7 +208,7 @@ class SessionWindowTest {
         assertThat(value.getActionCount()).isEqualTo(1);
       });
       harness.getOutput().clear();
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       harness.setProcessingTime(180_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.isClosed()).isTrue();
@@ -215,7 +217,7 @@ class SessionWindowTest {
       });
       harness.getOutput().clear();
       harness.processWatermark(windowEnd + lateness.toMillis());
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       harness.setProcessingTime(240_000);
       assertThat(harness.extractOutputValues()).isEmpty();
     }
@@ -226,21 +228,21 @@ class SessionWindowTest {
     Duration lateness = Duration.ofHours(24);
     Duration ttl = Duration.ofHours(4).plus(Duration.ofMinutes(15)).plus(lateness).plusHours(1);
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<SessionDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(RumEvent::getSessionId)
+    SingleOutputStreamOperator<SessionDocument> result = env.fromData(sessionInputAt(1_000))
+        .keyBy(SessionInput::getSessionId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .allowedLateness(lateness)
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new SessionAggregateFunction(512), new SessionWindowFunction(ttl));
     @SuppressWarnings("unchecked")
-    OneInputTransformation<RumEvent, SessionDocument> transformation =
-        (OneInputTransformation<RumEvent, SessionDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, SessionDocument> harness =
+    OneInputTransformation<SessionInput, SessionDocument> transformation =
+        (OneInputTransformation<SessionInput, SessionDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, SessionInput, SessionDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
-            transformation.getOperatorFactory(), RumEvent::getSessionId, Types.STRING)) {
+            transformation.getOperatorFactory(), SessionInput::getSessionId, Types.STRING)) {
       harness.open();
       harness.setProcessingTime(1_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       assertThat(harness.numProcessingTimeTimers()).isEqualTo(1);
 
       // 首次快照发出后，无新事件时不再续订处理时间定时器
@@ -272,21 +274,21 @@ class SessionWindowTest {
     Duration lateness = Duration.ofHours(24);
     Duration ttl = Duration.ofHours(30);
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<SessionDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(RumEvent::getSessionId)
+    SingleOutputStreamOperator<SessionDocument> result = env.fromData(sessionInputAt(1_000))
+        .keyBy(SessionInput::getSessionId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .allowedLateness(lateness)
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new SessionAggregateFunction(512), new SessionWindowFunction(ttl));
     @SuppressWarnings("unchecked")
-    OneInputTransformation<RumEvent, SessionDocument> transformation =
-        (OneInputTransformation<RumEvent, SessionDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, SessionDocument> harness =
+    OneInputTransformation<SessionInput, SessionDocument> transformation =
+        (OneInputTransformation<SessionInput, SessionDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, SessionInput, SessionDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
-            transformation.getOperatorFactory(), RumEvent::getSessionId, Types.STRING)) {
+            transformation.getOperatorFactory(), SessionInput::getSessionId, Types.STRING)) {
       harness.open();
       harness.setProcessingTime(1_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       long windowEnd = 70_000 + GAP_MS - 1;
       harness.processWatermark(windowEnd);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
@@ -297,7 +299,7 @@ class SessionWindowTest {
 
       // 在宽限期结束前收到迟到事件，但尚未推进处理时间到下一分钟，直接触发最终清理水位
       harness.setProcessingTime(100_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       assertThat(harness.numProcessingTimeTimers()).isEqualTo(1);
       harness.processWatermark(windowEnd + lateness.toMillis());
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
@@ -311,22 +313,22 @@ class SessionWindowTest {
   @Test
   void outOfOrderMergeKeepsInitialSessionWindowId() throws Exception {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<SessionDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(RumEvent::getSessionId)
+    SingleOutputStreamOperator<SessionDocument> result = env.fromData(sessionInputAt(1_000))
+        .keyBy(SessionInput::getSessionId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .allowedLateness(Duration.ofHours(2))
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new SessionAggregateFunction(512), new SessionWindowFunction());
     @SuppressWarnings("unchecked")
-    OneInputTransformation<RumEvent, SessionDocument> transformation =
-        (OneInputTransformation<RumEvent, SessionDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, SessionDocument> harness =
+    OneInputTransformation<SessionInput, SessionDocument> transformation =
+        (OneInputTransformation<SessionInput, SessionDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, SessionInput, SessionDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
-            transformation.getOperatorFactory(), RumEvent::getSessionId, Types.STRING)) {
+            transformation.getOperatorFactory(), SessionInput::getSessionId, Types.STRING)) {
       harness.open();
       // 先收到较晚事件(70_000)，并触发首次 1 分钟快照
       harness.setProcessingTime(10_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(sessionInputAt(70_000), 70_000);
       harness.setProcessingTime(60_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
@@ -336,7 +338,7 @@ class SessionWindowTest {
 
       // 后收到更早的乱序事件(50_000)，触发窗口合并使 window.getStart() 前移至 50_000
       harness.setProcessingTime(70_000);
-      harness.processElement(eventAt(50_000), 50_000);
+      harness.processElement(sessionInputAt(50_000), 50_000);
       harness.setProcessingTime(120_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
@@ -349,23 +351,23 @@ class SessionWindowTest {
   @Test
   void outOfOrderMergeKeepsInitialViewWindowId() throws Exception {
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
-    SingleOutputStreamOperator<ViewDocument> result = env.fromData(eventAt(1_000))
-        .keyBy(value -> value.getSpan().getAttributes().get("view.id").toString())
+    SingleOutputStreamOperator<ViewDocument> result = env.fromData(viewInputAt(1_000))
+        .keyBy(ViewInput::getViewId)
         .window(BoundedEventTimeSessionWindows.of(Duration.ofMinutes(15), Duration.ofHours(4)))
         .allowedLateness(Duration.ofHours(2))
         .trigger(SessionSnapshotTrigger.of(Duration.ofMinutes(1)))
         .aggregate(new ViewAggregateFunction(512), new ViewWindowFunction());
     @SuppressWarnings("unchecked")
-    OneInputTransformation<RumEvent, ViewDocument> transformation =
-        (OneInputTransformation<RumEvent, ViewDocument>) result.getTransformation();
-    try (KeyedOneInputStreamOperatorTestHarness<String, RumEvent, ViewDocument> harness =
+    OneInputTransformation<ViewInput, ViewDocument> transformation =
+        (OneInputTransformation<ViewInput, ViewDocument>) result.getTransformation();
+    try (KeyedOneInputStreamOperatorTestHarness<String, ViewInput, ViewDocument> harness =
         new KeyedOneInputStreamOperatorTestHarness<>(
             transformation.getOperatorFactory(),
-            value -> value.getSpan().getAttributes().get("view.id").toString(),
+            ViewInput::getViewId,
             Types.STRING)) {
       harness.open();
       harness.setProcessingTime(10_000);
-      harness.processElement(eventAt(70_000), 70_000);
+      harness.processElement(viewInputAt(70_000), 70_000);
       harness.setProcessingTime(60_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
@@ -374,13 +376,21 @@ class SessionWindowTest {
       harness.getOutput().clear();
 
       harness.setProcessingTime(70_000);
-      harness.processElement(eventAt(50_000), 50_000);
+      harness.processElement(viewInputAt(50_000), 50_000);
       harness.setProcessingTime(120_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
         assertThat(value.getActionCount()).isEqualTo(2);
       });
     }
+  }
+
+  private static SessionInput sessionInputAt(long timestampMs) {
+    return SessionInput.from(eventAt(timestampMs), 512);
+  }
+
+  private static ViewInput viewInputAt(long timestampMs) {
+    return ViewInput.from(eventAt(timestampMs), 512);
   }
 
   private static RumEvent eventAt(long timestampMs) {

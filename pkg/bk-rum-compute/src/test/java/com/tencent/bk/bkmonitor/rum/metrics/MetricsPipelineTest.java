@@ -11,7 +11,9 @@ package com.tencent.bk.bkmonitor.rum.metrics;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
+import com.tencent.bk.bkmonitor.rum.model.MetricInputEvent;
 import com.tencent.bk.bkmonitor.rum.model.MetricSample;
+import com.tencent.bk.bkmonitor.rum.model.OutcomeInput;
 import com.tencent.bk.bkmonitor.rum.model.Resource;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
@@ -27,6 +29,7 @@ import org.apache.flink.api.common.eventtime.WatermarkGenerator;
 import org.apache.flink.api.common.eventtime.WatermarkOutput;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.typeinfo.Types;
+import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.operators.KeyedProcessOperator;
@@ -214,6 +217,45 @@ class MetricsPipelineTest {
             sample("api_request_count", tenant, 1, 60_000L),
             sample("api_request_duration_seconds_bucket", withLe(labels, "0.005"), 3, 60_000L))
         .noneMatch(sample -> sample.getName().contains("size_bytes"));
+  }
+
+  @Test
+  void deduplicatesUsingStateTtlWithoutRegisteringEventTimeTimers() throws Exception {
+    try (KeyedOneInputStreamOperatorTestHarness<
+            String, Tuple2<String, MetricInputEvent>, MetricInputEvent>
+        harness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                new KeyedProcessOperator<>(new MetricsPipeline.DeduplicateMetrics()),
+                pair -> pair.f0,
+                Types.STRING)) {
+      harness.open();
+      harness.setStateTtlProcessingTime(1_000L);
+
+      MetricInputEvent resourceEvent = new MetricInputEvent();
+      resourceEvent.setSpanType("resource");
+      MetricInputEvent errorEvent = new MetricInputEvent();
+      errorEvent.setSpanType("error");
+
+      // 首次到达通过，同分钟同 key 重复到达被拦截，且不注册任何 EventTime Timer。
+      harness.processElement(Tuple2.of("0:100|app|t1|s1", resourceEvent), 10_000L);
+      harness.processElement(Tuple2.of("0:100|app|t1|s1", resourceEvent), 10_000L);
+      harness.processElement(Tuple2.of("0:error:100|app|t2|s2", errorEvent), 20_000L);
+      harness.processElement(Tuple2.of("0:error:100|app|t2|s2", errorEvent), 20_000L);
+      assertThat(harness.numEventTimeTimers()).isZero();
+      assertThat(harness.extractOutputValues()).hasSize(2);
+
+      // 水位线已越过该分钟末端时直接丢弃迟到事件。
+      harness.processWatermark(60_000L);
+      harness.processElement(Tuple2.of("0:100|app|t3|s3", resourceEvent), 30_000L);
+      assertThat(harness.extractOutputValues()).hasSize(2);
+
+      // 超过 State TTL 后状态自动失效，同 key 可再次通过。
+      harness.setStateTtlProcessingTime(
+          1_000L + MetricsPipeline.DeduplicateMetrics.STATE_TTL.toMillis() + 1L);
+      harness.processElement(Tuple2.of("0:100|app|t1|s1", resourceEvent), 70_000L);
+      assertThat(harness.extractOutputValues()).hasSize(3);
+      assertThat(harness.numEventTimeTimers()).isZero();
+    }
   }
 
   @Test
@@ -495,22 +537,23 @@ class MetricsPipelineTest {
 
   @Test
   void emitsFirstErrorBeforeWatermarkAndWaitsForCloseOnSuccess() throws Exception {
-    var operator = new KeyedProcessOperator<>(new VisitOutcomeFunction(VisitOutcomeFunction.Scope.VIEW, 512, 900_000L, 14_400_000L));
+    var scope = VisitOutcomeFunction.Scope.VIEW;
+    var operator = new KeyedProcessOperator<>(new VisitOutcomeFunction(scope, 900_000L, 14_400_000L));
     try (var harness =
-        new KeyedOneInputStreamOperatorTestHarness<>(operator, VisitOutcomeFunction.Scope.VIEW::key, Types.STRING)) {
+        new KeyedOneInputStreamOperatorTestHarness<>(operator, OutcomeInput::getEntityKey, Types.STRING)) {
       harness.open();
-      harness.processElement(outcomeEvent(1, "s", "a", "view", "start"), 60_000L);
-      harness.processElement(outcomeEvent(5, "s", "a", "view", "end"), 300_000L);
+      harness.processElement(scope.toInput(outcomeEvent(1, "s", "a", "view", "start"), 512), 60_000L);
+      harness.processElement(scope.toInput(outcomeEvent(5, "s", "a", "view", "end"), 512), 300_000L);
       assertThat(harness.extractOutputValues()).isEmpty();
 
       // end 先到，水位线尚未确认关闭。错误应立即输出，无需等待关窗。
-      harness.processElement(outcomeEvent(4, "s", "a", "error", ""), 240_000L);
+      harness.processElement(scope.toInput(outcomeEvent(4, "s", "a", "error", ""), 512), 240_000L);
       assertThat(harness.extractOutputValues())
           .extracting(v -> v.f1, v -> v.f2)
           .containsExactly(tuple("exception", 300_000L));
-      harness.processElement(outcomeEvent(3, "s", "a", "error", ""), 180_000L);
-      harness.processElement(outcomeEvent(1, "s", "b", "view", "start"), 60_000L);
-      harness.processElement(outcomeEvent(5, "s", "b", "view", "end"), 300_000L);
+      harness.processElement(scope.toInput(outcomeEvent(3, "s", "a", "error", ""), 512), 180_000L);
+      harness.processElement(scope.toInput(outcomeEvent(1, "s", "b", "view", "start"), 512), 60_000L);
+      harness.processElement(scope.toInput(outcomeEvent(5, "s", "b", "view", "end"), 512), 300_000L);
       harness.processWatermark(299_999L);
       assertThat(harness.extractOutputValues()).hasSize(1);
       harness.processWatermark(300_000L);
@@ -526,23 +569,23 @@ class MetricsPipelineTest {
   @Test
   void sessionEmitsOnFirstErrorAcrossPagesAndIgnoresViewEnd() throws Exception {
     var scope = VisitOutcomeFunction.Scope.SESSION;
-    var operator = new KeyedProcessOperator<>(new VisitOutcomeFunction(scope, 512, 900_000L, 14_400_000L));
+    var operator = new KeyedProcessOperator<>(new VisitOutcomeFunction(scope, 900_000L, 14_400_000L));
     try (var harness =
-        new KeyedOneInputStreamOperatorTestHarness<>(operator, scope::key, Types.STRING)) {
+        new KeyedOneInputStreamOperatorTestHarness<>(operator, OutcomeInput::getEntityKey, Types.STRING)) {
       harness.open();
       RumEvent rotate = outcomeEvent(1, "s", "", "session", "rotate");
       rotate.getSpan().getAttributes().put("user.ext1", "gold");
-      harness.processElement(rotate, 60_000L);
-      harness.processElement(outcomeEvent(2, "s", "a", "view", "end"), 120_000L);
+      harness.processElement(scope.toInput(rotate, 512), 60_000L);
+      harness.processElement(scope.toInput(outcomeEvent(2, "s", "a", "view", "end"), 512), 120_000L);
       harness.processWatermark(120_000L);
       assertThat(harness.extractOutputValues()).isEmpty();
 
-      harness.processElement(outcomeEvent(4, "s", "b", "error", ""), 240_000L);
+      harness.processElement(scope.toInput(outcomeEvent(4, "s", "b", "error", ""), 512), 240_000L);
       assertThat(harness.extractOutputValues())
           .extracting(v -> v.f0.getUserExt1(), v -> v.f1, v -> v.f2)
           .containsExactly(tuple("gold", "exception", 300_000L));
-      harness.processElement(outcomeEvent(3, "s", "a", "error", ""), 180_000L);
-      harness.processElement(outcomeEvent(5, "s", "", "session", "end"), 300_000L);
+      harness.processElement(scope.toInput(outcomeEvent(3, "s", "a", "error", ""), 512), 180_000L);
+      harness.processElement(scope.toInput(outcomeEvent(5, "s", "", "session", "end"), 512), 300_000L);
       harness.processWatermark(2_000_000L);
       assertThat(harness.extractOutputValues()).hasSize(1);
       assertThat(harness.numKeyedStateEntries()).isZero();

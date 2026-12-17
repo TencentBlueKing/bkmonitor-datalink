@@ -13,6 +13,7 @@ import static org.apache.flink.table.api.Expressions.$;
 import com.tencent.bk.bkmonitor.rum.identity.RumEventIdentity;
 import com.tencent.bk.bkmonitor.rum.model.MetricInputEvent;
 import com.tencent.bk.bkmonitor.rum.model.MetricSample;
+import com.tencent.bk.bkmonitor.rum.model.OutcomeInput;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import java.time.Duration;
 import java.time.ZoneOffset;
@@ -20,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 import org.apache.flink.api.common.functions.OpenContext;
+import org.apache.flink.api.common.state.StateTtlConfig;
 import org.apache.flink.api.common.state.ValueState;
 import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.api.java.tuple.Tuple2;
@@ -140,14 +142,18 @@ public final class MetricsPipeline {
     registerSourceView(tableEnv, metricEvents, experience);
     for (VisitOutcomeFunction.Scope scope : VisitOutcomeFunction.Scope.values()) {
       String filterUid = "metrics-filter-" + scope.spanType + "-outcome";
+      String projectUid = "metrics-project-" + scope.spanType + "-outcome";
       String outcomeUid = scope == VisitOutcomeFunction.Scope.VIEW
           ? "metrics-view-outcome" : "metrics-finalize-session-outcome";
       DataStream<Tuple3<MetricInputEvent, String, Long>> outcomes =
           events.filter(scope::accepts)
               .name(filterUid)
               .uid(filterUid)
-              .keyBy(scope::key)
-              .process(new VisitOutcomeFunction(scope, maxStringChars, gap.toMillis(), maxDuration.toMillis()))
+              .map(event -> scope.toInput(event, maxStringChars))
+              .name(projectUid)
+              .uid(projectUid)
+              .keyBy(OutcomeInput::getEntityKey)
+              .process(new VisitOutcomeFunction(scope, gap.toMillis(), maxDuration.toMillis()))
               .name(outcomeUid)
               .uid(outcomeUid);
       registerOutcome(tableEnv, scope == VisitOutcomeFunction.Scope.VIEW
@@ -318,10 +324,14 @@ public final class MetricsPipeline {
     }
   }
 
-  /** 与 SQL 自然分钟共用事件时间，窗口关闭时释放身份状态。 */
-  private static final class DeduplicateMetrics
+  /**
+   * 按事件分钟与 Span 身份去重；使用处理时间 State TTL + RocksDB Compaction Filter 后台异步回收，
+   * 避免为每条 Span 注册整分钟 EventTime Timer 导致高 QPS 下整分钟集中清理毛刺。
+   */
+  static final class DeduplicateMetrics
       extends KeyedProcessFunction<String, Tuple2<String, MetricInputEvent>, MetricInputEvent> {
     private static final long serialVersionUID = 1L;
+    static final Duration STATE_TTL = Duration.ofMinutes(5);
     // 按事件分钟和 Span 身份隔离。null 表示首次到达，true 表示本分钟已经计数。
     private transient ValueState<Boolean> seen;
     // 仅统计被丢弃的重复资源事件，重复错误由 errorDuplicates 单独统计。
@@ -330,7 +340,15 @@ public final class MetricsPipeline {
 
     @Override
     public void open(OpenContext context) {
-      seen = getRuntimeContext().getState(new ValueStateDescriptor<>("seen", Boolean.class));
+      ValueStateDescriptor<Boolean> descriptor = new ValueStateDescriptor<>("seen", Boolean.class);
+      descriptor.enableTimeToLive(
+          StateTtlConfig.newBuilder(STATE_TTL)
+              .setUpdateType(StateTtlConfig.UpdateType.OnCreateAndWrite)
+              .setStateVisibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
+              .cleanupFullSnapshot()
+              .cleanupInRocksdbCompactFilter(1000L)
+              .build());
+      seen = getRuntimeContext().getState(descriptor);
       var metrics = getRuntimeContext().getMetricGroup().addGroup("metrics");
       duplicates = metrics.counter("resource_duplicates");
       errorDuplicates = metrics.counter("error_duplicates");
@@ -353,14 +371,7 @@ public final class MetricsPipeline {
         return;
       }
       seen.update(true);
-      ctx.timerService().registerEventTimeTimer(lastMs);
       out.collect(input.f1);
-    }
-
-    @Override
-    public void onTimer(long timestamp, OnTimerContext ctx, Collector<MetricInputEvent> out)
-        throws Exception {
-      seen.clear();
     }
   }
 }

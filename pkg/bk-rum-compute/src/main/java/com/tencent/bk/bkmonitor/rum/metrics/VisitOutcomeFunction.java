@@ -13,10 +13,9 @@ package com.tencent.bk.bkmonitor.rum.metrics;
 
 import com.tencent.bk.bkmonitor.rum.identity.RumEntityKey;
 import com.tencent.bk.bkmonitor.rum.model.MetricInputEvent;
+import com.tencent.bk.bkmonitor.rum.model.OutcomeInput;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
-import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
 import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
-import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.state.ValueState;
@@ -27,7 +26,7 @@ import org.apache.flink.util.Collector;
 
 /** 每个页面或会话窗口只派生一次结果。错误立即发射，成功等水位线确认结束或超时。 */
 final class VisitOutcomeFunction
-    extends KeyedProcessFunction<String, RumEvent, Tuple3<MetricInputEvent, String, Long>> {
+    extends KeyedProcessFunction<String, OutcomeInput, Tuple3<MetricInputEvent, String, Long>> {
   private static final long serialVersionUID = 1L;
 
   /** 只有实体自身的生命周期事件能结束对应窗口，页面结束不能关闭整个会话。 */
@@ -61,10 +60,14 @@ final class VisitOutcomeFunction
       String id = this == SESSION ? event.sessionIdForKey() : event.viewId();
       return RumEntityKey.of(event.getSpan(), id);
     }
+
+    OutcomeInput toInput(RumEvent event, int maxChars) {
+      return OutcomeInput.from(
+          event, key(event), spanType, phaseKey, this == SESSION, maxChars);
+    }
   }
 
   private final Scope scope;
-  private final int maxChars;
   private final long gapMs;
   private final long maxDurationMs;
   private transient ValueState<Visit> state;
@@ -79,9 +82,8 @@ final class VisitOutcomeFunction
     public long endMs = Long.MAX_VALUE;
   }
 
-  VisitOutcomeFunction(Scope scope, int maxChars, long gapMs, long maxDurationMs) {
+  VisitOutcomeFunction(Scope scope, long gapMs, long maxDurationMs) {
     this.scope = scope;
-    this.maxChars = maxChars;
     this.gapMs = gapMs;
     this.maxDurationMs = maxDurationMs;
   }
@@ -95,9 +97,9 @@ final class VisitOutcomeFunction
 
   @Override
   public void processElement(
-      RumEvent event, Context ctx, Collector<Tuple3<MetricInputEvent, String, Long>> out)
+      OutcomeInput input, Context ctx, Collector<Tuple3<MetricInputEvent, String, Long>> out)
       throws Exception {
-    long now = event.getEventTime() / TimeUtils.US_TO_MS;
+    long now = input.getEventTimeMs();
     // 水位线已确认的事件不能重开已结算的窗口。
     if (now <= ctx.timerService().currentWatermark()) {
       return;
@@ -119,21 +121,15 @@ final class VisitOutcomeFunction
     }
     visit.lastMs = Math.max(visit.lastMs, now);
     if (!visit.emitted) {
-      Map<String, Object> attrs = event.getSpan().getAttributes();
-      String type = event.normalizedSpanType();
-      String phase =
-          scope.spanType.equals(type)
-              ? SpanAttributes.getAttributeStringTrimmed(attrs, scope.phaseKey)
-              : null;
-      boolean start = "start".equals(phase) || (scope == Scope.SESSION && "rotate".equals(phase));
+      boolean start = input.isStart();
       if (!visit.startSeen && (start || visit.labels == null || now < visit.firstMs)) {
-        visit.labels = MetricInputEvent.commonLabels(event, maxChars);
+        visit.labels = input.toCommonLabels();
         visit.startSeen = start;
       }
       visit.firstMs = Math.min(visit.firstMs, now);
-      if ("error".equals(type)) {
+      if (input.isError()) {
         emit(visit, now, MetricInputEvent.CODE_TYPE_EXCEPTION, out);
-      } else if ("end".equals(phase)) {
+      } else if (input.isEnd()) {
         visit.endMs = Math.min(visit.endMs, now);
       }
     }

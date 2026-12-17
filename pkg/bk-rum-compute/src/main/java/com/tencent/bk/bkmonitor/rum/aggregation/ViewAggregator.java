@@ -13,6 +13,7 @@ import com.tencent.bk.bkmonitor.rum.model.Resource;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
+import com.tencent.bk.bkmonitor.rum.model.ViewInput;
 import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
 import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
 import java.util.List;
@@ -39,14 +40,6 @@ public final class ViewAggregator {
   private static final String ATTR_VIEW_STARTED_AT = "view.started_at";
   private static final String ATTR_VIEW_PHASE = "view.phase";
   private static final String VIEW_PHASE_START = "start";
-  private static final String ATTR_VITAL_METRIC = "vital.metric";
-  private static final String ATTR_VITAL_VALUE = "vital.value";
-  private static final String VIEW_PHASE_END = "end";
-  private static final String VITAL_FCP = "fcp";
-  private static final String VITAL_TTFB = "ttfb";
-  private static final String VITAL_CLS = "cls";
-  private static final String VITAL_INP = "inp";
-  private static final String VITAL_LCP = "lcp";
 
   private static final List<FieldRule<ViewDocument>> VIEW_FIELD_RULES =
       List.of(
@@ -224,14 +217,106 @@ public final class ViewAggregator {
     if (stats == null || event == null) {
       return;
     }
-    Map<String, Object> attributes = attrs(event);
-    Resource resource = resourceOf(event);
-    FieldAggregation.applyAll(VIEW_FIELD_RULES, stats, event, resource, attributes);
-    truncateDisplayFields(stats, maxStringChars);
-    updateVitals(stats, attributes);
-    EventCounting.count(stats, RumEventClassification.classify(event, attributes), event.getSpan());
-    long eventTime = event.getEventTime();
-    long endTime = event.getEndTime() > 0L ? event.getEndTime() : eventTime;
+    add(stats, ViewInput.from(event, maxStringChars), maxStringChars);
+  }
+
+  /** 把一条已投影的强类型事件按 View 规则折叠到当前 keyed state，并按 {@code maxStringChars} 截断展示类字段。 */
+  public static void add(
+      ViewDocument stats, @Nullable ViewInput input, int maxStringChars) {
+    if (stats == null || input == null) {
+      return;
+    }
+
+    // ── 路由身份（不截断）──
+    if (isEmpty(stats.getSessionId()) && hasNonBlankText(input.getSessionId())) {
+      stats.setSessionId(input.getSessionId());
+    }
+    if (isEmpty(stats.getAppName()) && hasNonBlankText(input.getAppName())) {
+      stats.setAppName(input.getAppName());
+    }
+    if (stats.getBkBizId() == null && input.getBkBizId() != null) {
+      stats.setBkBizId(input.getBkBizId());
+    }
+
+    // ── 展示维度（首次非空保留，按 maxStringChars 截断）──
+    if (isEmpty(stats.getServiceName()) && hasNonBlankText(input.getServiceName())) {
+      stats.setServiceName(truncate(input.getServiceName(), maxStringChars));
+    }
+    if (isEmpty(stats.getServiceVersion()) && hasNonBlankText(input.getServiceVersion())) {
+      stats.setServiceVersion(truncate(input.getServiceVersion(), maxStringChars));
+    }
+    if (isEmpty(stats.getEnvironment()) && hasNonBlankText(input.getEnvironment())) {
+      stats.setEnvironment(truncate(input.getEnvironment(), maxStringChars));
+    }
+    if (isEmpty(stats.getSdkName()) && hasNonBlankText(input.getSdkName())) {
+      stats.setSdkName(truncate(input.getSdkName(), maxStringChars));
+    }
+    if (isEmpty(stats.getSdkLang()) && hasNonBlankText(input.getSdkLang())) {
+      stats.setSdkLang(truncate(input.getSdkLang(), maxStringChars));
+    }
+    if (isEmpty(stats.getSdkVersion()) && hasNonBlankText(input.getSdkVersion())) {
+      stats.setSdkVersion(truncate(input.getSdkVersion(), maxStringChars));
+    }
+    if (isEmpty(stats.getBrowser()) && hasNonBlankText(input.getBrowser())) {
+      stats.setBrowser(truncate(input.getBrowser(), maxStringChars));
+    }
+    if (isEmpty(stats.getBrowserVersion()) && hasNonBlankText(input.getBrowserVersion())) {
+      stats.setBrowserVersion(truncate(input.getBrowserVersion(), maxStringChars));
+    }
+    if (isEmpty(stats.getOs()) && hasNonBlankText(input.getOs())) {
+      stats.setOs(truncate(input.getOs(), maxStringChars));
+    }
+    if (isEmpty(stats.getDeviceType()) && hasNonBlankText(input.getDeviceType())) {
+      stats.setDeviceType(truncate(input.getDeviceType(), maxStringChars));
+    }
+    if (isEmpty(stats.getUserId()) && hasNonBlankText(input.getUserId())) {
+      stats.setUserId(truncate(input.getUserId(), maxStringChars));
+    }
+    if (isEmpty(stats.getUserExt1()) && hasNonBlankText(input.getUserExt1())) {
+      stats.setUserExt1(truncate(input.getUserExt1(), maxStringChars));
+    }
+    if (isEmpty(stats.getUserExt2()) && hasNonBlankText(input.getUserExt2())) {
+      stats.setUserExt2(truncate(input.getUserExt2(), maxStringChars));
+    }
+    if (isEmpty(stats.getUserExt3()) && hasNonBlankText(input.getUserExt3())) {
+      stats.setUserExt3(truncate(input.getUserExt3(), maxStringChars));
+    }
+    if (isEmpty(stats.getNetworkType()) && hasNonBlankText(input.getNetworkType())) {
+      stats.setNetworkType(truncate(input.getNetworkType(), maxStringChars));
+    }
+    if (stats.getVersion() == null && input.getViewVersion() != null) {
+      stats.setVersion(input.getViewVersion());
+    }
+    if (isEmpty(stats.getViewName()) && hasNonBlankText(input.getViewName())) {
+      stats.setViewName(truncate(input.getViewName(), maxStringChars));
+    }
+    if (isEmpty(stats.getUrlTemplate()) && hasNonBlankText(input.getUrlTemplate())) {
+      stats.setUrlTemplate(truncate(input.getUrlTemplate(), maxStringChars));
+    }
+    if (isEmpty(stats.getPreviousUrlTemplate()) && hasNonBlankText(input.getPreviousUrlTemplate())) {
+      stats.setPreviousUrlTemplate(truncate(input.getPreviousUrlTemplate(), maxStringChars));
+    }
+    if (isEmpty(stats.getViewLoadingType()) && hasNonBlankText(input.getViewLoadingType())) {
+      stats.setViewLoadingType(truncate(input.getViewLoadingType(), maxStringChars));
+    }
+    if (isEmpty(stats.getViewLoadingTimeSource())
+        && hasNonBlankText(input.getViewLoadingTimeSource())) {
+      stats.setViewLoadingTimeSource(truncate(input.getViewLoadingTimeSource(), maxStringChars));
+    }
+    if (isEmpty(stats.getViewEndReason()) && hasNonBlankText(input.getViewEndReason())) {
+      stats.setViewEndReason(truncate(input.getViewEndReason(), maxStringChars));
+    }
+    if (stats.getViewLoadingTime() == null && input.getViewLoadingTimeUs() >= 0L) {
+      stats.setViewLoadingTime(input.getViewLoadingTimeUs());
+    }
+    if (stats.getMinStartTime() == null && input.getViewStartTimeUs() > 0L) {
+      stats.setMinStartTime(input.getViewStartTimeUs());
+    }
+
+    updateVitals(stats, input);
+    EventCounting.count(stats, input.getClassification(), input.getLinkCount());
+    long eventTime = input.getEventTime();
+    long endTime = input.getEndTime() > 0L ? input.getEndTime() : eventTime;
     stats.setLastEventTs(Math.max(stats.getLastEventTs(), eventTime));
     stats.setMaxEndTime(Math.max(stats.getMaxEndTime(), endTime));
     if (stats.getIndexDate() == null && eventTime > 0L) {
@@ -239,7 +324,7 @@ public final class ViewAggregator {
       long indexTime = (minStart != null && minStart > 0L) ? minStart : eventTime;
       stats.setIndexDate(TimeUtils.toUtcDate(indexTime));
     }
-    if (VIEW_PHASE_END.equals(strAttr(attributes, ATTR_VIEW_PHASE))) {
+    if (input.isViewEnd()) {
       stats.setNormalCloseSeen(true);
     }
   }
@@ -273,56 +358,20 @@ public final class ViewAggregator {
     target.setNormalCloseSeen(target.isNormalCloseSeen() || source.isNormalCloseSeen());
   }
 
-  private static void truncateDisplayFields(ViewDocument stats, int maxChars) {
-    if (maxChars <= 0) {
-      return;
-    }
-    stats.setServiceName(truncate(stats.getServiceName(), maxChars));
-    stats.setServiceVersion(truncate(stats.getServiceVersion(), maxChars));
-    stats.setEnvironment(truncate(stats.getEnvironment(), maxChars));
-    stats.setSdkName(truncate(stats.getSdkName(), maxChars));
-    stats.setSdkLang(truncate(stats.getSdkLang(), maxChars));
-    stats.setSdkVersion(truncate(stats.getSdkVersion(), maxChars));
-    stats.setBrowser(truncate(stats.getBrowser(), maxChars));
-    stats.setBrowserVersion(truncate(stats.getBrowserVersion(), maxChars));
-    stats.setOs(truncate(stats.getOs(), maxChars));
-    stats.setDeviceType(truncate(stats.getDeviceType(), maxChars));
-    stats.setUserId(truncate(stats.getUserId(), maxChars));
-    stats.setUserExt1(truncate(stats.getUserExt1(), maxChars));
-    stats.setUserExt2(truncate(stats.getUserExt2(), maxChars));
-    stats.setUserExt3(truncate(stats.getUserExt3(), maxChars));
-    stats.setNetworkType(truncate(stats.getNetworkType(), maxChars));
-    stats.setViewName(truncate(stats.getViewName(), maxChars));
-    stats.setUrlTemplate(truncate(stats.getUrlTemplate(), maxChars));
-    stats.setPreviousUrlTemplate(truncate(stats.getPreviousUrlTemplate(), maxChars));
-    stats.setViewLoadingType(truncate(stats.getViewLoadingType(), maxChars));
-    stats.setViewLoadingTimeSource(truncate(stats.getViewLoadingTimeSource(), maxChars));
-    stats.setViewEndReason(truncate(stats.getViewEndReason(), maxChars));
+  private static boolean isEmpty(@Nullable String value) {
+    return value == null || value.isEmpty();
+  }
+
+  private static boolean hasNonBlankText(@Nullable String value) {
+    return value != null && !value.trim().isEmpty();
   }
 
   @Nullable
   private static String truncate(@Nullable String value, int maxChars) {
-    if (value == null || value.length() <= maxChars) {
+    if (value == null || maxChars <= 0 || value.length() <= maxChars) {
       return value;
     }
     return value.substring(0, maxChars);
-  }
-
-  @Nullable
-  private static Map<String, Object> attrs(@Nullable RumEvent event) {
-    return event == null || event.getSpan() == null ? null : event.getSpan().getAttributes();
-  }
-
-  @Nullable
-  private static Resource resourceOf(@Nullable RumEvent event) {
-    if (event == null) {
-      return null;
-    }
-    if (event.getResource() != null) {
-      return event.getResource();
-    }
-    Span span = event.getSpan();
-    return span == null ? null : span.getResource();
   }
 
   @Nullable
@@ -335,52 +384,36 @@ public final class ViewAggregator {
     return SpanAttributes.getAttributeLong(attributes, key);
   }
 
-  private static void updateVitals(
-      ViewDocument stats, @Nullable Map<String, Object> attributes) {
-    String metric =
-        SpanAttributes.normalizeKey(
-            SpanAttributes.getAttributeString(attributes, ATTR_VITAL_METRIC));
-    if (!isSupportedVital(metric)) {
-      return;
-    }
-
-    Double value = parseDouble(attributes, ATTR_VITAL_VALUE);
-    if (value == null || !Double.isFinite(value) || value < 0D) {
-      return;
-    }
-
-    long valueMicros = TimeUtils.millisecondsToMicros(value);
-    switch (metric) {
-      case VITAL_FCP:
-        if (stats.getFcp() == null) {
-          stats.setFcp(valueMicros);
+  private static void updateVitals(ViewDocument stats, ViewInput input) {
+    switch (input.getVitalKind()) {
+      case ViewInput.VITAL_FCP:
+        if (stats.getFcp() == null && input.getVitalMicros() >= 0L) {
+          stats.setFcp(input.getVitalMicros());
         }
         break;
-      case VITAL_TTFB:
-        if (stats.getTtfb() == null) {
-          stats.setTtfb(valueMicros);
+      case ViewInput.VITAL_TTFB:
+        if (stats.getTtfb() == null && input.getVitalMicros() >= 0L) {
+          stats.setTtfb(input.getVitalMicros());
         }
         break;
-      case VITAL_CLS:
-        stats.setCls(Math.max(stats.getCls(), value));
+      case ViewInput.VITAL_CLS:
+        if (input.getVitalCls() >= 0D) {
+          stats.setCls(Math.max(stats.getCls(), input.getVitalCls()));
+        }
         break;
-      case VITAL_INP:
-        stats.setInp(Math.max(stats.getInp(), valueMicros));
+      case ViewInput.VITAL_INP:
+        if (input.getVitalMicros() >= 0L) {
+          stats.setInp(Math.max(stats.getInp(), input.getVitalMicros()));
+        }
         break;
-      case VITAL_LCP:
-        stats.setLcp(Math.max(stats.getLcp(), valueMicros));
+      case ViewInput.VITAL_LCP:
+        if (input.getVitalMicros() >= 0L) {
+          stats.setLcp(Math.max(stats.getLcp(), input.getVitalMicros()));
+        }
         break;
       default:
         break;
     }
-  }
-
-  private static boolean isSupportedVital(String metric) {
-    return VITAL_FCP.equals(metric)
-        || VITAL_TTFB.equals(metric)
-        || VITAL_CLS.equals(metric)
-        || VITAL_INP.equals(metric)
-        || VITAL_LCP.equals(metric);
   }
 
   @Nullable

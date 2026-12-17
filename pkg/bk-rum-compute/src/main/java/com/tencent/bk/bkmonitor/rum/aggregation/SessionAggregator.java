@@ -11,11 +11,10 @@ package com.tencent.bk.bkmonitor.rum.aggregation;
 import com.tencent.bk.bkmonitor.rum.aggregation.FieldAggregation.FieldRule;
 import com.tencent.bk.bkmonitor.rum.model.Resource;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
+import com.tencent.bk.bkmonitor.rum.model.SessionInput;
 import com.tencent.bk.bkmonitor.rum.model.Span;
-import com.tencent.bk.bkmonitor.rum.util.SpanAttributes;
 import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
 import java.util.List;
-import java.util.Map;
 import javax.annotation.Nullable;
 
 /**
@@ -125,15 +124,77 @@ public final class SessionAggregator {
     if (event == null) {
       return;
     }
+    add(document, SessionInput.from(event, document.getMaxStringChars()));
+  }
 
-    Map<String, Object> attributes = attributesOf(event);
-    Resource resource = resourceOf(event);
+  /** 把一条已投影的强类型事件按 Session 规则折叠到当前 keyed state。 */
+  public static void add(SessionAggregate document, @Nullable SessionInput input) {
+    if (input == null) {
+      return;
+    }
 
-    FieldAggregation.applyAll(FIELD_RULES, document, event, resource, attributes);
+    // ── 路由身份（不截断）──
+    if (isEmpty(document.getSessionId()) && hasNonBlankText(input.getSessionId())) {
+      document.setSessionId(input.getSessionId());
+    }
+    if (isEmpty(document.getAppName()) && hasNonBlankText(input.getAppName())) {
+      document.setAppName(input.getAppName());
+    }
+    if (document.getBkBizId() == null && input.getBkBizId() != null) {
+      document.setBkBizId(input.getBkBizId());
+    }
+
+    // ── 展示维度（首次非空保留；SessionInput 已 trim 并截断，此处仅做长度上限保护，不再二次 trim）──
+    if (isEmpty(document.getServiceName()) && hasNonBlankText(input.getServiceName())) {
+      document.setServiceName(truncate(document, input.getServiceName()));
+    }
+    if (isEmpty(document.getServiceVersion()) && hasNonBlankText(input.getServiceVersion())) {
+      document.setServiceVersion(truncate(document, input.getServiceVersion()));
+    }
+    if (isEmpty(document.getEnvironment()) && hasNonBlankText(input.getEnvironment())) {
+      document.setEnvironment(truncate(document, input.getEnvironment()));
+    }
+    if (isEmpty(document.getSdkName()) && hasNonBlankText(input.getSdkName())) {
+      document.setSdkName(truncate(document, input.getSdkName()));
+    }
+    if (isEmpty(document.getSdkLang()) && hasNonBlankText(input.getSdkLang())) {
+      document.setSdkLang(truncate(document, input.getSdkLang()));
+    }
+    if (isEmpty(document.getSdkVersion()) && hasNonBlankText(input.getSdkVersion())) {
+      document.setSdkVersion(truncate(document, input.getSdkVersion()));
+    }
+    if (isEmpty(document.getBrowser()) && hasNonBlankText(input.getBrowser())) {
+      document.setBrowser(truncate(document, input.getBrowser()));
+    }
+    if (isEmpty(document.getBrowserVersion()) && hasNonBlankText(input.getBrowserVersion())) {
+      document.setBrowserVersion(truncate(document, input.getBrowserVersion()));
+    }
+    if (isEmpty(document.getOs()) && hasNonBlankText(input.getOs())) {
+      document.setOs(truncate(document, input.getOs()));
+    }
+    if (isEmpty(document.getDeviceType()) && hasNonBlankText(input.getDeviceType())) {
+      document.setDeviceType(truncate(document, input.getDeviceType()));
+    }
+    if (isEmpty(document.getUserId()) && hasNonBlankText(input.getUserId())) {
+      document.setUserId(truncate(document, input.getUserId()));
+    }
+    if (isEmpty(document.getUserExt1()) && hasNonBlankText(input.getUserExt1())) {
+      document.setUserExt1(truncate(document, input.getUserExt1()));
+    }
+    if (isEmpty(document.getUserExt2()) && hasNonBlankText(input.getUserExt2())) {
+      document.setUserExt2(truncate(document, input.getUserExt2()));
+    }
+    if (isEmpty(document.getUserExt3()) && hasNonBlankText(input.getUserExt3())) {
+      document.setUserExt3(truncate(document, input.getUserExt3()));
+    }
+    if (isEmpty(document.getNetworkEffectiveType())
+        && hasNonBlankText(input.getNetworkEffectiveType())) {
+      document.setNetworkEffectiveType(truncate(document, input.getNetworkEffectiveType()));
+    }
 
     // ---- 时间范围 ----
-    long eventTime = event.getEventTime();
-    long endTime = event.getEndTime() > 0L ? event.getEndTime() : eventTime;
+    long eventTime = input.getEventTime();
+    long endTime = input.getEndTime() > 0L ? input.getEndTime() : eventTime;
     boolean validEventTime = eventTime > 0L;
     // 该事件是否成为新的最早事件（minStartTime == 0 表示尚未初始化）。
     boolean earliestSoFar =
@@ -154,9 +215,9 @@ public final class SessionAggregator {
     }
 
     // ---- URL ----
-    String viewUrlTemplate = text(attributes, "view.url_template");
-    if (viewUrlTemplate != null) {
-      String boundedUrl = bound(document, viewUrlTemplate);
+    String viewUrlTemplate = input.getViewUrlTemplate();
+    if (hasNonBlankText(viewUrlTemplate)) {
+      String boundedUrl = truncate(document, viewUrlTemplate);
       if (document.getEnterUrlTemplate() == null
           || (validEventTime
               && (document.getEnterUrlTs() == 0L || eventTime < document.getEnterUrlTs()))) {
@@ -175,66 +236,36 @@ public final class SessionAggregator {
     }
 
     // ---- 体验指标与分类计数 ----
-    updateExperienceMetrics(document, attributes);
-    EventCounting.count(document, RumEventClassification.classify(event, attributes), event.getSpan());
-    if ("end".equals(text(attributes, "session.phase"))) {
+    updateExperienceMetrics(document, input);
+    EventCounting.count(document, input.getClassification(), input.getLinkCount());
+    if (input.isSessionEnd()) {
       document.setNormalCloseSeen(true);
     }
   }
 
-  private static void updateExperienceMetrics(
-      SessionAggregate document, @Nullable Map<String, Object> attributes) {
-    Double loadingTimeMs = doubleAttribute(attributes, "view.loading_time");
-    if (loadingTimeMs != null && Double.isFinite(loadingTimeMs) && loadingTimeMs >= 0D
-        && document.getLoadTimeSampleCount() < Integer.MAX_VALUE) {
-      long loadingTimeUs = millisecondsToMicros(loadingTimeMs);
+  private static void updateExperienceMetrics(SessionAggregate document, SessionInput input) {
+    long loadingTimeUs = input.getLoadingTimeUs();
+    if (loadingTimeUs >= 0L && document.getLoadTimeSampleCount() < Integer.MAX_VALUE) {
       document.setTotalLoadTimeUs(saturatingAdd(document.getTotalLoadTimeUs(), loadingTimeUs));
       document.setLoadTimeSampleCount(document.getLoadTimeSampleCount() + 1);
     }
-
-    String metric =
-        SpanAttributes.normalizeKey(
-            SpanAttributes.getAttributeStringTrimmed(attributes, "vital.metric"));
-    Double value = doubleAttribute(attributes, "vital.value");
-    if (value == null || !Double.isFinite(value) || value < 0D) {
-      return;
+    if (input.getLcpUs() >= 0L) {
+      document.setMaxLcpUs(Math.max(document.getMaxLcpUs(), input.getLcpUs()));
     }
-    // lcp / inp 由毫秒换算为微秒；cls 是无量纲布局偏移分数，保持原值。
-    if ("lcp".equals(metric)) {
-      document.setMaxLcpUs(Math.max(document.getMaxLcpUs(), millisecondsToMicros(value)));
-    } else if ("inp".equals(metric)) {
-      document.setMaxInpUs(Math.max(document.getMaxInpUs(), millisecondsToMicros(value)));
-    } else if ("cls".equals(metric)) {
-      document.setMaxCls(Math.max(document.getMaxCls(), value));
+    if (input.getInpUs() >= 0L) {
+      document.setMaxInpUs(Math.max(document.getMaxInpUs(), input.getInpUs()));
+    }
+    if (input.getCls() >= 0D) {
+      document.setMaxCls(Math.max(document.getMaxCls(), input.getCls()));
     }
   }
 
-  @Nullable
-  private static Double doubleAttribute(
-      @Nullable Map<String, Object> attributes, String name) {
-    Object value = attributes == null ? null : attributes.get(name);
-    if (value instanceof Number) {
-      return ((Number) value).doubleValue();
-    }
-    if (value == null) {
-      return null;
-    }
-    try {
-      return Double.parseDouble(value.toString().trim());
-    } catch (NumberFormatException ignored) {
-      return null;
-    }
+  private static boolean isEmpty(@Nullable String value) {
+    return value == null || value.isEmpty();
   }
 
-  private static long millisecondsToMicros(long value) {
-    return value > Long.MAX_VALUE / TimeUtils.MS_TO_US
-        ? Long.MAX_VALUE
-        : value * TimeUtils.MS_TO_US;
-  }
-
-  private static long millisecondsToMicros(double value) {
-    double micros = value * TimeUtils.MS_TO_US;
-    return micros >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.round(micros);
+  private static boolean hasNonBlankText(@Nullable String value) {
+    return value != null && !value.trim().isEmpty();
   }
 
   private static long saturatingAdd(long left, long right) {
@@ -251,37 +282,11 @@ public final class SessionAggregator {
   }
 
   @Nullable
-  private static Resource resourceOf(RumEvent event) {
-    if (event.getResource() != null) {
-      return event.getResource();
+  private static String truncate(SessionAggregate document, @Nullable String value) {
+    if (value == null || value.length() <= document.getMaxStringChars()) {
+      return value;
     }
-    Span span = event.getSpan();
-    return span == null ? null : span.getResource();
-  }
-
-  @Nullable
-  private static Map<String, Object> attributesOf(RumEvent event) {
-    Span span = event.getSpan();
-    return span == null ? null : span.getAttributes();
-  }
-
-  /** 取第一个非 blank 的属性值；当前仅单 key 调用，保留 varargs 以备别名回退场景。 */
-  @Nullable
-  private static String text(@Nullable Map<String, Object> attributes, String... names) {
-    if (attributes == null) {
-      return null;
-    }
-    for (String name : names) {
-      Object value = attributes.get(name);
-      if (value == null) {
-        continue;
-      }
-      String result = nonBlank(String.valueOf(value));
-      if (result != null) {
-        return result;
-      }
-    }
-    return null;
+    return value.substring(0, document.getMaxStringChars());
   }
 
   @Nullable

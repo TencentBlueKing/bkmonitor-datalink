@@ -8,6 +8,7 @@ package com.tencent.bk.bkmonitor.rum.window;
 import com.tencent.bk.bkmonitor.rum.aggregation.ViewAggregator;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
+import com.tencent.bk.bkmonitor.rum.model.ViewInput;
 import com.tencent.bk.bkmonitor.rum.monitoring.QpsMetrics;
 import java.time.Duration;
 import lombok.Data;
@@ -55,7 +56,7 @@ public final class ViewWindowFunctions {
 
   /** View 增量聚合函数，将窗口状态从 O(N) 原始事件收敛为 O(1) 累加器。 */
   public static final class ViewAggregateFunction
-      implements AggregateFunction<RumEvent, ViewAccumulator, ViewAccumulator> {
+      implements AggregateFunction<ViewInput, ViewAccumulator, ViewAccumulator> {
     private static final long serialVersionUID = 1L;
     private final int maxStringChars;
 
@@ -69,19 +70,19 @@ public final class ViewWindowFunctions {
     }
 
     @Override
-    public ViewAccumulator add(RumEvent event, ViewAccumulator accumulator) {
+    public ViewAccumulator add(ViewInput event, ViewAccumulator accumulator) {
       if (accumulator.getDocument() == null) {
         accumulator.setDocument(new ViewDocument());
       }
       ViewDocument doc = accumulator.getDocument();
-      if (doc.getWindowId() == null) {
-        doc.setWindowId(WindowSupport.initialWindowId(event));
+      if (doc.getWindowId() == null && event != null) {
+        doc.setWindowId(WindowSupport.initialWindowId(event.getEventTime()));
       }
       accumulator.markCreatedIfAbsent();
       accumulator.setEventCount(accumulator.getEventCount() + 1L);
       if (doc.getViewId() == null && event != null) {
-        String viewId = event.viewId();
-        if (!viewId.isEmpty()) {
+        String viewId = event.getViewId();
+        if (viewId != null && !viewId.isEmpty()) {
           doc.setViewId(viewId);
         }
       }

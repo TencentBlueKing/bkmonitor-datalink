@@ -12,6 +12,7 @@ package cmdbcache
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +39,10 @@ var (
 
 func init() {
 	cmdbApiClients = make(map[string]*cmdb.Client)
+}
+
+func shouldSkipBiz(bizID int) bool {
+	return slices.Contains(cfg.CmdbCacheSkipBizIDs, bizID)
 }
 
 // getCmdbApi Get cmdb api client instance with lock

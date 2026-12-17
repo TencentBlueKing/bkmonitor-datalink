@@ -150,6 +150,8 @@ taskConfig:
       bcsCcApiUrl: ""
   # alarm: 告警任务配置
   alarm:
+    # 刷新主机拓扑、模块和集群缓存时跳过的业务 ID，例如 [3, 7]。默认刷新全部业务
+    cmdb_cache_skip_biz_ids: []
     # 每次 CMDB 缓存查询的后续分页最大并发数
     cmdb_page_concurrent: 10
     # 同一个 Worker 进程内所有租户和 CMDB 接口共享的发送额度

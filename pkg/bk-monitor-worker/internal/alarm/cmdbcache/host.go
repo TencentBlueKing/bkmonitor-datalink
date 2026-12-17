@@ -336,15 +336,8 @@ func (m *HostAndTopoCacheManager) Type() string {
 
 // RefreshByBiz 按业务刷新缓存
 func (m *HostAndTopoCacheManager) RefreshByBiz(ctx context.Context, bkBizId int) error {
-	// 业务是资源池时，不需要刷新
-	if cfg.EnableMultiTenantMode {
-		if bkBizId == 2 {
-			return nil
-		}
-	} else {
-		if bkBizId == 1 {
-			return nil
-		}
+	if shouldSkipBiz(bkBizId) {
+		return nil
 	}
 
 	logger.Infof("start refresh cmdb cache by biz: %d", bkBizId)
@@ -554,6 +547,9 @@ func (m *HostAndTopoCacheManager) CleanGlobal(ctx context.Context) error {
 
 // 刷新拓扑缓存
 func (m *HostAndTopoCacheManager) refreshTopoCache(ctx context.Context, bkBizId int, topo *cmdb.SearchBizInstTopoData) error {
+	if topo == nil {
+		return nil
+	}
 	key := m.GetCacheKey(topoCacheKey)
 
 	topoNodes := make(map[string]string)
@@ -625,9 +621,6 @@ func getHostAndTopoByBiz(ctx context.Context, bkTenantId string, bkBizID int) ([
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// 设置超时时间
-	_ = cmdbApi.AddOperationOptions()
 
 	// 批量拉取业务下的主机信息
 	results, err := api.BatchApiRequest(

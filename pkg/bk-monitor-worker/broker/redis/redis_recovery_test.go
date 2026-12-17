@@ -43,7 +43,7 @@ func TestRecoverExpiredOnlyRequeuesExpiredActiveTasks(t *testing.T) {
 		{id: "running", state: "active", lease: now.Add(time.Minute)},
 		{id: "stale", state: "completed", lease: now.Add(-time.Hour)},
 	} {
-		require.NoError(t, client.HSet(ctx, common.TaskKey(queue, item.id), "state", item.state).Err())
+		require.NoError(t, client.HSet(ctx, common.TaskKey(queue, item.id), "state", item.state, "msg", item.id).Err())
 		require.NoError(t, client.ZAdd(ctx, common.LeaseKey(queue), &redis.Z{
 			Score: float64(item.lease.Unix()), Member: item.id,
 		}).Err())
@@ -79,12 +79,12 @@ func TestRecoverExpiredClearsStaleLeaseHead(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		id := fmt.Sprintf("stale-%03d", i)
-		require.NoError(t, client.HSet(ctx, common.TaskKey(queue, id), "state", "completed").Err())
+		require.NoError(t, client.HSet(ctx, common.TaskKey(queue, id), "state", "completed", "msg", id).Err())
 		require.NoError(t, client.ZAdd(ctx, common.LeaseKey(queue), &redis.Z{
 			Score: float64(now.Add(-2 * time.Hour).Unix()), Member: id,
 		}).Err())
 	}
-	require.NoError(t, client.HSet(ctx, common.TaskKey(queue, "expired"), "state", "active").Err())
+	require.NoError(t, client.HSet(ctx, common.TaskKey(queue, "expired"), "state", "active", "msg", "expired").Err())
 	require.NoError(t, client.ZAdd(ctx, common.LeaseKey(queue), &redis.Z{
 		Score: float64(now.Add(-time.Hour).Unix()), Member: "expired",
 	}).Err())

@@ -634,3 +634,185 @@ func TestReliableClientConfigRejectsRateLimitInLegacyMode(t *testing.T) {
 		t.Fatalf("legacy flowlimit client config should remain valid: %v", err)
 	}
 }
+
+func TestReliableClientConsecutiveEOFBackoffResetAndCloseCancel(t *testing.T) {
+	startMockServer := func(t *testing.T, acceptAndClose *atomic.Bool, acceptCount *atomic.Int64) (string, func()) {
+		t.Helper()
+		dir, err := os.MkdirTemp("/tmp", "gse-eof-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp failed: %v", err)
+		}
+		sockPath := filepath.Join(dir, "ipc.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix failed: %v", err)
+		}
+
+		var mu sync.Mutex
+		var conns []net.Conn
+		var wg sync.WaitGroup
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				acceptCount.Add(1)
+				if acceptAndClose.Load() {
+					_ = c.Close()
+					continue
+				}
+				mu.Lock()
+				conns = append(conns, c)
+				mu.Unlock()
+				wg.Add(1)
+				go func(conn net.Conn) {
+					defer wg.Done()
+					defer conn.Close()
+					for {
+						hdr := make([]byte, 24)
+						if _, err := io.ReadFull(conn, hdr); err != nil {
+							return
+						}
+						msgType := binary.BigEndian.Uint32(hdr[:4])
+						bodyLen := binary.BigEndian.Uint32(hdr[12:16])
+						if bodyLen > 0 {
+							body := make([]byte, bodyLen)
+							if _, err := io.ReadFull(conn, body); err != nil {
+								return
+							}
+						}
+						if msgType == GSE_TYPE_GET_CONF {
+							info := []byte(`{"bizid":1,"cloudid":0,"ip":"127.0.0.1"}`)
+							var respHdr [8]byte
+							binary.BigEndian.PutUint32(respHdr[:4], GSE_TYPE_GET_CONF)
+							binary.BigEndian.PutUint32(respHdr[4:], uint32(len(info)))
+							_, _ = conn.Write(append(respHdr[:], info...))
+						}
+					}
+				}(c)
+			}
+		}()
+
+		closeActiveConns := func() {
+			mu.Lock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			conns = nil
+			mu.Unlock()
+		}
+
+		t.Cleanup(func() {
+			_ = ln.Close()
+			closeActiveConns()
+			wg.Wait()
+			_ = os.RemoveAll(dir)
+		})
+		return sockPath, closeActiveConns
+	}
+
+	t.Run("ConsecutiveEOFControlledAndResetAfterValidResponse", func(t *testing.T) {
+		var acceptAndClose atomic.Bool
+		acceptAndClose.Store(true)
+		var acceptCount atomic.Int64
+		sockPath, closeActiveConns := startMockServer(t, &acceptAndClose, &acceptCount)
+
+		cli, err := NewGseClientFromConfig(Config{
+			Endpoint:         sockPath,
+			ReliableMode:     true,
+			RetryInterval:    200 * time.Millisecond,
+			RetryMaxInterval: 800 * time.Millisecond,
+			DialTimeout:      time.Second,
+			MsgQueueSize:     8,
+		})
+		if err != nil {
+			t.Fatalf("NewGseClientFromConfig failed: %v", err)
+		}
+		if err := cli.Start(); err != nil {
+			t.Fatalf("cli.Start failed: %v", err)
+		}
+		defer cli.Close()
+
+		// Phase 1: server immediately closes accepted connections -> consecutive EOF must back off.
+		time.Sleep(350 * time.Millisecond)
+		countPhase1 := acceptCount.Load()
+		if countPhase1 < 2 || countPhase1 > 6 {
+			t.Fatalf("consecutive EOF accept count = %d over 350ms, want in [2, 6]", countPhase1)
+		}
+
+		// Phase 2: server keeps connection open and replies with valid GET_CONF -> backoff resets.
+		acceptAndClose.Store(false)
+		deadline := time.Now().Add(3 * time.Second)
+		gotInfo := false
+		for time.Now().Before(deadline) {
+			cli.RequestAgentInfoAsync()
+			time.Sleep(50 * time.Millisecond)
+			if info, err := cli.GetAgentInfo(); err == nil && !info.IsEmpty() {
+				gotInfo = true
+				break
+			}
+		}
+		if !gotInfo {
+			t.Fatalf("expected valid AgentInfo after server recovered")
+		}
+
+		// Phase 3: closing active healthy connection should allow immediate FIRST EOF reconnect (< 100ms),
+		// proving backoff & eofAttempt were reset after valid Agent response.
+		acceptAndClose.Store(true)
+		before := acceptCount.Load()
+		closeActiveConns()
+		reconnDeadline := time.Now().Add(150 * time.Millisecond)
+		reconnected := false
+		for time.Now().Before(reconnDeadline) {
+			if acceptCount.Load() > before {
+				reconnected = true
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !reconnected {
+			t.Fatalf("expected prompt first-EOF reconnect after valid response reset (before=%d, after=%d)", before, acceptCount.Load())
+		}
+	})
+
+	t.Run("CloseInterruptsEOFBackoffImmediately", func(t *testing.T) {
+		var acceptAndClose atomic.Bool
+		acceptAndClose.Store(true)
+		var acceptCount atomic.Int64
+		sockPath, _ := startMockServer(t, &acceptAndClose, &acceptCount)
+
+		cli, err := NewGseClientFromConfig(Config{
+			Endpoint:         sockPath,
+			ReliableMode:     true,
+			RetryInterval:    3 * time.Second,
+			RetryMaxInterval: 10 * time.Second,
+			DialTimeout:      time.Second,
+			MsgQueueSize:     8,
+		})
+		if err != nil {
+			t.Fatalf("NewGseClientFromConfig failed: %v", err)
+		}
+		if err := cli.Start(); err != nil {
+			t.Fatalf("cli.Start failed: %v", err)
+		}
+
+		// Wait for at least 2 accepts so the 2nd EOF enters jitteredBackoff(3s) (>= 1.5s sleep).
+		deadline := time.Now().Add(2 * time.Second)
+		for acceptCount.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if acceptCount.Load() < 2 {
+			t.Fatalf("expected >= 2 accepts before Close, got %d", acceptCount.Load())
+		}
+
+		startClose := time.Now()
+		cli.Close()
+		if elapsed := time.Since(startClose); elapsed > 300*time.Millisecond {
+			t.Fatalf("cli.Close blocked during EOF backoff sleep: %s", elapsed)
+		}
+	})
+}

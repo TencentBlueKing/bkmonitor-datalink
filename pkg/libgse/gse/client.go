@@ -741,11 +741,11 @@ func (c *GseClient) requestAgentInfo() error {
 }
 
 // agentInfoMsgHandler: parse to agent info
-func (c *GseClient) agentInfoMsgHandler(buf []byte) {
+func (c *GseClient) agentInfoMsgHandler(buf []byte) bool {
 	var parsed AgentInfo
 	if err := json.Unmarshal(buf, &parsed); err != nil {
 		logp.Err("gse client data is not json, %s", string(buf))
-		return
+		return false
 	}
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -757,10 +757,14 @@ func (c *GseClient) agentInfoMsgHandler(buf []byte) {
 	c.agentInfo = parsed
 	c.agentInfoMu.Unlock()
 	logp.Debug("gse", "update agent info, %+v", parsed)
+	return true
 }
 
 func (c *GseClient) recvMsgFromAgent() {
 	logp.Info("gse client start recv msg")
+	eofBackoff := c.cfg.RetryInterval
+	maxBackoff := c.cfg.RetryMaxInterval
+	var eofAttempt uint64
 	for {
 		select {
 		case <-c.checkRetry:
@@ -776,20 +780,38 @@ func (c *GseClient) recvMsgFromAgent() {
 			gen, n, err := c.readWithConnSnapshot(headbuf)
 
 			if err == io.EOF {
-				if !c.silentQuit.Load() {
-					logp.Err("socket closed by remote")
-				}
 				metricGseClientServerClose.Add(1)
 				if c.cfg.ReliableMode {
+					eofAttempt++
+					if !c.silentQuit.Load() {
+						c.logRetryThrottled(eofAttempt, "socket closed by remote (attempt=%d, backoff=%s)", eofAttempt, eofBackoff)
+					}
 					c.onWriteBlockedReliable()
-					if reconnErr := c.reconnectWithGen(gen); reconnErr != nil {
-						metricGseClientConnectRetry.Add(1)
-						if !c.sleepWithQuit(c.cfg.RetryInterval) {
+					reconnErr := c.reconnectWithGen(gen)
+					c.onServerClose()
+					if reconnErr != nil {
+						if errors.Is(reconnErr, ErrClientClosed) || c.isClosed() {
 							return
 						}
+						metricGseClientConnectRetry.Add(1)
+						if !c.sleepWithQuit(c.jitteredBackoff(eofBackoff)) {
+							return
+						}
+						eofBackoff = nextBackoff(eofBackoff, maxBackoff)
+						continue
 					}
-					c.onServerClose()
+					// 首次 EOF 允许立即重连；连续 EOF 即使重连成功也复用退避，防止 accept-close 循环触发高频重连。
+					if eofAttempt == 1 {
+						continue
+					}
+					if !c.sleepWithQuit(c.jitteredBackoff(eofBackoff)) {
+						return
+					}
+					eofBackoff = nextBackoff(eofBackoff, maxBackoff)
 					continue
+				}
+				if !c.silentQuit.Load() {
+					logp.Err("socket closed by remote")
 				}
 				c.reconnect()
 				c.onServerClose()
@@ -799,20 +821,27 @@ func (c *GseClient) recvMsgFromAgent() {
 					return
 				}
 				metricGseAgentReceiveFailed.Add(1)
-				if !c.silentQuit.Load() {
-					logp.Err("gse client recv err %v", err)
-				}
 				if c.cfg.ReliableMode {
 					op := c.getOpErrno(err)
 					if op == ErrIOTimeout {
 						continue
 					}
+					eofAttempt++
+					if !c.silentQuit.Load() {
+						c.logRetryThrottled(eofAttempt, "gse client recv err (attempt=%d, backoff=%s): %v", eofAttempt, eofBackoff, err)
+					}
 					c.onWriteBlockedReliable()
-					_ = c.reconnectWithGen(gen)
-					if !c.sleepWithQuit(c.cfg.RetryInterval) {
+					if reconnErr := c.reconnectWithGen(gen); errors.Is(reconnErr, ErrClientClosed) || c.isClosed() {
 						return
 					}
+					if !c.sleepWithQuit(c.jitteredBackoff(eofBackoff)) {
+						return
+					}
+					eofBackoff = nextBackoff(eofBackoff, maxBackoff)
 					continue
+				}
+				if !c.silentQuit.Load() {
+					logp.Err("gse client recv err %v", err)
 				}
 				time.Sleep(time.Second)
 				continue
@@ -838,11 +867,21 @@ func (c *GseClient) recvMsgFromAgent() {
 					continue
 				}
 				databuf := make([]byte, msg.BodyLen)
-				if _, _, err := c.readWithConnSnapshot(databuf); err != nil && err != io.EOF {
-					logp.Err("gse client read err, %v", err)
+				_, bodyN, bodyErr := c.readWithConnSnapshot(databuf)
+				if bodyErr != nil || bodyN != int(msg.BodyLen) {
+					if errors.Is(bodyErr, ErrClientClosed) || c.isClosed() {
+						return
+					}
+					logp.Err("gse client read err, n=%d/%d err=%v", bodyN, msg.BodyLen, bodyErr)
 					continue
 				}
-				c.agentInfoMsgHandler(databuf)
+				if c.agentInfoMsgHandler(databuf) {
+					eofAttempt = 0
+					eofBackoff = c.cfg.RetryInterval
+				}
+			} else {
+				eofAttempt = 0
+				eofBackoff = c.cfg.RetryInterval
 			}
 		}
 	}

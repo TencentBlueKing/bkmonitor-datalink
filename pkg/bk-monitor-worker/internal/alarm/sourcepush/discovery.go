@@ -55,13 +55,24 @@ func (r *Receiver) refresh(db *gorm.DB, active publishers) error {
 	if err != nil {
 		return err
 	}
+	r.refreshRoutes(sources, active, openPublisher)
+	return nil
+}
+
+func (r *Receiver) refreshRoutes(sources []*source, active publishers, open func(*storage.ClusterInfo) (*publisher, error)) {
 	routes := make(map[string]map[string]*source)
 	used := make(publishers)
+	failed := make(map[storage.ClusterInfo]bool)
 	for _, s := range sources {
+		if failed[s.cluster] {
+			continue
+		}
 		p := active[s.cluster]
 		if p == nil {
-			p, err = openPublisher(&s.cluster)
+			var err error
+			p, err = open(&s.cluster)
 			if err != nil {
+				failed[s.cluster] = true
 				logger.Errorf("open HTTP event producer for cluster %d: %v", s.ClusterID, err)
 				continue
 			}
@@ -84,7 +95,6 @@ func (r *Receiver) refresh(db *gorm.DB, active publishers) error {
 			p.close()
 		}
 	}
-	return nil
 }
 
 // Legacy single-tenant rows can carry either an empty tenant or "system".

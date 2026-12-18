@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -62,7 +63,17 @@ func startTask(cmd *cobra.Command, args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	receiver.Run(ctx)
-	_ = srv.Close()
+	// Keep producers available until HTTP requests drain or the shutdown deadline expires.
+	receiverCtx, stopReceiver := context.WithCancel(context.Background())
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
+		stopReceiver()
+	}()
+	receiver.Run(receiverCtx)
 	logger.Info("Bye")
 }

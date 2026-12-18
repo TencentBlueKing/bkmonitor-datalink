@@ -12,25 +12,40 @@
 package com.tencent.bk.bkmonitor.rum.metrics;
 
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
+import com.tencent.bk.bkmonitor.rum.model.ViewExperienceInput;
 import org.apache.flink.api.common.functions.OpenContext;
 import org.apache.flink.api.common.state.ValueState;
 import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.api.java.tuple.Tuple3;
 import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
 import org.apache.flink.util.Collector;
+import org.apache.flink.util.OutputTag;
 
-/** 在开始分钟的修正截止点统一发射最终样本，避免 VM 对同时间戳的修正重复求和。 */
+/**
+ * 按单个 View 汇总体验指标并在页面结束宽限或空闲超时后一次性发射，避免同一 View 重复计入直方图。
+ *
+ * <p>收到 {@code view.phase=end} 后等待短宽限（默认 1 分钟）即发射并清理状态；未收到 {@code end} 时按空闲超时
+ * （默认 15 分钟）与最长等待上限（默认 30 分钟）兜底。主输出发射 Web Vitals，加载阶段耗时通过
+ * {@link #LOAD_PHASES_OUTPUT} 侧输出分流。
+ */
 final class ViewExperienceFunction
-    extends KeyedProcessFunction<String, RumEvent, Tuple3<ViewExperienceState, String, Double>> {
+    extends KeyedProcessFunction<String, ViewExperienceInput, ViewExperienceState> {
   private static final long serialVersionUID = 1L;
-  private final int maxChars;
-  // 从页面开始分钟结束起等待后续样本的时长。水位线到达截止点后输出并清理状态。
-  private final long delayMs;
+  static final OutputTag<Tuple3<ViewExperienceState, String, Double>> LOAD_PHASES_OUTPUT =
+      new OutputTag<Tuple3<ViewExperienceState, String, Double>>("metrics-load-phases") {};
+
+  // 收到 view.phase=end 后等待最后一条乱序 vital 的宽限时长。
+  private final long endGraceMs;
+  // 未收到 end 时，距最后一条事件的空闲超时时长。
+  private final long idleTimeoutMs;
+  // 从页面开始分钟结束起的最长等待上限，防止长挂页面无限续命。
+  private final long maxWaitMs;
   private transient ValueState<ViewExperienceState> state;
 
-  ViewExperienceFunction(int maxChars, long delayMs) {
-    this.maxChars = maxChars;
-    this.delayMs = delayMs;
+  ViewExperienceFunction(long endGraceMs, long idleTimeoutMs, long maxWaitMs) {
+    this.endGraceMs = endGraceMs;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.maxWaitMs = maxWaitMs;
   }
 
   static boolean accepts(RumEvent event) {
@@ -50,44 +65,73 @@ final class ViewExperienceFunction
 
   @Override
   public void processElement(
-      RumEvent event, Context ctx, Collector<Tuple3<ViewExperienceState, String, Double>> out)
-      throws Exception {
+      ViewExperienceInput input, Context ctx, Collector<ViewExperienceState> out) throws Exception {
     ViewExperienceState view = state.value();
+    boolean existed = view != null;
     if (view == null) {
       view = new ViewExperienceState();
     }
-    long previous = view.minuteEnd;
-    view.add(event, maxChars);
-    if (previous != view.minuteEnd) {
-      if (previous > 0) {
-        ctx.timerService().deleteEventTimeTimer(previous + delayMs - 1);
+    view.add(input);
+    long next = deadline(view);
+    if (view.registeredTimer < 0L || next < view.registeredTimer) {
+      if (view.registeredTimer >= 0L) {
+        ctx.timerService().deleteEventTimeTimer(view.registeredTimer);
       }
-      long deadline = view.minuteEnd + delayMs - 1;
-      if (deadline <= ctx.timerService().currentWatermark()) {
+      if (next <= ctx.timerService().currentWatermark()) {
         state.clear();
+        if (existed) {
+          emit(view, ctx, out);
+        }
         return;
       }
-      ctx.timerService().registerEventTimeTimer(deadline);
+      ctx.timerService().registerEventTimeTimer(next);
+      view.registeredTimer = next;
     }
     state.update(view);
   }
 
   @Override
-  public void onTimer(
-      long timestamp, OnTimerContext ctx, Collector<Tuple3<ViewExperienceState, String, Double>> out)
+  public void onTimer(long timestamp, OnTimerContext ctx, Collector<ViewExperienceState> out)
       throws Exception {
     ViewExperienceState view = state.value();
+    if (view == null) {
+      return;
+    }
+    long currentDeadline = deadline(view);
+    if (timestamp < currentDeadline) {
+      view.registeredTimer = currentDeadline;
+      state.update(view);
+      ctx.timerService().registerEventTimeTimer(currentDeadline);
+      return;
+    }
     state.clear();
-    for (Double value : view.vitals) {
-      if (value != null) {
-        out.collect(Tuple3.of(view, "", 0.0));
+    emit(view, ctx, out);
+  }
+
+  private long deadline(ViewExperienceState view) {
+    long maxDeadline = view.minuteEnd + maxWaitMs - 1;
+    if (view.endMs < Long.MAX_VALUE) {
+      return Math.min(view.endMs + endGraceMs, maxDeadline);
+    }
+    return Math.min(view.lastMs + idleTimeoutMs, maxDeadline);
+  }
+
+  private static void emit(
+      ViewExperienceState view,
+      KeyedProcessFunction<String, ViewExperienceInput, ViewExperienceState>.Context ctx,
+      Collector<ViewExperienceState> out) {
+    for (double value : view.vitals) {
+      if (!Double.isNaN(value)) {
+        out.collect(view);
         break;
       }
     }
     if (view.phases != null && view.initialLoad) {
       for (int i = 0; i < view.phases.length; i++) {
-        if (view.phases[i] != null) {
-          out.collect(Tuple3.of(view, ViewExperienceState.phaseName(i), view.phases[i]));
+        if (!Double.isNaN(view.phases[i])) {
+          ctx.output(
+              LOAD_PHASES_OUTPUT,
+              Tuple3.of(view, ViewExperienceState.phaseName(i), view.phases[i]));
         }
       }
     }

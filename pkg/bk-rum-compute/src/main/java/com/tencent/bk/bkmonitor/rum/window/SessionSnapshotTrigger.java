@@ -57,8 +57,9 @@ public final class SessionSnapshotTrigger<W extends Window> extends Trigger<Obje
     }
     ReducingState<Long> fireTimestamp = ctx.getPartitionedState(fireTimeDesc);
     if (fireTimestamp.get() == null) {
+      // 按当前处理时间 + interval 错峰调度，避免所有活跃窗口对齐到同一整分钟边界集中爆发引发 GC/RocksDB 毛刺。
       long now = ctx.getCurrentProcessingTime();
-      registerNextFireTimestamp(now - (now % interval), ctx, fireTimestamp);
+      registerNextFireTimestamp(now, ctx, fireTimestamp);
     }
     return TriggerResult.CONTINUE;
   }
@@ -101,9 +102,7 @@ public final class SessionSnapshotTrigger<W extends Window> extends Trigger<Obje
 
   @Override
   public void onMerge(W window, OnMergeContext ctx) throws Exception {
-    if (ctx.getCurrentWatermark() < window.maxTimestamp()) {
-      ctx.registerEventTimeTimer(window.maxTimestamp());
-    }
+    // 事件时间定时器由紧随其后的 onElement 统一注册，避免每次窗口合并重复写一次 RocksDB 定时器。
     ctx.mergePartitionedState(fireTimeDesc);
     Long nextFireTimestamp = ctx.getPartitionedState(fireTimeDesc).get();
     if (nextFireTimestamp != null) {

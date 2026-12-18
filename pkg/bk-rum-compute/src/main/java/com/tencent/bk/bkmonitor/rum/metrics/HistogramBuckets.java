@@ -8,12 +8,10 @@
 // specific language governing permissions and limitations under the License.
 package com.tencent.bk.bkmonitor.rum.metrics;
 
-import com.tencent.bk.bkmonitor.rum.metrics.SqlMetricRule.HistogramSpec;
-
 /**
  * 预计算直方图的有限桶上界，按指标单位严格递增。
  *
- * <p>引用同一枚举常量的指标共享边界。只需声明有限上界，+Inf 由 MetricRowMapper 使用有效样本数补齐。
+ * <p>引用同一枚举常量的指标共享边界。只需声明有限上界，{@code +Inf} 在窗口发射时直接使用有效样本数补齐。
  */
 enum HistogramBuckets {
   // API 请求和静态资源加载共用耗时桶。若只调整其中一项，需新增一套桶并切换对应规则。
@@ -69,16 +67,46 @@ enum HistogramBuckets {
 
   // 每个值都是包含等值样本的有限上界，按升序排列。数组长度不含自动补齐的 +Inf 桶。
   private final double[] bounds;
+  // 预格式化的 le 标签文本，避免 1 和 1.0 产生两条时序，也避免发射阶段重复格式化。
+  private final String[] labels;
 
   HistogramBuckets(double... bounds) {
     this.bounds = bounds;
+    this.labels = new String[bounds.length];
+    for (int i = 0; i < bounds.length; i++) {
+      this.labels[i] = formatBound(bounds[i]);
+    }
   }
 
-  HistogramSpec histogram(String metricName, String valueColumn) {
-    return HistogramSpec.of(metricName, valueColumn, bounds);
+  int size() {
+    return bounds.length;
   }
 
-  double[] copyBounds() {
-    return bounds.clone();
+  String label(int index) {
+    return labels[index];
+  }
+
+  /**
+   * 二分定位首个满足 {@code value <= bounds[i]} 的有限桶下标；超过最大有限上界时返回 {@link #size()}（仅计入 {@code +Inf}）。
+   */
+  int bucketIndex(double value) {
+    int lo = 0;
+    int hi = bounds.length;
+    while (lo < hi) {
+      int mid = (lo + hi) >>> 1;
+      if (bounds[mid] < value) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  private static String formatBound(double value) {
+    if (value == Math.rint(value) && value >= Long.MIN_VALUE && value <= Long.MAX_VALUE) {
+      return Long.toString((long) value);
+    }
+    return Double.toString(value);
   }
 }

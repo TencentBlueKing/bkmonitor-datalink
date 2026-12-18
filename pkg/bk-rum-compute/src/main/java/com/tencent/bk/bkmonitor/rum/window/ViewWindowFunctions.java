@@ -6,7 +6,6 @@
 package com.tencent.bk.bkmonitor.rum.window;
 
 import com.tencent.bk.bkmonitor.rum.aggregation.ViewAggregator;
-import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.ViewDocument;
 import com.tencent.bk.bkmonitor.rum.model.ViewInput;
 import com.tencent.bk.bkmonitor.rum.monitoring.QpsMetrics;
@@ -27,8 +26,6 @@ public final class ViewWindowFunctions {
   private ViewWindowFunctions() {}
 
   private static final String VIEW_EMITTED_COUNTS_STATE_NAME = "view-last-emitted-event-counts";
-  private static final MapStateDescriptor<Long, Long> DEFAULT_VIEW_EMITTED_COUNTS =
-      WindowSupport.emittedCountsDescriptor(VIEW_EMITTED_COUNTS_STATE_NAME, WindowSupport.DEFAULT_EMITTED_COUNTS_TTL);
   /** View 窗口增量累加器（全 POJO 字段）。 */
   @Data
   public static class ViewAccumulator {
@@ -187,49 +184,6 @@ public final class ViewWindowFunctions {
     @Override
     public void clear(Context context) throws Exception {
       context.globalState().getMapState(emittedCountsDescriptor).remove(context.window().getStart());
-    }
-  }
-
-  /** 保留向后兼容的全量重放窗口算子（按 windowStart 隔离发射计数与 viewId trim）。 */
-  public static final class ViewSnapshotFunction
-      extends ProcessWindowFunction<RumEvent, ViewDocument, String, TimeWindow> {
-    private static final long serialVersionUID = 1L;
-
-    @Override
-    public void process(
-        String key, Context context, Iterable<RumEvent> events, Collector<ViewDocument> out)
-        throws Exception {
-      ViewDocument summary = new ViewDocument();
-      long windowStart = context.window().getStart();
-      summary.setWindowId(Long.toString(windowStart));
-      long eventCount = 0L;
-      for (RumEvent event : events) {
-        eventCount++;
-        if (summary.getViewId() == null) {
-          summary.setViewId(event.viewId());
-        }
-        ViewAggregator.add(summary, event);
-      }
-      long updatedAt = context.currentProcessingTime();
-      boolean closed = WindowSupport.windowClosed(context);
-      if (closed) {
-        summary.setCloseReason("idle_timeout");
-      }
-      MapState<Long, Long> emittedCounts =
-          context.globalState().getMapState(DEFAULT_VIEW_EMITTED_COUNTS);
-      if (!WindowSupport.shouldEmit(emittedCounts, windowStart, eventCount, closed)) {
-        return;
-      }
-      out.collect(summary.toSummary(updatedAt, closed));
-      emittedCounts.put(windowStart, WindowSupport.EmitCursor.encode(eventCount, closed));
-    }
-
-    @Override
-    public void clear(Context context) throws Exception {
-      context
-          .globalState()
-          .getMapState(DEFAULT_VIEW_EMITTED_COUNTS)
-          .remove(context.window().getStart());
     }
   }
 }

@@ -181,8 +181,8 @@ class AggregationMergeTest {
     ViewDocument left = new ViewDocument();
     ViewDocument right = new ViewDocument();
     long start = 1_700_000_000_000_000L;
-    ViewAggregator.add(left, event("view", start, Map.of("view.started_at", start)));
-    RumEvent earlier = event("view", start - 1_000, Map.of("view.started_at", start - 1_000));
+    ViewAggregator.add(left, event("view", start, Map.of("view.phase", "start")));
+    RumEvent earlier = event("view", start - 1_000, Map.of("view.phase", "start"));
     ViewAggregator.add(left, earlier);
     ViewAggregator.add(right, earlier);
     assertThat(left.getMinStartTime()).isEqualTo(start);

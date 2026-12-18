@@ -51,14 +51,14 @@
 | `resource_count` | `integer` | Resource 事件总数。 |
 | `error_count` | `integer` | 错误类事件数量。 |
 | `request_count` | `integer` | XHR / Fetch 请求数量，即 `resource.type` 为 `xhr` 或 `fetch` 的数量。 |
-| `request_error_count` | `integer` | XHR / Fetch 的错误或超时数量。 |
+| `request_error_count` | `integer` | XHR / Fetch 的错误或超时数量（含 `span_type=error`、`span_name` 含 `error`、`outcome.type` 为 `error`/`timeout` 或 OTel `status.code=2`）。 |
 | `long_task_count` | `integer` | Long Task 事件数量。 |
 | `frustration_count` | `integer` | 挫败行为数量。 |
 | `trace_count` | `integer` | Span Link 数量，不去重。 |
-| `min_start_time` | `long` | 开始时间，单位 µs；View 优先取 `view.started_at`，缺失时取 `view.phase=start` Span 时间；Session 取会话内最早事件时间。 |
+| `min_start_time` | `long` | 开始时间，单位 µs；View 取 `view.phase=start` Span 时间（未收到 start 时为 `null`）；Session 取会话内最早事件时间。 |
 | `max_end_time` | `long` | 聚合对象内最晚事件时间，单位 µs。 |
 | `date` | `date` | 窗口首次事件确定的稳定 UTC 索引日期，格式 `yyyy-MM-dd`；乱序事件可以更新 `min_start_time`，但不会把已输出文档迁移到另一物理索引。 |
-| `duration` | `long` | `max(end_time) - min(start_time)`，单位 µs。 |
+| `duration` | `long` | `max(0, max(end_time) - min(start_time))`，单位 µs；View 缺失 `min_start_time` 时为 `0`。 |
 | `updated_at_ts` | `long` | 本次快照更新时间，单位 µs。 |
 | `close_time` | `long` | 窗口关闭时间；增量快照为 `0`，单位 µs。 |
 | `closed` | `boolean` | 是否为窗口最终快照；View 和 Session 均输出。 |
@@ -66,9 +66,9 @@
 | `window_status` | `keyword` | 窗口状态；活动快照为 `OPEN`，最终快照为 `CLOSED`，由 `closed` 派生。 |
 | `close_reason` | `keyword` | 空闲关闭时为 `idle_timeout`；活动快照为 null。 |
 | `attributes.view.loading_time` | `long` | View 加载耗时，单位 µs；Session 中表示会话内平均 View 加载耗时。 |
-| `web_vitals.lcp` | `long` | LCP 指标，单位 µs；Session 中为会话内最大值。 |
-| `web_vitals.inp` | `long` | INP 指标，单位 µs；Session 中为会话内最大值。 |
-| `web_vitals.cls` | `double` | CLS 指标；Session 中为会话内最大值。 |
+| `web_vitals.lcp` | `long` | LCP 指标，单位 µs；View 与 Session 均取窗口内最大值，缺省为 `0`。 |
+| `web_vitals.inp` | `long` | INP 指标，单位 µs；View 与 Session 均取窗口内最大值，缺省为 `0`。 |
+| `web_vitals.cls` | `double` | CLS 指标；View 与 Session 均取窗口内最大值，缺省为 `0`。 |
 
 ## View 专属字段
 
@@ -76,22 +76,22 @@
 | --- | --- | --- |
 | `attributes.view.id` | `keyword` | 原始 View 业务 ID；与业务、应用组合关联不同 `window_id` 的文档。 |
 | `attributes.view.name` | `keyword` | View 名称。 |
-| `attributes.view.url_template` | `keyword` | 当前 View 的 URL 路径模板，最大长度 2048。 |
+| `attributes.view.url_template` | `keyword` | 当前 View 的 URL 路径模板；默认按 `session.max.string.chars`（512）截断，ES 模板 `ignore_above` 为 2048。 |
 | `attributes.view.loading_type` | `keyword` | View 加载类型，如首次加载或路由切换。 |
-| `attributes.view.previous_url_template` | `keyword` | 前一个 View 的 URL 路径模板，最大长度 2048。 |
+| `attributes.view.previous_url_template` | `keyword` | 前一个 View 的 URL 路径模板；默认按 `session.max.string.chars`（512）截断，ES 模板 `ignore_above` 为 2048。 |
 | `view_loading_time_source` | `keyword` | View 加载耗时来源。 |
 | `end_reason` | `keyword` | SDK 原始 `view.end_reason`，保留上游语义。 |
 | `version` | `long` | View 事件版本号。 |
-| `web_vitals.fcp` | `long` | FCP 指标，单位 µs。 |
-| `web_vitals.ttfb` | `long` | TTFB 指标，单位 µs。 |
+| `web_vitals.fcp` | `long` | FCP 指标，单位 µs；取首个非负值，缺省为 `null`。 |
+| `web_vitals.ttfb` | `long` | TTFB 指标，单位 µs；取首个非负值，缺省为 `null`。 |
 
 ## Session 专属字段
 
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
 | `view_count` | `integer` | Session 内不同 `view.id` 的近似数量，哈希碰撞可能导致低估。 |
-| `enter_url_template` | `keyword` | Session 入口 View 的 URL 模板，最大长度 2048。 |
-| `exit_url_template` | `keyword` | Session 退出 View 的 URL 模板，最大长度 2048。 |
+| `enter_url_template` | `keyword` | Session 入口 View 的 URL 模板；默认按 `session.max.string.chars`（512）截断，ES 模板 `ignore_above` 为 2048。 |
+| `exit_url_template` | `keyword` | Session 退出 View 的 URL 模板；默认按 `session.max.string.chars`（512）截断，ES 模板 `ignore_above` 为 2048。 |
 
 对应模板文件：
 

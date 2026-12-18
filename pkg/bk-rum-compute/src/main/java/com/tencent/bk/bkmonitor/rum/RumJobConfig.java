@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import javax.annotation.Nullable;
 import org.apache.flink.util.ParameterTool;
 
@@ -63,6 +64,7 @@ public final class RumJobConfig {
   private final WatermarkConfig watermark;
   private final WindowConfig window;
   private final int maxStringChars;
+  private final boolean metricsLocalBatchEnabled;
   private final SinkMode sinkMode;
   private final LateSinkMode lateSinkMode;
   private final String lateKafkaBootstrapServers;
@@ -80,6 +82,7 @@ public final class RumJobConfig {
       WatermarkConfig watermark,
       WindowConfig window,
       int maxStringChars,
+      boolean metricsLocalBatchEnabled,
       SinkMode sinkMode,
       LateSinkMode lateSinkMode,
       String lateKafkaBootstrapServers,
@@ -95,6 +98,7 @@ public final class RumJobConfig {
     this.watermark = watermark;
     this.window = window;
     this.maxStringChars = maxStringChars;
+    this.metricsLocalBatchEnabled = metricsLocalBatchEnabled;
     this.sinkMode = sinkMode;
     this.lateSinkMode = lateSinkMode;
     this.lateKafkaBootstrapServers = lateKafkaBootstrapServers;
@@ -160,6 +164,7 @@ public final class RumJobConfig {
                 : null);
 
     int maxStringChars = positiveInt(parameters, "session.max.string.chars", 512);
+    boolean metricsLocalBatchEnabled = parameters.getBoolean("metrics.local-batch.enabled", true);
 
     // 迟到流可以使用独立 Kafka 集群；未配置时回退到主 Source broker 与其认证配置。
     LateSinkMode lateSinkMode = lateSinkMode(parameters.get("late.sink.type", "kafka"));
@@ -191,6 +196,7 @@ public final class RumJobConfig {
             positiveLong(parameters, "session.max-duration.hours", 4L),
             nonNegativeLong(parameters, "session.allowed-lateness.hours", 2L)),
         maxStringChars,
+        metricsLocalBatchEnabled,
         sinkMode(parameters.get("sink.type", "es")),
         lateSinkMode,
         lateBootstrapServers,
@@ -304,25 +310,38 @@ public final class RumJobConfig {
     throw new IllegalArgumentException("late.sink.type must be one of kafka, none, stdout: " + raw);
   }
 
+  private static final String SSL_ENDPOINT_ID_ALGO = "ssl.endpoint.identification.algorithm";
+
   private static boolean hasAnyKafkaAuthParameter(ParameterTool parameters, String prefix) {
-    return parameters.has(prefix + "security.protocol")
+    if (parameters.has(prefix + "security.protocol")
         || parameters.has(prefix + "sasl.mechanism")
         || parameters.has(prefix + "sasl.username")
         || parameters.has(prefix + "sasl.password")
-        || parameters.has(prefix + "sasl.jaas.config");
+        || parameters.has(prefix + "sasl.jaas.config")) {
+      return true;
+    }
+    String sslPrefix = prefix + "ssl.";
+    for (String key : parameters.toMap().keySet()) {
+      if (key.startsWith(sslPrefix)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
-   * 解析 Kafka 安全协议与 SASL 认证配置。
+   * 解析 Kafka 安全协议、SASL 认证与 SSL 证书参数。
    *
-   * <p>支持两种方式：
+   * <p>支持：
    *
    * <ul>
-   *   <li>简化方式：{@code <prefix>sasl.username} + {@code <prefix>sasl.password}，配合 {@code
+   *   <li>简化 SASL：{@code <prefix>sasl.username} + {@code <prefix>sasl.password}，配合 {@code
    *       <prefix>sasl.mechanism}（默认 {@code PLAIN}，也支持 {@code SCRAM-SHA-256} / {@code
    *       SCRAM-SHA-512}）自动拼装 {@code sasl.jaas.config}；
-   *   <li>完整方式：直接提供 {@code <prefix>sasl.jaas.config} 与 {@code <prefix>sasl.mechanism}（适用于
-   *       Kerberos / 自定义 LoginModule）。
+   *   <li>完整 SASL：直接提供 {@code <prefix>sasl.jaas.config} 与 {@code <prefix>sasl.mechanism}（适用于
+   *       Kerberos / 自定义 LoginModule）；
+   *   <li>SSL 透传：所有 {@code <prefix>ssl.*} 参数自动剥离前缀后透传给 Kafka 客户端（支持 {@code
+   *       ssl.endpoint.identification.algorithm=""} 显式置空关闭主机名校验）。
    * </ul>
    */
   private static KafkaAuthConfig parseKafkaAuth(ParameterTool parameters, String prefix) {
@@ -331,15 +350,25 @@ public final class RumJobConfig {
     String username = trimToNull(parameters.get(prefix + "sasl.username", null));
     String password = trimToNull(parameters.get(prefix + "sasl.password", null));
     String jaasConfig = trimToNull(parameters.get(prefix + "sasl.jaas.config", null));
+    Map<String, String> sslProps = extractSslProperties(parameters, prefix);
 
     boolean hasSaslParams =
         rawMechanism != null || username != null || password != null || jaasConfig != null;
-    if (rawProtocol == null && !hasSaslParams) {
+    boolean hasSslParams = !sslProps.isEmpty();
+    if (rawProtocol == null && !hasSaslParams && !hasSslParams) {
       return KafkaAuthConfig.none();
     }
 
-    String securityProtocol =
-        rawProtocol == null ? "SASL_PLAINTEXT" : rawProtocol.toUpperCase(Locale.ROOT);
+    String securityProtocol;
+    if (rawProtocol != null) {
+      securityProtocol = rawProtocol.toUpperCase(Locale.ROOT);
+    } else if (hasSaslParams && hasSslParams) {
+      securityProtocol = "SASL_SSL";
+    } else if (hasSaslParams) {
+      securityProtocol = "SASL_PLAINTEXT";
+    } else {
+      securityProtocol = "SSL";
+    }
     if (!"PLAINTEXT".equals(securityProtocol)
         && !"SSL".equals(securityProtocol)
         && !"SASL_PLAINTEXT".equals(securityProtocol)
@@ -348,6 +377,16 @@ public final class RumJobConfig {
           prefix
               + "security.protocol must be one of PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL: "
               + rawProtocol);
+    }
+
+    boolean isSslProtocol = "SSL".equals(securityProtocol) || "SASL_SSL".equals(securityProtocol);
+    if (hasSslParams && !isSslProtocol) {
+      throw new IllegalArgumentException(
+          prefix
+              + "ssl.* parameters require "
+              + prefix
+              + "security.protocol to be SSL or SASL_SSL, got: "
+              + securityProtocol);
     }
 
     boolean isSaslProtocol =
@@ -361,7 +400,7 @@ public final class RumJobConfig {
                 + "security.protocol to be SASL_PLAINTEXT or SASL_SSL, got: "
                 + securityProtocol);
       }
-      return new KafkaAuthConfig(securityProtocol, null, null);
+      return new KafkaAuthConfig(securityProtocol, null, null, sslProps);
     }
 
     if (jaasConfig != null && (username != null || password != null)) {
@@ -397,7 +436,30 @@ public final class RumJobConfig {
       }
       resolvedJaasConfig = buildJaasConfig(prefix, mechanism, username, password);
     }
-    return new KafkaAuthConfig(securityProtocol, mechanism, resolvedJaasConfig);
+    return new KafkaAuthConfig(securityProtocol, mechanism, resolvedJaasConfig, sslProps);
+  }
+
+  private static Map<String, String> extractSslProperties(
+      ParameterTool parameters, String prefix) {
+    String sslPrefix = prefix + "ssl.";
+    Map<String, String> sslProps = new TreeMap<>();
+    for (Map.Entry<String, String> entry : parameters.toMap().entrySet()) {
+      String fullKey = entry.getKey();
+      if (!fullKey.startsWith(sslPrefix) || fullKey.length() <= sslPrefix.length()) {
+        continue;
+      }
+      String clientKey = fullKey.substring(prefix.length());
+      String rawValue = entry.getValue();
+      if (SSL_ENDPOINT_ID_ALGO.equals(clientKey)) {
+        sslProps.put(clientKey, rawValue == null ? "" : rawValue.trim());
+        continue;
+      }
+      String trimmed = trimToNull(rawValue);
+      if (trimmed != null) {
+        sslProps.put(clientKey, trimmed);
+      }
+    }
+    return sslProps.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(sslProps);
   }
 
   private static String buildJaasConfig(
@@ -546,6 +608,11 @@ public final class RumJobConfig {
 
   public int maxStringChars() {
     return maxStringChars;
+  }
+
+  /** 是否在 API/静态资源/错误 1 分钟指标窗口前启用 Local MiniBatch 预聚合（默认 {@code true}）。 */
+  public boolean metricsLocalBatchEnabled() {
+    return metricsLocalBatchEnabled;
   }
 
   public SinkMode sinkMode() {
@@ -718,21 +785,25 @@ public final class RumJobConfig {
     }
   }
 
-  /** Kafka 安全协议与 SASL 认证参数；未启用时 {@link #toClientProperties()} 返回空 Map。 */
+  /** Kafka 安全协议、SASL 认证与 SSL 参数；未启用时 {@link #toClientProperties()} 返回空 Map。 */
   public static final class KafkaAuthConfig {
-    private static final KafkaAuthConfig NONE = new KafkaAuthConfig(null, null, null);
+    private static final KafkaAuthConfig NONE =
+        new KafkaAuthConfig(null, null, null, Collections.emptyMap());
 
     @Nullable private final String securityProtocol;
     @Nullable private final String saslMechanism;
     @Nullable private final String saslJaasConfig;
+    private final Map<String, String> sslProperties;
 
     private KafkaAuthConfig(
         @Nullable String securityProtocol,
         @Nullable String saslMechanism,
-        @Nullable String saslJaasConfig) {
+        @Nullable String saslJaasConfig,
+        Map<String, String> sslProperties) {
       this.securityProtocol = securityProtocol;
       this.saslMechanism = saslMechanism;
       this.saslJaasConfig = saslJaasConfig;
+      this.sslProperties = sslProperties;
     }
 
     public static KafkaAuthConfig none() {
@@ -754,6 +825,10 @@ public final class RumJobConfig {
       return saslJaasConfig;
     }
 
+    public Map<String, String> sslProperties() {
+      return sslProperties;
+    }
+
     public boolean isEnabled() {
       return securityProtocol != null;
     }
@@ -769,6 +844,9 @@ public final class RumJobConfig {
       }
       if (saslJaasConfig != null) {
         props.put("sasl.jaas.config", saslJaasConfig);
+      }
+      if (!sslProperties.isEmpty()) {
+        props.putAll(sslProperties);
       }
       return Collections.unmodifiableMap(props);
     }
@@ -866,7 +944,7 @@ public final class RumJobConfig {
     }
   }
 
-  /** SQL 指标分支写入 Prometheus Remote Write 1.0（Protobuf + Snappy）的配置。 */
+  /** 指标分支写入 Prometheus Remote Write 1.0（Protobuf + Snappy）的配置。 */
   public static final class VictoriaMetricsConfig {
     private final String url;
     @Nullable private final String resultTableId;

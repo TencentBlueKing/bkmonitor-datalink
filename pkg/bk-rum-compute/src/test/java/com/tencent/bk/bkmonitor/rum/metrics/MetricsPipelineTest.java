@@ -17,6 +17,7 @@ import com.tencent.bk.bkmonitor.rum.model.OutcomeInput;
 import com.tencent.bk.bkmonitor.rum.model.Resource;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
+import com.tencent.bk.bkmonitor.rum.model.ViewExperienceInput;
 import com.tencent.bk.bkmonitor.rum.model.SpanStatus;
 import com.tencent.bk.bkmonitor.rum.util.TimeUtils;
 import java.time.Duration;
@@ -41,7 +42,7 @@ class MetricsPipelineTest {
 
   @Test
   void keepsCommonLabelsInPublishedOrder() {
-    assertThat(SqlMetricRule.COMMON_LABELS).containsExactlyElementsOf(commonLabels().keySet());
+    assertThat(MetricWindowFunctions.COMMON_LABELS).containsExactlyElementsOf(commonLabels().keySet());
   }
 
   @Test
@@ -233,27 +234,29 @@ class MetricsPipelineTest {
 
       MetricInputEvent resourceEvent = new MetricInputEvent();
       resourceEvent.setSpanType("resource");
+      resourceEvent.setResourceType(MetricInputEvent.RESOURCE_TYPE_API);
       MetricInputEvent errorEvent = new MetricInputEvent();
       errorEvent.setSpanType("error");
 
-      // 首次到达通过，同分钟同 key 重复到达被拦截，且不注册任何 EventTime Timer。
+      // 首次到达通过并按域路由，同分钟同 key 重复到达被拦截，且不注册任何 EventTime Timer。
       harness.processElement(Tuple2.of("0:100|app|t1|s1", resourceEvent), 10_000L);
       harness.processElement(Tuple2.of("0:100|app|t1|s1", resourceEvent), 10_000L);
       harness.processElement(Tuple2.of("0:error:100|app|t2|s2", errorEvent), 20_000L);
       harness.processElement(Tuple2.of("0:error:100|app|t2|s2", errorEvent), 20_000L);
       assertThat(harness.numEventTimeTimers()).isZero();
-      assertThat(harness.extractOutputValues()).hasSize(2);
+      assertThat(harness.extractOutputValues()).hasSize(1);
+      assertThat(harness.getSideOutput(MetricsPipeline.ERROR_DEDUP)).hasSize(1);
 
       // 水位线已越过该分钟末端时直接丢弃迟到事件。
       harness.processWatermark(60_000L);
       harness.processElement(Tuple2.of("0:100|app|t3|s3", resourceEvent), 30_000L);
-      assertThat(harness.extractOutputValues()).hasSize(2);
+      assertThat(harness.extractOutputValues()).hasSize(1);
 
       // 超过 State TTL 后状态自动失效，同 key 可再次通过。
       harness.setStateTtlProcessingTime(
           1_000L + MetricsPipeline.DeduplicateMetrics.STATE_TTL.toMillis() + 1L);
       harness.processElement(Tuple2.of("0:100|app|t1|s1", resourceEvent), 70_000L);
-      assertThat(harness.extractOutputValues()).hasSize(3);
+      assertThat(harness.extractOutputValues()).hasSize(2);
       assertThat(harness.numEventTimeTimers()).isZero();
     }
   }
@@ -411,7 +414,6 @@ class MetricsPipelineTest {
     RumEvent snapshot = pageEvent(120_000L, "view-a", "end");
     Map<String, Object> attrs = snapshot.getSpan().getAttributes();
     attrs.put("view.loading_type", "initial_load");
-    attrs.put("view.started_at", 59_000L);
     attrs.put("timing.start_time", 59_000L);
     attrs.put("timing.domain_lookup_start", 59_005L);
     attrs.put("timing.domain_lookup_end", 59_015L);
@@ -435,7 +437,6 @@ class MetricsPipelineTest {
     RumEvent route = pageEvent(65_000L, "view-b", "start");
     route.getSpan().getAttributes().putAll(attrs);
     route.getSpan().getAttributes().put("view.id", "view-b");
-    route.getSpan().getAttributes().put("view.started_at", 65_000L);
     route.getSpan().getAttributes().put("view.phase", "start");
     route.getSpan().getAttributes().put("view.loading_type", "route_change");
     DataStream<RumEvent> input =
@@ -522,6 +523,72 @@ class MetricsPipelineTest {
                     && "page_stable".equals(s.getLabels().get("load_phase")))
         .extracting(MetricSample::getValue)
         .containsExactly(1.0);
+  }
+
+  @Test
+  void viewExperienceFinalizesEarlyOnEndAndCapsIdleOrLongLivedViews() throws Exception {
+    long endGraceMs = MetricsPipeline.DEFAULT_EXPERIENCE_END_GRACE.toMillis();
+    long idleTimeoutMs = MetricsPipeline.DEFAULT_EXPERIENCE_IDLE_TIMEOUT.toMillis();
+    long maxWaitMs = MetricsPipeline.DEFAULT_EXPERIENCE_MAX_WAIT.toMillis();
+    try (KeyedOneInputStreamOperatorTestHarness<String, ViewExperienceInput, ViewExperienceState>
+        harness =
+            new KeyedOneInputStreamOperatorTestHarness<>(
+                new KeyedProcessOperator<>(
+                    new ViewExperienceFunction(endGraceMs, idleTimeoutMs, maxWaitMs)),
+                ViewExperienceInput::getEntityKey,
+                Types.STRING)) {
+      harness.open();
+
+      // 1. 收到 view.phase=end 后仅等 1m 宽限即发射并清状态（期间仍接收乱序 vital）。
+      RumEvent endViewStart = pageEvent(10_000L, "view-end", "start");
+      RumEvent endViewEnd = pageEvent(20_000L, "view-end", "end");
+      RumEvent endViewVital = vital(25_000L, "lcp", 1500);
+      endViewVital.getSpan().getAttributes().put("view.id", "view-end");
+      harness.processElement(toExperienceInput(endViewStart), 10_000L);
+      harness.processElement(toExperienceInput(endViewEnd), 20_000L);
+      harness.processElement(toExperienceInput(endViewVital), 25_000L);
+
+      harness.processWatermark(20_000L + endGraceMs - 1);
+      assertThat(harness.extractOutputValues()).isEmpty();
+      harness.processWatermark(20_000L + endGraceMs);
+      assertThat(harness.extractOutputValues()).hasSize(1);
+      assertThat(harness.extractOutputValues().get(0).vitals[0]).isEqualTo(1.5);
+      assertThat(harness.numEventTimeTimers()).isZero();
+
+      // 2. 未收到 end 时，空闲 15m 后自动发射并清状态。
+      long base = 100_000L;
+      RumEvent idleVital = vital(base, "lcp", 900);
+      idleVital.getSpan().getAttributes().put("view.id", "view-idle");
+      harness.processElement(toExperienceInput(idleVital), base);
+      harness.processWatermark(base + idleTimeoutMs - 1);
+      assertThat(harness.extractOutputValues()).hasSize(1);
+      harness.processWatermark(base + idleTimeoutMs);
+      assertThat(harness.extractOutputValues()).hasSize(2);
+      assertThat(harness.numEventTimeTimers()).isZero();
+
+      // 3. 持续活跃且无 end 时，到达开始分钟 + 30m 上限强制发射并清状态。
+      long longBase = 2_000_000L;
+      long longMinuteEnd = (longBase / 60_000L + 1) * 60_000L;
+      RumEvent longStart = pageEvent(longBase, "view-long", "start");
+      RumEvent longVital1 = vital(longBase + 10 * 60_000L, "lcp", 1100);
+      longVital1.getSpan().getAttributes().put("view.id", "view-long");
+      RumEvent longVital2 = vital(longBase + 22 * 60_000L, "lcp", 2200);
+      longVital2.getSpan().getAttributes().put("view.id", "view-long");
+      harness.processElement(toExperienceInput(longStart), longBase);
+      harness.processElement(toExperienceInput(longVital1), longBase + 10 * 60_000L);
+      harness.processElement(toExperienceInput(longVital2), longBase + 22 * 60_000L);
+
+      harness.processWatermark(longMinuteEnd + maxWaitMs - 2);
+      assertThat(harness.extractOutputValues()).hasSize(2);
+      harness.processWatermark(longMinuteEnd + maxWaitMs - 1);
+      assertThat(harness.extractOutputValues()).hasSize(3);
+      assertThat(harness.extractOutputValues().get(2).vitals[0]).isEqualTo(2.2);
+      assertThat(harness.numEventTimeTimers()).isZero();
+    }
+  }
+
+  private static ViewExperienceInput toExperienceInput(RumEvent event) {
+    return ViewExperienceInput.from(event, VisitOutcomeFunction.Scope.VIEW.key(event), 512);
   }
 
   private static RumEvent vital(long ms, String metric, double value) {

@@ -32,7 +32,7 @@ entityKey = bkBizId + ":" + appName.length() + ":" + appName
 _id       = hex_lowercase(SHA-256(UTF-8(entityKey))) + ":" + window_id
 ```
 
-`entityId` 为 Session ID 或 View ID。长度按 Java `String.length()` 计算，编码由 `RumEntityKey` 实现，身份字段不修剪或截断。
+`entityId` 为 Session ID 或 View ID。长度按 Java `String.length()` 计算，编码由 `RumEntityKey` 实现，编码本身不做修剪或截断（`session.id` 保留原值，`view.id` 在入口读取时已去除首尾空白）。
 
 `window_id` 取累加器收到的第一条事件的时间（毫秒），随状态保存。更早的事件乱序到达时不改写 ID。窗口合并保留先创建的累加器的 ID。该字段不参与分组或分表。
 

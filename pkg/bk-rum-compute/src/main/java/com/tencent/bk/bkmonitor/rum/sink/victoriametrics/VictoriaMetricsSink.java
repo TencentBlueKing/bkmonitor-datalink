@@ -27,9 +27,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.TreeMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 import javax.annotation.Nullable;
@@ -148,14 +146,50 @@ public final class VictoriaMetricsSink implements Sink<MetricSample> {
       return null;
     }
 
-    TreeMap<String, String> sortedLabels =
-        collectValidLabels(sample, metricName, resultTableId, maxTagLength, truncatedTagsCounter);
+    String[] rawNames = sample.getLabelNames();
+    String[] rawValues = sample.getLabelValues();
+    int rawCount =
+        rawNames == null || rawValues == null ? 0 : Math.min(rawNames.length, rawValues.length);
+    boolean hasResultTableId = resultTableId != null && !resultTableId.isEmpty();
+    int maxLabels = rawCount + (hasResultTableId ? 2 : 1);
 
+    String[] sortedNames = new String[maxLabels];
+    String[] sortedValues = new String[maxLabels];
+    int labelCount = 0;
+
+    for (int i = 0; i < rawCount; i++) {
+      labelCount =
+          insertSortedLabel(
+              sortedNames,
+              sortedValues,
+              labelCount,
+              rawNames[i],
+              rawValues[i],
+              maxTagLength,
+              truncatedTagsCounter);
+    }
+    if (hasResultTableId) {
+      labelCount =
+          insertSortedLabel(
+              sortedNames,
+              sortedValues,
+              labelCount,
+              RESULT_TABLE_ID_TAG,
+              resultTableId,
+              maxTagLength,
+              truncatedTagsCounter);
+    }
+    // 始终以样本指标名作为 __name__，防止外部标签意外覆盖。
+    labelCount =
+        insertSortedLabelUnchecked(sortedNames, sortedValues, labelCount, METRIC_NAME_LABEL, metricName);
+
+    int[] labelSizes = new int[labelCount];
     int tsBodySize = 0;
-    for (Map.Entry<String, String> entry : sortedLabels.entrySet()) {
+    for (int i = 0; i < labelCount; i++) {
       int labelSize =
-          CodedOutputStream.computeStringSize(FIELD_LABEL_NAME, entry.getKey())
-              + CodedOutputStream.computeStringSize(FIELD_LABEL_VALUE, entry.getValue());
+          CodedOutputStream.computeStringSize(FIELD_LABEL_NAME, sortedNames[i])
+              + CodedOutputStream.computeStringSize(FIELD_LABEL_VALUE, sortedValues[i]);
+      labelSizes[i] = labelSize;
       tsBodySize +=
           CodedOutputStream.computeTagSize(FIELD_TIMESERIES_LABELS)
               + CodedOutputStream.computeUInt32SizeNoTag(labelSize)
@@ -181,14 +215,11 @@ public final class VictoriaMetricsSink implements Sink<MetricSample> {
     out.writeTag(FIELD_WRITE_REQUEST_TIMESERIES, WireFormat.WIRETYPE_LENGTH_DELIMITED);
     out.writeUInt32NoTag(tsBodySize);
 
-    for (Map.Entry<String, String> entry : sortedLabels.entrySet()) {
-      int labelSize =
-          CodedOutputStream.computeStringSize(FIELD_LABEL_NAME, entry.getKey())
-              + CodedOutputStream.computeStringSize(FIELD_LABEL_VALUE, entry.getValue());
+    for (int i = 0; i < labelCount; i++) {
       out.writeTag(FIELD_TIMESERIES_LABELS, WireFormat.WIRETYPE_LENGTH_DELIMITED);
-      out.writeUInt32NoTag(labelSize);
-      out.writeString(FIELD_LABEL_NAME, entry.getKey());
-      out.writeString(FIELD_LABEL_VALUE, entry.getValue());
+      out.writeUInt32NoTag(labelSizes[i]);
+      out.writeString(FIELD_LABEL_NAME, sortedNames[i]);
+      out.writeString(FIELD_LABEL_VALUE, sortedValues[i]);
     }
 
     out.writeTag(FIELD_TIMESERIES_SAMPLES, WireFormat.WIRETYPE_LENGTH_DELIMITED);
@@ -215,39 +246,36 @@ public final class VictoriaMetricsSink implements Sink<MetricSample> {
     return Snappy.compress(rawProto);
   }
 
-  private static TreeMap<String, String> collectValidLabels(
-      MetricSample sample,
-      String metricName,
-      @Nullable String resultTableId,
-      int maxTagLength,
-      @Nullable Counter truncatedTagsCounter) {
-    TreeMap<String, String> sortedLabels = new TreeMap<>();
-    Map<String, String> labels = sample.getLabels();
-    if (labels != null) {
-      for (Map.Entry<String, String> entry : labels.entrySet()) {
-        putValidLabel(
-            sortedLabels, entry.getKey(), entry.getValue(), maxTagLength, truncatedTagsCounter);
-      }
-    }
-    if (resultTableId != null && !resultTableId.isEmpty()) {
-      putValidLabel(
-          sortedLabels, RESULT_TABLE_ID_TAG, resultTableId, maxTagLength, truncatedTagsCounter);
-    }
-    // 始终以样本指标名作为 __name__，防止外部标签意外覆盖。
-    sortedLabels.put(METRIC_NAME_LABEL, metricName);
-    return sortedLabels;
-  }
-
-  private static void putValidLabel(
-      TreeMap<String, String> target,
+  private static int insertSortedLabel(
+      String[] names,
+      String[] values,
+      int count,
       @Nullable String key,
       @Nullable String rawValue,
       int maxTagLength,
       @Nullable Counter truncatedTagsCounter) {
     if (rawValue == null || rawValue.isEmpty() || !isValidLabelName(key)) {
-      return;
+      return count;
     }
-    target.put(key, truncateValue(rawValue, maxTagLength, truncatedTagsCounter));
+    String value = truncateValue(rawValue, maxTagLength, truncatedTagsCounter);
+    return insertSortedLabelUnchecked(names, values, count, key, value);
+  }
+
+  private static int insertSortedLabelUnchecked(
+      String[] names, String[] values, int count, String key, String value) {
+    int pos = Arrays.binarySearch(names, 0, count, key);
+    if (pos >= 0) {
+      values[pos] = value;
+      return count;
+    }
+    int insertAt = -pos - 1;
+    if (insertAt < count) {
+      System.arraycopy(names, insertAt, names, insertAt + 1, count - insertAt);
+      System.arraycopy(values, insertAt, values, insertAt + 1, count - insertAt);
+    }
+    names[insertAt] = key;
+    values[insertAt] = value;
+    return count + 1;
   }
 
   private static String truncateValue(

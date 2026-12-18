@@ -51,6 +51,50 @@ public class OutcomeInput {
   private String userExt3 = "";
   private String urlTemplate = "";
 
+  /** 复用已提取的公共维度构造访问结果输入，避免同条事件重复解析 Resource 与 attributes。 */
+  public static OutcomeInput fromCommon(
+      RumEvent event,
+      String entityKey,
+      String scopeSpanType,
+      String phaseKey,
+      boolean acceptRotate,
+      String normalizedSpanType,
+      MetricInputEvent common) {
+    OutcomeInput input = new OutcomeInput();
+    input.entityKey = entityKey;
+    input.eventTimeMs = event.getEventTime() / TimeUtils.US_TO_MS;
+
+    Span span = event.getSpan();
+    Map<String, Object> attrs = span == null ? null : span.getAttributes();
+    String phase =
+        scopeSpanType.equals(normalizedSpanType)
+            ? SpanAttributes.getAttributeStringTrimmed(attrs, phaseKey)
+            : null;
+    input.error = "error".equals(normalizedSpanType);
+    input.start = "start".equals(phase) || (acceptRotate && "rotate".equals(phase));
+    input.end = "end".equals(phase);
+
+    input.bkBizId = common.getBkBizId();
+    input.appName = common.getAppName();
+    input.serviceName = common.getServiceName();
+    input.serviceVersion = common.getServiceVersion();
+    input.envName = common.getEnvName();
+    input.sdkName = common.getSdkName();
+    input.sdkVersion = common.getSdkVersion();
+    input.sdkLanguage = common.getSdkLanguage();
+    input.deviceType = common.getDeviceType();
+    input.userAgentName = common.getUserAgentName();
+    input.userAgentVersion = common.getUserAgentVersion();
+    input.userAgentOsName = common.getUserAgentOsName();
+    input.networkConnectionType = common.getNetworkConnectionType();
+    input.networkEffectiveType = common.getNetworkEffectiveType();
+    input.userExt1 = common.getUserExt1();
+    input.userExt2 = common.getUserExt2();
+    input.userExt3 = common.getUserExt3();
+    input.urlTemplate = common.getUrlTemplate();
+    return input;
+  }
+
   /**
    * 从只读 {@link RumEvent} 投影为访问结果输入。
    *
@@ -83,29 +127,60 @@ public class OutcomeInput {
     input.start = "start".equals(phase) || (acceptRotate && "rotate".equals(phase));
     input.end = "end".equals(phase);
 
-    MetricInputEvent labels = MetricInputEvent.commonLabels(event, maxChars);
-    input.bkBizId = labels.getBkBizId();
-    input.appName = labels.getAppName();
-    input.serviceName = labels.getServiceName();
-    input.serviceVersion = labels.getServiceVersion();
-    input.envName = labels.getEnvName();
-    input.sdkName = labels.getSdkName();
-    input.sdkVersion = labels.getSdkVersion();
-    input.sdkLanguage = labels.getSdkLanguage();
-    input.deviceType = labels.getDeviceType();
-    input.userAgentName = labels.getUserAgentName();
-    input.userAgentVersion = labels.getUserAgentVersion();
-    input.userAgentOsName = labels.getUserAgentOsName();
-    input.networkConnectionType = labels.getNetworkConnectionType();
-    input.networkEffectiveType = labels.getNetworkEffectiveType();
-    input.userExt1 = labels.getUserExt1();
-    input.userExt2 = labels.getUserExt2();
-    input.userExt3 = labels.getUserExt3();
-    input.urlTemplate = labels.getUrlTemplate();
+    Resource resource =
+        event.getResource() != null
+            ? event.getResource()
+            : (span != null ? span.getResource() : null);
+    if (span != null) {
+      input.bkBizId = span.getBkBizId();
+      input.appName = span.getAppName() == null ? "" : span.getAppName().trim();
+    }
+    if (resource != null) {
+      input.serviceName = MetricInputEvent.boundTrimmed(resource.getServiceName(), maxChars);
+      input.serviceVersion = MetricInputEvent.boundTrimmed(resource.getServiceVersion(), maxChars);
+      input.envName =
+          MetricInputEvent.boundTrimmed(resource.getDeploymentEnvironmentName(), maxChars);
+      input.sdkName = MetricInputEvent.boundTrimmed(resource.getTelemetrySdkName(), maxChars);
+      input.sdkVersion = MetricInputEvent.boundTrimmed(resource.getTelemetrySdkVersion(), maxChars);
+      input.sdkLanguage =
+          MetricInputEvent.boundTrimmed(resource.getTelemetrySdkLanguage(), maxChars);
+      input.deviceType = MetricInputEvent.boundTrimmed(resource.getDeviceType(), maxChars);
+      input.userAgentName = MetricInputEvent.boundTrimmed(resource.getUserAgentName(), maxChars);
+      input.userAgentVersion =
+          MetricInputEvent.boundTrimmed(resource.getUserAgentVersion(), maxChars);
+      input.userAgentOsName =
+          MetricInputEvent.boundTrimmed(resource.getUserAgentOsName(), maxChars);
+    }
+    if (attrs != null && !attrs.isEmpty()) {
+      input.networkConnectionType =
+          MetricInputEvent.boundTrimmed(
+              firstNonEmpty(attrs, "network.connection.type", "network.connection_type"), maxChars);
+      input.networkEffectiveType =
+          MetricInputEvent.boundTrimmed(
+              firstNonEmpty(attrs, "network.effective_type", "network.effective.type"), maxChars);
+      input.userExt1 =
+          MetricInputEvent.boundTrimmed(firstNonEmpty(attrs, "user.ext1", "user_ext1"), maxChars);
+      input.userExt2 =
+          MetricInputEvent.boundTrimmed(firstNonEmpty(attrs, "user.ext2", "user_ext2"), maxChars);
+      input.userExt3 =
+          MetricInputEvent.boundTrimmed(firstNonEmpty(attrs, "user.ext3", "user_ext3"), maxChars);
+      input.urlTemplate =
+          MetricInputEvent.boundTrimmed(
+              firstNonEmpty(attrs, "view.url_template", "url_template"), maxChars);
+    }
     return input;
   }
 
-  /** 构造独立的 {@link MetricInputEvent} 公共维度副本，供状态持久化与下游 SQL 发射使用。 */
+  @Nullable
+  private static String firstNonEmpty(Map<String, Object> attrs, String primary, String fallback) {
+    String value = SpanAttributes.getAttributeStringTrimmed(attrs, primary);
+    if (value != null && !value.isEmpty()) {
+      return value;
+    }
+    return SpanAttributes.getAttributeStringTrimmed(attrs, fallback);
+  }
+
+  /** 构造独立的 {@link MetricInputEvent} 公共维度副本，供状态持久化与下游窗口聚合使用。 */
   public MetricInputEvent toCommonLabels() {
     MetricInputEvent labels = new MetricInputEvent();
     labels.setBkBizId(bkBizId);

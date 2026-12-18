@@ -95,7 +95,7 @@ class RumJobTopologyTest {
     assertThat(plan.contains("session-window(15m-idle,4h-max,2h-late)")).isTrue();
     assertThat(plan.contains("view-window(15m-idle,4h-max,2h-late)")).isTrue();
     assertThat(plan.contains("rum-events-source")).isTrue();
-    assertThat(plan.contains("late-events-kafka-sink")).isFalse();
+    assertThat(plan.contains("session-audit-kafka-sink")).isFalse();
   }
 
   @Test
@@ -394,6 +394,54 @@ class RumJobTopologyTest {
     newlineInPassword.put("kafka.sasl.password", "bad\npass");
     assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(newlineInPassword)))
         .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> plaintextWithSsl = requiredParameters();
+    plaintextWithSsl.put("kafka.security.protocol", "PLAINTEXT");
+    plaintextWithSsl.put("kafka.ssl.truststore.location", "/etc/kafka/truststore.jks");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(plaintextWithSsl)))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    Map<String, String> saslPlaintextWithSsl = requiredParameters();
+    saslPlaintextWithSsl.put("kafka.security.protocol", "SASL_PLAINTEXT");
+    saslPlaintextWithSsl.put("kafka.sasl.username", "alice");
+    saslPlaintextWithSsl.put("kafka.sasl.password", "secret");
+    saslPlaintextWithSsl.put("kafka.ssl.truststore.location", "/etc/kafka/truststore.jks");
+    assertThatThrownBy(() -> RumJobConfig.from(ParameterTool.fromMap(saslPlaintextWithSsl)))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void passesKafkaSslAndSaslSslPropertiesToSourceAndAuditSink() {
+    Map<String, String> sslOnly = requiredParameters();
+    sslOnly.put("kafka.ssl.truststore.location", "/etc/kafka/truststore.jks");
+    sslOnly.put("kafka.ssl.truststore.password", "changeit");
+    sslOnly.put("kafka.ssl.endpoint.identification.algorithm", "");
+    RumJobConfig sslConfig = RumJobConfig.from(ParameterTool.fromMap(sslOnly));
+    assertThat(sslConfig.kafka().auth().toClientProperties())
+        .containsEntry("security.protocol", "SSL")
+        .containsEntry("ssl.truststore.location", "/etc/kafka/truststore.jks")
+        .containsEntry("ssl.truststore.password", "changeit")
+        .containsEntry("ssl.endpoint.identification.algorithm", "");
+    assertThat(sslConfig.lateKafkaAuth().toClientProperties())
+        .isEqualTo(sslConfig.kafka().auth().toClientProperties());
+
+    Map<String, String> saslSsl = requiredParameters();
+    saslSsl.put("kafka.sasl.username", "alice");
+    saslSsl.put("kafka.sasl.password", "secret");
+    saslSsl.put("kafka.ssl.truststore.location", "/etc/kafka/ca.pem");
+    saslSsl.put("kafka.ssl.truststore.type", "PEM");
+    saslSsl.put("late.kafka.bootstrap.servers", "audit-kafka:9093");
+    saslSsl.put("late.kafka.ssl.truststore.location", "/etc/audit/ca.pem");
+    RumJobConfig saslSslConfig = RumJobConfig.from(ParameterTool.fromMap(saslSsl));
+    assertThat(saslSslConfig.kafka().auth().toClientProperties())
+        .containsEntry("security.protocol", "SASL_SSL")
+        .containsEntry("sasl.mechanism", "PLAIN")
+        .containsEntry("ssl.truststore.location", "/etc/kafka/ca.pem")
+        .containsEntry("ssl.truststore.type", "PEM");
+    assertThat(saslSslConfig.lateKafkaAuth().toClientProperties())
+        .containsEntry("security.protocol", "SSL")
+        .containsEntry("ssl.truststore.location", "/etc/audit/ca.pem")
+        .doesNotContainKey("sasl.mechanism");
   }
 
   @Test
@@ -405,8 +453,11 @@ class RumJobTopologyTest {
     RumJobTopology.build(stdoutEnv, RumJobConfig.from(ParameterTool.fromMap(stdoutValues)));
 
     String stdoutPlan = stdoutEnv.getExecutionPlan();
-    assertThat(stdoutPlan).contains("metrics-1m-tumble-api-requests");
-    assertThat(stdoutPlan).contains("metrics-1m-tumble-static-assets");
+    assertThat(stdoutPlan).contains("metrics-1m-window-api-requests");
+    assertThat(stdoutPlan).contains("metrics-1m-window-static-assets");
+    assertThat(stdoutPlan).contains("metrics-collect-web-vitals-and-load-phases");
+    assertThat(stdoutPlan).contains("metrics-1m-window-web-vitals");
+    assertThat(stdoutPlan).contains("metrics-1m-window-page-load-phases");
     assertThat(stdoutPlan).doesNotContain("metrics-remote-write-sink");
     assertThat(stdoutPlan).doesNotContain("metrics-watermark");
 
@@ -422,8 +473,8 @@ class RumJobTopologyTest {
     RumJobTopology.build(esEnv, esConfig);
     String esPlan = esEnv.getExecutionPlan();
     assertThat(esPlan).contains("metrics-watermark");
-    assertThat(esPlan).contains("metrics-1m-tumble-api-requests");
-    assertThat(esPlan).contains("metrics-1m-tumble-static-assets");
+    assertThat(esPlan).contains("metrics-1m-window-api-requests");
+    assertThat(esPlan).contains("metrics-1m-window-static-assets");
     assertThat(esPlan).contains("metrics-remote-write-sink");
 
     Map<String, String> badMetricsWatermark = requiredParameters();

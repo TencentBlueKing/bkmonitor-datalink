@@ -4,7 +4,7 @@
 
 - Maven。
 - JDK 21 toolchain；编译目标为 Java 11。
-- 运行时使用 Flink 2.2.1、Kafka 和 Elasticsearch 7.x。
+- 运行时使用 Flink 2.2.1、Kafka、Elasticsearch 7.x，以及 Prometheus Remote Write 接收端（如 VictoriaMetrics 或 bk-collector，`sink.type=es` 时使用）。
 - Docker 用于本地依赖和集成测试。
 
 在 `~/.m2/toolchains.xml` 中配置本机 JDK 21 路径：
@@ -32,7 +32,7 @@ mvn package
 
 ## 本地依赖与提交
 
-仓库提供的 Compose 配置包含 Kafka、Elasticsearch，以及 topic 和索引模板初始化任务：
+仓库提供的 Compose 配置包含 Kafka、Elasticsearch、VictoriaMetrics，以及 topic 和索引模板初始化任务：
 
 ```bash
 docker compose up -d
@@ -55,7 +55,7 @@ flink run \
 
 ## 配置文件
 
-`--config <path>` 读取扁平 JSON 对象，所有值必须是字符串；同名命令行参数覆盖文件值。现有 `submit.ini` 也按 JSON 读取，文件扩展名不影响解析。
+`--config <path>` 读取扁平 JSON 对象，所有值必须是字符串；同名命令行参数覆盖文件值。文件扩展名不影响解析（如历史 `submit.ini` 同样按 JSON 读取）。仓库根目录已提供适配本地 `docker-compose.yml` 的 [local-config.json](../../local-config.json)：
 
 ```json
 {
@@ -65,11 +65,11 @@ flink run \
   "kafka.startup.mode": "earliest",
   "sink.type": "es",
   "sink.es.hosts": "http://localhost:9200",
-  "sink.vm.url": "http://localhost:4318/prometheus/write",
+  "sink.vm.url": "http://localhost:8428/api/v1/write",
   "late.sink.type": "kafka"
 }
 ```
 
-保存为 `submit.ini` 后，以 `--config /absolute/path/submit.ini` 提交。执行 `main` 的进程必须能读取该文件。通过 Web UI 或 REST 提交时，文件应在 JobManager 上可读。含凭据的配置不要提交到仓库。
+保存配置后，以 `--config /absolute/path/local-config.json` 提交。执行 `main` 的进程必须能读取该文件。通过 Web UI 或 REST 提交时，文件应在 JobManager 上可读。含凭据的配置不要提交到仓库。
 
 示例需要 Remote Write 接收端和审计主题 `rum-events-late`。参数默认值及约束见[参数说明](parameters.md)，集群停止与恢复见[部署](operation.md)。

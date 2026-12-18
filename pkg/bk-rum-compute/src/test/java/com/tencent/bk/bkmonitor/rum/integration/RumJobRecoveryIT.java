@@ -205,9 +205,10 @@ class RumJobRecoveryIT {
             span.putArray("links").addObject().put("trace_id", "linked-trace-" + event)
                     .put("span_id", "linked-span-" + event);
             ObjectNode attributes = span.putObject("attributes")
-                    .put("session.id", "shared-session").put("view.id", "shared-view").put("span_type", "click")
-                    .put("view.started_at", FIRST_EVENT_US / 1_000);
+                    .put("session.id", "shared-session").put("view.id", "shared-view").put("span_type", "click");
             if (event == 1) {
+                attributes.put("view.phase", "start");
+            } else if (event == 3) {
                 attributes.put("session.phase", "end").put("view.phase", "end");
             }
             producer.send(new ProducerRecord<>(topic, tenant - 42, "shared-session", envelope.toString())).get();

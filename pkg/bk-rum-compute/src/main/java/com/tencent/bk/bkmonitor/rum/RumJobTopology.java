@@ -66,9 +66,9 @@ import org.apache.kafka.clients.producer.ProducerConfig;
  *     │      -> keyBy(biz, app, viewId)
  *     │      -> BoundedEventTimeSessionWindows(15m 空闲 / 4h 上限 / 1m 快照) -> ES / stdout
  *     │
- *     └─ [3] 指标 1 分钟滚动窗口分支（Flink SQL）
- *            资源和错误按分钟去重，页面开始事件直接计数 -> rum_events 视图
- *            -> TUMBLE(1m) 多指标域聚合（API 请求 / 静态资源 / JS 异常 / PV / 分钟 UV / 页面体验 / 访问结果）-> VictoriaMetrics / stdout
+ *     └─ [3] 指标 1 分钟滚动窗口分支（DataStream）
+ *            资源和错误按分钟去重，页面开始事件直接分流
+ *            -> TumblingEventTimeWindows(1m) 多指标域增量聚合（API 请求 / 静态资源 / JS 异常 / PV / 分钟 UV / 页面体验 / 访问结果）-> VictoriaMetrics / stdout
  * </pre>
  */
 public final class RumJobTopology {
@@ -158,10 +158,10 @@ public final class RumJobTopology {
         events
             .filter(RumEvent::hasSessionAndTime)
             .name("session-filter-malformed")
-            .uid("drop-malformed-events")
+            .uid("session-filter-malformed")
             .process(new SessionIdentityFilter())
             .name("session-audit-missing-identity")
-            .uid("drop-missing-identity");
+            .uid("session-audit-missing-identity");
     writeMissingIdentityAuditSink(config, sessionEvents.getSideOutput(MISSING_IDENTITY_EVENTS));
 
     int maxStringChars = config.maxStringChars();
@@ -181,7 +181,7 @@ public final class RumJobTopology {
                 new SessionWindowFunctions.SessionAggregateFunction(maxStringChars),
                 new SessionWindowFunctions.SessionWindowFunction(emittedStateTtl(config)))
             .name(windowOperatorName("session-window", config))
-            .uid("session-session-window");
+            .uid("session-window");
     writeSessionSink(config, sessions);
   }
 
@@ -215,11 +215,11 @@ public final class RumJobTopology {
       audit
           .sinkTo(builder.build())
           .name("session-audit-kafka-sink")
-          .uid("late-events-kafka-sink");
+          .uid("session-audit-kafka-sink");
       return;
     }
     if (config.lateSinkMode() == RumJobConfig.LateSinkMode.STDOUT) {
-      audit.print("late-rum-events").uid("late-events-stdout-sink");
+      audit.print("late-rum-events").uid("session-audit-stdout-sink");
     }
     // NONE 模式故意不注册 sink。
   }
@@ -232,7 +232,7 @@ public final class RumJobTopology {
         events
             .filter(WindowInputFilters::hasViewIdAndTime)
             .name("view-filter-events")
-            .uid("filter-view-events")
+            .uid("view-filter-events")
             .map(event -> ViewInput.from(event, maxStringChars))
             .name("view-project-input")
             .uid("view-project-input")
@@ -246,7 +246,7 @@ public final class RumJobTopology {
                 new ViewWindowFunctions.ViewAggregateFunction(maxStringChars),
                 new ViewWindowFunctions.ViewWindowFunction(emittedStateTtl(config)))
             .name(windowOperatorName("view-window", config))
-            .uid("view-session-window");
+            .uid("view-window");
     writeViewSink(config, views);
   }
 
@@ -262,7 +262,7 @@ public final class RumJobTopology {
     views.print("view-precalculate").uid("view-precalculate-stdout-sink");
   }
 
-  // ---- 3. 指标 1 分钟滚动窗口分支（Flink SQL TUMBLE 1m -> VictoriaMetrics）----
+  // ---- 3. 指标 1 分钟滚动窗口分支（DataStream 1m 滚动窗口 -> VictoriaMetrics）----
 
   private static void attachMetricsBranch(
       StreamExecutionEnvironment env, DataStream<RumEvent> events, RumJobConfig config) {
@@ -283,7 +283,8 @@ public final class RumJobTopology {
             config.maxStringChars(),
             SESSION_GAP,
             config.window().maxDuration(),
-            config.window().allowedLateness());
+            config.window().allowedLateness(),
+            config.metricsLocalBatchEnabled());
     writeMetricsSink(config, metrics);
   }
 
@@ -292,10 +293,10 @@ public final class RumJobTopology {
       metrics
           .sinkTo(new VictoriaMetricsSink(config.victoriaMetrics()))
           .name("metrics-remote-write-sink")
-          .uid("sql-metrics-vm-sink");
+          .uid("metrics-remote-write-sink");
       return;
     }
-    metrics.print("sql-metrics").uid("sql-metrics-stdout-sink");
+    metrics.print("metrics").uid("metrics-stdout-sink");
   }
 
   // ---- Session / View 共享窗口工具与入口过滤器 ----
@@ -358,7 +359,7 @@ public final class RumJobTopology {
 
     /** 事件身份（bkBizId + appName + traceId + spanId）全部存在。缺任一字段的 Session 事件进入审计侧输出。 */
     static boolean hasFullEventIdentity(RumEvent event) {
-      return RumEventIdentity.of(event) != null;
+      return RumEventIdentity.hasFullIdentity(event);
     }
 
     /** 判定是否为带有效事件时间和 view.id 的 span。 */

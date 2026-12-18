@@ -18,10 +18,10 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * 供 Flink SQL 统计分支使用的扁平化 RUM 事件模型。
+ * 供 DataStream 指标统计分支使用的扁平化 RUM 事件模型。
  *
- * <p>仅保留 SQL 指标聚合实际使用的维度与数值列；展示类维度在拍平阶段即按 {@code maxStringChars} 截断，
- * 避免异常超长字符串进入 Flink SQL 窗口 {@code GROUP BY} 状态；缺失的展示维度统一归一化为 {@code ""}。
+ * <p>仅保留指标聚合实际使用的维度与数值列；展示类维度在拍平阶段即按 {@code maxStringChars} 截断，
+ * 避免异常超长字符串进入窗口分组 Key 与状态；缺失的展示维度统一归一化为 {@code ""}。
  */
 @Data
 @NoArgsConstructor
@@ -49,7 +49,7 @@ public class MetricInputEvent {
           "wasm");
 
   private static final String EXCEPTION_TYPE = "exception.type";
-  // 仅参与 COUNT(DISTINCT)，不截断、不输出为标签。匿名访问用 null 让 SQL 跳过。
+  // 仅参与分钟 UV 去重，不截断、不输出为标签。匿名访问用 null，由 PvUvAggregate 跳过。
   @Nullable private String userId;
   private String spanType = "";
   // 首个 exception 事件的异常类型，例如 TypeError。
@@ -105,7 +105,7 @@ public class MetricInputEvent {
   public static MetricInputEvent from(RumEvent event, int maxStringChars) {
     Span span = event.getSpan();
     Map<String, Object> rawAttrs = span != null ? span.getAttributes() : null;
-    return buildFlat(event, span, rawAttrs, resolveSpanType(event, span), maxStringChars);
+    return buildFlat(event, span, rawAttrs, resolveSpanType(event, span), maxStringChars, true);
   }
 
   /** 仅返回具备有效时间及租户的资源事件。 */
@@ -139,7 +139,44 @@ public class MetricInputEvent {
     } else if (!"resource".equals(type) && !"error".equals(type)) {
       return null;
     }
-    return buildFlat(event, span, rawAttrs, type, maxStringChars);
+    return buildFlat(event, span, rawAttrs, type, maxStringChars, "resource".equals(type));
+  }
+
+  /** 只复制 18 个公共维度引用，用于多路侧输出隔离（避免 enableObjectReuse 下共享可变对象）。 */
+  public MetricInputEvent copyCommonLabels() {
+    MetricInputEvent copy = new MetricInputEvent();
+    copy.bkBizId = bkBizId;
+    copy.appName = appName;
+    copy.serviceName = serviceName;
+    copy.serviceVersion = serviceVersion;
+    copy.envName = envName;
+    copy.sdkName = sdkName;
+    copy.sdkVersion = sdkVersion;
+    copy.sdkLanguage = sdkLanguage;
+    copy.deviceType = deviceType;
+    copy.userAgentName = userAgentName;
+    copy.userAgentVersion = userAgentVersion;
+    copy.userAgentOsName = userAgentOsName;
+    copy.networkConnectionType = networkConnectionType;
+    copy.networkEffectiveType = networkEffectiveType;
+    copy.userExt1 = userExt1;
+    copy.userExt2 = userExt2;
+    copy.userExt3 = userExt3;
+    copy.urlTemplate = urlTemplate;
+    return copy;
+  }
+
+  /**
+   * 基于已提取的公共维度填充资源/错误/页面开始专属字段，避免同条事件在多路分流中重复提取公共维度。
+   */
+  public static MetricInputEvent enrichEligibleEvent(
+      RumEvent event,
+      @Nullable Span span,
+      @Nullable Map<String, Object> rawAttrs,
+      String type,
+      int maxStringChars,
+      MetricInputEvent target) {
+    return populateEventFields(event, span, rawAttrs, type, maxStringChars, "resource".equals(type), target);
   }
 
   private static MetricInputEvent buildFlat(
@@ -147,20 +184,33 @@ public class MetricInputEvent {
       @Nullable Span span,
       @Nullable Map<String, Object> rawAttrs,
       String type,
-      int maxStringChars) {
+      int maxStringChars,
+      boolean includeResourceFields) {
     MetricInputEvent flat = commonLabels(event, span, rawAttrs, maxStringChars);
+    return populateEventFields(event, span, rawAttrs, type, maxStringChars, includeResourceFields, flat);
+  }
+
+  private static MetricInputEvent populateEventFields(
+      RumEvent event,
+      @Nullable Span span,
+      @Nullable Map<String, Object> rawAttrs,
+      String type,
+      int maxStringChars,
+      boolean includeResourceFields,
+      MetricInputEvent flat) {
     flat.spanType = type;
     if ("view".equals(type)) {
       String userId = SpanAttributes.getAttributeStringTrimmed(rawAttrs, "user.id");
       flat.userId = userId == null || userId.isEmpty() ? null : userId;
-    }
-    flat.durationSeconds = computeDurationSeconds(event, span);
-    flat.populateResourceAttributes(rawAttrs, maxStringChars);
-    if ("error".equals(type)) {
+    } else if ("error".equals(type)) {
       flat.errorSource =
           boundTrimmed(
               SpanAttributes.getAttributeString(rawAttrs, "error.source"), maxStringChars);
       flat.errorType = exceptionType(span == null ? null : span.getEvents(), maxStringChars);
+    }
+    if (includeResourceFields) {
+      flat.durationSeconds = computeDurationSeconds(event, span);
+      flat.populateResourceAttributes(rawAttrs, maxStringChars);
     }
     if ("resource".equals(type)) {
       String rawResourceType =
@@ -381,7 +431,7 @@ public class MetricInputEvent {
     return "resource".equals(resolveSpanType(event, span));
   }
 
-  private static String resolveSpanType(RumEvent event, @Nullable Span span) {
+  public static String resolveSpanType(RumEvent event, @Nullable Span span) {
     String normalizedType = event.normalizedSpanType();
     // browser.resource_error 是错误事件，不能因名称包含 resource 再计一次加载。
     if (!normalizedType.isEmpty()) {
@@ -462,7 +512,7 @@ public class MetricInputEvent {
     return fallback == null || fallback.isEmpty() ? "" : truncate(fallback, maxChars);
   }
 
-  private static String boundTrimmed(@Nullable String value, int maxChars) {
+  static String boundTrimmed(@Nullable String value, int maxChars) {
     String trimmed = nonNullTrimmed(value);
     return trimmed.isEmpty() ? "" : truncate(trimmed, maxChars);
   }

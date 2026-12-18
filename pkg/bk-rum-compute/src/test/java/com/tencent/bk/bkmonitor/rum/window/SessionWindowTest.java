@@ -48,7 +48,7 @@ class SessionWindowTest {
       harness.open();
       harness.setProcessingTime(1_000);
       harness.processElement(sessionInputAt(1_000), 1_000);
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(61_000);
       List<SessionDocument> first = harness.extractOutputValues();
       assertThat(first).hasSize(1);
       assertThat(first.get(0).getActionCount()).isEqualTo(1);
@@ -58,13 +58,13 @@ class SessionWindowTest {
       harness.getOutput().clear();
       harness.setProcessingTime(70_000);
       harness.processElement(sessionInputAt(70_000), 70_000);
-      harness.setProcessingTime(120_000);
+      harness.setProcessingTime(130_000);
       List<SessionDocument> second = harness.extractOutputValues();
       assertThat(second).hasSize(1);
       assertThat(second.get(0).getActionCount()).isEqualTo(2);
       assertThat(second.get(0).getWindowId()).isEqualTo(windowId);
       harness.getOutput().clear();
-      for (long time = 180_000; time <= 960_000; time += 60_000) {
+      for (long time = 190_000; time <= 970_000; time += 60_000) {
         harness.setProcessingTime(time);
       }
       assertThat(harness.extractOutputValues()).isEmpty();
@@ -84,7 +84,7 @@ class SessionWindowTest {
       assertThat(harness.extractOutputValues()).isEmpty();
       harness.processElement(sessionInputAt(971_000), 971_000);
       harness.processElement(sessionInputAt(971_100), 971_100);
-      harness.setProcessingTime(1_020_000);
+      harness.setProcessingTime(1_031_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("971000");
         assertThat(value.getActionCount()).isEqualTo(2);
@@ -112,7 +112,7 @@ class SessionWindowTest {
       harness.open();
       harness.setProcessingTime(1_000);
       harness.processElement(viewInputAt(1_000), 1_000);
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(61_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getActionCount()).isEqualTo(1);
         assertThat(value.isClosed()).isFalse();
@@ -121,14 +121,14 @@ class SessionWindowTest {
       harness.getOutput().clear();
       harness.setProcessingTime(70_000);
       harness.processElement(viewInputAt(70_000), 70_000);
-      harness.setProcessingTime(120_000);
+      harness.setProcessingTime(130_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getActionCount()).isEqualTo(2);
         assertThat(value.isClosed()).isFalse();
         assertThat(value.getWindowId()).isEqualTo("1000");
       });
       harness.getOutput().clear();
-      for (long time = 180_000; time <= 960_000; time += 60_000) {
+      for (long time = 190_000; time <= 970_000; time += 60_000) {
         harness.setProcessingTime(time);
       }
       assertThat(harness.extractOutputValues()).isEmpty();
@@ -162,14 +162,14 @@ class SessionWindowTest {
       harness.setProcessingTime(1_000);
       harness.processElement(sessionInputAt(1_000), 1_000);
       harness.processElement(sessionInputAt(50_000), 50_000);
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(61_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("1000");
         assertThat(value.getActionCount()).isEqualTo(2);
       });
       harness.getOutput().clear();
       harness.processElement(sessionInputAt(101_000), 101_000);
-      harness.setProcessingTime(120_000);
+      harness.setProcessingTime(121_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("101000");
         assertThat(value.getActionCount()).isEqualTo(1);
@@ -197,11 +197,11 @@ class SessionWindowTest {
       harness.open();
       harness.setProcessingTime(1_000);
       harness.processElement(sessionInputAt(70_000), 70_000);
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(61_000);
       harness.getOutput().clear();
       long windowEnd = 70_000 + GAP_MS - 1;
       harness.processWatermark(windowEnd);
-      harness.setProcessingTime(120_000);
+      harness.setProcessingTime(121_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.isClosed()).isTrue();
         assertThat(value.getWindowId()).isEqualTo("70000");
@@ -209,7 +209,7 @@ class SessionWindowTest {
       });
       harness.getOutput().clear();
       harness.processElement(sessionInputAt(70_000), 70_000);
-      harness.setProcessingTime(180_000);
+      harness.setProcessingTime(181_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.isClosed()).isTrue();
         assertThat(value.getWindowId()).isEqualTo("70000");
@@ -218,7 +218,7 @@ class SessionWindowTest {
       harness.getOutput().clear();
       harness.processWatermark(windowEnd + lateness.toMillis());
       harness.processElement(sessionInputAt(70_000), 70_000);
-      harness.setProcessingTime(240_000);
+      harness.setProcessingTime(241_000);
       assertThat(harness.extractOutputValues()).isEmpty();
     }
   }
@@ -246,7 +246,7 @@ class SessionWindowTest {
       assertThat(harness.numProcessingTimeTimers()).isEqualTo(1);
 
       // 首次快照发出后，无新事件时不再续订处理时间定时器
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(61_000);
       assertThat(harness.extractOutputValues()).hasSize(1);
       assertThat(harness.numProcessingTimeTimers()).isZero();
       harness.getOutput().clear();
@@ -329,7 +329,7 @@ class SessionWindowTest {
       // 先收到较晚事件(70_000)，并触发首次 1 分钟快照
       harness.setProcessingTime(10_000);
       harness.processElement(sessionInputAt(70_000), 70_000);
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(70_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
         assertThat(value.getActionCount()).isEqualTo(1);
@@ -339,7 +339,7 @@ class SessionWindowTest {
       // 后收到更早的乱序事件(50_000)，触发窗口合并使 window.getStart() 前移至 50_000
       harness.setProcessingTime(70_000);
       harness.processElement(sessionInputAt(50_000), 50_000);
-      harness.setProcessingTime(120_000);
+      harness.setProcessingTime(130_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
         assertThat(value.getActionCount()).isEqualTo(2);
@@ -368,7 +368,7 @@ class SessionWindowTest {
       harness.open();
       harness.setProcessingTime(10_000);
       harness.processElement(viewInputAt(70_000), 70_000);
-      harness.setProcessingTime(60_000);
+      harness.setProcessingTime(70_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
         assertThat(value.getActionCount()).isEqualTo(1);
@@ -377,12 +377,36 @@ class SessionWindowTest {
 
       harness.setProcessingTime(70_000);
       harness.processElement(viewInputAt(50_000), 50_000);
-      harness.setProcessingTime(120_000);
+      harness.setProcessingTime(130_000);
       assertThat(harness.extractOutputValues()).singleElement().satisfies(value -> {
         assertThat(value.getWindowId()).isEqualTo("70000");
         assertThat(value.getActionCount()).isEqualTo(2);
       });
     }
+  }
+
+  @Test
+  void sparseViewBitsUpgradesToDenseBitmapAndMergesAccurately() {
+    SessionWindowFunctions.SessionAccumulator a = new SessionWindowFunctions.SessionAccumulator(512);
+    SessionWindowFunctions.SessionAccumulator b = new SessionWindowFunctions.SessionAccumulator(512);
+    for (int i = 0; i < 10; i++) {
+      a.markView("view-" + i);
+    }
+    // 10 个不同 View 保持稀疏数组（<= 16），远小于 256 words 稠密位图。
+    assertThat(a.getViewBits().length).isLessThanOrEqualTo(16);
+    assertThat(a.viewCardinality()).isEqualTo(10);
+
+    // 重复写入相同 viewId 不增加长度。
+    a.markView("view-0");
+    assertThat(a.viewCardinality()).isEqualTo(10);
+
+    // b 写入另外 12 个（其中 2 个与 a 重叠），合并后共 20 个不同 View，自动升级为 256 words 稠密位图。
+    for (int i = 8; i < 20; i++) {
+      b.markView("view-" + i);
+    }
+    a.mergeViewBits(b.getViewBits());
+    assertThat(a.getViewBits().length).isEqualTo(256);
+    assertThat(a.viewCardinality()).isEqualTo(20);
   }
 
   private static SessionInput sessionInputAt(long timestampMs) {

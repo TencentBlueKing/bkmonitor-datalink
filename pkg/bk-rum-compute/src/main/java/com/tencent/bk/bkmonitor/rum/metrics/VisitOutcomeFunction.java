@@ -80,6 +80,8 @@ final class VisitOutcomeFunction
     public long firstMs;
     public long lastMs;
     public long endMs = Long.MAX_VALUE;
+    /** 当前已注册的事件时间定时器；采用延迟更新策略避免每条事件反复删建定时器。 */
+    public long registeredTimer = -1L;
   }
 
   VisitOutcomeFunction(Scope scope, long gapMs, long maxDurationMs) {
@@ -105,15 +107,15 @@ final class VisitOutcomeFunction
       return;
     }
     Visit visit = state.value();
-    long previous = visit == null ? -1 : deadline(visit);
     // 快速回放时水位线可能还没推进，新一轮访问不能沿用上一窗口的结果。
     if (visit != null && (now > visit.lastMs + gapMs || now >= visit.firstMs + maxDurationMs)) {
-      ctx.timerService().deleteEventTimeTimer(previous);
+      if (visit.registeredTimer >= 0L) {
+        ctx.timerService().deleteEventTimeTimer(visit.registeredTimer);
+      }
       if (!visit.emitted) {
-        emit(visit, previous, MetricInputEvent.CODE_TYPE_SUCCESS, out);
+        emit(visit, deadline(visit), MetricInputEvent.CODE_TYPE_SUCCESS, out);
       }
       visit = null;
-      previous = -1;
     }
     if (visit == null) {
       visit = new Visit();
@@ -134,11 +136,13 @@ final class VisitOutcomeFunction
       }
     }
     long next = deadline(visit);
-    if (previous != next) {
-      if (previous >= 0) {
-        ctx.timerService().deleteEventTimeTimer(previous);
+    // 仅在首次注册或截止时间提前（如收到 end）时更新定时器；后移由 onTimer 延迟续期，消除高频删建定时器开销。
+    if (visit.registeredTimer < 0L || next < visit.registeredTimer) {
+      if (visit.registeredTimer >= 0L) {
+        ctx.timerService().deleteEventTimeTimer(visit.registeredTimer);
       }
       ctx.timerService().registerEventTimeTimer(next);
+      visit.registeredTimer = next;
     }
     state.update(visit);
   }
@@ -156,13 +160,25 @@ final class VisitOutcomeFunction
       long timestamp, OnTimerContext ctx, Collector<Tuple3<MetricInputEvent, String, Long>> out)
       throws Exception {
     Visit visit = state.value();
+    if (visit == null) {
+      return;
+    }
+    long currentDeadline = deadline(visit);
+    if (timestamp < currentDeadline) {
+      visit.registeredTimer = currentDeadline;
+      state.update(visit);
+      ctx.timerService().registerEventTimeTimer(currentDeadline);
+      return;
+    }
     if (!visit.emitted) {
-      emit(visit, timestamp, MetricInputEvent.CODE_TYPE_SUCCESS, out);
+      emit(visit, currentDeadline, MetricInputEvent.CODE_TYPE_SUCCESS, out);
     }
     // 显式结束后仍可能收到重复快照，保留已输出标记直到空闲或达到时长上限。
-    if (timestamp < expiry(visit)) {
+    long exp = expiry(visit);
+    if (timestamp < exp) {
+      visit.registeredTimer = exp;
       state.update(visit);
-      ctx.timerService().registerEventTimeTimer(expiry(visit));
+      ctx.timerService().registerEventTimeTimer(exp);
     } else {
       state.clear();
     }

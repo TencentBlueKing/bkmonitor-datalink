@@ -42,8 +42,9 @@ data:
   config.yaml: |
     # ========================== JVM 参数 ==========================
     # 显式使用 G1GC + 200ms 停顿目标 + String 去重,降低长跑 GC 抖动并复用重复字符串
-    # (RUM 事件中 sessionId/view.url 等相同值会大量出现)。
-    env.java.opts.taskmanager: "--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+UseStringDeduplication -XX:G1HeapRegionSize=16m"
+    # (RUM 事件中 sessionId/view.url 等相同值会大量出现);
+    # 开启 JDK 17 统一 GC 滚动日志 (5x50m) 及 OOM 自动落盘 Heap Dump 到持久卷 /opt/flink/state 后退出重启。
+    env.java.opts.taskmanager: "--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+UseStringDeduplication -XX:G1HeapRegionSize=16m -Xlog:gc*,gc+age=trace:file=/opt/flink/log/gc-tm-%p.log:time,uptime,level,tags:filecount=5,filesize=50m -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/opt/flink/state -XX:+ExitOnOutOfMemoryError"
 
     # ========================== JobManager & 基础网络 ==========================
     jobmanager.rpc.port: 6123

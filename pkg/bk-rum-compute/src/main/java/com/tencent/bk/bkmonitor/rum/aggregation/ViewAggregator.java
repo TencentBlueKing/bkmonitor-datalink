@@ -37,7 +37,6 @@ public final class ViewAggregator {
   private static final String ATTR_VIEW_LOADING_TIME_SOURCE = "view.loading_time_source";
   private static final String ATTR_VIEW_END_REASON = "view.end_reason";
   private static final String ATTR_VIEW_LOADING_TIME = "view.loading_time";
-  private static final String ATTR_VIEW_STARTED_AT = "view.started_at";
   private static final String ATTR_VIEW_PHASE = "view.phase";
   private static final String VIEW_PHASE_START = "start";
 
@@ -176,18 +175,12 @@ public final class ViewAggregator {
       if (target.getMinStartTime() != null) {
         return;
       }
-      Long value = lngAttr(attributes, ATTR_VIEW_STARTED_AT);
-      long normalized;
-      if (value != null && value > 0L) {
-        normalized = TimeUtils.normalizeEpochMicros(value);
-      } else if (VIEW_PHASE_START.equals(strAttr(attributes, ATTR_VIEW_PHASE))) {
-        // SDK 0.1.11 omits view.started_at; the start snapshot's OTLP time is the View start.
-        normalized = event.getEventTime();
-      } else {
+      if (!VIEW_PHASE_START.equals(strAttr(attributes, ATTR_VIEW_PHASE))) {
         return;
       }
-      if (normalized > 0L) {
-        target.setMinStartTime(normalized);
+      long eventTime = event.getEventTime();
+      if (eventTime > 0L) {
+        target.setMinStartTime(eventTime);
       }
     }
 

@@ -1,6 +1,9 @@
-# 故障恢复集成测试
+# 集成测试
 
-`RumJobRecoveryIT` 使用 Kafka、Elasticsearch 和 Flink MiniCluster，执行 `RumJobTopology.build` 生成的拓扑。
+项目通过 Maven Failsafe（`integration-tests` profile）运行需要 Docker 环境的集成测试，包含两类测试：
+
+- [RumJobRecoveryIT](../../src/test/java/com/tencent/bk/bkmonitor/rum/integration/RumJobRecoveryIT.java)：使用 Kafka、Elasticsearch 和 Flink MiniCluster，执行 `RumJobTopology.build` 生成的拓扑，验证故障恢复与端到端预计算结果。
+- [MetricCorrectionIT](../../src/test/java/com/tencent/bk/bkmonitor/rum/sink/victoriametrics/MetricCorrectionIT.java)：使用独立 VictoriaMetrics v1.110.0 容器，验证 `VictoriaMetricsSink` 的 Remote Write 写入与 `sum_over_time` 查询在重写/重放场景下的行为。
 
 ## 运行
 
@@ -12,7 +15,7 @@ mvn -Pintegration-tests verify
 
 普通 `mvn test` 不运行该测试。启用 profile 后，Docker 不可用会导致失败。测试结果位于 `target/failsafe-reports/`。
 
-## 覆盖范围
+## `RumJobRecoveryIT` 覆盖范围
 
 测试比较无故障执行与 TaskManager 故障恢复后的结果，检查：
 

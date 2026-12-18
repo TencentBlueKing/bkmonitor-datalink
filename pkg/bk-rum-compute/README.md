@@ -45,7 +45,7 @@ flink run \
 - [文档目录](docs/README.md)
 - [参数说明](docs/overview/parameters.md)
 - [数据流与状态](docs/overview/architecture.md)
-- [Flink SQL 指标扩展](docs/development.md)与[指标口径](docs/Precalculate-metrics.md)
+- [分钟指标扩展](docs/development.md)与[指标口径](docs/Precalculate-metrics.md)
 - [预计算字段](docs/Precalculate-index-fields.md)与[索引命名](docs/index-naming.md)
 - [贡献指南](CONTRIBUTING.md)
 

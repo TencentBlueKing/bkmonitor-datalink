@@ -123,7 +123,7 @@ public class ViewDocument implements EventCounters {
   @Nullable
   private String closeReason;
 
-  /** View 开始时间（微秒 epoch），优先来自 {@code view.started_at}，否则取 start Span 时间。 */
+  /** View 开始时间（微秒 epoch），来自 {@code view.phase=start} Span 的事件时间。 */
   @Nullable
   private Long minStartTime;
 

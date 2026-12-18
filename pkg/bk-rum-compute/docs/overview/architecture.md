@@ -42,7 +42,7 @@
 |阶段|行为|
 |---|---|
 |划分窗口|同一实体相邻事件间隔不超过 15 分钟时合并，默认从最早事件起满 4 小时另开窗口|
-|活动快照|有新事件时按处理时间的分钟边界输出，无变化时跳过|
+|活动快照|有新事件时按处理时间错峰节流输出（首条事件后 1 分钟，不对齐同一整分钟点），无变化时跳过|
 |关闭|水位线到达窗口末端时输出关闭快照。SDK 的 `phase=end` 不提前关闭 ES 窗口|
 |迟到修正|关闭后默认保留 2 小时，仍属该窗口的事件可以更新快照。清理后丢弃的迟到事件计入 `lateRecordsDropped`|
 
@@ -52,18 +52,18 @@
 
 ## 分钟指标状态
 
-指标默认复用上游水位线。`metrics.watermark.out-of-orderness.seconds` 只覆盖指标分支。SQL 使用一分钟滚动窗口，启用 MiniBatch 和两阶段聚合配置。
+指标默认复用上游水位线。`metrics.watermark.out-of-orderness.seconds` 只覆盖指标分支。指标聚合基于 DataStream 1 分钟事件时间滚动窗口（`TumblingEventTimeWindows`）和 `MetricWindowFunctions` 增量聚合实现。
 
 |计算|保存的状态|结算与清理|
 |---|---|---|
-|资源和错误去重|每个分钟、事件类型和完整事件身份保存一个布尔值及定时器|水位线到达分钟末毫秒时清理。缺少身份的事件逐条计数|
+|资源和错误去重|每个分钟、事件类型和完整事件身份保存一个布尔值（`ValueState<Boolean>`）|启用 5 分钟处理时间 State TTL（`OnCreateAndWrite` + RocksDB compaction filter 清理）；到达时已晚于水位线的记录直接丢弃。缺少身份的事件逐条计数|
 |PV 和分钟 UV|按页面维度累计开始次数，对非空用户 ID 精确去重|分钟结束后输出，用户 ID 不写入标签|
 |页面与会话结果|按 View ID 和 Session ID 分别记录访问状态|首次错误判异常，无错误则在结束或超时时判成功。结果不追溯，页面结束不关闭会话|
-|页面体验|每个 View 保存公共维度、5 项体验峰值和最多 9 个阶段耗时|默认在开始分钟结束后等待 6 小时 15 分钟，输出最终样本并清理|
+|页面体验|每个 View 保存公共维度、5 项体验峰值和最多 9 个阶段耗时|收到 `view.phase=end` 后等待 1 分钟宽限即输出并清理；未收到 `end` 时按 15 分钟空闲超时、距开始分钟满 30 分钟上限兜底|
 
 状态规模主要取决于未关闭分钟内的唯一事件数、分组内访客数和保留期内的页面数。调整窗口后关注状态大小和 Checkpoint 时长。
 
-[SQL 设计与扩展](../development.md)介绍输入表和聚合规则。[指标口径](../Precalculate-metrics.md)列出分类、分桶和查询示例。Remote Write 使用毫秒时间戳，批量、拆包、重试和时间戳限制见[参数说明](parameters.md)。
+[分钟指标设计与扩展](../development.md)介绍数据流转和窗口聚合扩展方式。[指标口径](../Precalculate-metrics.md)列出分类、分桶和查询示例。Remote Write 使用毫秒时间戳，批量、拆包、重试和时间戳限制见[参数说明](parameters.md)。
 
 ## 算子命名与自定义监控指标
 
@@ -74,25 +74,25 @@ Flink UI 用展示名定位算子，恢复状态时按 UID 匹配。
 | 链路 | Flink UI 展示名（`.name()`） | 状态 `uid()` | 说明 |
 | --- | --- | --- | --- |
 | Source | `rum-events-source` | `rum-events-source` | Kafka 输入与全局 Watermark |
-| Session | `session-filter-malformed` | `drop-malformed-events` | 过滤缺失 `session.id` 或无效时间的事件 |
-| Session | `session-audit-missing-identity` | `drop-missing-identity` | 校验事件身份，缺失则分流至审计侧输出 |
-| Session | `session-window(15m-idle,{max}h-max,{late}h-late)` | `session-session-window` | Session 事件时间会话窗口（15m 空闲 / 1m 快照） |
+| Session | `session-filter-malformed` | `session-filter-malformed` | 过滤缺失 `session.id` 或无效时间的事件 |
+| Session | `session-audit-missing-identity` | `session-audit-missing-identity` | 校验事件身份，缺失则分流至审计侧输出 |
+| Session | `session-project-input` | `session-project-input` | 投影并截断为轻量 `SessionInput` |
+| Session | `session-window(15m-idle,{max}h-max,{late}h-late)` | `session-window` | Session 事件时间会话窗口（15m 空闲 / 1m 快照） |
 | Session | `session-precalculate-es-sink` | `session-precalculate-es-sink` | Session 预计算 ES Sink |
-| Audit | `session-audit-kafka-sink` | `late-events-kafka-sink` | 缺身份事件审计 Kafka Sink |
-| View | `view-filter-events` | `filter-view-events` | 过滤缺失 `view.id` 或无效时间的事件 |
-| View | `view-window(15m-idle,{max}h-max,{late}h-late)` | `view-session-window` | View 事件时间会话窗口（15m 空闲 / 1m 快照） |
+| Audit | `session-audit-kafka-sink` | `session-audit-kafka-sink` | 缺身份事件审计 Kafka Sink |
+| View | `view-filter-events` | `view-filter-events` | 过滤缺失 `view.id` 或无效时间的事件 |
+| View | `view-project-input` | `view-project-input` | 投影并截断为轻量 `ViewInput` |
+| View | `view-window(15m-idle,{max}h-max,{late}h-late)` | `view-window` | View 事件时间会话窗口（15m 空闲 / 1m 快照） |
 | View | `view-precalculate-es-sink` | `view-precalculate-es-sink` | View 预计算 ES Sink |
 | Metrics | `metrics-watermark({ooo}s-ooo)` | `metrics-watermark` | 可选的指标分支独立 Watermark |
-| Metrics | `metrics-prepare-resource-events` | `prepare-sql-metric-events` | 过滤指标事件并拍平为 `MetricInputEvent` |
-|Metrics|`metrics-deduplicate-resources`|`metrics-deduplicate-resources`|资源和错误按自然分钟去重，沿用原 UID|
-|Metrics|`metrics-filter-experience`|`metrics-filter-experience`|筛选有效的 View 和 Vital|
-|Metrics|`metrics-finalize-experience`|`metrics-finalize-experience`|保留页面样本并在截止时输出|
-|Metrics|`metrics-filter-view-outcome`|`metrics-filter-view-outcome`|筛选有效页面事件|
-|Metrics|`metrics-view-outcome`|`metrics-view-outcome`|首次异常或成功关窗时派生页面结果|
-|Metrics|`metrics-filter-session-outcome`|`metrics-filter-session-outcome`|过滤缺失业务、应用、时间或Session ID 的记录|
-|Metrics|`metrics-finalize-session-outcome`|`metrics-finalize-session-outcome`|首次异常或成功关窗时派生会话结果|
-| Metrics | `metrics-1m-tumble-<rule>` | `sql-metrics-<rule>` | Flink SQL 1m 滚动窗口结果展开（`api-requests` / `static-assets` / `errors` / `page-views` / `view-vitals` / `view-load-phases` / `view-count` / `session-count`） |
-| Metrics | `metrics-remote-write-sink` | `sql-metrics-vm-sink` | Prometheus Remote Write（Protobuf + Snappy）Sink |
+| Metrics | `metrics-extract-events` | `metrics-extract-events` | 指标分支统一前置分流：每条事件仅提取 1 次公共维度，按域侧输出至去重/旁路、PV/UV、页面体验与页面/会话结果 |
+| Metrics | `metrics-dedup-resource-error` | `metrics-dedup-resource-error` | 资源和错误按自然分钟去重 |
+| Metrics | `metrics-local-batch-<rule>` | `metrics-local-batch-<rule>` | 可选的 `keyBy` 前置 Local MiniBatch 预聚合（由 `metrics.local-batch.enabled` 控制，默认开启；覆盖 `api-requests` / `static-assets` / `js-errors`，上限 5,000 条 / 2,000 key / 1s） |
+| Metrics | `metrics-collect-web-vitals-and-load-phases` | `metrics-collect-web-vitals-and-load-phases` | 按 View 保留 Web Vitals 最大值与加载阶段首值并在截止时输出 |
+| Metrics | `metrics-judge-view-success-error` | `metrics-judge-view-success-error` | 首次异常或成功关窗时派生页面结果 |
+| Metrics | `metrics-judge-session-success-error` | `metrics-judge-session-success-error` | 首次异常或成功关窗时派生会话结果 |
+| Metrics | `metrics-1m-window-<rule>` | `metrics-1m-window-<rule>` | DataStream 1m 事件时间滚动窗口增量聚合与直方图展开（`api-requests` / `static-assets` / `js-errors` / `pv-and-uv` / `web-vitals` / `page-load-phases` / `view-success-error` / `session-success-error`） |
+| Metrics | `metrics-remote-write-sink` | `metrics-remote-write-sink` | Prometheus Remote Write（Protobuf + Snappy）Sink |
 
 ### 自定义 Flink 监控指标
 
@@ -108,14 +108,14 @@ Flink UI 用展示名定位算子，恢复状态时按 UID 匹配。
 | `session-window(...)` | `window.emitted_snapshots` / `window.closed_windows` / `window.skipped_unchanged` | Counter | Session 快照发射数 / 窗口关闭数 / 无变化跳过数 |
 | `view-window(...)` | `qps.view_emit` | Meter (60s) | View 窗口快照发射 QPS |
 | `view-window(...)` | `window.emitted_snapshots` / `window.closed_windows` / `window.skipped_unchanged` | Counter | View 快照发射数 / 窗口关闭数 / 无变化跳过数 |
-| `metrics-prepare-resource-events` | `metrics.resource_events_in` | Counter | 进入 SQL 指标分支的有效 `resource` Span 数 |
-|`metrics-prepare-resource-events`|`metrics.resource_missing_identity`|Counter|缺少完整身份而逐条统计的资源记录数|
-|`metrics-prepare-resource-events`|`metrics.error_missing_identity`|Counter|缺少完整身份而逐条统计的错误记录数|
-|`metrics-deduplicate-resources`|`metrics.error_duplicates`|Counter|窗口内丢弃的重复错误记录数|
-|`metrics-deduplicate-resources`|`metrics.resource_duplicates`|Counter|窗口内丢弃的重复资源记录数|
-| `metrics-1m-tumble-<rule>` | `qps.metrics_emit` | Meter (60s) | 展开后的 `MetricSample` 输出 QPS |
-| `metrics-1m-tumble-<rule>` | `metrics.rows_in` / `metrics.samples_emitted` | Counter | SQL 窗口输出行数 / 展开的 `MetricSample` 总数 |
-| `metrics-1m-tumble-<rule>` | `metrics.window_emit_latency_ms` | Histogram | 窗口结束到 SQL 产出结果的延迟（`now - window_end`，P50/P95/P99） |
+| `metrics-extract-events` | `metrics.resource_events_in` | Counter | 进入指标分支的有效 `resource` Span 数 |
+| `metrics-extract-events` | `metrics.resource_missing_identity` | Counter | 缺少完整身份而逐条统计的资源记录数 |
+| `metrics-extract-events` | `metrics.error_missing_identity` | Counter | 缺少完整身份而逐条统计的错误记录数 |
+| `metrics-dedup-resource-error` | `metrics.error_duplicates` | Counter | 窗口内丢弃的重复错误记录数 |
+| `metrics-dedup-resource-error` | `metrics.resource_duplicates` | Counter | 窗口内丢弃的重复资源记录数 |
+| `metrics-1m-window-<rule>` | `qps.metrics_emit` | Meter (60s) | 展开后的 `MetricSample` 输出 QPS |
+| `metrics-1m-window-<rule>` | `metrics.rows_in` / `metrics.samples_emitted` | Counter | 窗口输出分组数 / 展开的 `MetricSample` 总数 |
+| `metrics-1m-window-<rule>` | `metrics.window_emit_latency_ms` | Histogram | 归属分钟结束（`window_end` 或 `minuteEnd`）到窗口产出结果的延迟（P50/P95/P99） |
 | `metrics-remote-write-sink` | `vm.samples_written` / `vm.batches_sent` / `vm.bytes_sent` | Counter | 成功写入样本数 / 发送批次数 / Snappy 压缩字节数 |
 | `metrics-remote-write-sink` | `vm.write_latency_ms` / `vm.e2e_write_latency_ms` | Histogram | 单次 HTTP 写入耗时 / 窗口结束到写入成功的端到端延迟（P50/P95/P99） |
 | `metrics-remote-write-sink` | `vm.buffer_samples` / `vm.buffer_bytes` | Gauge | 当前未刷出的缓冲样本数与字节数 |

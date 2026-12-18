@@ -17,4 +17,4 @@
 | `browser.websocket` | CLIENT | websocket | websocket.phase | tracking.websocket，默认关闭 | 同一 WebSocket 连接的四类生命周期事件。 |
 | `custom.<name>` | INTERNAL | custom | Span 名 | — | 自定义业务 Span。 |
 
-各类 Span 的字段和取值见 [SDK 字段](RUM-SDK-Fields.md)，本作业的输出见 [预计算字段](Precalculate-index-fields.md)。
+本作业的输出见 [预计算字段](Precalculate-index-fields.md)，历史 SDK 字段参考见 [SDK 字段 v1 归档](archive/RUM-SDK-Fields-v1.md)。

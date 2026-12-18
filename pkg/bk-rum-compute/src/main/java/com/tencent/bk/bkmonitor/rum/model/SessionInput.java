@@ -126,14 +126,16 @@ public class SessionInput {
       String metric =
           SpanAttributes.normalizeKey(
               SpanAttributes.getAttributeStringTrimmed(attrs, "vital.metric"));
-      Double value = parseDouble(attrs, "vital.value");
-      if (value != null && Double.isFinite(value) && value >= 0D) {
-        if ("lcp".equals(metric)) {
-          input.lcpUs = millisecondsToMicros(value);
-        } else if ("inp".equals(metric)) {
-          input.inpUs = millisecondsToMicros(value);
-        } else if ("cls".equals(metric)) {
-          input.cls = value;
+      if ("lcp".equals(metric) || "inp".equals(metric) || "cls".equals(metric)) {
+        Double value = parseDouble(attrs, "vital.value");
+        if (value != null && Double.isFinite(value) && value >= 0D) {
+          if ("lcp".equals(metric)) {
+            input.lcpUs = millisecondsToMicros(value);
+          } else if ("inp".equals(metric)) {
+            input.inpUs = millisecondsToMicros(value);
+          } else {
+            input.cls = value;
+          }
         }
       }
 

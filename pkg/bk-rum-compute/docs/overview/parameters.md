@@ -37,11 +37,12 @@
 | `kafka.receive.buffer.bytes` | `262144`（256 KiB） | 字节，正整数 | Consumer 网络接收缓冲区大小 |
 | `kafka.connections.max.idle.ms` | `540000`（9 分钟） | 毫秒，正整数 | Kafka 连接的空闲回收时长，不是 Session/View 的空闲关闭时间 |
 | `kafka.partition.discovery.interval.ms` | `300000`（5 分钟） | 毫秒，正整数 | KafkaSource 发现新增分区的间隔；本应用不接受用零或负数禁用 |
-| `kafka.security.protocol` | 未设置（默认 `PLAINTEXT`；配置任一 `kafka.sasl.*` 时默认 `SASL_PLAINTEXT`） | `PLAINTEXT` / `SSL` / `SASL_PLAINTEXT` / `SASL_SSL` | Kafka 安全协议 |
+| `kafka.security.protocol` | 未设置（默认 `PLAINTEXT`；仅配 `kafka.sasl.*` 默认 `SASL_PLAINTEXT`，仅配 `kafka.ssl.*` 默认 `SSL`，两者都配默认 `SASL_SSL`） | `PLAINTEXT` / `SSL` / `SASL_PLAINTEXT` / `SASL_SSL` | Kafka 安全协议 |
 | `kafka.sasl.mechanism` | 启用 SASL 时默认 `PLAIN` | 字符串，如 `PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` / `GSSAPI` | SASL 认证机制；忽略大小写并归一化为大写 |
 | `kafka.sasl.username` | 未设置 | 非空字符串，不含换行 | SASL 用户名（`PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` 简化配置，须与 `kafka.sasl.password` 同时提供，且不能与 `kafka.sasl.jaas.config` 混用） |
 | `kafka.sasl.password` | 未设置 | 非空字符串，不含换行 | SASL 密码，自动转义并生成对应 LoginModule 的 `sasl.jaas.config` |
 | `kafka.sasl.jaas.config` | 未设置 | 非空字符串 | 完整 JAAS 配置字符串；适用于 `GSSAPI` 等需要自定义 LoginModule 的场景，与 `username`/`password` 互斥 |
+| `kafka.ssl.*` | 未设置 | 标准 Kafka SSL 客户端参数 | 任意 `kafka.ssl.*`（如 `ssl.truststore.location`、`ssl.truststore.password`、`ssl.keystore.*`、`ssl.endpoint.identification.algorithm`）自动剥离 `kafka.` 前缀后透传给 KafkaSource；要求协议为 `SSL` 或 `SASL_SSL` |
 
 | 启动模式 | 没有 Checkpoint/Savepoint 恢复状态时的行为 |
 | --- | --- |
@@ -71,10 +72,11 @@ Watermark 决定 Session/View 窗口何时关闭。有数据时 Watermark 停在
 | --- | --- | --- | --- |
 | `session.max-duration.hours` | `4` | 小时，正整数 | 从窗口内最早事件起算的最长时长。到达后同一 ID 另开一个窗口 |
 | `session.allowed-lateness.hours` | `2` | 小时，非负整数 | 窗口关闭后仍接受原窗口内迟到事件的时长。`0` 表示关闭后立即丢弃 |
+| `session.max.string.chars` | `512` | 字符，正整数 | 限制 Session、View 及指标分支中展示类字符串字段（如 URL 模板、User-Agent、扩展维度等）的最大长度 |
 
 Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更新同一份结果；宽限结束后丢弃。没有后续数据时，水位按处理时间推进，窗口仍会关闭。
 
-`session.max.string.chars`（默认 512）限制部分 Session 展示字段长度。作业不按事件身份去重。详见 [窗口与状态](architecture.md)。
+Session 和 View 快照分支不按事件身份去重，指标分支对资源和错误事件按自然分钟和事件身份去重。详见 [窗口与状态](architecture.md)。
 
 ## 5. Checkpoint
 
@@ -99,7 +101,7 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 | `late.sink.type` | `kafka` | `kafka` / `stdout` / `none` | Session 审计侧输出的目标；`none` 不注册审计 Sink |
 | `late.kafka.bootstrap.servers` | 继承输入 `kafka.bootstrap.servers` | 非空字符串 | 审计 Kafka 地址，可与输入 Kafka 不同 |
 | `late.kafka.topic` | `rum-events-late` | 非空字符串 | 审计 topic，需要可用的目标 topic |
-| `late.kafka.security.protocol` / `late.kafka.sasl.*` | 未显式配置 `late.kafka.bootstrap.servers` 时继承输入 `kafka.*` 认证，否则不启用 | 与输入 `kafka.*` 同构 | 支持 `late.kafka.security.protocol`、`late.kafka.sasl.mechanism`、`late.kafka.sasl.username`、`late.kafka.sasl.password`、`late.kafka.sasl.jaas.config` |
+| `late.kafka.security.protocol` / `late.kafka.sasl.*` / `late.kafka.ssl.*` | 未显式配置 `late.kafka.bootstrap.servers` 时继承输入 `kafka.*` 认证与 SSL，否则不启用 | 与输入 `kafka.*` 同构 | 支持 `late.kafka.security.protocol`、`late.kafka.sasl.*` 与任意 `late.kafka.ssl.*` 透传 |
 
 审计来自 Session 分支，仅包含通过 Session ID 和时间过滤后缺少稳定身份的事件。View 没有独立的审计 Sink，解析失败或被上游过滤的数据不会自动进入该 topic。关闭后到达的事件会开启新窗口。
 
@@ -114,8 +116,8 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 | 参数 | 默认值 | 类型 / 约束 | 说明 |
 | --- | --- | --- | --- |
 | `sink.es.hosts` | `http://localhost:9200` | 地址字符串 | 逗号分隔的 ES HTTP(S) 地址，如 `http://es-1:9200,http://es-2:9200` |
-| `sink.es.username` | 不设置 | 字符串，可选 | HTTP 认证用户名；与 password 同时设置才会传给客户端 |
-| `sink.es.password` | 不设置 | 字符串，可选 | HTTP 认证密码；只设置其中一项不会启用这组认证 |
+| `sink.es.username` | 不设置 | 字符串，可选 | HTTP 认证用户名；必须与 `sink.es.password` 同时设置，仅设置一项会在启动时抛出 `IllegalArgumentException` |
+| `sink.es.password` | 不设置 | 字符串，可选 | HTTP 认证密码；必须与 `sink.es.username` 同时设置，仅设置一项会在启动时抛出 `IllegalArgumentException` |
 | `sink.es.path-prefix` | 不设置 | 非空路径，可选 | REST 路径前缀，用于代理路径，如 `/elasticsearch`；空白值被忽略 |
 | `sink.es.allow-insecure` | `false` | 布尔值 | `true` 跳过 HTTPS 证书链验证，通常保持 `false` |
 | `sink.es.connection.request.timeout.ms` | `5000`（5 秒） | 毫秒，非负整数 | 从连接管理器申请连接的超时 |
@@ -169,6 +171,7 @@ Watermark 越过窗口末端时输出关闭快照。宽限期内迟到事件更�
 | `sink.vm.max-retry-delay-ms` | `10000`（10 秒） | 毫秒，正整数 | 指数退避与 `Retry-After` 等待的最大封顶时长 |
 | `sink.vm.max-tag-length` | `512` | 字符，正整数 | 标签值最大长度，超出按安全字符边界截断 |
 | `sink.vm.timestamp-check.enabled` | `true` | 布尔值 | 是否拦截 `[now - 7d, now + 1d]` 之外的异常时间戳 |
+| `metrics.local-batch.enabled` | `true` | 布尔值 | 是否在 API、静态资源、JS 错误 1 分钟指标窗口前启用 Local MiniBatch 预聚合（Local-Global 两阶段聚合）；设为 `false` 回退为单阶段窗口聚合 |
 
 ## 9. 客户端停止
 
@@ -198,7 +201,7 @@ flink run \
 
 ### 写入 ES 并保留审计
 
-本例将迟到宽限期从默认 2 小时延长至 24 小时，页面体验指标的等待时间相应延长至 28 小时 15 分钟。
+本例将 Session/View 窗口的迟到宽限期从默认 2 小时延长至 24 小时（页面体验指标使用独立的短周期超时，不受该参数影响）。
 
 将配置保存为 `rum-config.json`，按环境替换 Kafka、ES 和 Remote Write 地址。
 

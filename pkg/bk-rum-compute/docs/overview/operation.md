@@ -33,3 +33,20 @@ Kubernetes Application 模式默认使用 RocksDB 和 Pod `emptyDir` 临时存�
 集群作业通过 Flink 的管理接口停止。Web UI 提交后的入口进程不会持续等待作业，不能依赖其 JVM 关闭钩子管理作业。
 
 升级前检查 [状态兼容要求](architecture.md#恢复与升级)。兼容版本可通过 Flink 的 Savepoint 恢复参数提交；旧租户 key 或缺少 `window_id` 的状态需冷启动并处理历史数据。
+
+## GC 日志与 OOM 诊断
+
+本项目运行在 **Flink 2.2.1 + JDK 17/21**，Java 8 时代的 `-XX:+PrintGCDetails` / `-XX:+PrintGCDateStamps` 已移除，不可使用。
+
+[flink-default.yaml](../../k8s-deploy/flink-default.yaml) 与 [flink-standalone.yaml](../../k8s-deploy/flink-standalone.yaml) 已在 `env.java.opts.taskmanager` 中默认追加以下诊断参数：
+
+```text
+-Xlog:gc*,gc+age=trace:file=/opt/flink/log/gc-tm-%p.log:time,uptime,level,tags:filecount=5,filesize=50m \
+-XX:+HeapDumpOnOutOfMemoryError \
+-XX:HeapDumpPath=/opt/flink/state \
+-XX:+ExitOnOutOfMemoryError
+```
+
+- **GC 滚动日志**：写入 `/opt/flink/log/gc-tm-<pid>.log`，最多保留 5 个文件、单文件 50 MiB，可用 GCViewer / GCEasy 分析停顿分布。
+- **OOM 堆转储**：发生 `OutOfMemoryError` 时自动将 `java_pid<pid>.hprof` 写入挂载的持久卷 `/opt/flink/state`（Pod 重建后不丢失），写完后立即退出由 Kubernetes 拉起新 Pod；排查完成后请及时清理 `.hprof` 文件，避免占用 PVC 空间。
+- **Application Mode 提交**：若通过 `flink run-application` 覆盖配置，请使用 `-Denv.java.opts.taskmanager="..."` 并保留原有 `--add-opens` 与 G1GC 参数（注意不要传已废弃的 `-Denv.java.opts`）。

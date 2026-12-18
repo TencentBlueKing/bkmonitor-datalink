@@ -76,7 +76,8 @@ public final class SessionDocumentAdapter
    * <p>通用的预计算处理时刻 {@code time} 由 emitter 统一补充。
    */
   static Map<String, Object> toDocument(SessionDocument s) {
-    Map<String, Object> document = new LinkedHashMap<>();
+    // 45 个字段 + emitter 补充的 time 共 46 项，预分配 64 避免 LinkedHashMap 扩容 rehash。
+    Map<String, Object> document = new LinkedHashMap<>(64);
     document.put("bk_biz_id", s.getBkBizId());
     document.put("app_name", s.getAppName());
     document.put("attributes.session.id", s.getSessionId());

@@ -14,8 +14,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.util.TokenBuffer;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
 import com.tencent.bk.bkmonitor.rum.monitoring.QpsMetrics;
@@ -75,6 +77,9 @@ public class RumEventDeserializationSchema
   // ObjectMapper 自身线程安全,跨实例共享一份即可;关闭未知字段报错,保证 schema 演进时反序列化不中断。
   private static final ObjectMapper MAPPER =
       new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+
+  // 预解析 Span 的 ObjectReader，避免每条 item 重复查 deserializer 缓存。
+  private static final ObjectReader SPAN_READER = MAPPER.readerFor(Span.class);
 
   // debug 日志专用的紧凑 ObjectWriter,避免每条事件都重建 pretty writer。
   private static final ObjectWriter COMPACT_WRITER = MAPPER.writer();
@@ -288,11 +293,12 @@ public class RumEventDeserializationSchema
         itemIndex++;
         continue;
       }
-      // 先消费完整 item，避免类型绑定失败后共享 parser 停在子对象内，破坏后续 item 边界。
+      // 先用 TokenBuffer 消费完整 item，避免类型绑定失败后破坏外层 parser 边界，同时省去构造完整 JsonNode DOM 树。
       // JSON 语法错误仍属于整条消息的错误，不能作为可恢复的 item 类型错误吞掉。
-      JsonNode item = MAPPER.readTree(p);
-      try {
-        spans.add(MAPPER.treeToValue(item, Span.class));
+      TokenBuffer buffer = new TokenBuffer(p, null);
+      buffer.copyCurrentStructure(p);
+      try (JsonParser itemParser = buffer.asParserOnFirstToken()) {
+        spans.add(SPAN_READER.readValue(itemParser));
       } catch (IOException | RuntimeException e) {
         markMalformedItem(itemIndex, "item does not match span schema", e);
       }
@@ -670,24 +676,51 @@ public class RumEventDeserializationSchema
    * streaming 扫描 root 时间字段时使用。
    */
   private static long timestampFromText(@Nullable String text) {
-    if (text == null || text.trim().isEmpty()) {
+    if (text == null) {
       return 0L;
     }
     String trimmed = text.trim();
-    try {
-      return normalizeEpochMicros(Long.parseLong(trimmed));
-    } catch (NumberFormatException ignored) {
+    if (trimmed.isEmpty()) {
+      return 0L;
+    }
+    // 按字符形态直接路由，避免对常见日期格式走 try/catch 异常分支。
+    if (isIntegerLiteral(trimmed)) {
       try {
-        return toEpochMicros(Instant.parse(trimmed));
-      } catch (DateTimeParseException ignoredAgain) {
-        try {
-          return toEpochMicros(
-              LocalDateTime.parse(trimmed, SPACE_DATE_TIME).toInstant(ZoneOffset.UTC));
-        } catch (DateTimeParseException ignoredThird) {
-          return 0L;
-        }
+        return normalizeEpochMicros(Long.parseLong(trimmed));
+      } catch (NumberFormatException ignored) {
+        return 0L;
       }
     }
+    if (trimmed.indexOf('T') >= 0) {
+      try {
+        return toEpochMicros(Instant.parse(trimmed));
+      } catch (DateTimeParseException ignored) {
+        return 0L;
+      }
+    }
+    if (trimmed.indexOf(' ') >= 0) {
+      try {
+        return toEpochMicros(
+            LocalDateTime.parse(trimmed, SPACE_DATE_TIME).toInstant(ZoneOffset.UTC));
+      } catch (DateTimeParseException ignored) {
+        return 0L;
+      }
+    }
+    return 0L;
+  }
+
+  private static boolean isIntegerLiteral(String s) {
+    int start = (s.charAt(0) == '-' || s.charAt(0) == '+') ? 1 : 0;
+    if (start >= s.length()) {
+      return false;
+    }
+    for (int i = start; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c < '0' || c > '9') {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** {@link Instant} 转微秒 epoch（预计算链路统一单位）。 */

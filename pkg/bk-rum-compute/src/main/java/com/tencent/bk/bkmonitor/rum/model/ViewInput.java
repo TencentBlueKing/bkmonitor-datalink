@@ -149,13 +149,7 @@ public class ViewInput {
       }
 
       String viewPhase = SpanAttributes.getAttributeStringTrimmed(attrs, "view.phase");
-      Long startedAt = SpanAttributes.getAttributeLong(attrs, "view.started_at");
-      if (startedAt != null && startedAt > 0L) {
-        long normalized = TimeUtils.normalizeEpochMicros(startedAt);
-        if (normalized > 0L) {
-          input.viewStartTimeUs = normalized;
-        }
-      } else if ("start".equals(viewPhase) && event.getEventTime() > 0L) {
+      if ("start".equals(viewPhase) && event.getEventTime() > 0L) {
         input.viewStartTimeUs = event.getEventTime();
       }
       input.viewEnd = "end".equals(viewPhase);

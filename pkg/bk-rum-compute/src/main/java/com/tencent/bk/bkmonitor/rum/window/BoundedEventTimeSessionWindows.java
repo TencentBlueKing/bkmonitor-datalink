@@ -14,6 +14,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import org.apache.flink.api.common.ExecutionConfig;
@@ -31,6 +32,8 @@ import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
  */
 public final class BoundedEventTimeSessionWindows extends MergingWindowAssigner<Object, TimeWindow> {
   private static final long serialVersionUID = 1L;
+  private static final Comparator<TimeWindow> START_COMPARATOR =
+      Comparator.comparingLong(TimeWindow::getStart);
 
   private final long gapMillis;
   private final long maxDurationMillis;
@@ -73,8 +76,26 @@ public final class BoundedEventTimeSessionWindows extends MergingWindowAssigner<
 
   @Override
   public void mergeWindows(Collection<TimeWindow> windows, MergeCallback<TimeWindow> callback) {
+    int size = windows.size();
+    if (size <= 1) {
+      return;
+    }
+    // 99% 场景仅合并现有活跃窗口与新事件窗口（size == 2），走零集合分配快路径。
+    if (size == 2) {
+      Iterator<TimeWindow> it = windows.iterator();
+      TimeWindow a = it.next();
+      TimeWindow b = it.next();
+      TimeWindow first = a.getStart() <= b.getStart() ? a : b;
+      TimeWindow second = first == a ? b : a;
+      if (first.intersects(second)
+          && (second.getStart() - first.getStart() < maxDurationMillis)) {
+        callback.merge(windows, first.cover(second));
+      }
+      return;
+    }
+
     List<TimeWindow> sorted = new ArrayList<>(windows);
-    sorted.sort(Comparator.comparingLong(TimeWindow::getStart));
+    sorted.sort(START_COMPARATOR);
 
     List<MergeGroup> groups = new ArrayList<>();
     MergeGroup current = null;

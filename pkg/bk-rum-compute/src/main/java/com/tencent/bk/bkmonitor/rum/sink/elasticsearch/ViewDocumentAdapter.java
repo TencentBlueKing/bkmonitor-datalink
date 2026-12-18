@@ -75,7 +75,8 @@ public final class ViewDocumentAdapter
    * <p>通用的预计算处理时刻 {@code time} 由 emitter 统一补充。
    */
   static Map<String, Object> toDocument(ViewDocument s) {
-    Map<String, Object> document = new LinkedHashMap<>();
+    // 52 个字段 + emitter 补充的 time 共 53 项，预分配 80 避免 LinkedHashMap 扩容 rehash。
+    Map<String, Object> document = new LinkedHashMap<>(80);
     document.put("attributes.view.id", s.getViewId());
     document.put("window_id", s.getWindowId());
     document.put("attributes.session.id", s.getSessionId());

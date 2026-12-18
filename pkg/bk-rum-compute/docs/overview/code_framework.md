@@ -10,7 +10,7 @@
 | `serde` | Kafka 消息与 `RumEvent` 的转换 |
 |`eventtime`|生成水位线，处理空闲分区|
 |`window`|会话窗口、增量聚合与快照触发|
-|`metrics`|事件去重、访问判定、页面体验、[SQL 规则与结果映射](../development.md)|
+|`metrics`|事件去重、访问判定、页面体验、[DataStream 1m 窗口聚合与直方图展开](../development.md)|
 | `aggregation` | 事件分类及 Session/View 字段累计 |
 | `model` | 输入事件、聚合状态和输出对象 |
 |`sink/elasticsearch/routing`|索引命名、分表选择及路由缓存|

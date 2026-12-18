@@ -7,12 +7,11 @@ package com.tencent.bk.bkmonitor.rum.window;
 
 import com.tencent.bk.bkmonitor.rum.aggregation.SessionAggregate;
 import com.tencent.bk.bkmonitor.rum.aggregation.SessionAggregator;
-import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.SessionDocument;
 import com.tencent.bk.bkmonitor.rum.model.SessionInput;
 import com.tencent.bk.bkmonitor.rum.monitoring.QpsMetrics;
 import java.time.Duration;
-import java.util.BitSet;
+import java.util.Arrays;
 import lombok.Data;
 import org.apache.flink.api.common.functions.AggregateFunction;
 import org.apache.flink.api.common.functions.OpenContext;
@@ -29,14 +28,18 @@ public final class SessionWindowFunctions {
   private SessionWindowFunctions() {}
 
   private static final int VIEW_BITMAP_WORDS = 16384 / Long.SIZE;
+  /** 稀疏模式最多直接保存 16 个去重 bucket 编号（128 B），超出后自动升级为 256 words（2 KiB）稠密位图。 */
+  private static final int SPARSE_VIEW_MAX_BUCKETS = 16;
   private static final String SESSION_EMITTED_COUNTS_STATE_NAME =
       "session-last-emitted-event-counts";
-  private static final MapStateDescriptor<Long, Long> DEFAULT_SESSION_EMITTED_COUNTS =
-      WindowSupport.emittedCountsDescriptor(SESSION_EMITTED_COUNTS_STATE_NAME, WindowSupport.DEFAULT_EMITTED_COUNTS_TTL);
   /** Session 窗口增量累加器（全 POJO 字段，避免 Kryo 退化）。 */
   @Data
   public static class SessionAccumulator {
     private SessionAggregate document;
+    /**
+     * 自适应 View 去重结构：长度 &lt; {@code VIEW_BITMAP_WORDS} 时为稀疏 bucket 列表（每个元素存 0..16383 的桶号），
+     * 长度 == {@code VIEW_BITMAP_WORDS} 时为 16,384-bit 稠密位图。大幅降低短 Session 的状态体积与 RocksDB 编解码开销。
+     */
     private long[] viewBits;
     private long eventCount;
     /** 窗口首次进入事件时的创建时间与进程内单调序号，合并窗口时用于保留更早创建窗口的稳定 windowId。 */
@@ -60,16 +63,48 @@ public final class SessionWindowFunctions {
       if (viewId == null || viewId.isEmpty()) {
         return;
       }
+      markBucket(SessionAggregator.viewBucket(viewId));
+    }
+
+    private void markBucket(int bucket) {
       if (viewBits == null) {
-        viewBits = new long[VIEW_BITMAP_WORDS];
+        viewBits = new long[] {bucket};
+        return;
       }
-      int bucket = SessionAggregator.viewBucket(viewId);
+      if (viewBits.length == VIEW_BITMAP_WORDS) {
+        viewBits[bucket >>> 6] |= (1L << (bucket & 63));
+        return;
+      }
+      for (long existing : viewBits) {
+        if (existing == bucket) {
+          return;
+        }
+      }
+      if (viewBits.length < SPARSE_VIEW_MAX_BUCKETS) {
+        long[] grown = Arrays.copyOf(viewBits, viewBits.length + 1);
+        grown[viewBits.length] = bucket;
+        viewBits = grown;
+        return;
+      }
+      upgradeToDenseBitmap();
       viewBits[bucket >>> 6] |= (1L << (bucket & 63));
+    }
+
+    private void upgradeToDenseBitmap() {
+      long[] dense = new long[VIEW_BITMAP_WORDS];
+      for (long existing : viewBits) {
+        int b = (int) existing;
+        dense[b >>> 6] |= (1L << (b & 63));
+      }
+      viewBits = dense;
     }
 
     public int viewCardinality() {
       if (viewBits == null) {
         return 0;
+      }
+      if (viewBits.length < VIEW_BITMAP_WORDS) {
+        return viewBits.length;
       }
       int count = 0;
       for (long word : viewBits) {
@@ -79,12 +114,21 @@ public final class SessionWindowFunctions {
     }
 
     public void mergeViewBits(long[] other) {
-      if (other == null) {
+      if (other == null || other.length == 0) {
         return;
       }
-      if (viewBits == null) {
+      if (viewBits == null || viewBits.length == 0) {
         viewBits = other.clone();
         return;
+      }
+      if (other.length < VIEW_BITMAP_WORDS) {
+        for (long bucket : other) {
+          markBucket((int) bucket);
+        }
+        return;
+      }
+      if (viewBits.length < VIEW_BITMAP_WORDS) {
+        upgradeToDenseBitmap();
       }
       int len = Math.min(viewBits.length, other.length);
       for (int i = 0; i < len; i++) {
@@ -225,54 +269,6 @@ public final class SessionWindowFunctions {
     @Override
     public void clear(Context context) throws Exception {
       context.globalState().getMapState(emittedCountsDescriptor).remove(context.window().getStart());
-    }
-  }
-
-  /** 保留向后兼容的全量重放窗口算子（按 windowStart 隔离发射计数）。 */
-  public static final class SessionSnapshotFunction
-      extends ProcessWindowFunction<RumEvent, SessionDocument, String, TimeWindow> {
-    private static final long serialVersionUID = 1L;
-    private final int maxStringChars;
-
-    public SessionSnapshotFunction(int maxStringChars) {
-      this.maxStringChars = maxStringChars;
-    }
-
-    @Override
-    public void process(
-        String key, Context context, Iterable<RumEvent> events, Collector<SessionDocument> out)
-        throws Exception {
-      SessionAggregate summary = new SessionAggregate(maxStringChars);
-      long windowStart = context.window().getStart();
-      summary.setWindowId(Long.toString(windowStart));
-      BitSet views = new BitSet(16384);
-      long eventCount = 0L;
-      for (RumEvent event : events) {
-        SessionAggregator.add(summary, event);
-        eventCount++;
-        String viewId = event.viewId();
-        if (!viewId.isEmpty()) {
-          views.set(SessionAggregator.viewBucket(viewId));
-        }
-      }
-      summary.setViewCount(views.cardinality());
-      long updatedAt = context.currentProcessingTime();
-      boolean closed = WindowSupport.windowClosed(context);
-      MapState<Long, Long> emittedCounts =
-          context.globalState().getMapState(DEFAULT_SESSION_EMITTED_COUNTS);
-      if (!WindowSupport.shouldEmit(emittedCounts, windowStart, eventCount, closed)) {
-        return;
-      }
-      out.collect(summary.toSummary(updatedAt, closed, closed ? "idle_timeout" : null));
-      emittedCounts.put(windowStart, WindowSupport.EmitCursor.encode(eventCount, closed));
-    }
-
-    @Override
-    public void clear(Context context) throws Exception {
-      context
-          .globalState()
-          .getMapState(DEFAULT_SESSION_EMITTED_COUNTS)
-          .remove(context.window().getStart());
     }
   }
 }

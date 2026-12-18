@@ -1,6 +1,6 @@
 # RUM 预计算指标
 
-[目标清单](#目标指标清单)共 **6 组、21 项**，包括 9 个 Gauge 和 12 个 Histogram。[当前实现](#当前实现)已输出其中 19 项，直方图展开后共 43 个时序指标名。
+[目标清单](#目标指标清单)共 **7 组、21 项**，包括 9 个 Gauge 和 12 个 Histogram。[当前实现](#当前实现)已输出其中 19 项，直方图展开后共 43 个时序指标名。
 
 ## 目标指标清单
 
@@ -50,8 +50,8 @@
 |公共|`user_agent_name`|浏览器|string|—|`resource.user_agent.name`|
 |公共|`user_agent_version`|浏览器版本|string|—|`resource.user_agent.version`|
 |公共|`user_agent_os_name`|操作系统|string|—|`resource.user_agent.os.name`|
-|公共|`network_connection_type`|网络连接类型|enum|—|`attributes.network.connection.type`|
-|公共|`network_effective_type`|有效网络质量|string|—|`attributes.network.effective_type`|
+|公共|`network_connection_type`|网络连接类型|enum|—|`attributes.network.connection.type`，其次 `attributes.network.connection_type`|
+|公共|`network_effective_type`|有效网络质量|string|—|`attributes.network.effective_type`，其次 `attributes.network.effective.type`|
 |公共|`user_ext1`|预留扩展维度|string|主字段为空时读取兼容字段|`attributes.user.ext1`，其次 `attributes.user_ext1`|
 |公共|`user_ext2`|预留扩展维度|string|主字段为空时读取兼容字段|`attributes.user.ext2`，其次 `attributes.user_ext2`|
 |公共|`user_ext3`|预留扩展维度|string|主字段为空时读取兼容字段|`attributes.user.ext3`，其次 `attributes.user_ext3`|
@@ -60,7 +60,7 @@
 
 |分组|维度字段|中文名|类型|取值说明|来源字段|
 |---|---|---|---|---|---|
-|跨组|`url_template`|页面路径|string|访问所在页面的路径模板|`attributes.view.url_template`|
+|跨组|`url_template`|页面路径|string|访问所在页面的路径模板|`attributes.view.url_template`，其次 `attributes.url_template`|
 |View 计数|`code_type`|页面结果|enum|`exception` 表示首次收到有效 Error Span，`success` 表示关窗时无异常。|—|
 |Session 计数|`code_type`|会话结果|enum|`exception` 表示首次收到有效 Error Span，计入该事件所在分钟。<br>`success` 表示无 Error Span，计入正常结束或超时关闭的分钟。|—|
 |JS 异常|`error_type`|异常类型|string|取主异常事件（`events[].name = exception`）的异常类型。|`events[].attributes.exception.type`|
@@ -70,7 +70,7 @@
 |API 请求|`http_method`|HTTP 方法|string|—|`attributes.http.request.method`|
 |API 请求、静态资源|`code_type`|返回码类型|enum|`success` 表示 HTTP 状态码为 100–399 且请求正常完成。<br>`exception` 表示状态码为 400–599、客户端无法解析状态码，或因网络错误、超时等未完成请求。<br>`timeout` 为保留值，当前不产生样本。|—|
 |API 请求、静态资源|`code`|返回码|string|—|`attributes.http.response.status_code`|
-|静态资源|`initiator_type`|发起类型|string|—|`attributes.resource.initiator_type`|
+|静态资源|`initiator_type`|发起类型|string|—|`attributes.resource.initiator_type`，其次 `attributes.resource.type`|
 |页面体验|`loading_type`|加载类型|string|首次加载或路由切换。|`attributes.view.loading_type`|
 |页面体验|`load_phase`|页面加载阶段|enum|仅首次导航，每个阶段每个 View 最多计一次。详见[页面加载阶段](#页面加载阶段)。|`attributes.timing`、`attributes.view`|
 
@@ -99,7 +99,7 @@
 
 每个桶包含等于上界的样本。`+Inf` 覆盖全部有效样本。大小桶中 1 KiB = 1024 B，1 MiB = 1024 KiB。
 
-8 套内置桶统一在 [HistogramBuckets.java](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/HistogramBuckets.java) 维护。调整共享桶会影响引用它的所有指标。若只调整一个指标，需单独定义桶并在 `SqlMetricRule` 中为该指标选用。上界必须有限且严格递增，`+Inf` 自动补齐。修改时同步更新下表。
+8 套内置桶统一在 [HistogramBuckets.java](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/HistogramBuckets.java) 维护。调整共享桶会影响引用它的所有指标。若只调整一个指标，需单独定义桶并在 [MetricWindowFunctions.java](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/MetricWindowFunctions.java) 中为该指标选用。上界必须有限且严格递增，`+Inf` 自动补齐。修改时同步更新下表。
 
 |代码常量|桶名|单位|默认上界|
 |---|---|---|---|
@@ -163,13 +163,13 @@
 
 PV 取 start Span 的事件时间和页面维度。后续 update、end 即使跨分钟也不再计数。只收到更新或结束快照时不补算 PV。同一分钟内重复收到 start 也会重复计数。
 
-分钟 UV 和 PV 共用同一个窗口。用户 ID 去掉首尾空白后参与 `COUNT(DISTINCT user_id)`，不截断，也不写入指标标签。分组内只有匿名访问时 UV 为 0，没有访问时不输出样本。
+分钟 UV 和 PV 共用同一个窗口。用户 ID 去掉首尾空白后在分钟窗口内精确去重（`PvUvAggregate`），不截断，也不写入指标标签。分组内只有匿名访问时 UV 为 0，没有访问时不输出样本。
 
 例如同一分钟内，用户 A 两次访问首页、一次访问详情页，另有一次匿名首页访问。首页 PV 为 3、UV 为 1，详情页 PV 和 UV 均为 1。两页合计只有 1 名已识别访客。**跨页面、版本、设备或分钟的 UV 不能直接相加**，须按所选范围从访问明细重新去重。
 
 错误按首个 `name=exception` 事件的 `exception.type` 和 Span 的 `error.source` 分组。支持属性映射和 OTLP KeyValue 列表。缺失字段按空值聚合，写入时省略空标签。一个 Span 含多个异常事件只计一次。类型为 error 的 `browser.resource_error` 只计错误，失败的 resource Span 仍计入资源指标。
 
-不同 Span ID 的真实请求重试分别计数。上述去重无法消除 Sink 重试造成的重复写入，详见 [M0 实验](Precalculate-metrics-m0.md)。
+不同 Span ID 的真实请求重试分别计数。上述去重无法消除 Sink 重试造成的重复写入。
 
 #### 访问结果的时间归属与可见延迟
 
@@ -191,12 +191,12 @@ PV 取 start Span 的事件时间和页面维度。后续 update、end 即使跨
 
 #### 页面体验的时间归属与可见延迟
 
-**聚合粒度为 1 分钟，默认等待 6 小时 15 分钟再输出。** 例如 10:00:40 开始的页面，体验样本时间戳为 10:01。水位线到达 16:16 窗口边界后才能查到结果，还需考虑乱序和写入延迟。PV、分钟 UV、错误和资源照常出数。
+**聚合粒度为 1 分钟；收到 `view.phase=end` 后等待 1 分钟宽限即输出并清理状态，未收到 `end` 时按 15 分钟空闲超时、最长 30 分钟上限兜底。** 例如 10:00:40 开始、10:00:55 结束的页面，体验样本时间戳为 10:01，水位线推进至 10:02 即可查到结果。PV、分钟 UV、错误和资源照常出数。
 
-- 仅处理带有效 `view.id` 的 view 和 vital Span。按业务、应用和 View ID 隔离。优先使用开始快照的维度和 `view.started_at`（epoch ms）；新版 SDK 缺少该字段时，View 文档的开始时间取 `view.phase=start` Span 时间。未收到开始快照时，用已观察到的最早归属分钟。
+- 仅处理带有效 `view.id` 的 view 和 vital Span。按业务、应用和 View ID 隔离。优先使用 `view.phase=start` 开始快照的维度和事件时间；未收到开始快照时，用已观察到的最早归属分钟。
 - 同一 View 分别取五项指标的有限非负最大值，支持 SDK 的 `vital.metric`、`vital.value` 和属性中的 `web_vitals.*`。CLS 保留原值，其他指标从毫秒转为秒。缺失项不生成样本。
 - [页面加载阶段](#页面加载阶段)按上表读取 View 快照中的 `timing.*` 和 `view.*` 属性。每阶段保留第一个有效结果。连接起止相等表示复用，显式 `secure_connection_start=0` 表示无 TLS，无法区分时跳过。
-- 等待时长为 `session.max-duration.hours` + 15 分钟空闲间隔 + `session.allowed-lateness.hours`。按开始分钟统一截止，只写最终直方图，避免同时间戳反复写入。状态清理后不会重写历史桶。超出保留期且不带原始开始时间的孤立 vital 仍可能按新的分钟计入。
+- 收到 `view.phase=end` 后保留 1 分钟乱序宽限（容忍同批最后到达的 `vital`），到期一次性输出最终样本并清理状态；未收到 `end` 时在最后事件后空闲 15 分钟或距开始分钟满 30 分钟时输出并清理状态，避免长驻 RocksDB 囤积全量 PV 状态。状态清理后不会重写历史状态，超出清理期且不带开始快照的孤立 vital 仍可能按新的分钟计入。
 - SDK 0.0.34 本地回放得到 TTFB、FCP、CLS。View 快照缺少导航 `timing.*`，9 个加载阶段均未输出。之后新版 SDK 字段形状的确定性样本经本地 Docker 回放，旧口径得到 `page_stable=0.1 s`；按当前口径期望为 `0.05 s`，尚未用新公式重跑 Docker。单测覆盖了两公式结果不同的情况。没有时间点时不补零；生产接入前须核对字段覆盖率、时间基准和历史写入限制。
 
 #### API 与静态资源如何区分
@@ -303,7 +303,7 @@ sum by (bk_biz_id, app_name) (sum_over_time(api_request_count[5m]))
 sum by (bk_biz_id, app_name) (sum_over_time(api_request_duration_seconds_count[5m]))
 ```
 
-最近 5 分钟静态资源加载 P95（秒）。合并时保留 `le`，分位数由桶估算，超过 10 秒的样本无法进一步区分。
+最近 5 分钟静态资源加载 P95（秒）。合并时保留 `le`，分位数由桶估算，超过 60 秒的样本无法进一步区分。
 
 ```promql
 histogram_quantile(
@@ -316,7 +316,8 @@ histogram_quantile(
 
 - [作业分支与时间戳](../src/main/java/com/tencent/bk/bkmonitor/rum/RumJobTopology.java)
 - [资源识别、分类与样本取值](../src/main/java/com/tencent/bk/bkmonitor/rum/model/MetricInputEvent.java)
-- [SQL 分组、指标名与桶选择](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/SqlMetricRule.java)
-- [窗口结果展开](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/MetricRowMapper.java)
-- [VictoriaMetrics 写入](../src/main/java/com/tencent/bk/bkmonitor/rum/sink/victoriametrics/VictoriaMetricsSink.java)
+- [指标流水线与前置去重](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/MetricsPipeline.java)
+- [1 分钟窗口聚合与直方图展开](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/MetricWindowFunctions.java)
+- [页面体验聚合与阶段计算](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/ViewExperienceFunction.java)
 - [View 和 Session 结果判定](../src/main/java/com/tencent/bk/bkmonitor/rum/metrics/VisitOutcomeFunction.java)
+- [VictoriaMetrics 写入](../src/main/java/com/tencent/bk/bkmonitor/rum/sink/victoriametrics/VictoriaMetricsSink.java)

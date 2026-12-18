@@ -13,18 +13,23 @@ package com.tencent.bk.bkmonitor.rum.metrics;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.tencent.bk.bkmonitor.rum.model.MetricSample;
 import com.tencent.bk.bkmonitor.rum.model.RumEvent;
 import com.tencent.bk.bkmonitor.rum.model.Span;
+import com.tencent.bk.bkmonitor.rum.model.ViewExperienceInput;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
+import org.apache.flink.api.java.typeutils.GenericTypeInfo;
 import org.apache.flink.api.java.typeutils.PojoTypeInfo;
 import org.junit.jupiter.api.Test;
 
 class ViewExperienceStateTest {
   @Test
   void usesPojoStateAndHandlesConnectionReuseAndNoTls() {
-    assertThat(TypeInformation.of(ViewExperienceState.class)).isInstanceOf(PojoTypeInfo.class);
+    assertPojoWithoutKryo(ViewExperienceState.class);
+    assertPojoWithoutKryo(ViewExperienceInput.class);
+    assertPojoWithoutKryo(MetricSample.class);
     assertThat(phases(Map.of("timing.connect_start", 10, "timing.connect_end", 10)))
         .containsOnlyKeys("tcp", "tls")
         .containsEntry("tcp", 0.0)
@@ -95,14 +100,13 @@ class ViewExperienceStateTest {
     span.setAttributes(
         Map.of("view.phase", "update", "timing.request_start", 10, "timing.response_start", 15));
     view.add(event, 512);
+    event.setEventTime(59_000_250L);
     span.setAttributes(
         Map.of(
             "view.phase",
             "start",
             "view.loading_type",
             "initial_load",
-            "view.started_at",
-            59_000.25,
             "timing.request_start",
             10,
             "timing.response_start",
@@ -128,11 +132,22 @@ class ViewExperienceStateTest {
     Map<String, Double> result = new HashMap<>();
     if (view.phases != null) {
       for (int i = 0; i < view.phases.length; i++) {
-        if (view.phases[i] != null) {
+        if (!Double.isNaN(view.phases[i])) {
           result.put(ViewExperienceState.phaseName(i), view.phases[i]);
         }
       }
     }
     return result;
+  }
+
+  private static void assertPojoWithoutKryo(Class<?> type) {
+    TypeInformation<?> info = TypeInformation.of(type);
+    assertThat(info).isInstanceOf(PojoTypeInfo.class);
+    PojoTypeInfo<?> pojo = (PojoTypeInfo<?>) info;
+    for (int i = 0; i < pojo.getArity(); i++) {
+      assertThat(pojo.getPojoFieldAt(i).getTypeInformation())
+          .as("Field %s.%s must not fall back to Kryo", type.getSimpleName(), pojo.getPojoFieldAt(i).getField().getName())
+          .isNotInstanceOf(GenericTypeInfo.class);
+    }
   }
 }

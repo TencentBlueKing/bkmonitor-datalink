@@ -95,8 +95,9 @@ public final class RumPrecomputeJob {
             + " windowEmitSeconds=60, windowIdleMinutes=15, sessionMaxDurationHours={},"
             + " sessionAllowedLatenessHours={}, kafkaBootstrapServers={},"
             + " kafkaTopic={}, kafkaGroupId={}, kafkaStartupMode={},"
+            + " kafkaSecurityProtocol={}, kafkaSslPropsCount={},"
             + " watermarkOutOfOrdernessSeconds={}, watermarkIdleMinutes={},"
-            + " metricsWatermarkOutOfOrdernessSeconds={},"
+            + " metricsWatermarkOutOfOrdernessSeconds={}, metricsLocalBatchEnabled={},"
             + " sinkType={}, lateSinkType={}, vmUrl={}, vmTokenConfigured={}, vmBatchMaxBytes={},"
             + " shutdownTimeoutSeconds={}, shutdownSavepointPath={}",
         config.jobName(),
@@ -112,11 +113,16 @@ public final class RumPrecomputeJob {
         config.kafka().topic(),
         config.kafka().groupId(),
         config.kafka().startupMode().name().toLowerCase(Locale.ROOT),
+        config.kafka().auth().securityProtocol() != null
+            ? config.kafka().auth().securityProtocol()
+            : "PLAINTEXT",
+        config.kafka().auth().sslProperties().size(),
         config.watermark().outOfOrdernessSeconds(),
         config.watermark().idleMinutes(),
         config.watermark().metricsOutOfOrdernessSeconds() != null
             ? config.watermark().metricsOutOfOrdernessSeconds()
             : config.watermark().outOfOrdernessSeconds(),
+        config.metricsLocalBatchEnabled(),
         config.sinkMode().name().toLowerCase(Locale.ROOT),
         config.lateSinkMode().name().toLowerCase(Locale.ROOT),
         config.victoriaMetrics().url(),

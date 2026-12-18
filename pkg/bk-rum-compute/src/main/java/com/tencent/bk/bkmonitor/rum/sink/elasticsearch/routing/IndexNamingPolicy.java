@@ -17,10 +17,10 @@ import java.time.format.DateTimeFormatter;
  * <h2>命名规则速查</h2>
  *
  * <pre>{@code
- * 逻辑表:   rum_global.precalculate_{purpose}_auto_{N}
- * 索引集:   rum_global_precalculate_{purpose}_auto_{N}
- * 物理写:   write_{yyyyMMdd}_rum_global_precalculate_{purpose}_auto_{N}
- * 物理读:   rum_global_precalculate_{purpose}_auto_{N}*
+ * 逻辑表:   rum_global_{purpose}.precalculate_auto_{N}
+ * 索引集:   rum_global_{purpose}_precalculate_auto_{N}
+ * 物理写:   write_{yyyyMMdd}_rum_global_{purpose}_precalculate_auto_{N}
+ * 物理读:   rum_global_{purpose}_precalculate_auto_{N}*
  * 节点 key: {clusterId}-{tableName}
  * 独占路由: {bkBizId}:{appName}
  * 共享路由: 0:{resultTableId}
@@ -30,7 +30,6 @@ import java.time.format.DateTimeFormatter;
  * 否则会导致同一 trace 路由到不同分表、查询时找不到数据。
  *
  * @see IndexFamily
- * @see RumGlobalTablePrefix
  * @see <a href="../../../../../../docs/index-naming.md">docs/index-naming.md</a>
  */
 public final class IndexNamingPolicy {
@@ -66,7 +65,7 @@ public final class IndexNamingPolicy {
    *
    * @param family 预计算家族，不能为 null
    * @param shardNumber 正整数分表号；可用节点范围由 {@link IndexRouter} 的实例配置决定
-   * @return 形如 {@code "rum_global.precalculate_view_auto_3"}
+   * @return 形如 {@code "rum_global_view.precalculate_auto_3"}
    * @throws IllegalArgumentException family 为 null 或 shardNumber 越界
    */
   public static String logicalTable(IndexFamily family, int shardNumber) {

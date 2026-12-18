@@ -127,9 +127,9 @@ class ViewAggregatorTest {
   }
 
   @Test
-  void keepsIndexDateWhenStartedAtArrivesInLaterEvent() {
+  void keepsIndexDateWhenStartSpanArrivesInLaterEvent() {
     RumEvent first = event("view", 86_401_000_000L, Map.of(), List.of());
-    RumEvent later = event("view", 86_402_000_000L, Map.of("view.started_at", 1_000L), List.of());
+    RumEvent later = event("view", 1_000_000L, Map.of("view.phase", "start"), List.of());
     ViewDocument initialSnapshot = new ViewDocument();
     ViewAggregator.add(initialSnapshot, first);
     ViewDocument nextSnapshot = new ViewDocument();
@@ -201,7 +201,7 @@ class ViewAggregatorTest {
   }
 
   @Test
-  void normalizesMicrosecondStartedAtAndRejectsZeroOrNonFiniteVitals() {
+  void ignoresNonStartPhaseForMinStartTimeAndRejectsInvalidVitals() {
     ViewDocument state = new ViewDocument();
     long eventTimeUs = 1_785_847_595_000_000L;
 
@@ -211,7 +211,7 @@ class ViewAggregatorTest {
             "view",
             eventTimeUs,
             Map.of(
-                "view.started_at", 0L,
+                "view.phase", "update",
                 "vital.metric", "cls",
                 "vital.value", "NaN"),
             List.of()));
@@ -225,7 +225,7 @@ class ViewAggregatorTest {
             "view",
             eventTimeUs,
             Map.of(
-                "view.started_at", eventTimeUs,
+                "view.phase", "start",
                 "vital.metric", "cls",
                 "vital.value", 0.25),
             List.of()));

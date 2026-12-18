@@ -17,6 +17,19 @@ public final class RumEventIdentity {
 
   private RumEventIdentity() {}
 
+  /** 零分配检查事件是否具备完整的 {@code bk_biz_id + app_name + trace_id + span_id} 身份。 */
+  public static boolean hasFullIdentity(@Nullable RumEvent event) {
+    if (event == null) {
+      return false;
+    }
+    Span span = event.getSpan();
+    return span != null
+        && span.getBkBizId() != null
+        && nonBlank(span.getAppName()) != null
+        && nonBlank(span.getTraceId()) != null
+        && nonBlank(span.getSpanId()) != null;
+  }
+
   /**
    * Returns a collision-free encoding of {@code bk_biz_id + app_name + trace_id + span_id}.
    *

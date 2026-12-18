@@ -20,6 +20,7 @@ import (
 	"github.com/Shopify/sarama"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/alertsource"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
@@ -61,57 +62,10 @@ func (e endpoint) settings() (*sarama.Config, error) {
 
 type batchSender func(context.Context, []*sarama.ProducerMessage) error
 
-// Each attempt owns its replies. A late acknowledgement after cancellation can
-// neither advance an input offset nor acknowledge a batch in the next session.
 func kafkaSender(producer sarama.AsyncProducer) batchSender {
-	go func() {
-		successes, failures := producer.Successes(), producer.Errors()
-		for successes != nil || failures != nil {
-			select {
-			case msg, open := <-successes:
-				if !open {
-					successes = nil
-					continue
-				}
-				msg.Metadata.(chan *sarama.ProducerError) <- nil
-			case failure, open := <-failures:
-				if !open {
-					failures = nil
-					continue
-				}
-				failure.Msg.Metadata.(chan *sarama.ProducerError) <- failure
-			}
-		}
-	}()
+	send := alertsource.KafkaSender(producer)
 	return func(ctx context.Context, messages []*sarama.ProducerMessage) error {
-		// One reply per enqueued message fits even if the claim has already exited.
-		replies := make(chan *sarama.ProducerError, len(messages))
-		for _, msg := range messages {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			msg.Metadata = replies
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case producer.Input() <- msg:
-			}
-		}
-		var failed sarama.ProducerErrors
-		for range messages {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case failure := <-replies:
-				if failure != nil {
-					failed = append(failed, failure)
-				}
-			}
-		}
-		if len(failed) > 0 {
-			return failed
-		}
-		return nil
+		return send(ctx, messages, false)
 	}
 }
 

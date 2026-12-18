@@ -11,7 +11,6 @@ package sourcepull
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,11 +18,10 @@ import (
 	"strings"
 	"time"
 
-	xml "github.com/clbanning/mxj/v2"
 	"github.com/google/uuid"
 	"github.com/jmespath/go-jmespath"
-	"gopkg.in/yaml.v3"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/alertsource"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -59,16 +57,7 @@ type eventBatch struct {
 }
 
 func (b *eventBatch) CleanEachEvent() ([][]byte, error) {
-	records := make([][]byte, 0, len(b.events))
-	now := time.Now().Unix()
-	for _, event := range b.events {
-		record, err := json.Marshal(map[string]any{"bk_data_id": b.DataID, "bk_plugin_id": b.PluginID, "bk_ingest_time": now, "data": []map[string]any{event}})
-		if err != nil {
-			return nil, err
-		}
-		records = append(records, record)
-	}
-	return records, nil
+	return alertsource.Encode(b.DataID, b.PluginID, b.events)
 }
 
 func (cfg *pullConfig) fetch(ctx context.Context, i instance, vars requestVars) (eventBatch, error) {
@@ -181,20 +170,5 @@ func readPage(client *http.Client, req *http.Request, format string) (any, error
 	if err != nil {
 		return nil, err
 	}
-	var value any
-	switch strings.ToLower(format) {
-	case "txt", "text":
-		return map[string]any{"text": string(body)}, nil
-	case "xml":
-		m, err := xml.NewMapXml(body)
-		if err != nil {
-			return nil, err
-		}
-		return m.Old(), nil
-	case "yaml", "yml":
-		err = yaml.Unmarshal(body, &value)
-	default:
-		err = json.Unmarshal(body, &value)
-	}
-	return value, err
+	return alertsource.Decode(body, format)
 }

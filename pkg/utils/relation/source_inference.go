@@ -12,7 +12,8 @@ package relation
 // sourceInferenceOrder 按实体粒度从细到粗排列内置资源。省略源类型时，维度可能同时
 // 完整命中主键字段数相同的多个资源，例如 Prometheus 的 job、service 标签与同名资源
 // 重合。维度同时指明多个实体时，最细的实体才是观测对象，粗粒度资源会展开到它的全部
-// 成员。新增内置资源必须在这里给出位置。
+// 成员。新增内置资源必须在这里给出位置；SkipSourceInference 的资源（例如 bcs_cluster）
+// 不参与推断，不放进来。
 var sourceInferenceOrder = []string{
 	"container",
 	"pod",

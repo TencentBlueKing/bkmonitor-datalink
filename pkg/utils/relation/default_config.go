@@ -38,6 +38,17 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 		},
 	},
 	{
+		// bcs_cluster 是 K8s 集群，主键只有 bcs_cluster_id，是所有 K8s 资源主键的子集，所以不参与源类型推断：
+		// bk-monitor 的 KubernetesCMDBEnricher 有一类请求的 source_info 只够推断出集群，
+		// 现在报无法推断；推断成集群后会拿到整个集群的主机，告警被挂到排第一的那台主机上。
+		Namespace:           NamespaceAll,
+		Name:                "bcs_cluster",
+		SkipSourceInference: true,
+		Fields: []FieldDefinition{
+			{Name: "bcs_cluster_id", Required: true},
+		},
+	},
+	{
 		Namespace: NamespaceAll,
 		Name:      "container",
 		Fields: []FieldDefinition{
@@ -269,6 +280,11 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 var defaultRelationDefinitions = []*RelationDefinition{
 	{Namespace: NamespaceAll, Name: "node_with_system", FromResource: "node", ToResource: "system"},
 	{Namespace: NamespaceAll, Name: "node_with_pod", FromResource: "pod", ToResource: "node", IsBelongsTo: true},
+	// 节点所在的集群。部分部署的空间路由不到 kube_node_info，所以读 node_with_pod_relation：关系查询按两端主键
+	// (bcs_cluster_id, node) 计数，得到的正是节点到集群的对应，只覆盖有 Pod 的节点。只在调用方显式点名时使用，
+	// 原因同上面 bcs_cluster 的读数：集群是同集群所有节点的公共父节点，进了默认关系范围，从节点出发两跳就经集群
+	// 连到同集群的全部节点，现有调用方拿到的邻域会扩成整个集群，与按集群推断是同一种错挂。
+	{Namespace: NamespaceAll, Name: "bcs_cluster_with_node", FromResource: "node", ToResource: "bcs_cluster", IsBelongsTo: true, ExplicitOnly: true, Labels: map[string]string{"metric_name": "node_with_pod_relation"}},
 	{Namespace: NamespaceAll, Name: "job_with_pod", FromResource: "pod", ToResource: "job", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "container_with_pod", FromResource: "container", ToResource: "pod", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "pod_with_replicaset", FromResource: "pod", ToResource: "replicaset", IsBelongsTo: true},
@@ -333,6 +349,7 @@ func DefaultStaticProviderConfig() StaticProviderConfig {
 			IsDirectional: schema.IsDirectional,
 			IsBelongsTo:   schema.IsBelongsTo,
 			MetricName:    schema.MetricName,
+			ExplicitOnly:  schema.ExplicitOnly,
 		})
 	}
 

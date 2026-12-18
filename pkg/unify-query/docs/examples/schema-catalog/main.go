@@ -42,6 +42,15 @@ func main() {
 		}
 		fmt.Fprintf(&doc, "| %s | %s | %s | %s |\n", r.Name, strings.Join(r.GetPrimaryKeys(), ", "), strings.Join(optional, ", "), strings.Join(types, ", "))
 	}
+	var skipped []string
+	for _, r := range resources {
+		if r.SkipSourceInference {
+			skipped = append(skipped, "`"+r.Name+"`")
+		}
+	}
+	if len(skipped) > 0 {
+		fmt.Fprintf(&doc, "\n省略 source_type 时不参与推断、须显式指定的资源（skip_source_inference）：%s。\n", strings.Join(skipped, "、"))
+	}
 	fmt.Fprintf(&doc, "\n## 关系（%d）\n\n静态双向关系可沿两向遍历；定向关系按请求的 both/outbound/inbound 选方向。物理指标列按显式 metric_name 或默认命名规则生成；返回的 metric_name 允许为空，表示未显式覆盖。\n\n| 关系类型 | 起点 | 终点 | 类别 | 默认方向 | 物理指标 |\n| --- | --- | --- | --- | --- | --- |\n", len(relations))
 	for _, r := range relations {
 		category, direction, metric := r.Category, "bidirectional", r.GetRelationName()
@@ -55,6 +64,15 @@ func main() {
 			metric = override
 		}
 		fmt.Fprintf(&doc, "| %s | %s | %s | %s | %s | %s |\n", r.Name, r.FromResource, r.ToResource, category, direction, metric)
+	}
+	var explicit []string
+	for _, r := range relations {
+		if r.ExplicitOnly {
+			explicit = append(explicit, "`"+r.Name+"`")
+		}
+	}
+	if len(explicit) > 0 {
+		fmt.Fprintf(&doc, "\n只在 allowed_relation_types 写出名字时使用的关系（explicit_only：不写 allowed_relation_types、只给 relation_groups 或 allowed_categories 都不包含它，兼容入口与 v1beta1 不使用）：%s。\n", strings.Join(explicit, "、"))
 	}
 	if err := os.WriteFile("docs/api/timegraph-schema.md", []byte(doc.String()), 0o644); err != nil {
 		panic(err)

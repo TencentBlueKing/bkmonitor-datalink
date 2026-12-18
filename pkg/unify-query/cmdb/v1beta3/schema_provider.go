@@ -46,6 +46,13 @@ type ResourceFieldExcludeValuesProvider interface {
 	GetResourceFieldExcludeValues(namespace string, resourceType ResourceType) map[string][]string
 }
 
+// ResourceSourceInferenceProvider is an optional SchemaProvider extension: resources that are never inferred from
+// source_info when the source type is omitted (relation.ResourceDefinition.SkipSourceInference); callers name them.
+// Providers without it infer every resource.
+type ResourceSourceInferenceProvider interface {
+	SkipsSourceInference(namespace string, resourceType ResourceType) bool
+}
+
 // SchemaProviderValidator lets adapters surface backend failures that the
 // legacy, slice-only SchemaProvider interface cannot represent.
 type SchemaProviderValidator interface {
@@ -229,6 +236,12 @@ func (a *v1beta3SchemaProviderAdapter) GetResourceFieldExcludeValues(namespace s
 	return result
 }
 
+// SkipsSourceInference 返回资源是否不参与源类型推断，取法与主键相同：空间没有该资源的定义时回退到 __all__。
+func (a *v1beta3SchemaProviderAdapter) SkipsSourceInference(namespace string, resourceType ResourceType) bool {
+	resourceDef := a.getResourceDefinition(namespace, resourceType)
+	return resourceDef != nil && resourceDef.SkipSourceInference
+}
+
 func (a *v1beta3SchemaProviderAdapter) ListResourceTypes(namespace string) []ResourceType {
 	ns := normalizeSchemaNamespace(namespace)
 	resourceDefs, err := a.provider.ListResourceDefinitions(ns)
@@ -309,6 +322,7 @@ func (a *v1beta3SchemaProviderAdapter) ListRelationSchemas(namespace string) []R
 			IsDirectional: schema.IsDirectional,
 			IsBelongsTo:   schema.IsBelongsTo,
 			MetricName:    schema.MetricName,
+			ExplicitOnly:  schema.ExplicitOnly,
 		}
 	}
 	// 路径和拓扑在输出前都会按资源与关系名重新排序，这里的顺序不决定优先级，
@@ -386,6 +400,7 @@ func (a *v1beta3SchemaProviderAdapter) GetRelationSchema(relationType RelationTy
 		IsDirectional: schema.IsDirectional,
 		IsBelongsTo:   schema.IsBelongsTo,
 		MetricName:    schema.MetricName,
+		ExplicitOnly:  schema.ExplicitOnly,
 	}, nil
 }
 

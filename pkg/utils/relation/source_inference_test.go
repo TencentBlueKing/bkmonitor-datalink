@@ -16,12 +16,22 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// 每个内置资源要么在推断顺序表里有位置，要么声明了不参与推断，两者不重叠：bcs_cluster 只有
+// bcs_cluster_id 一个主键，参与推断会把只带集群 ID 的请求展开成整个集群。
 func TestSourceInferenceOrderCoversEveryBuiltinResource(t *testing.T) {
 	builtin := make([]string, 0, len(DefaultResourceDefinitions()))
+	skipped := []string{}
 	for _, definition := range DefaultResourceDefinitions() {
 		builtin = append(builtin, definition.Name)
+		if definition.SkipSourceInference {
+			skipped = append(skipped, definition.Name)
+		}
 	}
-	assert.ElementsMatch(t, builtin, sourceInferenceOrder)
+	assert.Equal(t, []string{"bcs_cluster"}, skipped)
+	assert.ElementsMatch(t, builtin, append(append([]string(nil), sourceInferenceOrder...), skipped...))
+	for _, name := range skipped {
+		assert.NotContains(t, sourceInferenceOrder, name)
+	}
 }
 
 func TestSourceInferenceLess(t *testing.T) {

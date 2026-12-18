@@ -579,7 +579,7 @@ func relationGroupOf(schema RelationSchema) string {
 // sharedTopologyRelations 把 Schema 展开为遍历视图。direction 作用于动态关系（from → to 为 outbound）
 // 与归属关系（子 → 父为 outbound）；其余静态关系没有方向，始终两个视图都有。
 // allowedCategories、allowedRelationTypes、relationGroups 取交集，空表示不按该项筛选；类别与关系名的未知取值不匹配任何关系，
-// 关系组已在入口按枚举校验。
+// 关系组已在入口按枚举校验。ExplicitOnly 的关系只在 allowedRelationTypes 写了它的名字时保留，只给类别或关系组不算点名。
 func (m *Model) sharedTopologyRelations(namespace string, allowedCategories, allowedRelationTypes, relationGroups []string, direction TraversalDirection) []cmdb.Relation {
 	categorySet := make(map[string]struct{}, len(allowedCategories))
 	for _, category := range allowedCategories {
@@ -603,7 +603,7 @@ func (m *Model) sharedTopologyRelations(namespace string, allowedCategories, all
 			}
 		}
 		relationType := string(schema.RelationType)
-		if len(relationTypeSet) > 0 {
+		if len(relationTypeSet) > 0 || schema.ExplicitOnly {
 			if _, ok := relationTypeSet[relationType]; !ok {
 				continue
 			}

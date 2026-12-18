@@ -17,4 +17,6 @@ type RelationSchema struct {
 	IsDirectional bool
 	IsBelongsTo   bool
 	MetricName    string
+	// ExplicitOnly 的关系只在调用方的 allowed_relation_types 写了它的名字时使用，见 relation.RelationDefinition。
+	ExplicitOnly bool
 }

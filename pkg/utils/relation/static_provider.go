@@ -88,6 +88,7 @@ func NewStaticSchemaProvider(config StaticProviderConfig) *StaticSchemaProvider 
 			Category:      category,
 			IsDirectional: schema.IsDirectional,
 			IsBelongsTo:   schema.IsBelongsTo,
+			ExplicitOnly:  schema.ExplicitOnly,
 			Labels:        make(map[string]string),
 			Spec:          make(map[string]interface{}),
 		}

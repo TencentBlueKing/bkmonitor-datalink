@@ -343,7 +343,8 @@ type pathRelation struct {
 	TargetType ResourceType
 }
 
-// getRelationsForType 获取指定资源类型的所有可用关系
+// getRelationsForType 获取指定资源类型的所有可用关系。ExplicitOnly 的关系一律跳过：兼容入口的
+// AllowedRelationTypes 是关系类别，不是关系名，调用方没法点名这类关系。
 func (pf *PathFinder) getRelationsForType(resourceType ResourceType) []*pathRelation {
 	var results []*pathRelation
 
@@ -352,6 +353,10 @@ func (pf *PathFinder) getRelationsForType(resourceType ResourceType) []*pathRela
 
 	for i := range schemas {
 		schema := &schemas[i]
+
+		if schema.ExplicitOnly {
+			continue
+		}
 
 		if !pf.isRelationCategoryAllowed(schema.Category) {
 			continue

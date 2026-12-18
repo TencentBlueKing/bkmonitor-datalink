@@ -54,6 +54,10 @@ type ResourceDefinition struct {
 	Fields    []FieldDefinition      `json:"fields"`
 	Labels    map[string]string      `json:"labels"`
 	Spec      map[string]interface{} `json:"spec"`
+	// SkipSourceInference 为 true 时，调用方省略源类型时不会从 source_info 推断成这个资源，必须显式给出。
+	// 用于主键是其他资源主键子集的粗粒度资源（例如只有 bcs_cluster_id 的集群）：参与推断会把原来报
+	// 「无法推断」的请求变成整个集群的展开。
+	SkipSourceInference bool `json:"skip_source_inference,omitempty"`
 }
 
 func (rd *ResourceDefinition) GetPrimaryKeys() []string {
@@ -76,6 +80,10 @@ type RelationDefinition struct {
 	IsBelongsTo   bool                   `json:"is_belongs_to"`
 	Labels        map[string]string      `json:"labels"`
 	Spec          map[string]interface{} `json:"spec"`
+	// ExplicitOnly 为 true 时，只有调用方在 allowed_relation_types 里写了这条关系的名字才使用：
+	// 不进默认关系范围（不传 allowed_relation_types、只给 relation_groups 或类别都不算点名），
+	// 不进兼容入口的路径枚举，也不进 v1beta1。
+	ExplicitOnly bool `json:"explicit_only,omitempty"`
 }
 
 func (rd *RelationDefinition) GetRelationName() string {
@@ -154,6 +162,8 @@ type RelationSchema struct {
 	IsDirectional bool
 	IsBelongsTo   bool
 	MetricName    string
+	// ExplicitOnly 同 RelationDefinition.ExplicitOnly。
+	ExplicitOnly bool
 }
 
 func ToResourceType(rd *ResourceDefinition) ResourceType {
@@ -187,5 +197,6 @@ func ToRelationSchema(rd *RelationDefinition) RelationSchema {
 		IsDirectional: rd.IsDirectional,
 		IsBelongsTo:   rd.IsBelongsTo,
 		MetricName:    metricName,
+		ExplicitOnly:  rd.ExplicitOnly,
 	}
 }

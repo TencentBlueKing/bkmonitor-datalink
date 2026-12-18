@@ -29,6 +29,10 @@ func buildConfigData() *Config {
 
 	relations := make([]RelationConf, 0, len(relation.DefaultRelationDefinitions()))
 	for _, rd := range relation.DefaultRelationDefinitions() {
+		// v1beta1 没有办法点名关系，只在显式点名时使用的关系不进它的图。
+		if rd.ExplicitOnly {
+			continue
+		}
 		relations = append(relations, RelationConf{
 			Resources: []cmdb.Resource{
 				cmdb.Resource(rd.FromResource),

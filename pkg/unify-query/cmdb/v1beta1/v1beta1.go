@@ -269,9 +269,12 @@ func (r *model) getIndexMatcher(ctx context.Context, resource cmdb.Resource, mat
 	return indexMatcher, allMatch, nil
 }
 
-// getResourceFromMatch 通过查询条件判断归属哪个资源
+// getResourceFromMatch 通过查询条件判断归属哪个资源；不参与推断的资源（SkipSourceInference）不是候选
 func (r *model) getResourceFromMatch(ctx context.Context, matcher cmdb.Matcher) (cmdb.Resource, error) {
 	for _, resource := range r.cfg.Resource {
+		if resource.SkipSourceInference {
+			continue
+		}
 		_, allMatch, err := r.getIndexMatcher(ctx, resource.Name, matcher)
 		if err != nil {
 			return "", err

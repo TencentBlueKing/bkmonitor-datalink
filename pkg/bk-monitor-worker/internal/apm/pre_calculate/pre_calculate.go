@@ -89,6 +89,7 @@ func Initial(parentCtx context.Context) (PreCalculateProcessor, error) {
 			),
 			storage.MetricsConfig(
 				storage.MetricRelationMemDuration(config.RelationMetricsInMemDuration),
+				storage.MetricRelationInterval(config.RelationMetricsInterval),
 				storage.MetricFlowMemDuration(config.FlowMetricsInMemDuration),
 				storage.MetricFlowBuckets(config.MetricsDurationBuckets),
 			),

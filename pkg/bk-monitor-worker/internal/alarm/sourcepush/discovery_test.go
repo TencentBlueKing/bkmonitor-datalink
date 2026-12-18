@@ -10,6 +10,7 @@
 package sourcepush
 
 import (
+	"errors"
 	"net"
 	"os"
 	"testing"
@@ -19,7 +20,42 @@ import (
 	"github.com/jinzhu/gorm"
 	_ "github.com/jinzhu/gorm/dialects/mysql"
 	"github.com/stretchr/testify/require"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
 )
+
+func TestRefreshRetriesFailedClusterOnlyNextRound(t *testing.T) {
+	failed := storage.ClusterInfo{ClusterID: 1, BkTenantID: "a"}
+	healthy := storage.ClusterInfo{ClusterID: 1, BkTenantID: "b"}
+	sources := []*source{
+		{PluginID: "one", ClusterID: 1, cluster: failed, Token: "first"},
+		{PluginID: "two", ClusterID: 1, cluster: failed, Token: "second"},
+		{PluginID: "three", ClusterID: 1, cluster: healthy, Token: "third"},
+	}
+	attempts := 0
+	open := func(cluster *storage.ClusterInfo) (*publisher, error) {
+		if *cluster == failed {
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("unavailable")
+			}
+		}
+		return &publisher{}, nil
+	}
+
+	var r Receiver
+	active := publishers{}
+	r.refreshRoutes(sources, active, open)
+	require.Equal(t, 1, attempts)
+	require.NotContains(t, active, failed)
+	require.Len(t, r.routes, 1)
+	require.Same(t, sources[2], r.routes["three"]["third"])
+
+	r.refreshRoutes(sources, active, open)
+	require.Equal(t, 2, attempts)
+	require.Len(t, r.routes, 3)
+	require.Same(t, sources[0].output, sources[1].output)
+}
 
 func TestRefreshHTTPReceivers(t *testing.T) {
 	dsn := os.Getenv("BMW_FTA_TEST_DSN")

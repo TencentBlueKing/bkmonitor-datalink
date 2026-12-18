@@ -196,6 +196,17 @@ curl --location --request POST 'http://127.0.0.1:10211/bmw/task/daemon/reload' \
 
 部分刷新按实际存储关联、origin、历史分段和同名规则收集集群 ID，批量读取 ClusterInfo，并在请求内复用结果。周期全量刷新每租户预加载一次 ClusterInfo，共享 BCS 数据源集合和 BKCI 前缀表候选，详情仍按 500 表分批处理。DataLabel 重建命中标签的完整 RT 映射，其字符串/JSON 匹配的扫描量取决于数据库索引与候选数据规模。
 
+## 告警源 HTTP 推送
+
+BMW Web（`task`）兼容 Ingester 的 `POST /event/{receiverID}/` 和不带末尾斜杠的写法。
+全局实例使用插件 ID，业务实例使用 `{插件ID}_{DataID}`。使用原 `X-Bk-Fta-Token` 请求头。
+响应保留 `result`、`data`、`message`、`request_id`，并回传或生成 `X-Request-ID`。
+
+Web 启动后每 30 秒从 MySQL 刷新已启用的 HTTP 推送实例，按数据源配置解析 JSON、YAML、XML 或文本，
+应用 `events_path` 和 `multiple_events`，将每条事件单独写入对应的 Kafka topic。
+非空 `debug` 参数仅返回解析结果。非空 `ignore_result` 参数在消息入队后返回，默认等待 Kafka 确认。
+初次加载完成前返回 503。已配置由 Collector 接收的实例继续使用 Collector 协议。
+
 ## 告警源拉取
 
 使用 `bk-monitor-worker worker --queues fta-pull --config ./bmw.yaml` 启动专用 worker。该 worker 自动登记常驻任务 `daemon:alarm:source-pull`，controller 将任务分配给监听 `fta-pull` 的一个 worker。清洗 worker 继续监听 `fta-clean`。

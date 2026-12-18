@@ -44,7 +44,8 @@ func TestModel_Resources(t *testing.T) {
 	resources, err := testModel.resources(ctx)
 
 	assert.Nil(t, err)
-	assert.Equal(t, []cmdb.Resource{"apm_service", "apm_service_instance", "app_version", "biz", "bklogconfig", "business", "container", "daemonset", "datasource", "deployment", "domain", "git_commit", "host", "ingress", "job", "k8s_address", "module", "node", "p4_changelist", "pod", "pod_owner", "replicaset", "service", "set", "statefulset", "svn_revision", "system"}, resources)
+	// bcs_cluster 是内置资源，列表里有它；它只是不参与推断，v1beta1 的图里也没有它的关系。
+	assert.Equal(t, []cmdb.Resource{"apm_service", "apm_service_instance", "app_version", "bcs_cluster", "biz", "bklogconfig", "business", "container", "daemonset", "datasource", "deployment", "domain", "git_commit", "host", "ingress", "job", "k8s_address", "module", "node", "p4_changelist", "pod", "pod_owner", "replicaset", "service", "set", "statefulset", "svn_revision", "system"}, resources)
 }
 
 func TestModel_GetResources(t *testing.T) {

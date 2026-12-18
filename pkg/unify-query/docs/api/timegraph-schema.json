@@ -47,6 +47,20 @@
     },
     {
       "namespace": "__all__",
+      "name": "bcs_cluster",
+      "fields": [
+        {
+          "namespace": "",
+          "name": "bcs_cluster_id",
+          "required": true
+        }
+      ],
+      "labels": null,
+      "spec": null,
+      "skip_source_inference": true
+    },
+    {
+      "namespace": "__all__",
       "name": "container",
       "fields": [
         {
@@ -636,6 +650,20 @@
       "is_belongs_to": true,
       "labels": null,
       "spec": null
+    },
+    {
+      "namespace": "__all__",
+      "name": "bcs_cluster_with_node",
+      "from_resource": "node",
+      "to_resource": "bcs_cluster",
+      "category": "",
+      "is_directional": false,
+      "is_belongs_to": true,
+      "labels": {
+        "metric_name": "node_with_pod_relation"
+      },
+      "spec": null,
+      "explicit_only": true
     },
     {
       "namespace": "__all__",

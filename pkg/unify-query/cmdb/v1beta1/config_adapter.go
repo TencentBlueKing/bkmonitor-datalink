@@ -84,6 +84,10 @@ func buildConfig(ctx context.Context, ns string, resourceDefs []*relation.Resour
 
 	relations := make([]RelationConf, 0, len(relationDefs))
 	for _, rd := range relationDefs {
+		// v1beta1 没有办法点名关系，只在显式点名时使用的关系不进它的图。
+		if rd.ExplicitOnly {
+			continue
+		}
 		if r, ok := convertRelationDefinition(rd); ok {
 			relations = append(relations, r)
 		} else {
@@ -102,6 +106,7 @@ func buildConfig(ctx context.Context, ns string, resourceDefs []*relation.Resour
 // ResourceDefinition.Fields[].Required=true → ResourceConf.Index
 // ResourceDefinition.Fields[].Required=false → ResourceConf.Info
 // ResourceDefinition.Fields[].ExcludeValues（主键字段）→ ResourceConf.Exclude；字段未声明（nil）时沿用内置定义的取值
+// ResourceDefinition.SkipSourceInference → ResourceConf.SkipSourceInference
 func convertResourceDefinition(rd *relation.ResourceDefinition) ResourceConf {
 	var index, info cmdb.Index
 	var exclude map[string][]string
@@ -125,10 +130,11 @@ func convertResourceDefinition(rd *relation.ResourceDefinition) ResourceConf {
 	}
 
 	return ResourceConf{
-		Name:    cmdb.Resource(rd.Name),
-		Index:   index,
-		Info:    info,
-		Exclude: exclude,
+		Name:                cmdb.Resource(rd.Name),
+		Index:               index,
+		Info:                info,
+		Exclude:             exclude,
+		SkipSourceInference: rd.SkipSourceInference,
 	}
 }
 

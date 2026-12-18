@@ -249,9 +249,13 @@ func lookupOrder(namespace string) []string {
 }
 
 // SameResourceDefinition 判断覆盖定义与内置定义在读方使用的字段上是否一致：
-// 字段名、是否主键与顺序；字段缺类型时读方按内置类型补齐，视为一致。
+// 字段名、是否主键与顺序，以及是否参与源类型推断；字段缺类型时读方按内置类型补齐，视为一致。
 func SameResourceDefinition(override, builtin *ResourceDefinition) bool {
 	if override == nil || builtin == nil || len(override.Fields) != len(builtin.Fields) {
+		return false
+	}
+	// 覆盖整条定义：没写 skip_source_inference 的覆盖会让资源重新参与推断。
+	if override.SkipSourceInference != builtin.SkipSourceInference {
 		return false
 	}
 	for i, field := range override.Fields {
@@ -271,7 +275,7 @@ func SameResourceDefinition(override, builtin *ResourceDefinition) bool {
 }
 
 // SameRelationDefinition 判断覆盖定义与内置定义在读方使用的字段上是否一致：
-// 两端资源、类别、方向、从属标记与 labels 里的 metric_name。
+// 两端资源、类别、方向、从属标记、是否只在显式点名时使用与 labels 里的 metric_name。
 func SameRelationDefinition(override, builtin *RelationDefinition) bool {
 	if override == nil || builtin == nil {
 		return false
@@ -281,6 +285,7 @@ func SameRelationDefinition(override, builtin *RelationDefinition) bool {
 		ToRelationCategory(override.Category) == ToRelationCategory(builtin.Category) &&
 		override.IsDirectional == builtin.IsDirectional &&
 		override.IsBelongsTo == builtin.IsBelongsTo &&
+		override.ExplicitOnly == builtin.ExplicitOnly &&
 		override.Labels["metric_name"] == builtin.Labels["metric_name"]
 }
 

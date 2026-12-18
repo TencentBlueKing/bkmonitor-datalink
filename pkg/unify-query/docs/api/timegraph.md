@@ -31,7 +31,7 @@ UQ 按 URL 固定选择引擎。v1beta3 的查询错误直接返回调用方。�
 
 兼容即时查询省略 `look_back_delta` 时沿用旧裸选择器的窗口，即查询引擎默认回看（内置 `5m`），已迁走或已消失的关系不再返回；显式传值时按传入窗口观测。兼容范围查询每个时间桶按 `step` 观测，只校验 `look_back_delta` 的格式。两者都独立于 topology 省略时的配置值（内置 `24h`）。
 
-三个入口都先把 `source_info` 中的采集侧别名改成资源主键：`pod_name` 改为 `pod`，`container_name` 改为 `container`，`job_name` 改为 `job`（kube-state-metrics 的 Job 标签，`job` 常是采集任务）；别名与主键同时出现时以别名为准，空值丢弃。两个兼容入口和旧入口省略 `source_type` 时，都只按 `source_info` 推断源类型：取完整命中且主键字段最多的资源，字段数相同时取粒度更细的内置资源（例如 `pod` 优于 `job`、`service`、`deployment`，`module` 优于 `set`），内置资源优先于业务自定义资源，后者按名称排序。响应里的 `source_info` 只回显请求 `source_info` 中的源资源主键，`source_expand_info` 只参与过滤；即时入口失败时与旧入口一样不返回 `source_info`。空间为空时逐项返回 400 `space uid is empty`，源类型推断失败优先于这个校验；topology 入口不受影响。
+三个入口都先把 `source_info` 中的采集侧别名改成资源主键：`pod_name` 改为 `pod`，`container_name` 改为 `container`，`job_name` 改为 `job`（kube-state-metrics 的 Job 标签，`job` 常是采集任务）；别名与主键同时出现时以别名为准，空值丢弃。两个兼容入口和旧入口省略 `source_type` 时，都只按 `source_info` 推断源类型：取完整命中且主键字段最多的资源，字段数相同时取粒度更细的内置资源（例如 `pod` 优于 `job`、`service`、`deployment`，`module` 优于 `set`），内置资源优先于业务自定义资源，后者按名称排序。声明了 `skip_source_inference` 的资源不参与推断，默认 Schema 里是 `bcs_cluster`（主键只有 `bcs_cluster_id`）：只带集群 ID 时仍报无法推断，要以集群为源须显式给出 `source_type`。响应里的 `source_info` 只回显请求 `source_info` 中的源资源主键，`source_expand_info` 只参与过滤；即时入口失败时与旧入口一样不返回 `source_info`。空间为空时逐项返回 400 `space uid is empty`，源类型推断失败优先于这个校验；topology 入口不受影响。
 
 下列差异是迁移时有意保留的合同，不提供开关。其余场景以旧入口为准。
 
@@ -70,7 +70,7 @@ UQ 按 URL 固定选择引擎。v1beta3 的查询错误直接返回调用方。�
 | look_back_delta | 正 Go duration，省略用配置值（内置 `24h`）。与 step 独立 |
 | max_hops | 省略或 0 使用配置默认值（内置 2），负数拒绝。配置上限内置 10；超限拒绝，不静默缩小 H |
 | allowed_categories | 关系类别白名单：通常 static、dynamic。空为不限，未知值匹配不到关系 |
-| allowed_relation_types | 精确关系名白名单，与类别范围取交集；空为不限，未知名匹配不到关系，不自动转换别名 |
+| allowed_relation_types | 精确关系名白名单，与类别范围取交集；空为不限，未知名匹配不到关系，不自动转换别名。声明了 `explicit_only` 的关系（默认 Schema 里的 `bcs_cluster_with_node`）只在这里写出名字时才使用：空、只给 relation_groups 或 allowed_categories 都不包含它 |
 | relation_groups | 关系组白名单，由 Schema 推导：`BELONG_TO` 是置了 `is_belongs_to` 的静态关系，`SERVICE_CALL` 是动态关系；其余静态关系不属于任何组。与类别、关系名白名单取交集；空为不限，其他取值逐项返回 400 并报出该取值 |
 | direction | both（默认）、out、in。out 沿动态关系从调用方到被调方、沿归属关系从子到父；in 相反。其余静态关系没有方向，始终双向遍历 |
 | target_types | **遍历后**保留这些类型及全部选择器 source_type 的可达节点。删除其他类型及其关联边；不会把中间节点折叠为新边。空为保留全部可达类型 |
@@ -234,7 +234,7 @@ compact 版本为 `version:1`；timestamps 是整份网格，节点/边按属性
 <a id="schema-and-routing"></a>
 ## Schema、指标与空间路由
 
-[生成目录](timegraph-schema.md)包含默认 27 种资源主键/可选属性以及 35 类关系方向；[JSON 原始目录](timegraph-schema.json)可供示例主键解析。Redis provider 可以按空间覆盖定义，所以生产接入应固定所使用的实际 Schema；默认目录不是环境探测结果。
+[生成目录](timegraph-schema.md)包含默认 28 种资源主键/可选属性以及 36 类关系方向；[JSON 原始目录](timegraph-schema.json)可供示例主键解析。Redis provider 可以按空间覆盖定义，所以生产接入应固定所使用的实际 Schema；默认目录不是环境探测结果。其中 `bcs_cluster` 不参与源类型推断；节点到集群的 `bcs_cluster_with_node`（读 `node_with_pod_relation`）只在 topology 的 allowed_relation_types 显式指定时使用，兼容入口的路径枚举与 v1beta1 都不使用它。
 
 新增资源需定义完整主键、可选字段及类型；新增关系需定义两端类型、关系名、类别、方向，以及必要的 metric_name 显式覆盖。静态关系默认按两端名字排序生成 `<a>_with_<b>_relation`，定向关系默认 `<from>_to_<to>_flow`；info 指标为 `<resource>_info_relation`。当前 business/set 唯一关系名是 `business_with_set`，对应物理指标 `business_with_set_relation`。关系类型名称与指标名称是不同字段，不是两个别名。
 

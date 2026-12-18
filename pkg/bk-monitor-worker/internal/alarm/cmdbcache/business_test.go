@@ -18,6 +18,7 @@ import (
 	gomonkey "github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api/cmdb"
@@ -196,7 +197,11 @@ func TestBusinessCacheManager(t *testing.T) {
 		return result, nil
 	})
 	defer batchApiRequestPatch.Reset()
-	getBusinessAttributePatch := gomonkey.ApplyFunc(getBusinessAttribute, func(ctx context.Context) ([]cmdb.SearchObjectAttributeData, error) {
+	// 业务目录仍需保留跳过主机拓扑刷新的业务。
+	batchApiRequestPatch.ApplyGlobalVar(&cfg.CmdbCacheSkipBizIDs, []int{2})
+	batchApiRequestPatch.ApplyFuncReturn(tenant.GetTenantList, []tenant.ListTenantData{{Id: tenant.DefaultTenantId}}, nil)
+	batchApiRequestPatch.ApplyFuncReturn(getCmdbApi, &cmdb.Client{}, nil)
+	getBusinessAttributePatch := gomonkey.ApplyFunc(getBusinessAttribute, func(ctx context.Context, bkTenantID string) ([]cmdb.SearchObjectAttributeData, error) {
 		return BusinessAttrs, nil
 	})
 	defer getBusinessAttributePatch.Reset()

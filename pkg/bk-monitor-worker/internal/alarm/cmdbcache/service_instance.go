@@ -89,8 +89,6 @@ func getServiceInstances(ctx context.Context, bkTenantId string, bkBizId int) ([
 	if err != nil {
 		return nil, err
 	}
-	// 设置超时时间
-	_ = cmdbApi.AddOperationOptions()
 
 	// 批量拉取业务下的服务实例信息
 	results, err := api.BatchApiRequest(

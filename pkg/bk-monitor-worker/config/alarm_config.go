@@ -14,6 +14,7 @@ import (
 )
 
 var (
+	CmdbCacheSkipBizIDs     []int
 	CmdbPageConcurrent      int
 	CmdbApiRateLimitQPS     float64
 	CmdbApiRateLimitBurst   int
@@ -21,6 +22,7 @@ var (
 )
 
 func initAlarmConfig() {
+	CmdbCacheSkipBizIDs = viper.GetIntSlice("taskConfig.alarm.cmdb_cache_skip_biz_ids")
 	CmdbPageConcurrent = viper.GetInt("taskConfig.alarm.cmdb_page_concurrent")
 	if CmdbPageConcurrent <= 0 {
 		CmdbPageConcurrent = 10

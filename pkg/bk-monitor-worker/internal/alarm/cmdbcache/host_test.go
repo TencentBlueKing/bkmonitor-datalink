@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,7 +21,9 @@ import (
 
 	gomonkey "github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api/cmdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/relation"
@@ -175,6 +178,30 @@ var DemoTopoTree = &cmdb.SearchBizInstTopoData{
 	},
 }
 
+func TestHostRelationEventWithoutTopology(t *testing.T) {
+	host := &AlarmHostInfo{BkBizId: 1, BkHostId: 101, BkHostInnerip: "192.0.2.1"}
+	patches := gomonkey.ApplyFuncReturn(getHostAndTopoByBiz, []*AlarmHostInfo{host}, nil, nil)
+	defer patches.Reset()
+	patches.ApplyGlobalVar(&cfg.CmdbCacheSkipBizIDs, []int{1, 7})
+	manager, err := NewHostAndTopoCacheManager(tenant.DefaultTenantId, t.Name(), &redis.Options{
+		Mode: "standalone", Addrs: []string{testRedisAddr},
+	}, 1)
+	require.NoError(t, err)
+	defer manager.RedisClient.Close()
+	defer relation.GetRelationMetricsBuilder().ClearResourceWithID(1, relation.Host, "101", "192.0.2.1|0")
+
+	ctx := context.Background()
+	events := []map[string]any{{"bk_biz_id": float64(1)}}
+	key := manager.GetCacheKey(hostCacheKey)
+	require.NoError(t, manager.UpdateByEvents(ctx, "host_relation", events))
+	assert.Empty(t, manager.RedisClient.HKeys(ctx, key).Val())
+
+	cfg.CmdbCacheSkipBizIDs = []int{7}
+	require.NoError(t, manager.UpdateByEvents(ctx, "host_relation", events))
+	assert.ElementsMatch(t, []string{"101", "192.0.2.1|0"}, manager.RedisClient.HKeys(ctx, key).Val())
+	assert.Empty(t, manager.RedisClient.HKeys(ctx, manager.GetCacheKey(topoCacheKey)).Val())
+}
+
 func TestHostAndTopoCacheManager(t *testing.T) {
 	// mock 主机和拓扑查询
 	patches := gomonkey.ApplyFunc(getHostAndTopoByBiz, func(ctx context.Context, bkTenantId string, bizId int) ([]*AlarmHostInfo, *cmdb.SearchBizInstTopoData, error) {
@@ -214,10 +241,18 @@ func TestHostAndTopoCacheManager(t *testing.T) {
 			}
 		}
 
-		assert.Equal(t, `host_info_relation{bk_biz_id="2",env_name="LIVE",env_type="prod",host_id="1",version="tlinux_update_20250729_134916_ver92184"} 1
-host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_target_ip="127.0.0.1",host_id="1"} 1
-host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_target_ip="127.0.0.2",host_id="2"} 1
-host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_target_ip="127.0.0.3",host_id="3"} 1
+		assert.Equal(t, `host_info_relation{bk_biz_id="2",bk_host_id="1",bk_host_name="name-1",env_name="LIVE",env_type="prod",version="tlinux_update_20250729_134916_ver92184"} 1
+host_with_module_relation{bk_biz_id="2",bk_host_id="1",bk_module_id="3"} 1
+host_with_module_relation{bk_biz_id="2",bk_host_id="1",bk_module_id="6"} 1
+host_with_module_relation{bk_biz_id="2",bk_host_id="2",bk_module_id="4"} 1
+host_with_module_relation{bk_biz_id="2",bk_host_id="3",bk_module_id="6"} 1
+host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_host_id="1",bk_target_ip="127.0.0.1"} 1
+host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_host_id="2",bk_target_ip="127.0.0.2"} 1
+host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_host_id="3",bk_target_ip="127.0.0.3"} 1
+module_with_set_relation{bk_biz_id="2",bk_module_id="3",bk_set_id="2"} 1
+module_with_set_relation{bk_biz_id="2",bk_module_id="4",bk_set_id="2"} 1
+module_with_set_relation{bk_biz_id="2",bk_module_id="6",bk_set_id="3"} 1
+set_with_test_relation{bk_biz_id="2",bk_set_id="3",bk_test_id="2"} 1
 `, metricsActual.String())
 
 		// 判断是否存在所有的缓存键
@@ -231,7 +266,7 @@ host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_target_ip="127.0.0.3"
 				expectedHostKeys = append(expectedHostKeys, fmt.Sprintf("%s|%d", host.BkHostInnerip, host.BkCloudId))
 				expectedHostKeys = append(expectedHostKeys, strconv.Itoa(host.BkHostId))
 			}
-			if host.BkAgentId != "" {
+			if host.BkAgentId != "" && !slices.Contains(expectedAgentIds, host.BkAgentId) {
 				expectedAgentIds = append(expectedAgentIds, host.BkAgentId)
 			}
 		}
@@ -241,7 +276,7 @@ host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_target_ip="127.0.0.3"
 		sort.Strings(actualHostKeys)
 
 		assert.EqualValues(t, expectedHostKeys, actualHostKeys)
-		assert.EqualValues(t, expectedAgentIds, client.HKeys(ctx, cacheManager.GetCacheKey(hostAgentIDCacheKey)).Val())
+		assert.ElementsMatch(t, expectedAgentIds, client.HKeys(ctx, cacheManager.GetCacheKey(hostAgentIDCacheKey)).Val())
 		assert.EqualValues(t, 8, int(client.HLen(ctx, cacheManager.GetCacheKey(topoCacheKey)).Val()))
 
 		// 刷新全局缓存
@@ -274,8 +309,6 @@ host_with_system_relation{bk_biz_id="2",bk_cloud_id="0",bk_target_ip="127.0.0.3"
 				"bk_agent_id": fmt.Sprintf("%s-change", host.BkAgentId),
 			})
 		}
-
-		fmt.Printf(client.HGet(ctx, cacheManager.GetCacheKey(hostCacheKey), "1").Val())
 
 		// 基于事件更新缓存
 		err = cacheManager.UpdateByEvents(ctx, "host", events)
@@ -390,6 +423,12 @@ func TestHostToRelationInfos(t *testing.T) {
 	}
 
 	resourceInfo := cacheManager.HostToRelationInfos(DemoHosts)
+	// 拓扑路径来自 map，仅在对比快照时按起始模块排序。
+	for _, info := range resourceInfo {
+		sort.Slice(info.Links, func(i, j int) bool {
+			return info.Links[i][0].ID < info.Links[j][0].ID
+		})
+	}
 
 	ris, err := json.Marshal(resourceInfo)
 	assert.Nil(t, err)

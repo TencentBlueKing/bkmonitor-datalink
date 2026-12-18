@@ -110,8 +110,10 @@ var (
 	PromRemoteWriteUrl string
 	// PromRemoteWriteHeaders remote write headers of http request
 	PromRemoteWriteHeaders map[string]string
-	// RelationMetricsInMemDuration duration of relation-metrics in memory
+	// RelationMetricsInMemDuration how long a relation-metric is kept in memory after it was last observed
 	RelationMetricsInMemDuration time.Duration
+	// RelationMetricsInterval how often the relation-metrics in memory are reported
+	RelationMetricsInterval time.Duration
 	// FlowMetricsInMemDuration duration of flow-metrics in memory
 	FlowMetricsInMemDuration time.Duration
 	// MetricsProcessLayer4ExportEnabled enabled layer-4 metrics indicators (include ip. )
@@ -172,6 +174,7 @@ func initApmVariables() {
 	   Metric Config
 	*/
 	RelationMetricsInMemDuration = GetValue("taskConfig.apmPreCalculate.metrics.relationMetric.duration", 10*time.Minute, viper.GetDuration)
+	RelationMetricsInterval = GetValue("taskConfig.apmPreCalculate.metrics.relationMetric.interval", 1*time.Minute, viper.GetDuration)
 	FlowMetricsInMemDuration = GetValue("taskConfig.apmPreCalculate.metrics.flowMetric.duration", 1*time.Minute, viper.GetDuration)
 	MetricsDurationBuckets = GetValue("taskConfig.apmPreCalculate.metrics.flowMetric.buckets", DurationBuckets, GetFloatSlice)
 	MetricsProcessLayer4ExportEnabled = GetValue("taskConfig.apmPreCalculate.metrics.enabledLayer4", false)

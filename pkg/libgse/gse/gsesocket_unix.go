@@ -12,87 +12,26 @@
 
 package gse
 
-import (
-	"net"
-	"time"
-)
-
 const (
 	// defaultGSEPath : default gse ipc path
 	defaultGSEPath = "/usr/local/gse/gseagent/ipc.state.report"
 	unixType       = "unix"
 )
 
-// GseLinuxConnection : gse socket struct on Linux
+// GseLinuxConnection : gse socket struct on Unix platforms.
 type GseLinuxConnection struct {
-	conn         *net.UnixConn
-	host         string
-	netType      string
-	agentInfo    AgentInfo
-	writeTimeout time.Duration
-	readTimeout  time.Duration
+	lockedConnHolder
+	agentInfo AgentInfo
 }
 
 // NewGseConnection : create a gse client
 // host set to default gse ipc path, different from linux and windows
 func NewGseConnection() *GseLinuxConnection {
-	conn := GseLinuxConnection{
-		host:    defaultGSEPath,
-		netType: unixType,
+	return &GseLinuxConnection{
+		lockedConnHolder: lockedConnHolder{
+			host:        defaultGSEPath,
+			netType:     unixType,
+			dialTimeout: defaultDialTimeout,
+		},
 	}
-	return &conn
-}
-
-// Dial : connect to gse agent
-func (c *GseLinuxConnection) Dial() error {
-	addr := net.UnixAddr{Name: c.host, Net: unixType}
-	conn, err := net.DialUnix(addr.Net, nil, &addr)
-	if err == nil {
-		c.conn = conn
-	}
-	return err
-}
-
-// Close : release resources
-func (c *GseLinuxConnection) Close() error {
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.Close()
-}
-
-func (c *GseLinuxConnection) SetTimeoutTime(r time.Duration, w time.Duration) {
-	c.readTimeout = r
-	c.writeTimeout = w
-}
-
-func (c *GseLinuxConnection) Write(b []byte) (int, error) {
-	if c.conn == nil {
-		return 0, errNoConnection
-	}
-	if c.writeTimeout > 0 {
-		err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
-		if err != nil {
-			return 0, err
-		}
-	}
-	return c.conn.Write(b)
-}
-
-func (c *GseLinuxConnection) Read(b []byte) (int, error) {
-	if c.conn == nil {
-		return 0, errNoConnection
-	}
-	if c.readTimeout > 0 {
-		err := c.conn.SetReadDeadline(time.Now().Add(c.readTimeout))
-		if err != nil {
-			return 0, err
-		}
-	}
-	return c.conn.Read(b)
-}
-
-// SetHost : set agent host
-func (c *GseLinuxConnection) SetHost(host string) {
-	c.host = host
 }

@@ -89,7 +89,8 @@ func TestMetrics(t *testing.T) {
 	assertMetric := map[int32]common.MapStr{
 		dataID: {
 			"metrics": common.MapStr{
-				"bkbeat_test_v": delta2,
+				"bkbeat_test_v":                         delta2,
+				"bkbeat_gse_client_recovery_throttling": int64(0),
 			},
 			"dimension": common.MapStr{
 				"type":           beatName,

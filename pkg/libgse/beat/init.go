@@ -15,8 +15,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/elastic/beats/libbeat/cfgfile"
@@ -27,6 +29,7 @@ import (
 	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
+	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/pidfile"
 	reloader2 "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/reloader"
 	bkstorage "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/storage"
@@ -60,9 +63,10 @@ var (
 	pidLocked     bool
 	storageInited bool
 
-	// closeStorage is a test seam so cleanup tests can count Close calls;
-	// production always uses the package level storage Close.
-	closeStorage = bkstorage.Close
+	// closeStorage and unlockPIDFunc are test seams; production always closes
+	// Storage synchronously before releasing the PID file lock (Stage 4).
+	closeStorage  = bkstorage.CloseWithError
+	unlockPIDFunc = pidfile.UnLock
 )
 
 // ErrNotRunning is returned by Stop when the beat was not running. Stop still
@@ -74,6 +78,7 @@ func baseInit(beatName string, version string) (*Config, error) {
 	rawconfig = nil
 	ReloadChan = make(chan bool)
 	Done = make(chan bool)
+	StopRequested = make(chan struct{})
 	commonBKBeat = BKBeat{
 		Finished:    false,
 		BeaterState: BeaterBeforeOpening,
@@ -163,6 +168,25 @@ func baseInit(beatName string, version string) (*Config, error) {
 		markStorageInited()
 	}
 
+	outputgse.ResetStartupCancel()
+	startupSigCh := make(chan os.Signal, 2)
+	signal.Notify(startupSigCh, os.Interrupt, syscall.SIGTERM)
+	var startupSigOnce sync.Once
+	stopStartupSig := func() {
+		startupSigOnce.Do(func() {
+			signal.Stop(startupSigCh)
+			close(startupSigCh)
+		})
+	}
+	go func() {
+		for sig := range startupSigCh {
+			if logp.L != nil {
+				logp.L.Warnf("received signal %v during startup, cancelling gse output startup", sig)
+			}
+			outputgse.CancelStartup()
+		}
+	}()
+
 	errorMessageChan = make(chan error)
 	wg.Add(1)
 	// Init libbeat
@@ -181,6 +205,7 @@ func baseInit(beatName string, version string) (*Config, error) {
 		return
 	}()
 	wg.Wait()
+	stopStartupSig()
 
 	err, ok := <-errorMessageChan
 	if ok {
@@ -296,11 +321,17 @@ func freeResource() {
 	storageInited = false
 	resourceMutex.Unlock()
 
-	if unlockPID {
-		pidfile.UnLock()
-	}
 	if shouldCloseStorage && closeStorage != nil {
-		closeStorage()
+		if err := closeStorage(); err != nil {
+			if logp.L != nil {
+				logp.L.Errorf("stage 4 close storage failed: %v", err)
+			} else {
+				fmt.Fprintf(os.Stderr, "stage 4 close storage failed: %v\n", err)
+			}
+		}
+	}
+	if unlockPID && unlockPIDFunc != nil {
+		unlockPIDFunc()
 	}
 }
 
@@ -374,6 +405,7 @@ func Stop() error {
 	// beat is actually running, and freeResource only releases resources that
 	// this process acquired. The publisher client is closed before storage in
 	// every mode; managed preview defers both until Registrar.Stop returned.
+	outputgse.CancelStartup()
 	commonBKBeat.stopPublish()
 	commonBKBeat.Stop()
 	stopReloader()

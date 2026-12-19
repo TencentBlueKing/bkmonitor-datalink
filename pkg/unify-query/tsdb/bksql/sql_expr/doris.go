@@ -23,6 +23,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/doris_parser"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/lucene_parser"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -77,8 +78,9 @@ type DorisSQLExpr struct {
 
 	encodeFunc func(string) string
 
-	timeField  string
-	valueField string
+	timeField     string
+	timeFieldUnit string
+	valueField    string
 
 	ignoreFieldSet *set.Set[string]
 	fieldsMap      metadata.FieldsMap
@@ -113,6 +115,12 @@ func (d *DorisSQLExpr) Type() string {
 func (d *DorisSQLExpr) WithInternalFields(timeField, valueField string) SQLExpr {
 	d.timeField = timeField
 	d.valueField = valueField
+	return d
+}
+
+// WithTimeFieldUnit 设置时间列单位，用于 ParserRangeTime 生成与物理列一致的时间戳范围。
+func (d *DorisSQLExpr) WithTimeFieldUnit(unit string) *DorisSQLExpr {
+	d.timeFieldUnit = unit
 	return d
 }
 
@@ -413,8 +421,21 @@ func (d *DorisSQLExpr) orderFieldTransform(field string) string {
 	return ""
 }
 
+func (d *DorisSQLExpr) formatRangeTimestamp(t time.Time) int64 {
+	switch strings.ToLower(strings.TrimSpace(d.timeFieldUnit)) {
+	case function.Second, "s":
+		return t.Unix()
+	case function.Microsecond, "us", "µs":
+		return t.UnixMicro()
+	case function.Nanosecond, "ns":
+		return t.UnixNano()
+	default:
+		return t.UnixMilli()
+	}
+}
+
 func (d *DorisSQLExpr) ParserRangeTime(timeField string, start, end time.Time) string {
-	return fmt.Sprintf("`%s` >= %d AND `%s` <= %d", timeField, start.UnixMilli(), timeField, end.UnixMilli())
+	return fmt.Sprintf("`%s` >= %d AND `%s` <= %d", timeField, d.formatRangeTimestamp(start), timeField, d.formatRangeTimestamp(end))
 }
 
 type searchAfterField struct {

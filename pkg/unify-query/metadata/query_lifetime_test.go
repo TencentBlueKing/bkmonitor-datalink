@@ -160,3 +160,39 @@ func TestQueryMetadataPreservesOutputStatusAndCopiesMutableParams(t *testing.T) 
 	SetExpand(nested, &VmExpand{})
 	require.Nil(t, GetExpand(scoped))
 }
+
+func TestWithIsolatedQueryMetadata(t *testing.T) {
+	InitMetadata()
+	parent, cancel := context.WithCancel(InitHashID(context.Background()))
+	defer cancel()
+
+	SetUser(parent, &User{Key: "source:alice", TenantID: "tenant_a", SpaceUID: "bkcc__100"})
+	md.set(parent, JwtPayLoadKey, map[string]any{"sub": "alice", "authorized_apm_apps": []string{"tenant_a:100:shop"}})
+	GetQueryParams(parent).SetTime(time.Unix(100, 0), time.Unix(100, 0), time.Unix(200, 0), time.Minute, "s", "UTC")
+	SetStatus(parent, QueryRawPartial, "parent partial")
+
+	childA := WithIsolatedQueryMetadata(parent)
+	childB := WithIsolatedQueryMetadata(parent)
+
+	// 继承 User、JwtPayLoad，但 Status 为空且 QueryParams 独立
+	require.Equal(t, "tenant_a", GetUser(childA).TenantID)
+	require.Equal(t, "bkcc__100", GetUser(childA).SpaceUID)
+	require.Nil(t, GetStatus(childA))
+	require.Nil(t, GetStatus(childB))
+	require.True(t, GetQueryParams(childA).Start.IsZero())
+	require.NotSame(t, GetQueryParams(parent), GetQueryParams(childA))
+	require.NotSame(t, GetQueryParams(childA), GetQueryParams(childB))
+
+	// 子上下文互不串扰，也不污染父上下文
+	GetQueryParams(childA).SetTime(time.Unix(300, 0), time.Unix(300, 0), time.Unix(400, 0), time.Second, "s", "UTC")
+	SetStatus(childA, QueryRawPartial, "childA partial")
+	require.True(t, GetQueryParams(childB).Start.IsZero())
+	require.Nil(t, GetStatus(childB))
+	require.Equal(t, time.Unix(100, 0), GetQueryParams(parent).Start)
+	require.Equal(t, "parent partial", GetStatus(parent).Message)
+
+	// 继承取消信号
+	cancel()
+	require.ErrorIs(t, childA.Err(), context.Canceled)
+	require.ErrorIs(t, childB.Err(), context.Canceled)
+}

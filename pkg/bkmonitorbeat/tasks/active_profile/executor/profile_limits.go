@@ -20,12 +20,7 @@ const (
 	defaultMaxUniqueSampleFrameRefs = 8_000_000
 )
 
-// uniqueSamplesPerMemoryCheck 是 perf 转换两次同步复查内存之间新增的唯一样本数。新的
-// Location 必然带来新的唯一样本，转换内存随唯一样本增长，实测每个约 4 KB，两次复查之间
-// 最多增长约 4 MB。
-const uniqueSamplesPerMemoryCheck = 1_024
-
-type profileBuildLimits struct {
+type ProfileBuildLimits struct {
 	MaxFramesPerSample       int
 	MaxStringBytes           int
 	MaxMappings              int
@@ -35,8 +30,8 @@ type profileBuildLimits struct {
 	MaxUniqueSampleFrameRefs int
 }
 
-func defaultProfileBuildLimits() profileBuildLimits {
-	return profileBuildLimits{
+func DefaultProfileBuildLimits() ProfileBuildLimits {
+	return ProfileBuildLimits{
 		MaxFramesPerSample:       defaultMaxFramesPerSample,
 		MaxStringBytes:           defaultMaxProfileStringBytes,
 		MaxMappings:              defaultMaxProfileMappings,
@@ -47,8 +42,8 @@ func defaultProfileBuildLimits() profileBuildLimits {
 	}
 }
 
-func (l profileBuildLimits) normalized() profileBuildLimits {
-	defaults := defaultProfileBuildLimits()
+func (l ProfileBuildLimits) Normalized() ProfileBuildLimits {
+	defaults := DefaultProfileBuildLimits()
 	if l.MaxFramesPerSample <= 0 {
 		l.MaxFramesPerSample = defaults.MaxFramesPerSample
 	}
@@ -73,13 +68,13 @@ func (l profileBuildLimits) normalized() profileBuildLimits {
 	return l
 }
 
-type profileConversionLimitError struct {
+type ProfileConversionLimitError struct {
 	Resource  string
 	Limit     int
 	Attempted int
 }
 
-func (e *profileConversionLimitError) Error() string {
+func (e *ProfileConversionLimitError) Error() string {
 	if e == nil {
 		return "pprof conversion limit reached"
 	}
@@ -91,11 +86,11 @@ func (e *profileConversionLimitError) Error() string {
 	)
 }
 
-func newProfileConversionLimitError(resource string, limit, attempted int) error {
-	return &profileConversionLimitError{Resource: resource, Limit: limit, Attempted: attempted}
+func NewProfileConversionLimitError(resource string, limit, attempted int) error {
+	return &ProfileConversionLimitError{Resource: resource, Limit: limit, Attempted: attempted}
 }
 
-func isProfileConversionLimitError(err error) bool {
-	var limitErr *profileConversionLimitError
+func IsProfileConversionLimitError(err error) bool {
+	var limitErr *ProfileConversionLimitError
 	return errors.As(err, &limitErr)
 }

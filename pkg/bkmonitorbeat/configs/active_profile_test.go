@@ -64,8 +64,11 @@ func TestActiveProfileTaskConfigRejectsUnsupportedCollection(t *testing.T) {
 		method         string
 		collectionType string
 	}{
-		{name: "java is not implemented yet", method: "java", collectionType: "java_cpu"},
-		{name: "python is out of scope", method: "python", collectionType: "python_cpu"},
+		{name: "python memory is out of scope", method: ActiveProfileMethodPython, collectionType: "python_memory"},
+		{name: "python does not collect native cpu", method: ActiveProfileMethodPython, collectionType: ActiveProfileTypeNativeCPU},
+		{name: "ruby is out of scope", method: "ruby", collectionType: "ruby_cpu"},
+		{name: "java does not collect native cpu", method: ActiveProfileMethodJava, collectionType: ActiveProfileTypeNativeCPU},
+		{name: "java heap dump is out of scope", method: ActiveProfileMethodJava, collectionType: "java_heap"},
 		{name: "mismatched pair", method: ActiveProfileMethodPerf, collectionType: "go_heap"},
 		{name: "golang does not collect native cpu", method: ActiveProfileMethodGolang, collectionType: ActiveProfileTypeNativeCPU},
 		{name: "golang allocation is out of scope", method: ActiveProfileMethodGolang, collectionType: "go_allocation"},
@@ -125,6 +128,96 @@ func TestActiveProfileGoHeapHasNoSamplingWindow(t *testing.T) {
 	}
 	if got := conf.ExecutionTimeout(); got != ActiveProfilePostProcessAllowance {
 		t.Errorf("ExecutionTimeout() = %s, want %s", got, ActiveProfilePostProcessAllowance)
+	}
+}
+
+// Java、Python 和 perf 一样按进程选择器定位目标，collector_config 只有 duration_sec，采样
+// 频率由采集端固定；构造函数按 perf 预置的参数必须清零，不进入 Event 配置快照。
+func TestActiveProfileDurationOnlyCollectorConfig(t *testing.T) {
+	for _, test := range []struct {
+		method         string
+		collectionType string
+	}{
+		{ActiveProfileMethodJava, ActiveProfileTypeJavaCPU},
+		{ActiveProfileMethodJava, ActiveProfileTypeJavaAllocation},
+		{ActiveProfileMethodPython, ActiveProfileTypePythonCPU},
+		{ActiveProfileMethodPython, ActiveProfileTypePythonWall},
+	} {
+		t.Run(test.collectionType, func(t *testing.T) {
+			conf := newTestActiveProfileConfig(t)
+			conf.CollectionMethod = test.method
+			conf.CollectionType = test.collectionType
+			conf.CollectorConfig.DurationSec = 0
+			if err := conf.Clean(); err != nil {
+				t.Fatalf("Clean() error = %v", err)
+			}
+			if conf.IsJava() != (test.method == ActiveProfileMethodJava) ||
+				conf.IsPython() != (test.method == ActiveProfileMethodPython) || conf.IsGolang() {
+				t.Fatalf("IsJava()=%t IsPython()=%t IsGolang()=%t", conf.IsJava(), conf.IsPython(), conf.IsGolang())
+			}
+			if conf.CollectorConfig.FrequencyHz != 0 || conf.CollectorConfig.StackUnwind != "" {
+				t.Errorf("perf-only params survived: %+v", conf.CollectorConfig)
+			}
+			if conf.CollectorConfig.DurationSec != ActiveProfileDefaultDurationSec {
+				t.Errorf("duration_sec = %d, want the default %d",
+					conf.CollectorConfig.DurationSec, ActiveProfileDefaultDurationSec)
+			}
+			if got := conf.ProcessSelector.TargetPIDs(); len(got) != 2 {
+				t.Errorf("target pids = %v, want the pid selector applied", got)
+			}
+		})
+	}
+}
+
+func TestActiveProfileDurationOnlyRejectsInvalidConfig(t *testing.T) {
+	for _, method := range []string{ActiveProfileMethodJava, ActiveProfileMethodPython} {
+		t.Run(method, func(t *testing.T) {
+			testDurationOnlyRejectsInvalidConfig(t, method)
+		})
+	}
+}
+
+func testDurationOnlyRejectsInvalidConfig(t *testing.T, method string) {
+	collectionType := ActiveProfileTypeJavaCPU
+	if method == ActiveProfileMethodPython {
+		collectionType = ActiveProfileTypePythonCPU
+	}
+	for _, test := range []struct {
+		name    string
+		mutate  func(*ActiveProfileTaskConfig)
+		wantErr string
+	}{
+		{
+			name:    "duration over limit",
+			mutate:  func(c *ActiveProfileTaskConfig) { c.CollectorConfig.DurationSec = ActiveProfileMaxDurationSec + 1 },
+			wantErr: "duration_sec",
+		},
+		{
+			name:    "process selector is required",
+			mutate:  func(c *ActiveProfileTaskConfig) { c.ProcessSelector = ActiveProfileProcessSelector{} },
+			wantErr: "process_selector.type",
+		},
+		{
+			name: "the local debug selector is perf only",
+			mutate: func(c *ActiveProfileTaskConfig) {
+				c.ProcessSelector = ActiveProfileProcessSelector{Type: ActiveProfileSelectorSystem}
+			},
+			wantErr: "not supported when collection_method=" + method,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			conf := newTestActiveProfileConfig(t)
+			conf.CollectionMethod = method
+			conf.CollectionType = collectionType
+			test.mutate(conf)
+			err := conf.Clean()
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("Clean() error = %v, want it to mention %q", err, test.wantErr)
+			}
+			if errors.Is(err, ErrActiveProfileUnsupported) {
+				t.Fatalf("Clean() error = %v, want a config error rather than a version issue", err)
+			}
+		})
 	}
 }
 
@@ -652,10 +745,10 @@ func TestActiveProfileMetaConfigIsolatesInvalidTasks(t *testing.T) {
 	valid := newTestActiveProfileConfig(t)
 	valid.TaskID = 2001
 
-	java := newTestActiveProfileConfig(t)
-	java.TaskID = 2002
-	java.CollectionMethod = "java"
-	java.CollectionType = "java_cpu"
+	newer := newTestActiveProfileConfig(t)
+	newer.TaskID = 2002
+	newer.CollectionMethod = "ruby"
+	newer.CollectionType = "ruby_cpu"
 
 	badRegexp := newTestActiveProfileConfig(t)
 	badRegexp.TaskID = 2003
@@ -671,13 +764,13 @@ func TestActiveProfileMetaConfigIsolatesInvalidTasks(t *testing.T) {
 
 	meta := &ActiveProfileMetaConfig{
 		BaseTaskMetaParam: NewBaseTaskMetaParam(),
-		Tasks:             []*ActiveProfileTaskConfig{valid, java, badRegexp, withoutTaskID},
+		Tasks:             []*ActiveProfileTaskConfig{valid, newer, badRegexp, withoutTaskID},
 	}
 	if err := meta.Clean(); err != nil {
 		t.Fatalf("one invalid task must not reject the whole child config: %v", err)
 	}
 	if len(meta.Tasks) != 3 {
-		t.Fatalf("kept %d tasks, want valid, java and badRegexp", len(meta.Tasks))
+		t.Fatalf("kept %d tasks, want valid, newer and badRegexp", len(meta.Tasks))
 	}
 	for _, task := range meta.Tasks {
 		if task == withoutTaskID {
@@ -693,8 +786,8 @@ func TestActiveProfileMetaConfigIsolatesInvalidTasks(t *testing.T) {
 	if valid.Rejection() != nil {
 		t.Fatalf("valid task rejection = %v", valid.Rejection())
 	}
-	if !errors.Is(java.Rejection(), ErrActiveProfileUnsupported) {
-		t.Fatalf("java rejection = %v, want ErrActiveProfileUnsupported", java.Rejection())
+	if !errors.Is(newer.Rejection(), ErrActiveProfileUnsupported) {
+		t.Fatalf("newer rejection = %v, want ErrActiveProfileUnsupported", newer.Rejection())
 	}
 	if badRegexp.Rejection() == nil || errors.Is(badRegexp.Rejection(), ErrActiveProfileUnsupported) {
 		t.Fatalf("bad regexp rejection = %v, want a config error that is not a version issue", badRegexp.Rejection())
@@ -711,7 +804,7 @@ func TestActiveProfileRejectionClassification(t *testing.T) {
 		unsupported bool
 	}{
 		{name: "unknown collection method", reportable: true, unsupported: true, mutate: func(c *ActiveProfileTaskConfig) {
-			c.CollectionMethod, c.CollectionType = "java", "java_cpu"
+			c.CollectionMethod, c.CollectionType = "ruby", "ruby_cpu"
 		}},
 		{name: "unknown process selector type", reportable: true, unsupported: true, mutate: func(c *ActiveProfileTaskConfig) {
 			c.ProcessSelector = ActiveProfileProcessSelector{Type: "container"}

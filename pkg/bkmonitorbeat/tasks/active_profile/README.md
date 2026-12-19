@@ -1,17 +1,45 @@
-# Active Profile: Perf / Native CPU、Golang / Go CPU、Go Heap
+# Active Profile: Perf / Native CPU、Golang / Go CPU、Go Heap、Java / CPU、Allocation、Python / CPU、Wall
 
 Active Profile 由 `bkmonitorbeat` 在目标 Linux 机器上完成采集，不包含也不启动自研常驻
-helper。当前实现覆盖一期协议中的两种采集方式，`java` 协议已定义、实现待后续阶段补齐：
+helper。当前实现覆盖四种采集方式：
 
 | `collection_method` | `collection_type` | 采集手段 |
 | --- | --- | --- |
 | `perf` | `native_cpu` | 直接执行系统 `perf record` / `perf script`，再转换并符号化为 pprof |
 | `golang` | `go_cpu` / `go_heap` | HTTP 读取目标进程的 `net/http/pprof` endpoint，产物已带符号 |
+| `java` | `java_cpu` / `java_allocation` | 用内嵌的 async-profiler 4.6 attach 目标 JVM 录制 JFR，在子进程里转换为 pprof |
+| `python` | `python_cpu` / `python_wall` | 用内嵌的 py-spy 0.4.4 从进程外读取解释器的调用栈（非阻塞），Beat 进程内转换为 pprof |
 
-两者的调度、并发保护、取消、Event 与终态指标完全一致，差异只在采集与产物获取方式。
+各采集方式的调度、并发保护、取消、Event 与终态指标完全一致，差异只在采集与产物获取方式。
 
 协议基线见 [`active-profiling-technical-sharing.md`](../../../../docs/active-profiling-technical-sharing.md)
 与 [`active-profiling-data-model.md`](../../../../docs/active-profiling-data-model.md)。
+
+## 代码结构
+
+| 目录 | 职责 |
+| --- | --- |
+| `tasks/active_profile/` | 编排层：调度、进程选择、执行键与运行目录、取消、Event 与上报、轻量 CLI。`collector.go` 按 `collection_method` 注册采集方式 |
+| `executor/` | 各采集方式共用的内核：`Request` / `Result`、错误标记、资源保护、子进程治理、产物上限、样本标签与落盘 |
+| `executor/perf/` | perf record / perf script、profile 构建与符号化；`perf/pollfix/` 是给 perf record 预加载的 poll 垫片，C 源码、构建脚本与按架构编好的库一起入库 |
+| `executor/gopprof/` | Go pprof endpoint |
+| `executor/java/` | Java attach 流水线、安全预检、库投放；`java/asyncprofiler/` 内嵌官方 tarball，`java/jfr/` 是 JFR 预检与转换（转换子进程的入口） |
+| `executor/python/` | 每进程一条 py-spy、落后截止与提醒、raw 转 pprof、非 Python 进程剔除；`python/pyspy/` 内嵌 PyPI 发布的 wheel |
+| `executor/procfs/` | 目标进程身份（starttime、euid、NStgid、mount namespace、SIGQUIT）、映射文件（`map_files`）与 `/proc/<pid>/root` 下的安全访问，容器场景通用 |
+| `executor/internal/executortest/` | 测试辅助：假资源探针、任务配置构造 |
+
+依赖是单向的：各采集方式子包依赖共享内核与 `procfs`，共享内核不依赖任何子包，按采集方式分发
+放在编排层。
+
+新增一种采集方式要改的地方：
+
+1. `configs/active_profile.go`：`collection_method` / `collection_type` 常量与 `collector_config` 清洗。
+2. `executor/<方式>/`：实现采集并返回 `executor.Result`，通用能力从共享内核与 `procfs` 取，不复制。
+3. `collector.go`：实现 `collector`（目标解析、采集、部分成功收敛）并注册到 `collectors`，
+   `collector_test.go` 的覆盖测试补上新方式。
+4. `event.go` 的配置快照、`execution.go` 的 `errorTypeFor`（有新的错误标记时），以及资源保护的启动余量。
+5. 下发模板 `write_active_profile_conf_tpl.sh` 增加该方式的 `collector_config` 分支，重新生成
+   support-files；README 补章节，并写明与 SaaS 的上线顺序。
 
 ## 两个执行入口
 
@@ -20,8 +48,9 @@ helper。当前实现覆盖一期协议中的两种采集方式，`java` 协议�
 | 常驻 Beat（NodeMan 下发） | `once_at` / `cron` | Beat 上报 | Beat 上报 | 支持 |
 | 轻量 CLI（BK-JOB 下发） | `immediate` | SaaS 直接写执行表 | CLI 上报 | 支持 |
 
-两个入口共用 `execution.go` 的公共编排层：进程解析、资源保护、采集、上报、取消、终态 Event
-与终态运营指标完全一致，入口差异只有"是否上报 started"和上报的传输载体。
+两个入口共用 `execution.go` 的公共编排层：进程解析、资源保护、采集、上报、取消与终态 Event
+完全一致，入口差异只有"是否上报 started"、上报的传输载体，以及终态运营指标只由常驻 Beat 上报
+（轻量 CLI 是一次性进程，静默跳过，见"终态运营指标"）。
 
 轻量 CLI 用 build tag `activeprofile` 或 `basetask` 注册，配置从 stdin 读入，避免命令行
 长度限制，也不会把整段执行配置留在 `ps` 输出里：
@@ -34,6 +63,9 @@ bkmonitorbeat                -active-profile-match  < process_selector.json
 
 前两个子命令必须显式传 `-c`：运行目录由主配置的 `path.data` 推导，这是常驻 Beat 与轻量 CLI
 唯一的共同真值来源。`-active-profile-cancel` 对立即执行和计划任务通用。
+
+另有一个内部子命令 `-active-profile-jfr2pprof`，只由 Java 采集经 `/proc/self/exe` 拉起，
+平台不调用，见「Java 采集」。
 
 ## 匹配预览
 
@@ -119,9 +151,12 @@ write_active_profile_conf_tpl.sh` 生成，改结构要改生成脚本，不要�
 - key 是 `bk_host_id` 的**字符串**形式。模板用 `cmdb_instance.host.bk_host_id` 取当前主机那一组；
   取不到就下发 `tasks: []`，该主机上的主动 Profiling 计划任务随之全部移出调度。
 - 模板按 `collection_method` / `collection_type` / `schedule.type` 只渲染协议规定的字段子集：
-  golang 不渲染 `process_selector`，`go_heap` 不渲染 `duration_sec`，`once_at` 只有
-  `execute_at`，`cron` 才有 `cron_expression` 与可选的生效窗口；`resource_guard_config` 整段可省略。
-  task 里多出来的键不会进入子配置。
+  golang 不渲染 `process_selector`，`go_heap` 不渲染 `duration_sec`，java 与 python 的
+  `collector_config` 只渲染 `duration_sec`，`once_at` 只有 `execute_at`，`cron` 才有 `cron_expression` 与可选的
+  生效窗口；`resource_guard_config` 整段可省略。task 里多出来的键不会进入子配置。
+- 不带 java / python 分支的旧模板遇到对应任务会渲染失败（缺少的 perf 字段经 `tojson` 报错），
+  整份子配置下发不了，同主机的其他任务也受影响。所以上线顺序是先发布带对应支持的插件包，
+  再在 SaaS 开放 Java / Python 类型。
 - `target_hosts` 是计划全部目标主机的快照，`ip` 为下发时 CMDB 内网 IP、查不到为空串。全部主机
   共用一份，放在公共上下文而不是每台主机的 task 里，避免订阅参数随主机数平方增长；模板把它原样
   渲染进每个 task，Beat 不用于采集，只写入 Event content。
@@ -213,6 +248,8 @@ finished 的 `event.content.error_type` 归类失败原因，SaaS 按类型给�
 | `empty_profile` | 采集正常结束但没有样本 |
 | `perf_unavailable` | 找不到 perf、`perf version` 失败、事件探测失败、字段集不支持、非 Linux |
 | `go_endpoint_failed` | Go pprof endpoint 取数或解析失败 |
+| `java_attach_failed` | attach JVM 或运行 async-profiler 失败，见「Java 采集」 |
+| `python_attach_failed` | py-spy 读取目标失败（权限、解释器版本不支持、py-spy 不可用、截止后不退出），见「Python 采集」 |
 | `memory_limit` / `disk_limit` | 资源保护：可用内存低于阈值 / 临时文件超过上限 |
 | `report_failed` | 产物投递失败 |
 | `config_invalid` | 采集配置取值不合法，如 `exclude_pattern` 不是 RE2 语法、参数越界 |
@@ -228,6 +265,15 @@ at 99hz a sample needs 10.1ms of CPU from one thread on one CPU; ...`，用来�
 `target processes exited during the 30s sampling window`，不给调参建议。进程不存在的
 两种情况（没有匹配到、采集开始前已全部退出）在这之前就以 `process_not_found` 失败，
 不会走到这里。
+
+目标在采样窗口内全部退出时，perf 会提前结束录制，用 SIGTERM 结束计时用的 `sleep`，再把同一
+信号转给自己，因此表现为被 SIGTERM 终止，但 perf.data 已经完整写好。Beat 把这种情况按正常结束
+处理：转换退出前采到的样本，终态为 `succeed`，`message` 写明目标大约在采样窗口第几秒退出（成功
+终态只有这种情况带 `message`）；一个样本都没有时按上文的 `empty_profile` 失败。本次执行被取消、
+超时或资源保护熔断时不属于这种情况。perf 结束录制后还要等 sideband 线程最多 1 秒才退出（见
+“perf 版本兼容”），录制耗时不能代表退出时刻，因此 Beat 在录制期间每 200ms 检查一次目标是否已
+全部退出：这个秒数和产物的时长都从启动 perf record 算到看到全部退出，比实际退出最多晚一个检查
+间隔，并包含 perf 的启动时间。
 
 ### once_at 过期
 
@@ -251,7 +297,9 @@ at 99hz a sample needs 10.1ms of CPU from one thread on one CPU; ...`，用来�
 `partial_succeed`；全部不可用则为 `failed`。
 
 多进程用一次 `perf record -p pid1,pid2,...` 覆盖，一次 `perf script` 转成单个合并 pprof，
-样本靠 `pid/comm` 区分。
+样本靠 `pid/comm` 区分。转换流式读取 `perf script` 的输出：帧缓冲在样本之间复用，聚合键在
+复用缓冲里拼接，同一进程的唯一样本共用一份标签，Location 缓存按结构体键查找，常驻内存主要由
+唯一样本数决定。
 
 `process_selector.type: system` 是不进下发协议的本地调试能力，平台不会下发。
 
@@ -300,6 +348,305 @@ Golang 采集会清零，不进入 Event 配置快照。
 跨主机时不改用 `/debug/pprof/cmdline` 补进程名：它拿不到 PID，而 Event `processes` 的每一项
 都要求 `pid` 与 `process_name` 同时存在，SaaS 的 PID 候选与筛选都依赖 `pid`。
 
+## Java 采集
+
+Java 和 perf 一样按 `process_selector` 定位目标（不支持本地调试用的 `system`），
+`collector_config` 只有 `duration_sec`。Beat 内嵌官方发布的 async-profiler 4.6（linux x64 /
+arm64 各一份 tarball，按构建标签只编入当前架构，单测校验 release digest），不依赖目标机器上
+的 JDK 工具。其他平台的构建不内嵌，Java 采集以 `java_attach_failed` 失败。async-profiler 以
+Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
+
+**前置条件是 Beat 以 root 运行。** 检查放在进程解析和读 maps 之前，非 root 直接以
+`java_attach_failed` 失败，提示明确。
+
+### 目标解析
+
+选择器解析出的进程先逐行扫描 `/proc/<pid>/maps`：只有读取成功、内容非空且不含 `libjvm.so` 的
+进程才确定不是 JVM（如 shell 包装、grep），直接剔除，不算目标、也不会收到任何信号。升级 JDK
+后未重启的 JVM 仍映射着旧库，显示为 `libjvm.so (deleted)` 或 RPM 留下的
+`libjvm.so;<8 位十六进制> (deleted)`，同样算 JVM。读不到
+或内容为空（已退出、僵尸）的 PID 仍是目标，由下文的预检归为"采集开始前已退出"，否则会被误报
+成"都不是 JVM"。一个 JVM 都没有时以 `process_not_found` 失败。
+
+### 每个 JVM 一条流水线
+
+每个 JVM 独立执行 start → 等待 `duration_sec` → stop → 取回，各自计时；同时运行的 asprof
+进程最多 8 个，等待采样窗口不占名额，单条命令限 15 秒，超时只让该 JVM 失败。等待采样窗口期间
+每 2 秒复查一次本轮 JFR 与目标 `/tmp`：JFR 超过为它预留的估算体积，或 `/tmp` 的余量低于 32 MiB
+（预检留出的 64 MiB 被吃掉一半）时提前 stop、删除本轮 JFR，该 JVM 以 attach 失败上报。预留因此
+是每个录制的上限，同一文件系统的合计才站得住；不限制 JVM 数量。
+
+1. **预检**，不通过就跳过该 JVM 且不发任何信号：
+   - 缓存进程身份：`/proc/<pid>/stat` 第 22 列 `starttime` 的原始 clock ticks（不用只精确到
+     秒的 `CreateTime`）、`euid`、`NStgid` 最后一项（4.1 以下内核跨 namespace 时视为未知）。
+     start 前、stop 前与失败后都复核 `starttime`，不一致说明 PID 已被复用，**绝不执行 stop**。
+   - 在同一次身份检查里再确认 `libjvm.so`：选择器确认之后只传下 PID，执行器稍后才取身份，期间
+     PID 可能已被复用成捕获 SIGQUIT 的非 JVM 进程（如 Go 程序，收到 SIGQUIT 会退出），复核
+     `starttime` 只会把它当作原目标。取身份之后读 maps（与下面查已加载 async-profiler 是同一次
+     扫描），随后核对 `starttime` 未变，这份 maps 就属于这个身份；不再映射 `libjvm.so` 的按采集
+     开始前已退出处理，之后每条命令的复核只认这个确认过是 JVM 的身份。
+   - 目标没有捕获 SIGQUIT（如 `-Xrs`）时一律跳过，即使已经有 attach socket：jattach 找不到
+     socket 时会发 SIGQUIT 拉起 Attach Listener，这个信号会直接杀掉不捕获它的进程。Beat 看到
+     socket 也不能放行：jattach 找 socket 的规则（先看 `JATTACH_PATH`，再跟随符号链接 stat
+     `/proc/<pid>/root/tmp` 下的文件）与 Beat 看到的未必是同一个，它也没有"只连 socket、绝不发
+     信号"的模式。OpenJDK 的 attach API 同样只向捕获 SIGQUIT 的进程发信号（JDK-8342449）。
+     每条 asprof 命令拿到执行名额、启动之前还会再核对一次 `starttime` 与此刻的 `SigCgt`，不通过
+     就不发命令：排队可能持续数十秒，stop 距预检更是隔着整段录制，期间 PID 可能被复用。只看
+     `SigCgt` 不够，Go 程序也捕获 SIGQUIT，收到后却会退出，所以还要核对 `starttime`。核对发生在
+     启动 asprof 之前，而不是 jattach 发信号的那一刻，中间隔着 asprof 启动的几毫秒，这期间 PID
+     被复用要求 PID 空间绕完一整圈；彻底消除要靠 pidfd（5.3+），3.x 内核上没有。
+   - 按 `JAVA_TOOL_OPTIONS`、`JDK_JAVA_OPTIONS`、命令行、`_JAVA_OPTIONS` 的生效顺序识别
+     `-XX:[+-]DisableAttachMechanism`，以最后一次出现为准，逐项完整比对。
+   - maps 里已有不属于本版本的 `libasyncProfiler`（持续 Profiling agent、旧版本 Beat 等）时
+     复用它：同一个 JVM 里不能有两份 agent，两份同时录制会争用信号处理器，JDK 8 上的分配采集
+     还会同时改写 libjvm 的函数入口。按它在 JVM 里的路径再 load 一次，JVM 会先按路径字符串、
+     再按 inode 认出已加载的那份，所以要求映射没有标为 `(deleted)`、且目标根目录下该路径的
+     inode 与映射一致；文件已被删除或替换时跳过，要重启 JVM 才能再采。本版本的判定按路径后缀，
+     覆盖容器私有 mount namespace、chroot 前缀与 `(deleted)`。本版本的库被清理后会重新投放，
+     glibc 按路径名认出已加载的那份；musl（如 Alpine 镜像）只按 inode 认，会装进第二份，这种
+     JVM 跳过，要重启才能再采。
+   - 目标 `/tmp` 在内存里（tmpfs、ramfs）时跳过：文件占的是 JVM 所在 memory cgroup 的内存，
+     准入时放得下，录制期间业务自己的内存涨上来，这份 JFR 仍可能把容器推到 OOM，而录制期间的
+     复查只看文件体积与 `/tmp` 余量。`/tmp` 在内存里的部署不多见，不为它在窗口内轮询 cgroup。
+   - 目标 `/tmp` 放得下本轮 JFR：按 `duration_sec × 256 KiB/s` 估算体积（至少 16 MiB，至多单个
+     JFR 上限 256 MiB；实测最密的 JDK 8 分配录制约 150 KiB/s），`statfs` 的非 root 可用空间在写入
+     估算体积后至少还剩 64 MiB。容器可写层的 ephemeral-storage 配额由 kubelet 统计，Beat 看不到，
+     只能靠体积估算兜底。
+   - 同一文件系统上的录制合计：宿主上的 JVM 都写宿主的 `/tmp`，同一容器的 JVM 共用容器的
+     `/tmp`，各自只看当时的剩余空间会一起放行。Beat 进程内有一本按文件系统记的账，预检通过时
+     记下估算体积，本轮 JFR 从目标 `/tmp` 删除后才释放；判断时先扣掉同一文件系统上其他在途录制
+     的预留，同时运行的多个执行共用这本账。文件系统按 `statfs` 的 `f_fsid` 区分（overlayfs 透传
+     上层文件系统的值，各容器的可写层按同一块盘合计），`f_fsid` 为 0 的按 `/tmp` 的设备号区分。
+     已写入的部分同时体现在剩余空间与预留里，判断偏保守；轻量 CLI 是独立进程，不共用这本账。
+2. **投放库文件**（复用已加载的 async-profiler 时跳过）到目标根目录下的
+   `/tmp/bkmonitorbeat-asprof-<sha256 前 12 位>/`。目录 fd 从
+   `/proc/<pid>/root` 起逐级打开，`tmp` 起每级都带 `O_NOFOLLOW`；目标 `/tmp` 必须属 root，可被
+   他人写时必须带 sticky 位（K8s emptyDir 默认没有，按提示在 initContainer 里 `chmod 1777 /tmp`）。
+   库目录与文件只认 root 属主、group/other 不可写，文件还要与内嵌库 sha256 一致才复用，否则
+   在已校验的目录里用临时文件加 rename 重建；目录被其他属主占用时直接拒绝，不删除重建。
+   库目录按内容寻址、跨执行复用，不清理：被采过的 JVM 仍映射着它。
+3. **start / stop 都走 `asprof load <pid> <库路径> true <agent 选项>` 透传给内嵌的 jattach**，
+   绕过 asprof 自己在可预测路径上的临时文件读写。两次用同一个库路径（内嵌库或已加载的那份）：
+   - start：`start,event=ctimer,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，
+     Beat 崩溃时会话通常也会自己停下（不是硬截止，见「已知边界」）。CPU 用 `ctimer`（每线程一个 CPU 时间定时器），不用 perf_events
+     的 `cpu`：后者每个线程占 JVM 一个 fd，线程多、`ulimit -n` 小的业务 JVM 会被挤到 "Too many
+     open files"，见「已知边界」；
+   - stop：`stop,jfr,file=<同一 JFR>`，只给录制封口，不受取消影响（独立的 15 秒预算）；
+   - 每条命令带随机名的 `log=/tmp/asprof-log.bkm-*`，返回后立即读取并删除。失败时日志、
+     stderr 与 stdout 都进入错误详情：库加载失败（如目标 `/tmp` 为 noexec）时 agent 不会执行，
+     详情只在 stdout 里。
+   - "Profiler already started" 是其他任务、人工或复用的那份 agent 自己的会话，本轮不会生成
+     自己的 JFR，因此绝不会被 stop。本轮 JFR 已经出现但 start 报错（如超时）时，会话属于本轮，
+     照常 stop。
+4. **取回**：用同一个目录 fd 以 `O_NOFOLLOW | O_NONBLOCK` 打开 JFR，必须是普通文件且属主是
+   目标 JVM 的 `euid`。单个 JFR 上限 256 MiB，超限该 JVM 失败、不截断。复制进运行目录前加锁做
+   磁盘配额预检，超额时取消整次执行。无论成败，目标 `/tmp` 里的本轮 JFR 都会删除。取回结束
+   当下记录该 JVM 是否存活，供下文归类。
+
+### 转换子进程
+
+JFR 在目标 JVM 用户可写的目录里，jfr-parser 又会按文件里的计数预分配内存，Go 的内存耗尽
+无法 recover，所以转换放在同一二进制的隐藏子命令 `-active-profile-jfr2pprof` 里：参数经
+stdin 传入，stdout 只有逐文件状态的摘要 JSON，解析器的任何故障都只会杀掉子进程。
+
+- 子进程启动后先把自己的 `oom_score_adj` 调到 1000：它只是 Beat 的辅助进程，内存紧张时必须先于
+  业务进程被 OOM killer 选中。父进程只在开启资源保护时调高子进程，关闭时子进程还会移出 Beat 的
+  cgroup、直接面对宿主内存，所以由子进程自己设置，与开关无关。
+- 子进程先把 `GOMAXPROCS` 压到 2，再按"当前已映射的虚拟内存 + 预算"设置 `RLIMIT_AS`，预算为
+  16 × JFR 总大小、至少 512 MiB、至多 2 GiB。Go runtime 起步就保留了数百 MiB 虚拟地址空间，
+  按小的固定值设上限会让它直接崩溃；子进程逐个文件读取、读完即释放，多 JVM 时按总大小放大会
+  远超实际需要，所以封顶。
+- 解析前线性走一遍分帧：chunk 头部、metadata 偏移（合法文件恒为 68）必须指向 metadata 事件、
+  事件 size 在 chunk 内严格前进、常量池 delta 链的每一跳都指向常量池事件且不成环，保证
+  jfr-parser 的内部循环一定终止。只记下这两类事件的偏移，预检的额外内存与采样事件数无关。
+  未封口（录制中的 1GB 占位头）与损坏分别报告。
+- jfr-parser 每个 chunk 都会重置 ref 表，所以每个 chunk 独立建 parser。单个文件先在文件内
+  暂存，整份解析成功才合入产物，失败的文件不留下任何样本。暂存的调用栈只记文件内帧名表的
+  下标并按下标序列去重，合入时才建 Location：长时间录制的唯一栈上万、平均几十层，按完整帧名
+  拼接去重键会让转换内存翻倍。
+- `java_cpu` 只计 `jdk.ExecutionSample`（跳过 `STATE_SLEEPING`），`java_allocation` 合并 TLAB
+  内、外两类事件，只输出出现过的那组列。帧名为 `Class.method`，样本按 `pid + comm + 栈`
+  聚合，`comm` 取进程名而不是 JFR 里的线程名。
+- 子进程失败时已取回的 JVM 记为 attach 失败；触达转换上限时整次执行失败，不输出部分产物。
+
+### 产物与终态
+
+| `collection_type` | `SampleType` | `PeriodType` / `Period` |
+| --- | --- | --- |
+| `java_cpu` | `cpu/nanoseconds` | `cpu/nanoseconds`，10ms |
+| `java_allocation` | `alloc_in_new_tlab_{objects,bytes}`、`alloc_outside_tlab_{objects,bytes}` 中出现过的列 | `space/bytes`，512 KiB |
+
+命名与 bk-collector 的 JFR 转换一致。逐 JVM 归类后按下表收敛，未采到的 JVM 逐个写进 `message`：
+
+| 情况 | 终态 |
+| --- | --- |
+| 所有 JVM 都有产物 | `succeed` |
+| 部分 JVM 有产物，其余中有 attach 失败 | `partial_succeed` + `java_attach_failed` |
+| 部分 JVM 有产物，其余都是退出 | `partial_succeed` + `processes_exited` |
+| 没有样本，其中有 attach 失败 | `failed` + `java_attach_failed` |
+| 没有样本，attach 成功的 JVM 空闲，或进程在采样窗口内退出 | `failed` + `empty_profile` |
+| 全部在采集开始前退出 | `failed` + `process_not_found` |
+
+"未封口 / 损坏"按取回当下的存活快照区分：进程已退出算退出，仍存活算 attach 失败。取消、
+资源保护熔断与总超时都直接丢弃已取回的 JFR，不解析、不上报半成品。
+
+## Python 采集
+
+Python 和 perf、Java 一样按 `process_selector` 定位目标（不支持本地调试用的 `system`），
+`collector_config` 只有 `duration_sec`，采样频率固定 100Hz（与 py-spy、pyroscope-io 的默认值一致）。
+Beat 内嵌 PyPI 发布的 py-spy 0.4.4 manylinux wheel（x86_64 / aarch64 各一份，按构建标签只编入当前
+架构，单测校验 PyPI 公布的 sha256），wheel 里的 py-spy 静态链接，不依赖目标机器的 glibc 与 Python
+工具。其他平台的构建不内嵌，Python 采集以 `python_attach_failed` 失败。py-spy 以 MIT 许可发布，
+wheel 原样入库，其中自带 `LICENSE` 与 SBOM。支持 CPython 2.3–2.7、3.3–3.15，不支持 PyPy。
+
+**前置条件是 Beat 以 root 运行**，与 Java 相同，检查放在进程解析之前。
+
+### 与 Java 的区别
+
+py-spy 从进程外用 `process_vm_readv` 读解释器内存，**固定非阻塞**（`--nonblocking`）：不 ptrace、
+不发信号、不往目标写任何文件、不加载任何库，strace 实测对目标只有 `process_vm_readv`。默认的阻塞
+模式每个样本都要暂停目标的全部线程（50 线程的目标吞吐下降约 26%），Beat 不使用；`--native`
+（C 扩展的原生帧）只能在阻塞模式下用，也不提供。所以 Java 的 SIGQUIT 预检、`/tmp` 投放与配额、
+复用已加载 agent 这些都不需要；与业务进程里的 pyroscope-io（内核同为 py-spy）、ddtrace 同时运行
+互不影响。
+
+### 目标解析
+
+选择器解析出的进程先剔除确定不是 Python 的（shell 包装、grep 等），它们不算目标：
+
+- 可执行文件名以 `python` 开头，或 maps 里映射了 `libpython` 的，直接算 Python。不能只看 libpython：
+  Debian/Ubuntu 的 python3 静态链接 libpython。
+- 其余进程用 `py-spy dump --nonblocking` 探测一次（约 7ms，5 秒超时），py-spy 明确报告找不到
+  Python 解释器的才剔除；读不到或其他错误的仍算目标，由执行阶段归类。
+
+探测与采集共用本次执行的预算（见「超时」），被取消或预算用尽时立即返回、不再拉起探测；全部探测另有
+30 秒的总预算，用完后剩下的进程不再探测、直接算目标，不挤占采集的时间。一个 Python 进程都没有时以
+`process_not_found` 失败，message 写明匹配到几个进程、都不是 Python。
+
+选中时记下每个目标的进程身份（`/proc/<pid>/stat` 的 starttime），启动 py-spy 前复核：PID 在这期间
+被回收、又分给了别的进程时，按采集开始前已退出处理，不会把新进程的栈归到原目标名下。py-spy 启动后
+就绑定在这个进程上，目标退出它会自己停，不会转去采新进程。
+
+### 采集口径
+
+| `collection_type` | py-spy 参数 | 口径 | 产物 `SampleType` / `PeriodType` |
+| --- | --- | --- | --- |
+| `python_cpu` | `--gil` | 持有 GIL 的线程，即正在执行 Python 字节码的时间 | `cpu/nanoseconds`，10ms |
+| `python_wall` | `--idle` | 全部线程，每个线程每个采样周期计一次 | `wall/nanoseconds`，10ms |
+
+`python_cpu` 不用 py-spy 默认的"按 OS 线程状态判断空闲"：它拿 `PyThreadState.native_thread_id` 去
+宿主 `/proc/<pid>/task` 里查线程状态，容器里（独立 PID namespace）线程号对不上、Python 3.11 以下
+非阻塞模式拿不到线程号，两种情况都默认算活跃，实测会把 `time.sleep` / `Event.wait` 的线程算成 CPU。
+`--gil` 只比较 Python 线程 id，宿主与容器、各版本结果一致，也只读一个线程，开销最低。代价是释放
+GIL 的 C 扩展计算（numpy、hashlib、zlib 等）不计入，这部分看 `python_wall` 或 `native_cpu`。这与
+pyroscope-io 默认的 `gil_only=True` 口径一致。
+
+### 每个进程一条 py-spy
+
+每个目标同时起一个 `py-spy record --pid <pid> --duration <D> --rate 100 --nonblocking --gil|--idle
+--format raw --full-filenames`（采样窗口要对齐，不能像 asprof 那样排队），不设进程数上限。py-spy
+以 nice 19 运行：宿主 CPU 有空闲时不受影响，紧张时让给业务进程。子进程治理与 perf 相同：独立进程组，
+资源保护关闭时移出 Beat 的 cgroup，打开时留在 cgroup 内并把 `oom_score_adj` 调到 1000。
+
+开销随要读的线程数增长（100Hz，RSS 约 10 MB）：`--gil` 只读持有 GIL 的线程，21 个线程的目标约
+0.8% 核；`--idle` 每个线程每个周期都读，约每线程 0.7% 核，32 个 21 线程的进程合计约 6.8 核。开销
+主要在 py-spy 进程上，但 `--idle` 每个周期跨进程读目标全部线程的内存，业务进程也要分担：压测中宿主
+仍有空闲 CPU 时，`python_wall` 期间业务每个请求的 CPU 上升 7% ~ 9%，`python_cpu` 没有可观测影响。
+资源保护打开时 py-spy 与 Beat 共用 CPU 配额，配额用满后 py-spy 落后、由下面的截止兜住，不会继续扩大
+对业务的干扰。
+
+### 落后截止与提醒
+
+py-spy 的 `--duration` 按采样次数计：被限流或抢不到 CPU 时不跳过采样点，而是不再 sleep、连续
+补采，把录制拖长（限流到 5% 核时 `-d 10` 实际录了 33 秒）。落后超过 1 秒时它在 stdout 打印
+`<时长> behind in sampling`。Beat 的处理：
+
+- 启动 py-spy 后 `duration_sec + 2 秒 + 4 × √(duration_sec / 100) 秒` 仍未结束（60 秒窗口约 65 秒、
+  600 秒约 612 秒）就发 SIGINT 截止：py-spy 写出已采部分后退出，这一部分**照常转换上报**（与取消
+  不同）；再过 5 秒不退出就 SIGKILL，该进程按 attach 失败归类。
+- 第三项留给录制时长的随机波动。py-spy 的采样间隔服从均值 10 ms 的指数分布（避免与业务的周期性
+  节奏混叠），`--duration` 又按采样次数计，所以没有落后时录制时长也围绕窗口波动，标准差约
+  √(duration_sec / 100) 秒，实测 60 秒为 0.75 秒。只留固定 2 秒时，600 秒窗口实测 14 次没有落后的
+  录制里有 3 次被截止，数据覆盖约 99.7% 却提示"落后"；留 4 个标准差后误截止的概率在万分之一以下。
+- 截止时已完成的比例按"已运行时长 - 最后一次报告的落后时长"估算（实测估 36%、实际 35%）。
+- 资源保护打开时采样前后各读一次 Beat 所在 resource_limit cgroup 的 `nr_periods` / `nr_throttled`，
+  得到采样期间被限流的调度周期占比。不用 `throttled_usec`：它按 CPU 累加，多核上远大于墙钟时间。
+
+终态不因落后改变，`succeed` / `partial_succeed` 的 `message` 里追加提醒：落后截止的进程与完成度、
+落后后追上的进程、限流周期占比（达到 10% 才写）、调整建议（`python_wall` 另建议改用
+`python_cpu`），读栈错误达到 5% 且不少于 10 次的进程，以及持锁时长明显超过实际 CPU 的进程（见下一节）。目标在窗口内
+退出也写在这里。
+
+### 核对持锁时长与真实 CPU
+
+`--gil` 只看线程是否持有 GIL，不看它是否在 CPU 上。持锁线程在排队等 CPU（目标自己被限流、宿主繁忙），
+或者持锁阻塞（`ctypes.PyDLL` 这类不释放 GIL 的调用、缺页、C 扩展内部的等待）时，照样计为 CPU 样本。
+测试机上各采 10 秒的实测：
+
+| 场景 | 持锁样本折合 | 实际 CPU |
+| --- | --- | --- |
+| 持锁计算 | 10s | 9.6s |
+| C 调用持锁睡眠 | 10s | 0s |
+| 目标被限制在 20% CPU | 10s | 2.2s |
+
+所以 `python_cpu` 在 py-spy 启动前、退出后各读一次目标的 `/proc/<pid>/stat`（utime+stime，所有线程
+合计，含已退出的线程）。只读这一个文件，不碰目标；启动前读到目标已退出或 PID 被复用时按采集开始前已
+退出处理，不再启动 py-spy；其他读错、目标中途退出时跳过核对，采集结果照常上报。
+
+- **持锁时长按标称的 10ms 折算样本**，与 pprof 里展示的时长一致，不受 py-spy 启动、写盘耗时的影响。
+  py-spy 实测比标称频率快 4%～10%，折算会略偏多。
+- **持锁时长比实际 CPU 多出 1 秒以上、且多出 20% 以上才提醒**，20% 覆盖上面的频率偏差。实际 CPU 还
+  包括释放 GIL 的 C 代码、其他线程与内核态，读数区间也包含 py-spy 启动与写盘，比采样窗口长，正常只会
+  更多，所以不会误报。
+- **提醒只说明这些进程的 GIL 样本有一部分不是 CPU 时间**，按进程列出持锁样本折合时长与实际 CPU，
+  不推断差额来自排队还是持锁阻塞，也不说明函数占比是否可信：排队时间（schedstat）只能按全部线程累计，
+  分不出是不是持锁线程在排队。
+- `python_wall` 本来就包含空闲线程，不核对。
+
+### 结果与终态
+
+py-spy 的 raw 输出每行是 `根帧;…;叶帧 <次数>`，帧为 `函数名 (文件:行号)`，Beat 逐行流式读取、按
+`pid + comm + 栈` 聚合成一份 pprof，沿用 perf 的转换上限，每栈帧数按 Java 放宽到 4,096。次数取最后
+一个空格之后；文件路径里的 `;` 会把一帧切开，函数名不含空格、括号与分号，切出的片段不成帧时与下一段
+拼回去，拼到行尾仍不成帧的行丢弃并记本机日志。采到的线程当时没有 Python 帧时，py-spy 记一行只有
+次数的空栈（` 1`），每个进程每次录制几乎都有，这一行画不出调用栈，直接跳过、不计样本也不告警。超过
+4 MiB 的行必然越过帧数或字符串上限，按转换上限整次失败，不悄悄丢掉后报成功。
+
+py-spy 在结束时一次性写出 raw，资源保护每秒一次的巡检可能错过，所以在写盘之前就限住大小：每个
+py-spy 启动后用 `RLIMIT_FSIZE` 设上限，取 256 MiB 与剩余磁盘配额中较小的一个。配额限制的是整次
+执行的总量，不按目标数均分（均分会把开始前就退出的目标也算进去，让活跃目标在总量远没超时被卡住）；
+几个 py-spy 同时写盘时总量可能短暂超出配额，由写出后的同步检查按实际用量收敛。超出上限时内核拒绝
+写入并以 `SIGXFSZ` 结束 py-spy，写了一半的文件删掉：单个文件写到剩余配额说明整次必然超额，取消
+整次执行、以 `disk_limit` 收敛；超出的是 256 MiB 单文件上限时只算该进程失败。
+
+上限与 core 设置互相独立、都只往低调：调低不需要 `CAP_SYS_RESOURCE`，服务继承下来的硬上限更低时
+沿用它。`RLIMIT_CORE` 调到 1（硬上限已经是 0 时保持 0），被 `SIGXFSZ` 结束时不转储 core（管道型
+`core_pattern` 也跳过），设不上只记告警。文件大小上限装不上时，资源保护开着就停掉这个 py-spy，按
+attach 失败上报"资源保护要求的输出上限设置失败"，不报成磁盘超额；保护关着只记告警、照常采集。
+写出之后仍同步检查一次磁盘配额，最终 pprof 写出后再复查一次（pprof 每个样本都带标签，可能比 raw
+大好几倍），超额同样以 `disk_limit` 收敛、不上报产物。
+
+| 情况 | 终态 |
+| --- | --- |
+| 所有进程都采集成功（空闲进程没有样本也算） | `succeed` |
+| 部分进程有产物，其余中有 attach 失败 | `partial_succeed` + `python_attach_failed` |
+| 部分进程有产物，其余都是退出 | `partial_succeed` + `processes_exited` |
+| 没有样本，其中有 attach 失败 | `failed` + `python_attach_failed` |
+| 没有样本，进程都在（`python_cpu` 下线程没有持有 GIL） | `failed` + `empty_profile`，提示改用 `python_wall` |
+| 没有样本，进程在采样窗口内退出 | `failed` + `empty_profile` |
+| 全部在采集开始前退出 | `failed` + `process_not_found` |
+
+### 已知边界
+
+- `python_cpu` 不含释放 GIL 的 C 扩展计算；免 GIL 构建（3.13t / 3.14t）未验证。
+- 非阻塞模式下栈很深且变化很快时会读到不一致的栈（计为错误并丢弃），样本偏少。实测 8 线程、
+  深度 1–300 层随机递归的目标 10 秒只采到约一半、读栈错误 508 次；热点比例基本可信。
+- 不支持混合栈：C 扩展内部的耗时只体现在调用它的那行 Python 上。
+- `kernel.yama.ptrace_scope=3` 时 `process_vm_readv` 一律被拒；Kata、gVisor 等安全容器的进程在宿主
+  上不可见。
+- `--full-filenames` 输出的是目标所在 mount namespace 里的路径（容器内路径），只作展示。
+- py-spy 只对超过 1 秒的落后打印提示，1 秒以内的落后识别不到。
+
 ## 资源保护
 
 `resource_guard_config` 的两个阈值单位均为 MB，**语义不同且相互独立**：
@@ -319,12 +666,32 @@ Beat 进程内完成，实测内存放大为最终 pprof 的 38~49 倍（perf）
 
 - 内存低水位不低于 Beat 的保留余量 `max(64MB, cgroup 内存上限的 20%)`，没有 cgroup 上限时取
   64MB；`min_mem_level` 更高时以它为准，配成 0 也不关闭这项保护。可用内存的口径不变。
-- 启动时在低水位之上还要求 perf 128MB、Golang 32MB 的余量，不够直接拒绝。
+- 启动时在低水位之上还要求 perf 128MB、Golang 32MB、Java 128MB、Python 32MB + 每个目标 16MB 的
+  余量，不够直接拒绝。准入在准备内嵌工具之前：Java 解出 asprof 与库文件（约 0.7 MB）、Python
+  释放 py-spy 都在准入之后。py-spy 约 8 MB，按内置的 sha256 流式核对缓存、需要时边解压边写盘，
+  不在 Beat 进程里整份读出。Python 目标解析要用 py-spy 探测时，执行还没登记，第一次探测之前按
+  同样的判据单独过一次准入，不够以 `memory_limit` 失败。Java
+  的转换不在 Beat 进程内，由子进程自己的 `RLIMIT_AS` 与 `oom_score_adj=1000` 约束，开关关闭时
+  同样生效，见「Java 采集」。
 - perf 转换在每秒复查之外，每新增 1024 个唯一样本同步复查一次，触发时与定时复查同样取消。
+  Python 转换每读 1024 行 raw 同步复查一次。
+- 编码写出 pprof 时的额外峰值与已构建的 profile 本身相当（perf 实测 5 万唯一样本约 93 MB、20 万约
+  490 MB），而转换结束时只保证还剩 Beat 的保留余量，因此 perf 与 Python 写出之前都按估算在进程级
+  账本里占住编码所需的内存（每个唯一样本 1.5 KB、每个帧引用 32 字节、每个 Location 与 Function
+  144 字节、函数名与文件名两份，另加 1 MB，按 pprof 库写出时的累计分配拟合），放不下以
+  `memory_limit` 失败、不写产物。
+- 一次性写入运行目录的文件，每秒一次的复查可能错过，因此在写入前后同步检查磁盘配额：Java 取回
+  JFR 之前、Python 的 py-spy 写 raw 时（`RLIMIT_FSIZE`，见「Python 采集」）与写出之后、Java 与
+  Python 写出最终 pprof 之后（pprof 每个样本都带
+  标签，可能比 raw 大好几倍）。超额与定时复查一样取消本次执行，以 `disk_limit` 收敛、不上报产物。
+  perf 的 perf.data 在录制期间持续增长、转换时仍在运行目录里，由每秒复查覆盖。
 - Golang 在 `ParseData` 之前按剩余内存限长解压，并在进程级账本里占住
   `20MB + 20 × 未压缩大小`，放不下就拒绝；并发执行按账本累计。
 - 本次拉起的 perf、perf script 与符号化工具 `oom_score_adj` 设为 1000，与 Beat 同处一个
   内存上限时内核优先杀它们。
+- 上报时执行已经从资源保护注销，产物要整份读回内存再编码成 JSON（base64 约 1.34 倍）发出。读回
+  之前按产物大小的 4 倍（Golang 的产物已在内存里，3 倍）单独过一次内存准入，不够以 `memory_limit`
+  失败、不读回也不上报；文件按大小一次读出，不走倍增扩容。各采集方式共用。
 
 开关关闭时以上都不生效，进程内转换的内存不受约束。
 
@@ -335,7 +702,7 @@ cgroup 里时，本次采集拉起的 preflight 探测、perf record、perf scri
 移不出时进程留在原 cgroup 继续执行并记告警。开关打开时子进程留在 cgroup 内。轻量 CLI
 由 JOB 拉起，本来就不在 Beat 的 cgroup 里。
 
-两种采集方式共用同一套策略，不按 `collection_method` 分叉：
+各采集方式共用同一套策略，不按 `collection_method` 分叉：
 
 - `min_mem_level` 判的是**宿主**可用内存，与采集方式无关，宿主吃紧就该停止采集。Golang
   采集的 HTTP 请求是 context 绑定的，熔断能中断在途 fetch——而 go_cpu 的绝大部分时间正好
@@ -393,17 +760,27 @@ watcher 的作用域就是这一轮执行，只做 `os.Stat`，随执行结束�
 
 `keep_artifacts` 在两个入口语义一致：`false` 时转换成功后删 `perf.data`、执行结束删整个
 运行目录；`true` 时保留 `perf.data` 与 `profile.pprof`。Golang 采集只有后者，且这是唯一能
-拿到文件的方式——它的产物正常不落盘。产物是未压缩 protobuf，可直接用 pprof 工具打开。
+拿到文件的方式——它的产物正常不落盘。Java 采集保留每个 JVM 的 `<pid>.jfr` 与
+`profile.pprof`；关闭时转换子进程读完一个 JFR 就删除它，降低多 JVM 时的磁盘峰值。Python 采集
+保留每个进程的 py-spy raw 输出 `py-spy-<pid>.txt` 与 `profile.pprof`。产物是未压缩 protobuf，
+可直接用 pprof 工具打开。
+
+asprof 释放在运行目录同级的 `<path.data>/active_profile/tools/async-profiler-4.6/`，不会被
+残留清扫删掉，存在就直接用，缺失才从内嵌包释放。py-spy 释放在同级的
+`tools/py-spy-0.4.4/py-spy`，每次执行前按内置的 sha256 流式核对，不一致（半截文件、被替换、符号
+链接）就从 wheel 边解压边写临时文件、核对后 rename：它以 root 读取其他进程的内存。
 
 ## 超时
 
 SaaS 不下发 `timeout/max_timeout`。Beat 按 `duration_sec + 300 秒` 推导 preflight、
-record、perf script、pprof 转换和符号化的总执行截止时间。`go_heap` 的 `duration_sec`
+record、perf script、pprof 转换和符号化的总执行截止时间。预算从目标解析开始算：Python 的目标
+解析要拉起 py-spy 探测，与采集共用同一个截止时间。`go_heap` 的 `duration_sec`
 为 0，总预算即那 300 秒，其中 HTTP 请求单独限 30 秒。
 
 只有总预算耗尽才是 `timeout`。preflight 中每条 perf 命令单独限 10 秒，单条命令超时说明
 perf 在本机启动过慢（典型是多个采集挤在 Beat 的 CPU 配额里），按 `failed` +
-`perf_unavailable` 收敛，message 写明超时的步骤。
+`perf_unavailable` 收敛，message 写明超时的步骤。Java 的每条 asprof 命令单独限 15 秒，超时
+只让该 JVM 记为 attach 失败。
 
 ## perf 版本兼容
 
@@ -430,6 +807,25 @@ perf 实际拒绝的字段。
 地址换算统一为"有文件偏移就优先用它"：偏移与加载基址无关，两种语义下都正确。只有拿不到
 偏移时才退回第一列，此时它只对非 PIE（`ET_EXEC`）有意义——这类镜像链接地址固定、不参与
 ASLR，运行时地址本身等于 ELF 虚拟地址；`ET_DYN` 缺少偏移则无法反推加载基址。
+
+perf 的 sideband 线程（≥ 5.1）与主循环（≥ 5.9）有一个空转问题：被采集的线程或进程在 attach
+之后退出、其余目标仍在运行时，已退出目标的 ring buffer fd 一直报 `POLLHUP`，`poll()` 每次都
+立即返回，perf 最多占满两个核直到采样窗口结束。16 核 TencentOS 4（perf 6.6.119）实测：15 秒
+窗口里一个线程第 5 秒退出，perf 用掉 22.9 秒 CPU，主循环被唤醒 244 万次。目标全部退出时 perf
+自己结束录制，不会空转。上游修复是 perf-tools-next 的 `f94563fac269`，TencentOS 4 源里目前最新的
+perf 6.6.119-53.12 还不包含。Beat 在 linux amd64 / arm64 上给 perf record 预加载内嵌的
+poll 垫片（`executor/perf/pollfix`）：`poll()` 返回后把报了 `POLLHUP` / `POLLERR` 的条目置为 -1，
+perf 自己的过滤照常进行，效果与上游修复相同，BPF 事件照常记录；perf 已带修复时垫片不起作用。
+同一场景加垫片后 perf 用 0.25 秒 CPU、唤醒 2 次，两个线程都阻塞在 `poll()`。垫片只依赖 glibc
+导出的 `__poll`，写进运行目录、录制结束即删除；排在 Beat 环境里已有的 `LD_PRELOAD` 之前，不覆盖
+perf 原本继承的预加载。
+
+垫片是对 perf 自身缺陷的补救，不能成为 perf 新的失败点：preflight 的事件探测（一次极短的
+perf record）带着垫片跑，不通过就去掉垫片再探测一次，通过则本次录制不预加载垫片，与没有垫片时
+完全一致，只是目标线程退出后 perf 仍会空转（执行日志 `poll_fix=false`）。这样 musl 等非 glibc
+的 perf（没有 `__poll`，加载垫片时启动失败）和其他未知环境都退回原样的 perf；写入失败、perf
+静态链接或带 file capabilities（动态加载器忽略 `LD_PRELOAD`）时垫片本来就不生效。sideband
+线程不再空转后，perf 结束录制时要等它最多 1 秒的 `poll()` 超时才退出，带上游修复的 perf 也是如此。
 
 ## 符号化
 
@@ -459,7 +855,8 @@ JIT 匿名映射和容器内路径在那里能直接区分。
 撑大 Beat，内部紧急边界为：每栈 1,024 帧、字符串 4,096 bytes、Mapping/DSO 8,192、
 Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 保留的 Location
 引用合计 8,000,000。所有边界均在插入前检查，触发后停止 `perf script`，不写部分 pprof。
-这些是不可由任务调大的节点保命上限，作用于合并后的整个主机产物。
+这些是不可由任务调大的节点保命上限，作用于合并后的整个主机产物。Java 沿用同一组上限，只有
+每栈帧数放宽到 4,096：async-profiler 默认最多 2,048 层 Java 帧，另有一百多层 native 帧。
 
 ## 已知边界
 
@@ -473,11 +870,79 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   模块占比极低，且其符号通常已由 perf 自己的 `sym` 字段解出，属于已知的次要偏差。
 - `Location.Address` 的语义随 perf 版本不同（legacy 是文件偏移，dsoff 模式是 raw ip）。
   实际无害：pprof 的 Mapping 没有设 Start/Limit/Offset/BuildID，下游无法据此重新符号化。
-- 目标进程在容器内时，DSO 路径是容器内路径，宿主上的符号化会失败；当前不做容器路径映射。
+- 目标进程在容器内（与 Beat 不在同一个 mount namespace）时，perf 输出的 DSO 是容器内路径，
+  宿主上的同名文件未必是同一个文件。内联符号化与 ELF 兜底解析因此改为打开
+  `/proc/<pid>/map_files` 下该进程实际映射的文件，同一 namespace 内的同一路径只打开一次；
+  与 Beat 同一 namespace 的进程仍按 perf 输出的路径打开。目标的 namespace 在录制之前记下。
+  容器进程在转换时已经退出的，perf 只能按宿主上的同名路径解析，实测会给出宿主库的函数名，
+  因此这些帧既不用 Beat 符号化、也不采信 perf 的符号，记为未知；同一 namespace 里还有存活
+  进程映射着同一文件时，借用它的文件符号化。容器进程存活但 Beat 没有 `CAP_SYS_ADMIN` 时，
+  只保留 perf 自己解析的符号，没有内联展开。录制期间新建、转换时已经退出的子进程读不到
+  namespace，无从判断在宿主还是容器里，与改动之前一样沿用 perf 输出的路径和符号：宿主子进程
+  的符号不受影响，容器子进程可能拿到宿主同名库的函数名。
+- 不同 mount namespace 不等于看到不同的文件。systemd 的 `PrivateTmp`、`ProtectSystem` 等只替换
+  少数挂载点，CentOS/RHEL 上的 httpd、php-fpm、mariadb 等服务都在独立的 mount namespace 里，
+  但库与 Beat 看到的是同一个文件。录制之前读目标的 maps，逐个用设备号与 inode 核对它可执行映射
+  的文件与 Beat 视角下同一路径的文件：一致的路径与 Beat 同一 namespace 的进程完全一样处理（按
+  perf 输出的路径打开、采信 perf 的符号，进程在窗口内退出也一样）；可执行映射全部一致的 namespace，
+  录制期间才加载的库也按同样方式处理。标为 `(deleted)` 的文件、核对不一致或读不到 maps 的
+  namespace 仍按上一条处理。overlayfs 上 maps 记的是底层文件的设备号，与 stat 不同，核对不会
+  一致，只会更保守。3.8 以下内核没有 `/proc/<pid>/ns/mnt`，整套逻辑不启用，沿用 perf 输出的路径。
+- maps 逐行流式读取，Beat 的内存只与单行长度有关，不随映射表大小增长。录制前的核对与转换期间
+  留存的映射文件都只取可执行映射（perf 只为它们记录 mmap，mmap 了大量索引文件的 Elasticsearch
+  一类进程也只有几百条），两者共用 16 MiB 的字节预算，按路径与值的实际长度加每条固定开销、跨
+  所有进程合计。一次读取中途超出预算时整次作废、退回已计的字节：录制前核对因此失败的 namespace
+  视为未核对一致，按容器进程的规则处理；转换期间超出预算的进程不打开任何文件，只用 perf 自己
+  解析的符号。
 - 外部符号化工具解析畸形或恶意 ELF/DWARF 时，其自身瞬时内存无法由 Beat 的 Go 缓存上限
   约束。正式开启默认 `auto` 前需用目标发行版工具做畸形文件和大 DWARF 压测。
-- 未增加 Beat 自身 RSS/堆的硬上限。开关关闭时，进程内转换过大仍可能让 Beat 被所在 cgroup
-  OOM。
+- 未增加 Beat 自身 RSS/堆的硬上限。perf 与 Go 的转换在 Beat 进程内完成，内存随唯一样本数
+  增长：16 核上对 16 个满载 nginx worker 采 600 秒（52.8 万样本、25.2 万唯一样本），Beat 进程
+  峰值约 434 MiB，默认 30 秒约 67 MiB；对约 9 核的 etcd 采 600 秒 `go_cpu` 约 153 MiB。开关
+  关闭时，进程内转换过大仍可能让 Beat 被所在 cgroup OOM。
+- 复用 JVM 里已加载的 async-profiler 时，能力取决于对方的版本：CPU 按 `ctimer` 录制，对方版本
+  不认识 `ctimer` 时 start 失败，该 JVM 以 attach 失败跳过（改用 `ctimer` 之前实测 3.0 的 `cpu`
+  与分配在宿主上都可用，`ctimer` 未在 3.0 上复测）。对方正在录制（如持续 Profiling agent）时返回
+  "Profiler already started"，同样跳过。已加载的库文件被删除或替换时要重启 JVM 才能再采。
+- Java CPU 用 `ctimer` 而不是 `cpu`（perf_events），没有内核栈帧。两者都按线程实际消耗的 CPU
+  采样：CentOS 7.8（内核 3.10、Kona 8u442、234 个线程）上对同一负载各采 20 秒，样本合计都是
+  19.99 秒（实际 CPU 20.25 / 20.03 秒），热点占比 88.2%/7.8% 与 88.2%/8.2%，业务吞吐都看不出
+  下降；但 `cpu` 每个线程占 JVM 一个 fd（多出 217 个），`ctimer` 只多 2 个。容器里 Docker 的
+  seccomp 拦掉 perf_events，`cpu` 本来也会退到 `ctimer`。
+- 目标 `/tmp` 在内存里（tmpfs、ramfs）、只读、noexec、不属 root，可被他人写但没有 sticky 位，
+  或放不下本轮 JFR（含同一文件系统上其他在途录制的预留）时，该 JVM 以 attach 失败跳过，
+  `message` 给出具体原因。部分发行版（如 Fedora、Debian 13）默认把 `/tmp` 挂成 tmpfs，
+  `emptyDir`（`medium: Memory`）挂到 `/tmp` 的 Pod 也一样，这些 JVM 目前采不了；只看 `/tmp`
+  本身的文件系统类型，overlayfs 的可写层落在 tmpfs 上（极少见）时识别不出。体积按估算预留，
+  录制期间超过估算或 `/tmp` 余量见底时提前停下并删除，同样以 attach 失败上报；stop 时写入的
+  常量池（调用栈、方法名）由预检留出的余量承担。
+- 提前 stop 与其他命令共用 8 个执行名额排队；stop 失败时只记 Warn 日志，会话可能继续录制（见下文
+  `timeout` 一条），期间已删除的文件仍被 JVM 里的 profiler 持有、空间不释放。这要求超出估算与
+  stop 失败同时发生，不再额外处理。
+- 不捕获 SIGQUIT 的 JVM（如 `-Xrs`）一律跳过，即使已经有 attach socket，避免 attach 把它杀掉；
+  选择器之后 PID 被复用成非 JVM 进程的，按采集开始前已退出处理，不发任何命令。4.1 以下内核的
+  `/proc/<pid>/status` 没有 `NStgid`，Beat 不因此跳过：跨 PID namespace 时由 jattach 回退查找
+  容器内 PID（遍历 `/proc/<pid>/root/proc/*/sched`，找指回宿主 PID 的那一项），能否采集取决于
+  这个回退是否成功。回退失败时 attach 超时、该 JVM 以 attach 失败上报，JVM 收到的 SIGQUIT 会在
+  它的标准输出里打一份线程转储，进程不受影响（不捕获 SIGQUIT 的已在上面跳过）。
+- 转换内存与单个 JFR 上限按实测定（TencentOS 4、Kona 8/11/17/21、Spring PetClinic 满载
+  压测）。CPU 录制随核数增长很慢：4 核上 600 秒 12.8 MB，16 核上单个 JVM 用满 13 核 600 秒
+  28.7 MiB，转换子进程匿名内存峰值约 227 MiB，约为文件的 8 到 9 倍；4 个 JVM 合并转换 85 MiB
+  时约 351 MiB，约为总大小的 4 倍。分配录制在 JDK 8 上事件最密，7 核 600 秒到 89.4 MiB，
+  转换约 150 MiB。预算按 16 倍、至少 512 MiB、至多 2 GiB 计算，并作为子进程的 Go 内存上限，
+  实测能转成功的最小预算约为 CPU 录制的 4 倍，单个文件到 256 MiB 上限时仍在封顶之内。多个
+  JVM 合并时最小预算约为总大小的 3 倍，按此推算合计超过约 600 MiB 会撞上封顶，子进程以内存
+  不足退出，这一轮取回的 JVM 都记为失败。
+- start 命令超时（如目标 JVM 正处于超过 15 秒的长 Safepoint）时，jattach 可能已经把命令交给
+  了 JVM。Beat 杀掉 asprof、结束这条流水线之后，JVM 仍会执行这条命令：会话通常录到
+  `duration_sec + 30` 秒自停（见下一条），随机名的 JFR 与日志留在目标 `/tmp`，在此之前该 JVM
+  的下一轮会因 "Profiler already started" 失败。Beat 不补发 stop：本轮文件没出现时无法确认会话
+  属于本轮，补发可能停掉其他任务或人工的会话。
+- start 里的 `timeout` 不是硬截止。async-profiler 4.6 开始录制之后才用 JVMTI `RunAgentThread`
+  起一个 JVM 线程计时，线程没能启动（如 JVM 已经建不出线程）时只打印异常，start 照样返回成功，
+  会话会一直录到被 stop 或 JVM 退出。Beat 的正常路径总会发 stop，只有 stop 失败、start 超时或
+  Beat 崩溃时才依赖它；这几种情况同时遇上计时线程启动失败时，目标 `/tmp` 里的 JFR 会继续增长，
+  Beat 不再跟踪。
 
 ## 上报链路
 
@@ -498,8 +963,8 @@ Event 载荷是 `{dataid, data:[{event_name, event:{content}, target, dimension,
 pprof 载荷是 `{dataid, data:[{data, app, biz_id, type, service_name}]}`。`app / service_name`
 与两个 DataID 同源，由平台注入，用户不填，也不进入 Event `config`。
 
-**`type` 取产物 pprof 的 `PeriodType.Type`**：perf 与 `go_cpu` 是 `cpu`，`go_heap` 是
-`space`。它不是可选的展示字段——Profiling 结果表的清洗规则逐条读 `app / biz_id / type /
+**`type` 取产物 pprof 的 `PeriodType.Type`**：perf、`go_cpu`、`java_cpu` 与 `python_cpu` 是 `cpu`，
+`go_heap` 与 `java_allocation` 是 `space`，`python_wall` 是 `wall`。它不是可选的展示字段——Profiling 结果表的清洗规则逐条读 `app / biz_id / type /
 service_name` 四个键并各自落一列，缺 `type` 会让整条记录清洗不出来，表现为数据到了 Kafka
 却始终不落库。采集端拿不到 `PeriodType` 时直接报错，不发一条注定入不了库的产物。
 

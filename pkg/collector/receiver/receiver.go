@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TarsCloud/TarsGo/tars"
@@ -45,8 +46,8 @@ type Receiver struct {
 }
 
 var (
-	globalRecords          = define.NewRecordQueue(define.PushModeGuarantee)
-	globalSkywalkingConfig map[string]SkywalkingConfig
+	globalRecords    = define.NewRecordQueue(define.PushModeGuarantee)
+	globalAppConfigs atomic.Pointer[applicationConfigs]
 )
 
 // Records 返回 Receiver 全局消息管道
@@ -79,7 +80,24 @@ func (f SkywalkingConfigFetcher) Fetch(s string) SkywalkingConfig {
 	if f.Func != nil {
 		return f.Func(s)
 	}
-	return globalSkywalkingConfig[s]
+	if apps := globalAppConfigs.Load(); apps != nil {
+		return apps.skywalking[s]
+	}
+	return SkywalkingConfig{}
+}
+
+// Resolve 按令牌和服务选取同一版快照。显式空列表屏蔽应用规则，删除后恢复继承。
+func Resolve(token, serviceName string) SDKConfig {
+	apps := globalAppConfigs.Load()
+	if apps == nil {
+		return SDKConfig{}
+	}
+	app := apps.remote[token]
+	service, ok := app.services[serviceName]
+	if ok && len(service) == 0 {
+		return SDKConfig{}
+	}
+	return SDKConfig{defaults: app.defaults, overrides: service}
 }
 
 // New 返回 Receiver 实例
@@ -101,7 +119,7 @@ func New(conf *confengine.Config) (*Receiver, error) {
 	}
 
 	// 全局状态记录
-	globalSkywalkingConfig = LoadConfigFrom(conf)
+	globalAppConfigs.Store(loadApplicationConfigs(conf, nil))
 	if c.Throttle.Enabled {
 		if err = throttle.Init(c.Throttle); err != nil {
 			return nil, err
@@ -134,7 +152,7 @@ func (r *Receiver) ready() {
 }
 
 func (r *Receiver) Reload(conf *confengine.Config) {
-	globalSkywalkingConfig = LoadConfigFrom(conf)
+	globalAppConfigs.Store(loadApplicationConfigs(conf, globalAppConfigs.Load()))
 }
 
 func (r *Receiver) startRecvHttpServer() error {

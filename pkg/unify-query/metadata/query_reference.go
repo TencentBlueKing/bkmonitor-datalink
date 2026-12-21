@@ -12,6 +12,7 @@ package metadata
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -47,7 +48,39 @@ func (q *Query) DataReload(data map[string]any) {
 	data[KeyTableUUID] = q.TableUUID()
 }
 
-// TableUUID 查询主体 tableID + storageID + sliceID 作为查询主体的唯一标识
+// BaseTableUUID 返回仅包含 tableID + storageID + sliceID 的基础标识（用于旧游标兼容与前缀匹配）。
+func (q *Query) BaseTableUUID() string {
+	var l []string
+	for _, s := range []string{
+		q.TableID, q.StorageID, q.SliceID,
+	} {
+		if s != "" {
+			l = append(l, s)
+		}
+	}
+	return strings.Join(l, "|")
+}
+
+// BkSqlDBs 返回 BKSQL 查询涉及的排序后非空 DB 列表；未合并时回退到单表 DB。
+func (q *Query) BkSqlDBs() []string {
+	if len(q.DBs) > 0 {
+		dbs := make([]string, 0, len(q.DBs))
+		for _, db := range q.DBs {
+			if db != "" {
+				dbs = append(dbs, db)
+			}
+		}
+		sort.Strings(dbs)
+		return dbs
+	}
+	if q.DB != "" {
+		return []string{q.DB}
+	}
+	return nil
+}
+
+// TableUUID 查询主体唯一标识：基础部分为 tableID + storageID + sliceID，
+// Doris 直查追加物理库表，BKSQL 路径追加 DB 列表，避免同集群换表后游标 key 冲突。
 func (q *Query) TableUUID() string {
 	var l []string
 	for _, s := range []string{
@@ -62,6 +95,11 @@ func (q *Query) TableUUID() string {
 		l = append(l, DorisStorageType)
 		for _, t := range q.DorisTables() {
 			l = append(l, PhysicalTableSQL(t))
+		}
+	} else if q.StorageType == BkSqlStorageType || q.QueryBackend == BkSqlStorageType {
+		if dbs := q.BkSqlDBs(); len(dbs) > 0 {
+			l = append(l, BkSqlStorageType)
+			l = append(l, dbs...)
 		}
 	}
 

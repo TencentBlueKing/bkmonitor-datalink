@@ -827,20 +827,22 @@ func testQueryRawSearchAfterDorisOffsetFallback(t *testing.T) {
 
 	baseBody := `{"space_uid":"bkcc__2","query_list":[{"data_source":"bklog","table_id":"result_table.doris","field_name":"dtEventTimeStamp","keep_columns":["message"],"reference_name":"a","conditions":{}}],"metric_merge":"a","order_by":["-dtEventTimeStamp"],"start_time":"1744662180000","end_time":"1744662280000","limit":1,"is_search_after":true}`
 
+	const dorisTableUUID = "result_table.doris|4|bk_sql|2_bklog_bkunify_query_doris"
+
 	page1 := queryRawSearchAfterRequest(t, ctx, baseBody)
 	require.Equal(t, []string{"doris-1"}, queryRawSearchAfterMessages(page1))
 	firstOptions := queryRawSearchAfterOptions(t, page1)
-	require.Equal(t, 1, firstOptions["result_table.doris|4"].From)
+	require.Equal(t, 1, firstOptions[dorisTableUUID].From)
 
 	page2 := queryRawSearchAfterRequest(t, ctx, queryRawSearchAfterBody(baseBody, page1.ResultTableOptions))
 	require.Equal(t, []string{"doris-2"}, queryRawSearchAfterMessages(page2))
 	secondOptions := queryRawSearchAfterOptions(t, page2)
-	require.Equal(t, 2, secondOptions["result_table.doris|4"].From)
+	require.Equal(t, 2, secondOptions[dorisTableUUID].From)
 
 	page3 := queryRawSearchAfterRequest(t, ctx, queryRawSearchAfterBody(baseBody, page2.ResultTableOptions))
 	assert.Empty(t, page3.List)
 	thirdOptions := queryRawSearchAfterOptions(t, page3)
-	assert.Empty(t, thirdOptions["result_table.doris|4"].From)
+	assert.Empty(t, thirdOptions[dorisTableUUID].From)
 }
 
 func testQueryRawSearchAfterAcrossESAndDoris(t *testing.T) {
@@ -948,23 +950,25 @@ func testQueryRawSearchAfterAcrossESAndDoris(t *testing.T) {
 
 	baseBody := `{"space_uid":"bkcc__2","query_list":[{"data_source":"bklog","table_id":"es_and_doris","field_name":"dtEventTimeStamp","keep_columns":["message"],"reference_name":"a","conditions":{}}],"metric_merge":"a","order_by":["dtEventTimeStamp"],"start_time":"1744662180000","end_time":"1744662280000","limit":1,"is_search_after":true}`
 
+	const dorisTableUUID = "result_table.doris|4|bk_sql|2_bklog_bkunify_query_doris"
+
 	page1 := queryRawSearchAfterRequest(t, ctx, baseBody)
 	require.ElementsMatch(t, []string{"es-1", "doris-1"}, queryRawSearchAfterMessages(page1))
 	firstOptions := queryRawSearchAfterOptions(t, page1)
 	require.Contains(t, firstOptions, "result_table.es|3")
-	require.Contains(t, firstOptions, "result_table.doris|4")
-	require.JSONEq(t, fmt.Sprintf(`[%s,"doris-1"]`, firstDorisCursor), string(firstOptions["result_table.doris|4"].SearchAfter))
+	require.Contains(t, firstOptions, dorisTableUUID)
+	require.JSONEq(t, fmt.Sprintf(`[%s,"doris-1"]`, firstDorisCursor), string(firstOptions[dorisTableUUID].SearchAfter))
 
 	page2 := queryRawSearchAfterRequest(t, ctx, queryRawSearchAfterBody(baseBody, page1.ResultTableOptions))
 	require.ElementsMatch(t, []string{"es-2", "doris-2"}, queryRawSearchAfterMessages(page2))
 	secondOptions := queryRawSearchAfterOptions(t, page2)
-	require.JSONEq(t, fmt.Sprintf(`[%s,"doris-2"]`, secondDorisCursor), string(secondOptions["result_table.doris|4"].SearchAfter))
+	require.JSONEq(t, fmt.Sprintf(`[%s,"doris-2"]`, secondDorisCursor), string(secondOptions[dorisTableUUID].SearchAfter))
 
 	page3 := queryRawSearchAfterRequest(t, ctx, queryRawSearchAfterBody(baseBody, page2.ResultTableOptions))
 	assert.Empty(t, page3.List)
 	thirdOptions := queryRawSearchAfterOptions(t, page3)
 	assert.Empty(t, thirdOptions["result_table.es|3"].SearchAfter)
-	assert.Empty(t, thirdOptions["result_table.doris|4"].SearchAfter)
+	assert.Empty(t, thirdOptions[dorisTableUUID].SearchAfter)
 
 	page4 := queryRawSearchAfterRequest(t, ctx, queryRawSearchAfterBody(baseBody, page3.ResultTableOptions))
 	assert.Empty(t, page4.List)

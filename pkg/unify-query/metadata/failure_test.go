@@ -86,3 +86,32 @@ func TestFailureStatus(t *testing.T) {
 		})
 	}
 }
+
+// FailureClass reads only the types in the error chain, and a backend sample limit names the failure even when
+// other routes were canceled or timed out after it.
+func TestFailureClass(t *testing.T) {
+	limit := &BackendSampleLimitError{Message: "cannot select more than -search.maxSamplesPerQuery=1000000000 samples"}
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"sample limit", limit, FailureClassVMMaxSamples},
+		{"wrapped sample limit", fmt.Errorf("query failed: %w", limit), FailureClassVMMaxSamples},
+		{"sample limit beside a canceled route", ErrorWithCauses("a; b", context.Canceled, limit), FailureClassVMMaxSamples},
+		{"sample limit beside a timed out route", ErrorWithCauses("a; b", context.DeadlineExceeded, limit), FailureClassVMMaxSamples},
+		{"deadline", fmt.Errorf("vm: %w", context.DeadlineExceeded), FailureClassTimeout},
+		{"engine timeout", promPromql.ErrQueryTimeout("query timed out"), FailureClassTimeout},
+		{"canceled", fmt.Errorf("vm: %w", context.Canceled), FailureClassCanceled},
+		{"backend text alone", errors.New("cannot select more than -search.maxSamplesPerQuery=1000000000 samples"), FailureClassOther},
+		{"other", errors.New("bad request"), FailureClassOther},
+		{"nil", nil, FailureClassOther},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, FailureClass(test.err))
+		})
+	}
+	// The sample limit keeps the backend's text and the status it had before it was typed.
+	require.Equal(t, limit.Message, limit.Error())
+	require.Equal(t, http.StatusBadRequest, FailureStatus(fmt.Errorf("query failed: %w", limit)))
+}

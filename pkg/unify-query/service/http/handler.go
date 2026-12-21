@@ -162,6 +162,7 @@ func HandlerQueryExemplar(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
@@ -247,6 +248,7 @@ func HandlerQueryRaw(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
@@ -395,6 +397,7 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
@@ -519,6 +522,7 @@ func HandlerQueryTs(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
@@ -536,6 +540,7 @@ func HandlerQueryTs(c *gin.Context) {
 	if user.SpaceUID != "" {
 		query.SpaceUid = user.SpaceUID
 	}
+	ctx = setQueryIdentity(ctx, span, queryTsIdentity(query))
 	queryStr, _ := json.Marshal(query)
 	queryLogStr := truncateForLog(string(queryStr))
 	span.Set("query-body", queryLogStr)
@@ -643,6 +648,7 @@ func HandlerQueryPromQL(c *gin.Context) {
 
 	span.Set("headers", c.Request.Header)
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
@@ -655,6 +661,8 @@ func HandlerQueryPromQL(c *gin.Context) {
 		).Error(ctx, err))
 		return
 	}
+	identity := queryPromQLIdentity(queryPromQL)
+	ctx = setQueryIdentity(ctx, span, identity)
 
 	queryStr, _ := json.Marshal(queryPromQL)
 	queryLogStr := truncateForLog(string(queryStr))
@@ -693,6 +701,10 @@ func HandlerQueryPromQL(c *gin.Context) {
 			"PromQL 语法解析异常",
 		).Error(ctx, err))
 		return
+	}
+	if identity != nil {
+		identity.Metrics, identity.Tables = queryTsTargets(query)
+		setQueryTargets(span, identity)
 	}
 
 	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
@@ -738,6 +750,7 @@ func HandlerQueryReference(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
@@ -755,6 +768,7 @@ func HandlerQueryReference(c *gin.Context) {
 	if user.SpaceUID != "" {
 		query.SpaceUid = user.SpaceUID
 	}
+	ctx = setQueryIdentity(ctx, span, queryTsIdentity(query))
 
 	queryStr, _ := json.Marshal(query)
 	queryLogStr := truncateForLog(string(queryStr))

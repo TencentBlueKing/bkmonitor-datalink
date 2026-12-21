@@ -365,6 +365,7 @@ func (i *Instance) vectorFormat(ctx context.Context, resp *VmResponse, span *tra
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
 	if !resp.Result || resp.Code != OK {
+		spanSetBkBaseFailure(span, resp.Code, resp.Errors.QueryId)
 		return nil, metadata.NewMessage(
 			metadata.MsgQueryVictoriaMetrics,
 			"查询异常 %s",
@@ -445,6 +446,7 @@ func (i *Instance) matrixFormat(ctx context.Context, resp *VmResponse, span *tra
 	defer formatSpan.End(&err)
 	defer func() { formatSpan.Set("output-series-count", len(result)) }()
 	if !resp.Result || resp.Code != OK {
+		spanSetBkBaseFailure(span, resp.Code, resp.Errors.QueryId)
 		return nil, false, metadata.NewMessage(
 			metadata.MsgQueryVictoriaMetrics,
 			"查询异常 %s",
@@ -550,7 +552,25 @@ func responseError(resp *VmResponse) error {
 	if isResponseBodyTooLarge(resp.Message) || isResponseBodyTooLarge(resp.Errors.Error) {
 		return &metadata.BackendResponseTooLargeError{Message: resp.Errors.Error}
 	}
+	if isSampleLimitExceeded(resp.Message) || isSampleLimitExceeded(resp.Errors.Error) {
+		return &metadata.BackendSampleLimitError{Message: resp.Errors.Error}
+	}
 	return errors.New(resp.Errors.Error)
+}
+
+// isSampleLimitExceeded 认 VictoriaMetrics 拒绝查询时报错里写出的参数名，BKBase 原样转回这段报错。
+func isSampleLimitExceeded(message string) bool {
+	return strings.Contains(message, "-search.maxSamplesPerQuery")
+}
+
+// spanSetBkBaseFailure 在查询 span 上记下 BKBase 对失败查询的应答码和它自己的查询 ID，用来到 BKBase 侧找到同一次查询。
+func spanSetBkBaseFailure(span *trace.Span, code, queryID string) {
+	if code != "" {
+		span.Set("bkbase-code", code)
+	}
+	if queryID != "" {
+		span.Set("bkbase-query-id", queryID)
+	}
 }
 
 func isResponseBodyTooLarge(message string) bool {
@@ -558,6 +578,9 @@ func isResponseBodyTooLarge(message string) bool {
 }
 
 func (i *Instance) labelFormat(ctx context.Context, resp *VmLableValuesResponse, span *trace.Span) ([]string, error) {
+	if !resp.Result || resp.Code != OK {
+		spanSetBkBaseFailure(span, resp.Code, resp.Errors.QueryId)
+	}
 	if !resp.Result {
 		return nil, fmt.Errorf(
 			"%s, %s, %s", resp.Message, resp.Errors.Error, resp.Errors.QueryId,

@@ -232,6 +232,7 @@ func seedRouteCoreTables(t *testing.T, db *gorm.DB) {
 	put(&space.SpaceResource{SpaceTypeId: "bkci", SpaceId: "malformed", ResourceType: "bcs", ResourceId: str("malformed"), DimensionValues: `invalid json`})
 	put(&space.SpaceResource{SpaceTypeId: "bksaas", SpaceId: "app", ResourceType: "bksaas", ResourceId: str("app"), DimensionValues: `[{"cluster_id":"BCS-shared","cluster_type":"shared","namespace":["saas-ns"]}]`})
 
+	put(&resulttable.ResultTableOption{TableID: "vm.metric", Name: "metric_rollup_query", OptionBase: models.OptionBase{ValueType: "list", Value: `[{"target_table_id":"rollup.minute","metrics":["requests"]}]`}})
 	put(&resulttable.ResultTableOption{TableID: "null.metric", Name: models.OptionEnableFieldBlackList, OptionBase: models.OptionBase{Value: "false"}})
 	require.NoError(t, db.Exec(`INSERT INTO metadata_resulttablefield(id,bk_tenant_id,table_id,field_name,tag) VALUES (10,'system','null.metric','whitelist_metric','metric')`).Error)
 	put(&recordrule.RecordRule{SpaceType: "bkcc", SpaceId: "1", TableId: "rule.cpu"})

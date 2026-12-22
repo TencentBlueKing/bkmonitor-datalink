@@ -788,6 +788,27 @@ func (s *SpacePusher) composeMetricTableIdDetail(
 		return nil, err
 	}
 
+	const rollupOption = "metric_rollup_query"
+	for _, ids := range chunkResultTableIDs(tableIds) {
+		var rules []resulttable.ResultTableOption
+		if err := resulttable.NewResultTableOptionQuerySet(db).BkTenantIdEq(bkTenantId).
+			TableIDIn(ids...).NameEq(rollupOption).ValueTypeEq("list").All(&rules); err != nil {
+			return nil, err
+		}
+		for _, option := range rules {
+			var values []json.RawMessage
+			if json.Unmarshal([]byte(option.Value), &values) == nil && len(values) > 0 {
+				detail := tableIdDetail[option.TableID]
+				options, _ := detail["options"].(map[string]any)
+				if options == nil {
+					options = make(map[string]any)
+					detail["options"] = options
+				}
+				options[rollupOption] = values
+			}
+		}
+	}
+
 	for tableId, detail := range tableIdDetail {
 		var ok bool
 		// fields

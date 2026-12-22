@@ -72,7 +72,8 @@ const (
 )
 
 type DorisSQLExpr struct {
-	nativeDoris bool
+	RollupDimensions map[string]metadata.RollupDimension
+	nativeDoris      bool
 	DefaultSQLExpr
 
 	encodeFunc func(string) string
@@ -1040,6 +1041,21 @@ func (d *DorisSQLExpr) dimTransform(s string) (ns string, as string) {
 	}
 
 	ns = normalizeDorisFieldName(s)
+	if dim, ok := d.RollupDimensions[ns]; ok {
+		field := "`" + strings.ReplaceAll(dim.Field, "`", "``") + "`"
+		keys := append(append([]string{}, dim.Path...), ns)
+		if dim.Type == "json" {
+			path := "$"
+			for _, key := range keys {
+				path += "." + strconv.Quote(key)
+			}
+			return "JSON_UNQUOTE(JSON_EXTRACT(" + field + ", '" + escapeRollupKey(path) + "'))", ns
+		}
+		for _, key := range keys {
+			field += "['" + escapeRollupKey(key) + "']"
+		}
+		return "CAST(" + field + " AS STRING)", ns
+	}
 	if d.nativeDoris && !d.fieldsMap.Field(ns).Existed() {
 		lower := strings.ToLower(ns)
 		if strings.HasPrefix(lower, "minute") {
@@ -1105,6 +1121,10 @@ func (d *DorisSQLExpr) dimTransform(s string) (ns string, as string) {
 
 	ns = fmt.Sprintf(`CAST(%s AS %s)`, suffixFields.String(), castType)
 	return ns, as
+}
+
+func escapeRollupKey(s string) string {
+	return strings.NewReplacer("\\", "\\\\", "'", "''").Replace(s)
 }
 
 func normalizeDorisFieldName(s string) string {

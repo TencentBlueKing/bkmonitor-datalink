@@ -113,6 +113,23 @@ func (s *SpaceFilter) getTsDBWithResultTableDetail(t query.TsDBV2, d *routerInfl
 	return t
 }
 
+// BuildTsDBFromResultTableDetail 直接从已按路由租户读取的 ResultTableDetail 构造 TsDBV2，
+// 供跨租户共享表或历史表在鉴权通过后跳过空间表列表构造 raw 查询计划。
+func BuildTsDBFromResultTableDetail(tableID string, d *routerInfluxdb.ResultTableDetail) *query.TsDBV2 {
+	if d == nil {
+		return nil
+	}
+	sf := &SpaceFilter{}
+	base := query.TsDBV2{
+		TableID: tableID,
+	}
+	built := sf.getTsDBWithResultTableDetail(base, d)
+	if built.TableID == "" {
+		built.TableID = d.TableId
+	}
+	return &built
+}
+
 func mayMatchApplication(rt *routerInfluxdb.ResultTableDetail, metricName string, conditions AllConditions) (bool, error) {
 	// 按平台内置关系指标的语义，bk-monitor-worker 生成的这三种指标应用名与表归属一致。
 	// 普通指标可能上报不同的 apm_application_name，不能仅凭表归属排除。

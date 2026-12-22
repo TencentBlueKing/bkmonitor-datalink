@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/spf13/cast"
+
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
 	redisUtil "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/redis"
@@ -24,6 +26,28 @@ func scrollSliceKey(query *metadata.Query, nativeESRoutes map[string]bool) strin
 		key += "|bkdata"
 	}
 	return key
+}
+
+// checkLegacyBkSqlScrollSlices 拦截旧版跨表 scroll 会话续读：
+// 当查询计划需要按 PaginationDB 隔离 BKSQL 目标，但 Redis 会话仍保存旧基础键分片时，
+// 旧分片进度无法拆分到多张物理表，且旧分片会阻止 session.Done() 返回 true。
+func checkLegacyBkSqlScrollSlices(queries metadata.QueryReference, session *redisUtil.ScrollSession) error {
+	var checkErr error
+	queries.Range("", func(query *metadata.Query) {
+		if checkErr != nil || query == nil || query.QueryBackend == metadata.DorisStorageType || query.PaginationDB == "" {
+			return
+		}
+		for i := 0; i < session.SliceLength(); i++ {
+			baseQry := *query
+			baseQry.SliceID = cast.ToString(i)
+			baseKey := baseQry.BaseTableUUID()
+			if session.HasSlice(baseKey) {
+				checkErr = fmt.Errorf("ambiguous legacy scroll slice %s across multiple BKSQL targets, please restart export with clear_cache", baseKey)
+				return
+			}
+		}
+	})
+	return checkErr
 }
 
 // setScrollTarget 首次遇到 ES 分片时保存清理路由，随后随会话一起持久化。

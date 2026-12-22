@@ -454,8 +454,9 @@ func TestQueryRawWithScrollSameClusterDorisSwitchBkSql(t *testing.T) {
 	}()
 
 	var (
-		allMsgs []string
-		seen    = make(map[string]int)
+		allMsgs   []string
+		seen      = make(map[string]int)
+		finalDone bool
 	)
 	for page := 0; page < 10; page++ {
 		_, list, opts, _, done, scrollErr := queryRawWithScroll(ctx, queryTs, session)
@@ -470,14 +471,42 @@ func TestQueryRawWithScrollSameClusterDorisSwitchBkSql(t *testing.T) {
 			seen[msg]++
 		}
 		if done {
+			finalDone = true
 			break
 		}
 	}
 
 	// v1 有 5 条、v2 有 3 条，长度不同，若 sliceKey 冲突会导致 v2 完成后提前把 v1 标为 Completed 或偏移错乱。
+	require.True(t, finalDone, "expected new scroll session to finish with done=true")
 	require.Len(t, allMsgs, 8, "expected all 8 unique rows across v1 (5) and v2 (3) without duplicates or drops")
 	require.Len(t, seen, 8)
 	for msg, count := range seen {
 		require.Equal(t, 1, count, "row %s appeared %d times", msg, count)
 	}
+
+	// 模拟旧版本跨表导出已写入基础键 pending 分片：续读必须在执行查询和返回数据前明确报错并提示 clear_cache，
+	// 防止按新隔离键从零重读且旧分片永远阻止 done=true。
+	legacyCtx := metadata.InitHashID(ctx)
+	metadata.SetUser(legacyCtx, &metadata.User{Name: "tester-legacy", SpaceUID: "bkcc__2"})
+	legacyCtx = metadata.WithQueryFlags(legacyCtx, metadata.QueryFlags{DorisDirectQuery: &direct})
+	legacySession, err := redisUtil.GetOrCreateScrollSession(legacyCtx, string(queryBytes), "1m", "10s", queryTs.SliceMax, queryTs.Limit)
+	require.NoError(t, err)
+	defer func() {
+		_ = legacySession.Clear(legacyCtx)
+	}()
+	const legacySliceKey = "demo.switched_doris|16|0"
+	legacySlice := legacySession.Slice(legacySliceKey)
+	legacySlice.Offset = 2
+	legacySlice.Status = redisUtil.StatusPending
+	legacySession.UpdateSliceStatus(legacySliceKey, legacySlice)
+	require.NoError(t, legacySession.Update(legacyCtx))
+
+	_, legacyList, _, _, legacyDone, legacyErr := queryRawWithScroll(legacyCtx, queryTs, legacySession)
+	require.Error(t, legacyErr)
+	require.Contains(t, legacyErr.Error(), "ambiguous legacy scroll slice")
+	require.Contains(t, legacyErr.Error(), "clear_cache")
+	require.Empty(t, legacyList)
+	require.True(t, legacyDone)
+	require.False(t, legacySession.HasSlice(sliceKey1))
+	require.False(t, legacySession.HasSlice(sliceKey2))
 }

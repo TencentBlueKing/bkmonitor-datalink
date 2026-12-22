@@ -47,8 +47,8 @@ func (q *Query) DataReload(data map[string]any) {
 	data[KeyTableUUID] = q.TableUUID()
 }
 
-// TableUUID 查询主体 tableID + storageID + sliceID 作为查询主体的唯一标识
-func (q *Query) TableUUID() string {
+// BaseTableUUID 返回仅包含 tableID + storageID + sliceID 的基础标识。
+func (q *Query) BaseTableUUID() string {
 	var l []string
 	for _, s := range []string{
 		q.TableID, q.StorageID, q.SliceID,
@@ -57,15 +57,24 @@ func (q *Query) TableUUID() string {
 			l = append(l, s)
 		}
 	}
-
-	if q.QueryBackend == DorisStorageType {
-		l = append(l, DorisStorageType)
-		for _, t := range q.DorisTables() {
-			l = append(l, PhysicalTableSQL(t))
-		}
-	}
-
 	return strings.Join(l, "|")
+}
+
+// TableUUID 查询主体唯一标识：默认使用 tableID + storageID + sliceID；
+// Doris 直查追加物理库表，存在同基础键冲突的 BKSQL 独立目标通过 PaginationDB 隔离。
+func (q *Query) TableUUID() string {
+	key := q.BaseTableUUID()
+	if q.QueryBackend == DorisStorageType {
+		parts := []string{key, DorisStorageType}
+		for _, t := range q.DorisTables() {
+			parts = append(parts, PhysicalTableSQL(t))
+		}
+		return strings.Join(parts, "|")
+	}
+	if q.PaginationDB != "" {
+		return key + "|" + BkSqlStorageType + "|" + q.PaginationDB
+	}
+	return key
 }
 
 // StorageUUID 获取存储唯一标识

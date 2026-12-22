@@ -284,6 +284,8 @@ type Query struct {
 	Scroll            string             `json:"scroll,omitempty"`
 	IsSearchAfter     bool               `json:"is_search_after,omitempty"`
 	ResultTableOption *ResultTableOption `json:"result_table_option,omitempty"`
+	// PaginationDB 仅由查询计划在多个独立 BKSQL 目标共享同一基础键时设置，用于隔离游标键。
+	PaginationDB string `json:"-"`
 
 	Orders      Orders    `json:"orders,omitempty"`
 	NeedAddTime bool      `json:"need_add_time,omitempty"`

@@ -12,6 +12,8 @@ package structured
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -216,4 +218,87 @@ func restoreMergedDorisPagination(queries []*metadata.Query) {
 			}
 		}
 	}
+}
+
+func bksqlTargetDBKey(query *metadata.Query) string {
+	if len(query.DBs) > 0 {
+		dbs := make([]string, 0, len(query.DBs))
+		for _, db := range query.DBs {
+			if db != "" {
+				dbs = append(dbs, db)
+			}
+		}
+		return strings.Join(dbs, "|")
+	}
+	return query.DB
+}
+
+func hasActivePaginationCursor(option *metadata.ResultTableOption) bool {
+	if option == nil {
+		return false
+	}
+	return len(option.SearchAfter) > 0 || (option.From != nil && *option.From > 0) || option.ScrollID != ""
+}
+
+// bindBkSqlPaginationTargets 直接基于最终查询计划（去重、合并之后）检查同一基础键是否对应多个独立 BKSQL 目标。
+// 仅当存在多目标冲突或续页已携带隔离键时，才为目标设置 PaginationDB 隔离游标；普通单表与已合并查询保持原键不变。
+func bindBkSqlPaginationTargets(queries []*metadata.Query, options metadata.ResultTableOptions) error {
+	groups := make(map[string][]*metadata.Query)
+	for _, qry := range queries {
+		if qry == nil || qry.QueryBackend == metadata.DorisStorageType {
+			continue
+		}
+		if qry.StorageType != metadata.BkSqlStorageType && qry.QueryBackend != metadata.BkSqlStorageType {
+			continue
+		}
+		base := qry.BaseTableUUID()
+		groups[base] = append(groups[base], qry)
+	}
+
+	for base, group := range groups {
+		isolatedPrefix := base + "|" + metadata.BkSqlStorageType + "|"
+		isolatedKeys := make(map[string]*metadata.ResultTableOption)
+		for key, opt := range options {
+			if strings.HasPrefix(key, isolatedPrefix) {
+				isolatedKeys[key] = opt
+			}
+		}
+
+		if len(group) > 1 {
+			if legacyOpt := options.GetOption(base); legacyOpt != nil &&
+				(legacyOpt.QueryBackend == "" || legacyOpt.QueryBackend == metadata.BkSqlStorageType) {
+				return fmt.Errorf("ambiguous legacy pagination cursor for %s across multiple BKSQL targets, please restart pagination", base)
+			}
+		}
+
+		distinctDBKeys := make(map[string]struct{}, len(group))
+		for _, qry := range group {
+			if dbKey := bksqlTargetDBKey(qry); dbKey != "" {
+				distinctDBKeys[dbKey] = struct{}{}
+			}
+		}
+		if len(distinctDBKeys) <= 1 && len(isolatedKeys) == 0 {
+			continue
+		}
+
+		matchedKeys := make(map[string]bool, len(group))
+		for _, qry := range group {
+			dbKey := bksqlTargetDBKey(qry)
+			if dbKey == "" {
+				continue
+			}
+			qry.PaginationDB = dbKey
+			fullKey := qry.TableUUID()
+			matchedKeys[fullKey] = true
+			qry.ResultTableOption = options.GetOption(fullKey)
+		}
+
+		// 若续页存在活跃的隔离游标但目标已不在当前授权路由内，明确报错而不静默丢弃或误绑到其他表。
+		for key, opt := range isolatedKeys {
+			if !matchedKeys[key] && hasActivePaginationCursor(opt) {
+				return fmt.Errorf("BKBase pagination target %s is no longer configured", key)
+			}
+		}
+	}
+	return nil
 }

@@ -1152,6 +1152,11 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, route ro
 		}
 		queryMetric.QueryList = append(queryMetric.QueryList, qry)
 	}
+	if mode == rawQuery {
+		if bindErr := bindBkSqlPaginationTargets(queryMetric.QueryList, q.ResultTableOptions); bindErr != nil {
+			return queryMetricPlan{}, bindErr
+		}
+	}
 
 	span.Set("query_metric_length", len(queryMetric.QueryList))
 

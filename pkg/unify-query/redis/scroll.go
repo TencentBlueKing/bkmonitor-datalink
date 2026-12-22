@@ -108,6 +108,14 @@ func (s *ScrollSession) Slice(key string) *SliceStatus {
 	return slice
 }
 
+// HasSlice 只读检查会话中是否已记录指定分片键，避免为校验旧键而写入空分片。
+func (s *ScrollSession) HasSlice(key string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	slice, ok := s.SlicesMap[key]
+	return ok && slice != nil
+}
+
 func (s *ScrollSession) SliceLength() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

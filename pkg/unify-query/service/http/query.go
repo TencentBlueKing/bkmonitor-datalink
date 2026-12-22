@@ -572,6 +572,12 @@ func queryRawWithScroll(ctx context.Context, queryTs *structured.QueryTs, sessio
 			"查询参数配置异常",
 		).Error(ctx, err)
 	}
+	if err = checkLegacyBkSqlScrollSlices(plan.Queries, session); err != nil {
+		return 0, nil, nil, nil, true, metadata.NewMessage(
+			metadata.MsgQueryRawScroll,
+			"查询参数配置异常",
+		).Error(ctx, err)
+	}
 	stats := newRawQueryTraceStats(plan)
 	defer func() { stats.record(ctx, span) }()
 	nativeESRoutes := make(map[string]bool)

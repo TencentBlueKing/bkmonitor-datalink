@@ -12,6 +12,7 @@ package structured
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/featureFlag"
@@ -64,8 +65,6 @@ func (q *Query) buildStorageQuery(
 	if route.HasSourceType {
 		query.SourceType = route.SourceType
 	}
-	// 先以旧标识查找游标，随后按本次选定的后端和物理目标查找。
-	query.ResultTableOption = q.ResultTableOptions.GetOption(query.TableUUID())
 
 	if query.StorageType == "" {
 		storage, _ := tsdb.GetStorage(ctx, query.StorageID)
@@ -120,6 +119,37 @@ func (q *Query) buildStorageQuery(
 			}
 		}
 	}
+	// 先按 BKSQL 隔离键查找游标（含合并后的多 DB 成员键），再回退基础键，随后按本次选定的后端和物理目标查找。
+	if (query.StorageType == metadata.BkSqlStorageType || query.StorageType == metadata.DorisStorageType) && query.DB != "" {
+		isolated := *query
+		isolated.QueryBackend = metadata.BkSqlStorageType
+		isolated.PaginationDB = query.DB
+		query.ResultTableOption = q.ResultTableOptions.GetOption(isolated.TableUUID())
+		if query.ResultTableOption == nil {
+			prefix := query.BaseTableUUID() + "|" + metadata.BkSqlStorageType + "|"
+			var matchedKey string
+			var matchedOption *metadata.ResultTableOption
+			for key, option := range q.ResultTableOptions {
+				if option == nil || (option.QueryBackend != "" && option.QueryBackend != metadata.BkSqlStorageType) || !strings.HasPrefix(key, prefix) {
+					continue
+				}
+				dbPart := strings.TrimPrefix(key, prefix)
+				if !slices.Contains(strings.Split(dbPart, "|"), query.DB) {
+					continue
+				}
+				if matchedOption != nil {
+					return nil, fmt.Errorf("ambiguous BKBase pagination cursor for %s target %s (%s vs %s), please restart pagination", query.BaseTableUUID(), query.DB, matchedKey, key)
+				}
+				matchedKey = key
+				matchedOption = option
+			}
+			query.ResultTableOption = matchedOption
+		}
+	}
+	if query.ResultTableOption == nil {
+		query.ResultTableOption = q.ResultTableOptions.GetOption(query.BaseTableUUID())
+	}
+
 	// 后续页保留首次选择的后端，不因 Header 改变而重用另一种游标。
 	if query.Measurement == metadata.DorisStorageType && (query.StorageType == metadata.BkSqlStorageType || query.StorageType == metadata.DorisStorageType) {
 		if query.ResultTableOption == nil && len(query.PhysicalTables) > 0 {
@@ -131,7 +161,7 @@ func (q *Query) buildStorageQuery(
 		// 合并查询的游标列出了多个目标，仅用它匹配当前授权路由；不能从游标构造物理 SQL 目标。
 		if query.ResultTableOption == nil {
 			target := query.PhysicalTables["main"]
-			prefix := query.TableUUID() + "|doris|"
+			prefix := query.BaseTableUUID() + "|" + metadata.DorisStorageType + "|"
 			for key, option := range q.ResultTableOptions {
 				if option == nil || option.QueryBackend != metadata.DorisStorageType || !strings.HasPrefix(key, prefix) {
 					continue

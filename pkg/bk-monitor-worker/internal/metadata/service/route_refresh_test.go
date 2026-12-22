@@ -147,6 +147,7 @@ func TestRouteRefresh(t *testing.T) {
 		require.NoError(t, p.PushTableIdDetail("system", []string{"cpu.used", "vm.metric"}, false))
 		require.JSONEq(t, single, f.Redis.HGet(cfg.ResultTableDetailKey, "cpu.used"))
 		require.Equal(t, []any{"requests"}, routeDetail(t, f, "vm.metric")["fields"])
+		require.Equal(t, map[string]any{"metric_rollup_query": []any{map[string]any{"target_table_id": "rollup.minute", "metrics": []any{"requests"}}}}, routeDetail(t, f, "vm.metric")["options"])
 	})
 	run("details/whitelist_current_fields_lost", func(t *testing.T) {
 		got, err := NewSpacePusher().composeTableIdFields("system", []string{"null.metric"})

@@ -1357,15 +1357,25 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 					return
 				}
 				switch msgp.UnsafeString(field) {
+				case "MetricRollupQuery":
+					{
+						var zb0010 []byte
+						zb0010, err = dc.ReadBytes([]byte(z.Options.MetricRollupQuery))
+						if err != nil {
+							err = msgp.WrapError(err, "Options", "MetricRollupQuery")
+							return
+						}
+						z.Options.MetricRollupQuery = RollupRules(zb0010)
+					}
 				case "TimeField":
-					var zb0010 uint32
-					zb0010, err = dc.ReadMapHeader()
+					var zb0011 uint32
+					zb0011, err = dc.ReadMapHeader()
 					if err != nil {
 						err = msgp.WrapError(err, "Options", "TimeField")
 						return
 					}
-					for zb0010 > 0 {
-						zb0010--
+					for zb0011 > 0 {
+						zb0011--
 						field, err = dc.ReadMapKeyPtr()
 						if err != nil {
 							err = msgp.WrapError(err, "Options", "TimeField")
@@ -1705,9 +1715,19 @@ func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
 	if err != nil {
 		return
 	}
-	// map header, size 2
+	// map header, size 3
+	// write "MetricRollupQuery"
+	err = en.Append(0x83, 0xb1, 0x4d, 0x65, 0x74, 0x72, 0x69, 0x63, 0x52, 0x6f, 0x6c, 0x6c, 0x75, 0x70, 0x51, 0x75, 0x65, 0x72, 0x79)
+	if err != nil {
+		return
+	}
+	err = en.WriteBytes([]byte(z.Options.MetricRollupQuery))
+	if err != nil {
+		err = msgp.WrapError(err, "Options", "MetricRollupQuery")
+		return
+	}
 	// write "TimeField"
-	err = en.Append(0x82, 0xa9, 0x54, 0x69, 0x6d, 0x65, 0x46, 0x69, 0x65, 0x6c, 0x64)
+	err = en.Append(0xa9, 0x54, 0x69, 0x6d, 0x65, 0x46, 0x69, 0x65, 0x6c, 0x64)
 	if err != nil {
 		return
 	}
@@ -1860,9 +1880,12 @@ func (z *ResultTableDetail) MarshalMsg(b []byte) (o []byte, err error) {
 	}
 	// string "Options"
 	o = append(o, 0xa7, 0x4f, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x73)
-	// map header, size 2
+	// map header, size 3
+	// string "MetricRollupQuery"
+	o = append(o, 0x83, 0xb1, 0x4d, 0x65, 0x74, 0x72, 0x69, 0x63, 0x52, 0x6f, 0x6c, 0x6c, 0x75, 0x70, 0x51, 0x75, 0x65, 0x72, 0x79)
+	o = msgp.AppendBytes(o, []byte(z.Options.MetricRollupQuery))
 	// string "TimeField"
-	o = append(o, 0x82, 0xa9, 0x54, 0x69, 0x6d, 0x65, 0x46, 0x69, 0x65, 0x6c, 0x64)
+	o = append(o, 0xa9, 0x54, 0x69, 0x6d, 0x65, 0x46, 0x69, 0x65, 0x6c, 0x64)
 	// map header, size 3
 	// string "Name"
 	o = append(o, 0x83, 0xa4, 0x4e, 0x61, 0x6d, 0x65)
@@ -2162,15 +2185,25 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 					return
 				}
 				switch msgp.UnsafeString(field) {
+				case "MetricRollupQuery":
+					{
+						var zb0010 []byte
+						zb0010, bts, err = msgp.ReadBytesBytes(bts, []byte(z.Options.MetricRollupQuery))
+						if err != nil {
+							err = msgp.WrapError(err, "Options", "MetricRollupQuery")
+							return
+						}
+						z.Options.MetricRollupQuery = RollupRules(zb0010)
+					}
 				case "TimeField":
-					var zb0010 uint32
-					zb0010, bts, err = msgp.ReadMapHeaderBytes(bts)
+					var zb0011 uint32
+					zb0011, bts, err = msgp.ReadMapHeaderBytes(bts)
 					if err != nil {
 						err = msgp.WrapError(err, "Options", "TimeField")
 						return
 					}
-					for zb0010 > 0 {
-						zb0010--
+					for zb0011 > 0 {
+						zb0011--
 						field, bts, err = msgp.ReadMapKeyZC(bts)
 						if err != nil {
 							err = msgp.WrapError(err, "Options", "TimeField")
@@ -2268,7 +2301,7 @@ func (z *ResultTableDetail) Msgsize() (s int) {
 	for za0010 := range z.SaltSwitchovers {
 		s += z.SaltSwitchovers[za0010].Msgsize()
 	}
-	s += 8 + 1 + 10 + 1 + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Name) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Type) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Unit) + 12 + msgp.BoolSize
+	s += 8 + 1 + 18 + msgp.BytesPrefixSize + len([]byte(z.Options.MetricRollupQuery)) + 10 + 1 + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Name) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Type) + 5 + msgp.StringPrefixSize + len(z.Options.TimeField.Unit) + 12 + msgp.BoolSize
 	return
 }
 
@@ -2509,6 +2542,58 @@ func (z ResultTableList) Msgsize() (s int) {
 	for zb0003 := range z {
 		s += msgp.StringPrefixSize + len(z[zb0003])
 	}
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *RollupRules) DecodeMsg(dc *msgp.Reader) (err error) {
+	{
+		var zb0001 []byte
+		zb0001, err = dc.ReadBytes([]byte((*z)))
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		(*z) = RollupRules(zb0001)
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z RollupRules) EncodeMsg(en *msgp.Writer) (err error) {
+	err = en.WriteBytes([]byte(z))
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z RollupRules) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	o = msgp.AppendBytes(o, []byte(z))
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *RollupRules) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	{
+		var zb0001 []byte
+		zb0001, bts, err = msgp.ReadBytesBytes(bts, []byte((*z)))
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		(*z) = RollupRules(zb0001)
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z RollupRules) Msgsize() (s int) {
+	s = msgp.BytesPrefixSize + len([]byte(z))
 	return
 }
 

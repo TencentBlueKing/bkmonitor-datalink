@@ -134,6 +134,13 @@ type VmQueryCluster struct {
 
 type FieldAlias map[string]string
 
+// RollupDimension describes a label stored under a JSON or VARIANT column.
+type RollupDimension struct {
+	Type  string   `json:"type"`
+	Field string   `json:"field"`
+	Path  []string `json:"path,omitempty"`
+}
+
 type TimeField struct {
 	Name string `json:"name,omitempty"`
 	Type string `json:"type,omitempty"`
@@ -190,6 +197,8 @@ type QueryCostProfile struct {
 
 // Query 查询扩展信息，为后面查询提供定位
 type Query struct {
+	RollupDimensions map[string]RollupDimension `json:"rollup_dimensions,omitempty"`
+
 	PhysicalTables map[string]PhysicalTable `json:"physical_tables,omitempty"`
 	DirectTables   []PhysicalTable          `json:"direct_tables,omitempty"`
 	QueryBackend   string                   `json:"query_backend,omitempty"`

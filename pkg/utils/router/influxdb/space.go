@@ -123,6 +123,21 @@ type SaltSwitchover struct {
 	Applied bool   `json:"applied"`
 }
 
+// RollupRules keeps the optional query policy opaque to the shared router cache.
+type RollupRules []byte
+
+func (r *RollupRules) UnmarshalJSON(data []byte) error {
+	*r = append((*r)[:0], data...)
+	return nil
+}
+
+func (r RollupRules) MarshalJSON() ([]byte, error) {
+	if len(r) == 0 {
+		return []byte("null"), nil
+	}
+	return r, nil
+}
+
 //go:generate msgp -tests=false
 type ResultTableDetail struct {
 	PhysicalTables        map[string]PhysicalTable `json:"physical_tables,omitempty"`
@@ -148,6 +163,7 @@ type ResultTableDetail struct {
 	// SaltSwitchovers 是这张表的全部盐值切换区间，按 From 升序；只有开过盐的 VM 指标表才带，其余表没有这个字段。
 	SaltSwitchovers []SaltSwitchover `json:"salt_switchovers,omitempty"`
 	Options         struct {
+		MetricRollupQuery RollupRules `json:"metric_rollup_query,omitempty"`
 		// 自定义时间聚合字段
 		TimeField TimeField `json:"time_field"`
 		// db 是否拼接时间格式

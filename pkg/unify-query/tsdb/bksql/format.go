@@ -140,6 +140,9 @@ func NewQueryFactory(ctx context.Context, query *metadata.Query) *QueryFactory {
 		WithEncode(metadata.GetFieldFormat(ctx).EncodeFunc()).
 		WithFieldAlias(query.FieldAlias)
 
+	if expr, ok := f.expr.(*sql_expr.DorisSQLExpr); ok {
+		expr.RollupDimensions = query.RollupDimensions
+	}
 	if query.QueryBackend == metadata.DorisStorageType {
 		if expr, ok := f.expr.(*sql_expr.DorisSQLExpr); ok {
 			expr.WithNativeDoris()

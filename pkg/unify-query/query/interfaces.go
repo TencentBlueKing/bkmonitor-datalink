@@ -75,6 +75,8 @@ func (r StorageIDRange) QueryIsZero() bool {
 
 // TsDBV2 适配查询语句的结构体，以 TableID + MetricName 为条件，检索出 RT 基本信息和存储信息
 type TsDBV2 struct {
+	MetricRollupQuery []byte `json:"-"`
+
 	PhysicalTables  map[string]metadata.PhysicalTable `json:"physical_tables,omitempty"`
 	TableID         string                            `json:"table_id"`
 	Field           []string                          `json:"field,omitempty"`

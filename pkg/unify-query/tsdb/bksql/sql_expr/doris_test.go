@@ -1322,3 +1322,12 @@ func TestDorisSQLExpr_ParserAggregatesAndOrders_ShardKeyTimeBucketFallback(t *te
 		assert.Contains(t, sql, "FLOOR(dtEventTimeStamp + 0)")
 	})
 }
+
+func TestRollupJSONDimension(t *testing.T) {
+	expr := DorisSQLExpr{RollupDimensions: map[string]metadata.RollupDimension{
+		"env": {Type: "json", Field: "attrs", Path: []string{"resource"}},
+	}}
+	field, alias := expr.dimTransform("env")
+	require.Equal(t, "env", alias)
+	require.Equal(t, "JSON_UNQUOTE(JSON_EXTRACT(`attrs`, '$.\"resource\".\"env\"'))", field)
+}

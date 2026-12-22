@@ -427,8 +427,9 @@ func MockSpaceRouter(ctx context.Context) {
 					},
 					DataLabel: "es",
 					Options: struct {
-						TimeField   ir.TimeField `json:"time_field"`
-						NeedAddTime bool         `json:"need_add_time"`
+						MetricRollupQuery ir.RollupRules `json:"metric_rollup_query,omitempty"`
+						TimeField         ir.TimeField   `json:"time_field"`
+						NeedAddTime       bool           `json:"need_add_time"`
 					}{
 						TimeField: ir.TimeField{
 							Name: "end_time",

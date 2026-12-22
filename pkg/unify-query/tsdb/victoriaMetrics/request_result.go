@@ -58,7 +58,7 @@ func vmBodyFailure(data vmAnswer) error {
 var (
 	vmFailureWords = regexp.MustCompile(`\b(?:timeout|timed out)\b|unexpected end of stream on Connection|Connection reset|` +
 		`Failed to connect to|concurrent requests are already executed`)
-	vmQuotedText = regexp.MustCompile(`(?:\w+[=!]~?)?"(?:[^"\\]|\\.)*"`)
+	vmQuotedText = regexp.MustCompile(`(?:\w+(?:=~|!~|!=|=))?"(?:[^"\\]|\\.)*"`)
 )
 
 // vmBodyFailureStatus 是查询引擎的业务码等价的 HTTP 状态码，0 是没认出来。

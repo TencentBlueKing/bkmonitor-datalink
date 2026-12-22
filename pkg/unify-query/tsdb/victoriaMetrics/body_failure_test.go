@@ -97,6 +97,8 @@ func TestFailureStatedInTheBodyAnswersWithItsBackendStatus(t *testing.T) {
 			http.StatusBadRequest},
 		{"a refusal that names the series", "1532708", "VictoriaMetrics服务端连接超时",
 			`duplicate time series on the right side of * on(ip): http_timeout_total{timeout="5"} and http_timeout_total{timeout="10"}`, http.StatusBadRequest},
+		{"a refusal that names the matchers", "1532708", "VictoriaMetrics服务端连接超时",
+			`cannot find series for {timeout!="5"}, {timeout=~"5.*"} and {timeout!~"6.*"}: unsupported function "histogram_count"`, http.StatusBadRequest},
 		{"a code with no detail to confirm it", "1532708", "VictoriaMetrics服务端连接超时", "", http.StatusBadRequest},
 		{"VM short of memory for the query", "1532702", "VictoriaMetrics服务端查询内存超限", "not enough memory for processing a", http.StatusBadRequest},
 		{"too many series", "1532703", "VictoriaMetrics服务端series超限", "the number of matching timeseries exceeds", http.StatusBadRequest},

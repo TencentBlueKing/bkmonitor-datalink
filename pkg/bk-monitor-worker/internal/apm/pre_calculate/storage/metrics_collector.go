@@ -35,7 +35,10 @@ const (
 	ApmServicePodRelation      = "apm_service_instance_with_pod_relation"
 	ApmServiceSystemRelation   = "apm_service_instance_with_system_relation"
 
-	ApmServiceFlow       = "apm_service_to_apm_service_flow"
+	ApmServiceFlow = "apm_service_to_apm_service_flow"
+	// ApmServiceCallCount counts the calls of ApmServiceFlow in the minute they started. ApmServiceFlow is stamped with
+	// the time it is written, minutes after the calls: a trace has to be complete before its calls are known.
+	ApmServiceCallCount  = "apm_service_to_apm_service_call_count"
 	SystemApmServiceFlow = "system_to_apm_service_flow"
 	ApmServiceSystemFlow = "apm_service_to_system_flow"
 	SystemFlow           = "system_to_system_flow"
@@ -87,6 +90,54 @@ func dimensionKeyToNameAndLabel(dimensionKey string, ignoreName bool) (string, [
 
 type FlowMetricRecordStats struct {
 	DurationValues []float64
+	// CallCounts is the number of calls by the minute they started, unix seconds. Set for ApmServiceFlow only.
+	CallCounts map[int64]int
+}
+
+// callCountLabels are the labels ApmServiceCallCount keeps of ApmServiceFlow: which services call each other, and
+// whether either end failed. Without the span names and status codes it has a small part of the series.
+var callCountLabels = map[string]struct{}{
+	"from_apm_service_name":     {},
+	"from_apm_application_name": {},
+	"from_apm_service_category": {},
+	"from_apm_service_kind":     {},
+	"from_span_error":           {},
+	"to_apm_service_name":       {},
+	"to_apm_application_name":   {},
+	"to_apm_service_category":   {},
+	"to_apm_service_kind":       {},
+	"to_span_error":             {},
+}
+
+func callCountDimensionKey(flowDimensionKey string) string {
+	var kept []string
+	for _, pair := range strings.Split(flowDimensionKey, ",") {
+		name, _, _ := strings.Cut(pair, "=")
+		if _, ok := callCountLabels[name]; ok {
+			kept = append(kept, pair)
+		}
+	}
+	return strings.Join(kept, ",")
+}
+
+type callCountKey struct {
+	dimensionKey string
+	minute       int64
+}
+
+// callCountTimestamp places what is written at now for a minute inside that minute, in milliseconds.
+// The calls of a minute are written over several rounds, and each write needs a timestamp of its own to be added up
+// rather than replace the one before. Rounds are a minute apart to the millisecond, so the time within the minute is
+// the same for all of them; the delay is not. An hour of delay is scaled to the minute, and the next starts it again.
+// The start of the minute is left out: a range that ends there holds it.
+func callCountTimestamp(minute int64, now time.Time) int64 {
+	const offsets = 59_999
+	start := minute * 1000
+	offset := (now.UnixMilli() - start) / 60 % offsets
+	if offset < 0 { // the clock is behind that of the services
+		offset += offsets
+	}
+	return start + 1 + offset
 }
 
 type flowMetricStats struct {
@@ -98,8 +149,10 @@ type flowMetricsCollector struct {
 	mu  sync.Mutex
 	ttl time.Duration
 
-	data    map[string]*flowMetricStats
-	buckets []float64
+	data       map[string]*flowMetricStats
+	callCounts map[callCountKey]int
+	buckets    []float64
+	now        func() time.Time
 }
 
 func (c *flowMetricsCollector) Ttl() time.Duration { return c.ttl }
@@ -142,6 +195,12 @@ func (c *flowMetricsCollector) Observe(value any) {
 
 			c.data[dimensionKey] = s
 		}
+		if len(v.CallCounts) > 0 {
+			key := callCountDimensionKey(dimensionKey)
+			for minute, count := range v.CallCounts {
+				c.callCounts[callCountKey{dimensionKey: key, minute: minute}] += count
+			}
+		}
 	}
 }
 
@@ -150,6 +209,7 @@ func (c *flowMetricsCollector) Collect() prompb.WriteRequest {
 	defer c.mu.Unlock()
 	res := c.convert()
 	c.data = make(map[string]*flowMetricStats)
+	c.callCounts = make(map[callCountKey]int)
 	return res
 }
 
@@ -163,9 +223,10 @@ func (c *flowMetricsCollector) convert() prompb.WriteRequest {
 		copy(newLabels, labels)
 		return newLabels
 	}
-	series := make([]prompb.TimeSeries, 0, len(c.data)*(4+len(c.buckets)))
+	series := make([]prompb.TimeSeries, 0, len(c.data)*(4+len(c.buckets))+len(c.callCounts))
 
-	ts := time.Now().UnixMilli()
+	now := c.now()
+	ts := now.UnixMilli()
 	for key, stats := range c.data {
 		name, labels := dimensionKeyToNameAndLabel(key, true)
 
@@ -205,14 +266,24 @@ func (c *flowMetricsCollector) convert() prompb.WriteRequest {
 		}
 	}
 
+	for key, count := range c.callCounts {
+		_, labels := dimensionKeyToNameAndLabel(key.dimensionKey, true)
+		series = append(series, prompb.TimeSeries{
+			Labels:  append(labels, prompb.Label{Name: "__name__", Value: ApmServiceCallCount}),
+			Samples: []prompb.Sample{{Value: float64(count), Timestamp: callCountTimestamp(key.minute, now)}},
+		})
+	}
+
 	return prompb.WriteRequest{Timeseries: series}
 }
 
 func newFlowMetricCollector(buckets []float64, ttl time.Duration) *flowMetricsCollector {
 	return &flowMetricsCollector{
-		ttl:     ttl,
-		data:    make(map[string]*flowMetricStats),
-		buckets: buckets,
+		ttl:        ttl,
+		data:       make(map[string]*flowMetricStats),
+		callCounts: make(map[callCountKey]int),
+		buckets:    buckets,
+		now:        time.Now,
 	}
 }
 

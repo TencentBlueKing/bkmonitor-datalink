@@ -439,3 +439,69 @@ func TestFlowMetricWrittenOncePerWindow(t *testing.T) {
 	assert.Equal(t, float64(12), sum[0].Value)
 	assert.Empty(t, writes[1].Timeseries, "flow data is reset after each window")
 }
+
+// Calls are counted in the minute they started, whatever minute they are written in, and by the services at both ends
+// only. What is written later for the same minute adds to it.
+func TestCallCountWrittenInTheMinuteOfTheCalls(t *testing.T) {
+	const minute = int64(1_797_953_040)
+	key := func(spanName, failed string) string {
+		return "__name__=apm_service_to_apm_service_flow,from_span_name=" + spanName +
+			",from_apm_service_name=svc-a,from_apm_application_name=app,from_apm_service_category=http,from_apm_service_kind=service" +
+			",from_apm_service_span_kind=3,from_span_http_status_code=200,to_span_name=" + spanName +
+			",to_apm_service_name=svc-b,to_apm_application_name=app,to_apm_service_category=http,to_apm_service_kind=service" +
+			",to_span_http_status_code=200,from_span_error=" + failed + ",to_span_error=false"
+	}
+	series := func(failed string) map[string]string {
+		return map[string]string{
+			"__name__":              "apm_service_to_apm_service_call_count",
+			"from_apm_service_name": "svc-a", "from_apm_application_name": "app", "from_apm_service_category": "http",
+			"from_apm_service_kind": "service", "from_span_error": failed,
+			"to_apm_service_name": "svc-b", "to_apm_application_name": "app", "to_apm_service_category": "http",
+			"to_apm_service_kind": "service", "to_span_error": "false",
+		}
+	}
+	w := &recordingWriter{}
+	h, _ := newTestMetricHandler(t, "call-count", 10*time.Minute, time.Minute, w)
+	clock := &fakeClock{t: time.UnixMilli(minute*1000 + 96_131)}
+	h.flowMetricCollector.now = clock.Now
+	observe := func(stats map[string]*FlowMetricRecordStats) {
+		h.Add(PrometheusStorageData{Kind: PromFlowMetric, Value: stats})
+	}
+
+	observe(map[string]*FlowMetricRecordStats{
+		key("GET, by id", "false"): {DurationValues: []float64{1, 1}, CallCounts: map[int64]int{minute: 2}},
+		key("POST", "false"):       {DurationValues: []float64{1, 1}, CallCounts: map[int64]int{minute: 1, minute + 60: 1}},
+	})
+	observe(map[string]*FlowMetricRecordStats{key("POST", "true"): {DurationValues: []float64{1}, CallCounts: map[int64]int{minute: 1}}})
+	h.cleanUpAndReport(h.flowMetricCollector)
+	for range 3 { // rounds are a minute apart to the millisecond
+		clock.Advance(time.Minute)
+		observe(map[string]*FlowMetricRecordStats{key("GET", "false"): {DurationValues: []float64{1}, CallCounts: map[int64]int{minute: 1}}})
+		h.cleanUpAndReport(h.flowMetricCollector)
+	}
+
+	perMinute := map[int64]float64{}
+	seen := map[int64]bool{}
+	for _, sample := range samplesInAll(w.snapshot(), series("false")) {
+		assert.False(t, seen[sample.Timestamp], "a write at the time of another replaces it")
+		seen[sample.Timestamp] = true
+		perMinute[sample.Timestamp/60_000*60] += sample.Value
+	}
+	assert.Equal(t, map[int64]float64{minute: 3 + 3, minute + 60: 1}, perMinute)
+	failed := samplesInAll(w.snapshot(), series("true"))
+	require.Len(t, failed, 1)
+	assert.Equal(t, float64(1), failed[0].Value)
+}
+
+// Also when the clock of the services is ahead, or the calls are hours old.
+func TestCallCountTimestampsDifferWithinTheirMinute(t *testing.T) {
+	const minute = int64(1_797_953_040)
+	written := map[int64]time.Duration{}
+	for delay := -5 * time.Minute; delay <= 48*time.Hour; delay += time.Minute {
+		at := callCountTimestamp(minute, time.Unix(minute, 0).Add(delay))
+		assert.Greater(t, at, minute*1000, "written %s later", delay)
+		assert.Less(t, at, (minute+60)*1000, "written %s later", delay)
+		assert.NotContains(t, written, at, "written %s later", delay)
+		written[at] = delay
+	}
+}

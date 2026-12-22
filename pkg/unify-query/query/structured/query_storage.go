@@ -12,6 +12,7 @@ package structured
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/featureFlag"
@@ -118,12 +119,32 @@ func (q *Query) buildStorageQuery(
 			}
 		}
 	}
-	// 先按 BKSQL 隔离键查找游标，再回退基础键，随后按本次选定的后端和物理目标查找。
+	// 先按 BKSQL 隔离键查找游标（含合并后的多 DB 成员键），再回退基础键，随后按本次选定的后端和物理目标查找。
 	if (query.StorageType == metadata.BkSqlStorageType || query.StorageType == metadata.DorisStorageType) && query.DB != "" {
 		isolated := *query
 		isolated.QueryBackend = metadata.BkSqlStorageType
 		isolated.PaginationDB = query.DB
 		query.ResultTableOption = q.ResultTableOptions.GetOption(isolated.TableUUID())
+		if query.ResultTableOption == nil {
+			prefix := query.BaseTableUUID() + "|" + metadata.BkSqlStorageType + "|"
+			var matchedKey string
+			var matchedOption *metadata.ResultTableOption
+			for key, option := range q.ResultTableOptions {
+				if option == nil || (option.QueryBackend != "" && option.QueryBackend != metadata.BkSqlStorageType) || !strings.HasPrefix(key, prefix) {
+					continue
+				}
+				dbPart := strings.TrimPrefix(key, prefix)
+				if !slices.Contains(strings.Split(dbPart, "|"), query.DB) {
+					continue
+				}
+				if matchedOption != nil {
+					return nil, fmt.Errorf("ambiguous BKBase pagination cursor for %s target %s (%s vs %s), please restart pagination", query.BaseTableUUID(), query.DB, matchedKey, key)
+				}
+				matchedKey = key
+				matchedOption = option
+			}
+			query.ResultTableOption = matchedOption
+		}
 	}
 	if query.ResultTableOption == nil {
 		query.ResultTableOption = q.ResultTableOptions.GetOption(query.BaseTableUUID())

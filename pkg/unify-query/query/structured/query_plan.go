@@ -237,7 +237,7 @@ func hasActivePaginationCursor(option *metadata.ResultTableOption) bool {
 	if option == nil {
 		return false
 	}
-	return len(option.SearchAfter) > 0 || option.From != nil || option.ScrollID != ""
+	return len(option.SearchAfter) > 0 || (option.From != nil && *option.From > 0) || option.ScrollID != ""
 }
 
 // bindBkSqlPaginationTargets 直接基于最终查询计划（去重、合并之后）检查同一基础键是否对应多个独立 BKSQL 目标。

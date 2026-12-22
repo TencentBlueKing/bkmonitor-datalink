@@ -559,6 +559,107 @@ func TestBKBasePaginationPlanBasedIsolationAndAmbiguityGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("is_merge_db enabled with merged group and unmergeable group keeps bk_sql backend on header toggle", func(t *testing.T) {
+		ctx, req, table := rawPlanFixture()
+		enabled := false
+		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
+		table.TableID = "demo.mixed_merge"
+		table.StorageType = metadata.BkSqlStorageType
+		table.Measurement = metadata.DorisStorageType
+		table.StorageID = "16"
+		table.DB = "1001_v3"
+		records := rawPlanRecords(table, "16", "16", "16")
+		records[0].DB, records[0].StorageName, records[0].PhysicalTables = "1001_v1", "storage-alpha", directTables("t1")
+		records[1].DB, records[1].StorageName, records[1].PhysicalTables = "1001_v2", "storage-alpha", directTables("t2")
+		records[2].DB, records[2].StorageName, records[2].PhysicalTables = "1001_v3", "storage-beta", directTables("t3")
+		table.StorageClusterRecords = records
+		req.IsSearchAfter = true
+		req.IsMergeDB = true
+
+		// 首页：v1+v2 同 StorageName 合并为一路，v3 因 StorageName 不同保持独立；两路均按 DBs 隔离。
+		plan, err := req.ToRawQueryPlan(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 2, plan.Queries.Count())
+		options := metadata.ResultTableOptions{}
+		plan.Queries.Range("", func(q *metadata.Query) {
+			options[q.TableUUID()] = &metadata.ResultTableOption{
+				QueryBackend: metadata.BkSqlStorageType,
+				SearchAfter:  []any{q.TableUUID() + "_page1"},
+			}
+		})
+		require.Contains(t, options, "demo.mixed_merge|16|bk_sql|1001_v1|1001_v2")
+		require.Contains(t, options, "demo.mixed_merge|16|bk_sql|1001_v3")
+
+		// 续页切开 doris_direct_query：合并组成员也必须按隔离前缀恢复 bk_sql 后端并绑定原游标。
+		req.ResultTableOptions = options
+		enabled = true
+		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
+		plan, err = req.ToRawQueryPlan(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 2, plan.Queries.Count())
+		plan.Queries.Range("", func(q *metadata.Query) {
+			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
+			require.NotNil(t, q.ResultTableOption)
+			require.Equal(t, []any{q.TableUUID() + "_page1"}, q.ResultTableOption.SearchAfter)
+		})
+
+		// 若同一 DB 同时命中多个合并隔离键，明确报错而非依赖 map 遍历顺序。
+		req.ResultTableOptions = metadata.ResultTableOptions{
+			"demo.mixed_merge|16|bk_sql|1001_v1|1001_v2": {QueryBackend: metadata.BkSqlStorageType, SearchAfter: []any{1}},
+			"demo.mixed_merge|16|bk_sql|1001_v1|1001_v3": {QueryBackend: metadata.BkSqlStorageType, SearchAfter: []any{2}},
+		}
+		_, err = req.ToRawQueryPlan(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "ambiguous BKBase pagination cursor")
+	})
+
+	t.Run("single table alternates between legacy and explicit bk_sql backend cursor", func(t *testing.T) {
+		ctx, req, table := rawPlanFixture()
+		table.TableID = "demo.single_doris"
+		table.StorageType = metadata.BkSqlStorageType
+		table.Measurement = metadata.DorisStorageType
+		table.StorageID = "16"
+		table.DB = "1001_single_v1"
+		table.PhysicalTables = directTables("single_v1")
+		table.StorageClusterRecords = nil
+		req.IsSearchAfter = true
+
+		cases := []struct {
+			name   string
+			direct bool
+			opt    *metadata.ResultTableOption
+		}{
+			{
+				name:   "legacy cursor without backend continues on new instance with direct flag",
+				direct: true,
+				opt:    &metadata.ResultTableOption{SearchAfter: []any{101}},
+			},
+			{
+				name:   "explicit bk_sql cursor keeps base key for old instance",
+				direct: false,
+				opt:    &metadata.ResultTableOption{QueryBackend: metadata.BkSqlStorageType, SearchAfter: []any{202}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				direct := tc.direct
+				ctx := metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &direct})
+				req.ResultTableOptions = metadata.ResultTableOptions{
+					"demo.single_doris|16": tc.opt,
+				}
+				plan, err := req.ToRawQueryPlan(ctx)
+				require.NoError(t, err)
+				require.Equal(t, 1, plan.Queries.Count())
+				plan.Queries.Range("", func(q *metadata.Query) {
+					require.Equal(t, "demo.single_doris|16", q.TableUUID())
+					require.Empty(t, q.PaginationDB)
+					require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
+					require.Equal(t, tc.opt, q.ResultTableOption)
+				})
+			})
+		}
+	})
+
 	t.Run("remaining single target preserves isolated key and fails if active target disappears", func(t *testing.T) {
 		ctx, req, table := rawPlanFixture()
 		enabled := true
@@ -583,6 +684,20 @@ func TestBKBasePaginationPlanBasedIsolationAndAmbiguityGuard(t *testing.T) {
 		require.Equal(t, 1, plan.Queries.Count())
 		plan.Queries.Range("", func(q *metadata.Query) {
 			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
+			require.Equal(t, "demo.switched_doris|16|bk_sql|1001_demo_v2", q.TableUUID())
+			require.Equal(t, v2Opt, q.ResultTableOption)
+		})
+
+		// v1 以 From=0（与 hasRawPaginationCursor 一致视为已完成）退出路由时，不视为活跃游标。
+		zero := 0
+		req.ResultTableOptions = metadata.ResultTableOptions{
+			"demo.switched_doris|16|bk_sql|1001_demo_v1": {QueryBackend: metadata.BkSqlStorageType, From: &zero},
+			"demo.switched_doris|16|bk_sql|1001_demo_v2": v2Opt,
+		}
+		plan, err = req.ToRawQueryPlan(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, plan.Queries.Count())
+		plan.Queries.Range("", func(q *metadata.Query) {
 			require.Equal(t, "demo.switched_doris|16|bk_sql|1001_demo_v2", q.TableUUID())
 			require.Equal(t, v2Opt, q.ResultTableOption)
 		})

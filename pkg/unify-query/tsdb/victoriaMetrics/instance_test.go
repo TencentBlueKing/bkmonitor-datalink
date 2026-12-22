@@ -11,6 +11,7 @@ package victoriaMetrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"testing"
@@ -794,4 +795,76 @@ func TestSpanSetStorageListDiff(t *testing.T) {
 			assert.False(t, hasExtra)
 		})
 	}
+}
+
+// A failed BKBase answer leaves its code and query id on the query span, and a sample-limit refusal is typed
+// without changing the error text callers see.
+func TestFailedResponseRecordsBkBaseIdentity(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+		otel.SetTracerProvider(prevTP)
+	})
+	const samples = "error occured during search: cannot select more than -search.maxSamplesPerQuery=1000000000 samples; possible solutions: reduce time range for the query"
+	attrs := func(name string) map[string]string {
+		got := map[string]string{}
+		for _, ended := range rec.Ended() {
+			if ended.Name() != name {
+				continue
+			}
+			for _, kv := range ended.Attributes() {
+				got[string(kv.Key)] = kv.Value.Emit()
+			}
+		}
+		return got
+	}
+	failed := func(backendError string) *VmResponse {
+		resp := &VmResponse{Result: false, Code: "1500999", Message: "query failed in storage"}
+		resp.Errors.Error = backendError
+		resp.Errors.QueryId = "bkbase-query-1"
+		return resp
+	}
+
+	for _, test := range []struct {
+		name         string
+		backendError string
+		sampleLimit  bool
+	}{
+		{"sample limit", samples, true},
+		{"other failure", "storage unavailable", false},
+	} {
+		for _, instant := range []bool{false, true} {
+			name := fmt.Sprintf("%s/instant=%t", test.name, instant)
+			t.Run(name, func(t *testing.T) {
+				ctx, span := uqtrace.NewSpan(context.Background(), name)
+				var err error
+				if instant {
+					_, err = (&Instance{}).vectorFormat(ctx, failed(test.backendError), span, false, false)
+				} else {
+					_, _, err = (&Instance{}).matrixFormat(ctx, failed(test.backendError), span, false, false)
+				}
+				span.End(&err)
+				require.Error(t, err)
+				require.Equal(t, "查询异常 query failed in storage: "+test.backendError, err.Error())
+				var limit *metadata.BackendSampleLimitError
+				require.Equal(t, test.sampleLimit, errors.As(err, &limit))
+				got := attrs(name)
+				require.Equal(t, "1500999", got["bkbase-code"])
+				require.Equal(t, "bkbase-query-1", got["bkbase-query-id"])
+			})
+		}
+	}
+
+	t.Run("success records no failure identity", func(t *testing.T) {
+		ctx, span := uqtrace.NewSpan(context.Background(), "success")
+		_, _, err := (&Instance{}).matrixFormat(ctx, &VmResponse{Result: true, Code: OK}, span, false, false)
+		span.End(&err)
+		require.NoError(t, err)
+		got := attrs("success")
+		require.NotContains(t, got, "bkbase-code")
+		require.NotContains(t, got, "bkbase-query-id")
+	})
 }

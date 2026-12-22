@@ -78,6 +78,43 @@ func (e *BackendResponseError) Error() string { return e.Err.Error() }
 
 func (e *BackendResponseError) Unwrap() error { return e.Err }
 
+// BackendSampleLimitError 是存储后端因为一次查询要读的样本数超过它的上限而拒绝的查询
+// （VictoriaMetrics 的 -search.maxSamplesPerQuery）。由读后端应答的一方写入，文本与后端的报错相同；
+// 它不改变失败响应的状态码，仍按「其余一切」归为 400。
+type BackendSampleLimitError struct {
+	Message string
+}
+
+func (e *BackendSampleLimitError) Error() string { return e.Message }
+
+// 查询失败的分类，见 FailureClass。
+const (
+	FailureClassVMMaxSamples = "vm_max_samples"
+	FailureClassTimeout      = "timeout"
+	FailureClassCanceled     = "canceled"
+	FailureClassOther        = "other"
+)
+
+// FailureClass 把查询失败归入有限的几类，供 span 和日志按类筛选；和 FailureStatus 一样只按错误链里的类型判断：
+//   - vm_max_samples：错误链里有 BackendSampleLimitError。它排在最前：多路查询里一路超限后，
+//     其余各路常随之被取消或超时，超限才是原因；
+//   - timeout：FailureStatus 判为 504 的情况；
+//   - canceled：调用方主动取消（context.Canceled）；
+//   - other：其余一切。
+func FailureClass(err error) string {
+	var samples *BackendSampleLimitError
+	switch {
+	case errors.As(err, &samples) && samples != nil:
+		return FailureClassVMMaxSamples
+	case FailureStatus(err) == http.StatusGatewayTimeout:
+		return FailureClassTimeout
+	case errors.Is(err, context.Canceled):
+		return FailureClassCanceled
+	default:
+		return FailureClassOther
+	}
+}
+
 // FailureStatus 是查询失败时回给调用方的 HTTP 状态码，所有失败响应共用，只按错误链里的类型判断，不匹配文本：
 //   - 504：存储或查询引擎在截止时间内没有应答（context.DeadlineExceeded、网络层的超时 net.Error.Timeout()，
 //     如读写截止时间到了的 i/o timeout，以及查询引擎的 ErrQueryTimeout）；

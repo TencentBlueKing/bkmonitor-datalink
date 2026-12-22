@@ -227,8 +227,14 @@ func (r rollupRule) match(ctx context.Context, q *Query, sf *SpaceFilter, dims [
 		return nil
 	}
 	// Older generations may have a different label set or prefix.
-	if len(table.StorageClusterRecords) > 0 && metadata.GetQueryParams(ctx).AlignStart.Add(-shift).Unix() < table.StorageClusterRecords[0].EnableTime {
-		return nil
+	if records := table.StorageClusterRecords; len(records) > 0 {
+		latest := records[0].EnableTime
+		for _, record := range records[1:] {
+			latest = max(latest, record.EnableTime)
+		}
+		if metadata.GetQueryParams(ctx).AlignStart.Add(-shift).Unix() < latest {
+			return nil
+		}
 	}
 	target := &rollupTarget{table: table, doris: doris, shift: shift}
 	if !r.mapDimensions(target, dims) {
@@ -267,7 +273,7 @@ func (r rollupRule) matchTime(q *Query, qp *metadata.QueryParams) (time.Duration
 	}
 	if r.Rewrite.Shift != "" {
 		shift, err = time.ParseDuration(r.Rewrite.Shift)
-		if err != nil {
+		if err != nil || shift%time.Millisecond != 0 {
 			return 0, false
 		}
 	}

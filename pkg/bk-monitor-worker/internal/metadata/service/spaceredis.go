@@ -798,7 +798,13 @@ func (s *SpacePusher) composeMetricTableIdDetail(
 		for _, option := range rules {
 			var values []json.RawMessage
 			if json.Unmarshal([]byte(option.Value), &values) == nil && len(values) > 0 {
-				tableIdDetail[option.TableID]["options"] = map[string]any{rollupOption: values}
+				detail := tableIdDetail[option.TableID]
+				options, _ := detail["options"].(map[string]any)
+				if options == nil {
+					options = make(map[string]any)
+					detail["options"] = options
+				}
+				options[rollupOption] = values
 			}
 		}
 	}

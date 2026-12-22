@@ -156,6 +156,14 @@ func TestRollupWindow(t *testing.T) {
 	start := time.Unix(1710000000, 0)
 	params := &metadata.QueryParams{AlignStart: start, End: start.Add(time.Hour), Step: time.Minute}
 	q := &Query{TimeAggregation: TimeAggregation{Function: SumOT, Window: "1m"}}
+	var offsetRule rollupRule
+	offsetRule.Rewrite.Shift = "-500us"
+	_, valid := offsetRule.matchTime(q, params)
+	require.False(t, valid)
+	offsetRule.Rewrite.Shift = "-1ms"
+	_, valid = offsetRule.matchTime(q, params)
+	require.True(t, valid)
+
 	rule := rollupRule{Window: "1m", AvailableFrom: start.Unix() + 60}
 	_, ok := rule.matchTime(q, params)
 	require.False(t, ok)

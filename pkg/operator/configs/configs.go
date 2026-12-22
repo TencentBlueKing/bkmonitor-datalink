@@ -175,6 +175,9 @@ type Config struct {
 	// LogBkEnv bklogconfig 环境配置信息
 	LogBkEnv string `yaml:"log_bk_env"`
 
+	// LogBkEnvs bklogconfig 环境列表，非空时替代 LogBkEnv，其中空字符串代表没有 bk_env 标签或标签值为空
+	LogBkEnvs []string `yaml:"log_bk_envs"`
+
 	// DryRun 是否使用 dryrun 模式 该模式只匹配 不执行真实的调度逻辑
 	DryRun bool `yaml:"dry_run"`
 

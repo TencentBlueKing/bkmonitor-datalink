@@ -555,7 +555,7 @@ func responseError(resp *VmResponse) error {
 	if isSampleLimitExceeded(resp.Message) || isSampleLimitExceeded(resp.Errors.Error) {
 		return &metadata.BackendSampleLimitError{Message: resp.Errors.Error}
 	}
-	return errors.New(resp.Errors.Error)
+	return metadata.ErrorWithCauses(resp.Errors.Error, vmBodyFailure(resp))
 }
 
 // isSampleLimitExceeded 认 VictoriaMetrics 拒绝查询时报错里写出的参数名，BKBase 原样转回这段报错。
@@ -582,16 +582,17 @@ func (i *Instance) labelFormat(ctx context.Context, resp *VmLableValuesResponse,
 		spanSetBkBaseFailure(span, resp.Code, resp.Errors.QueryId)
 	}
 	if !resp.Result {
-		return nil, fmt.Errorf(
+		return nil, metadata.ErrorWithCauses(fmt.Sprintf(
 			"%s, %s, %s", resp.Message, resp.Errors.Error, resp.Errors.QueryId,
-		)
+		), vmBodyFailure(resp))
 	}
 	if resp.Code != OK {
-		return nil, metadata.NewMessage(
+		err := metadata.NewMessage(
 			metadata.MsgQueryVictoriaMetrics,
 			"查询异常 %s, %s, %s",
 			resp.Message, resp.Errors.Error, resp.Errors.QueryId,
 		).Error(ctx, nil)
+		return nil, metadata.ErrorWithCauses(err.Error(), vmBodyFailure(resp))
 	}
 
 	prefix := "vm-data"
@@ -618,11 +619,8 @@ func (i *Instance) labelFormat(ctx context.Context, resp *VmLableValuesResponse,
 }
 
 func (i *Instance) seriesFormat(ctx context.Context, resp *VmSeriesResponse, span *trace.Span) ([]map[string]string, error) {
-	if !resp.Result {
-		return nil, fmt.Errorf("%s", resp.Message)
-	}
-	if resp.Code != OK {
-		return nil, fmt.Errorf("%s", resp.Message)
+	if failure := vmBodyFailure(resp); failure != nil {
+		return nil, metadata.ErrorWithCauses(resp.Message, failure)
 	}
 
 	prefix := "vm-data"

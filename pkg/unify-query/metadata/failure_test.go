@@ -79,6 +79,17 @@ func TestFailureStatus(t *testing.T) {
 		"one route refused, another passed its i/o deadline": {err: ErrorWithCauses("query error: a query error: b",
 			fmt.Errorf("a: %w", refused()), fmt.Errorf("b: %w", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded})),
 			want: http.StatusGatewayTimeout},
+
+		// A failure a backend states in a 200 body answers with the status its code was recognized as.
+		"a failed backend stated in the body": {err: fmt.Errorf("查询异常: %w", &BackendBodyError{Code: "1", Status: http.StatusBadGateway}), want: http.StatusBadGateway},
+		"a timeout stated in the body":        {err: fmt.Errorf("查询异常: %w", &BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}), want: http.StatusGatewayTimeout},
+		"a code that was not recognized":      {err: fmt.Errorf("查询异常: %w", &BackendBodyError{Code: "1"}), want: http.StatusBadRequest},
+		"no code at all":                      {err: &BackendBodyError{Message: "error parsing query"}, want: http.StatusBadRequest},
+		"one route refused in the body, another failed in the body": {err: ErrorWithCauses("a b",
+			&BackendBodyError{Code: "1"}, &BackendBodyError{Code: "2", Status: http.StatusBadGateway}), want: http.StatusBadGateway},
+		"one route failed in the body, another timed out in the body": {err: ErrorWithCauses("a b",
+			&BackendBodyError{Code: "1", Status: http.StatusBadGateway}, &BackendBodyError{Code: "2", Status: http.StatusGatewayTimeout}),
+			want: http.StatusGatewayTimeout},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -102,6 +113,8 @@ func TestFailureClass(t *testing.T) {
 		{"sample limit beside a timed out route", ErrorWithCauses("a; b", context.DeadlineExceeded, limit), FailureClassVMMaxSamples},
 		{"deadline", fmt.Errorf("vm: %w", context.DeadlineExceeded), FailureClassTimeout},
 		{"engine timeout", promPromql.ErrQueryTimeout("query timed out"), FailureClassTimeout},
+		{"a timeout stated in the body", fmt.Errorf("vm: %w", &BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}), FailureClassTimeout},
+		{"sample limit beside a timeout stated in the body", ErrorWithCauses("a; b", &BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}, limit), FailureClassVMMaxSamples},
 		{"canceled", fmt.Errorf("vm: %w", context.Canceled), FailureClassCanceled},
 		{"backend text alone", errors.New("cannot select more than -search.maxSamplesPerQuery=1000000000 samples"), FailureClassOther},
 		{"other", errors.New("bad request"), FailureClassOther},

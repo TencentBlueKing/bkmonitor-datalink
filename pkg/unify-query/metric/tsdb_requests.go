@@ -45,7 +45,7 @@ const (
 	TsDBOutcomeRejected = "rejected"
 	TsDBOutcomeTimeout  = "timeout"
 	TsDBOutcomeCanceled = "canceled"
-	// TsDBOutcomeBodyError 是后端以 2xx 答复、在应答体里报的失败，业务码还没有分类。
+	// TsDBOutcomeBodyError 是后端以 2xx 答复、在应答体里报的失败，不论业务码是什么含义。
 	TsDBOutcomeBodyError = "body_error"
 )
 
@@ -70,7 +70,7 @@ var tsdbRequestsTotal = promauto.NewCounterVec(
 			"success; error (the backend answered 5xx, 429, 401 or 403, or the transport failed); " +
 			"rejected (any other failure, mostly the backend refusing the query with another 4xx); " +
 			"timeout (the deadline passed); canceled (the request was canceled before the backend answered); " +
-			"body_error (the backend answered 2xx and reported a failure in the response body, its code not yet classified).",
+			"body_error (the backend answered 2xx and reported a failure in the response body, whatever its code).",
 	},
 	[]string{"tsdb_type", "outcome"},
 )

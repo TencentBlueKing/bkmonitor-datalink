@@ -30,7 +30,4 @@ func TestFailureStatusOfABrokenBackendAnswer(t *testing.T) {
 	err := json.NewDecoder(strings.NewReader(`{"query":`)).Decode(&request)
 	require.True(t, errors.Is(err, io.ErrUnexpectedEOF))
 	require.Equal(t, http.StatusBadRequest, FailureStatus(err))
-
-	// A failure stated in a 200 body is not classified yet: the query answer keeps the other-failure status.
-	require.Equal(t, http.StatusBadRequest, FailureStatus(&BackendBodyError{Code: "1500005", Message: "failed"}))
 }

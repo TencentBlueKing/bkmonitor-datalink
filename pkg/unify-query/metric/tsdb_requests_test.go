@@ -36,20 +36,22 @@ func TestTsDBRequestOutcomeClassifiesByType(t *testing.T) {
 		err  error
 		want string
 	}{
-		"no error":               {nil, "success"},
-		"backend 503":            {backend(http.StatusServiceUnavailable), "error"},
-		"backend 429":            {backend(http.StatusTooManyRequests), "error"},
-		"backend 401":            {backend(http.StatusUnauthorized), "error"},
-		"backend 403":            {backend(http.StatusForbidden), "error"},
-		"connection refused":     {refused, "error"},
-		"backend 422":            {backend(http.StatusUnprocessableEntity), "rejected"},
-		"backend 400":            {backend(http.StatusBadRequest), "rejected"},
-		"untyped failure":        {errors.New("decode response"), "rejected"},
-		"deadline":               {fmt.Errorf("request: %w", context.DeadlineExceeded), "timeout"},
-		"canceled":               {&url.Error{Op: "Post", URL: "http://192.0.2.20:8481", Err: context.Canceled}, "canceled"},
-		"canceled among causes":  {metadata.ErrorWithCauses("route", context.Canceled, backend(http.StatusBadGateway)), "canceled"},
-		"failure in a 200 body":  {fmt.Errorf("query: %w", &metadata.BackendBodyError{Code: "1500005", Message: "failed"}), "body_error"},
-		"backend body cut short": {&metadata.BackendResponseError{Err: io.ErrUnexpectedEOF}, "error"},
+		"no error":                     {nil, "success"},
+		"backend 503":                  {backend(http.StatusServiceUnavailable), "error"},
+		"backend 429":                  {backend(http.StatusTooManyRequests), "error"},
+		"backend 401":                  {backend(http.StatusUnauthorized), "error"},
+		"backend 403":                  {backend(http.StatusForbidden), "error"},
+		"connection refused":           {refused, "error"},
+		"backend 422":                  {backend(http.StatusUnprocessableEntity), "rejected"},
+		"backend 400":                  {backend(http.StatusBadRequest), "rejected"},
+		"untyped failure":              {errors.New("decode response"), "rejected"},
+		"deadline":                     {fmt.Errorf("request: %w", context.DeadlineExceeded), "timeout"},
+		"canceled":                     {&url.Error{Op: "Post", URL: "http://192.0.2.20:8481", Err: context.Canceled}, "canceled"},
+		"canceled among causes":        {metadata.ErrorWithCauses("route", context.Canceled, backend(http.StatusBadGateway)), "canceled"},
+		"failure in a 200 body":        {fmt.Errorf("query: %w", &metadata.BackendBodyError{Code: "1500005", Message: "failed"}), "body_error"},
+		"failed backend in a 200 body": {&metadata.BackendBodyError{Code: "1", Status: http.StatusBadGateway}, "body_error"},
+		"timeout in a 200 body":        {&metadata.BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}, "body_error"},
+		"backend body cut short":       {&metadata.BackendResponseError{Err: io.ErrUnexpectedEOF}, "error"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -11,6 +11,7 @@ package victoriaMetrics
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -52,27 +53,43 @@ func vmBodyFailure(data vmAnswer) error {
 	return &metadata.BackendBodyError{Code: code, Message: message, Status: vmBodyFailureStatus(code, detail)}
 }
 
+// vmFailureWords 是查询引擎从 VictoriaMetrics 的报错里选 1532704 到 1532709 时找的字，vmQuotedText 是报错里带引号的
+// 部分，连同前面的标签名。引擎在整段报错里找，报错又带着查询原文，所以查询名里有 timeout 时，函数不支持也会得到超时的码。
+var (
+	vmFailureWords = regexp.MustCompile(`\b(?:timeout|timed out)\b|unexpected end of stream on Connection|Connection reset|` +
+		`Failed to connect to|concurrent requests are already executed`)
+	vmQuotedText = regexp.MustCompile(`(?:\w+[=!]~?)?"(?:[^"\\]|\\.)*"`)
+)
+
 // vmBodyFailureStatus 是查询引擎的业务码等价的 HTTP 状态码，0 是没认出来。
 //
 // 只认 VictoriaMetrics 专用的 15327xx：两代查询引擎里这一段含义相同，而 15320xx 段同一个码含义不同，
 // 例如 1532016 在一代里是连接超时，在另一代里是 SQL 过长。样本数、内存、序列数超限（1532701 到 1532703）
 // 要改查询才行，不在其中。
 func vmBodyFailureStatus(code, detail string) int {
+	var status int
 	switch code {
 	case "1532707", // 读超时
 		"1532708": // 连接超时；VictoriaMetrics 执行超过 -search.maxQueryDuration 也是这个码
-		return http.StatusGatewayTimeout
+		status = http.StatusGatewayTimeout
 	case "1532704", // 连接中断
 		"1532705", // 连不上
 		"1532706", // 连接被重置
 		"1532709": // 并发请求数超限
-		return http.StatusBadGateway
+		status = http.StatusBadGateway
 	case "1532510":
 		// 调用 VictoriaMetrics 接口失败的总称，也包括它拒绝查询（例如点数过多）。查询引擎自己的请求没有拿到
-		// 可读的应答时（连不上、读不成 JSON），详情以这段固定文字开头。
-		if strings.HasPrefix(detail, "http client error.") {
+		// 可读的应答时（连不上、读不成 JSON），详情以这段固定文字开头；应答过大也以它开头，那要改查询才行。
+		tooLarge := isResponseBodyTooLarge(detail) || strings.Contains(detail, "Content length exceeds")
+		if strings.HasPrefix(detail, "http client error.") && !tooLarge {
 			return http.StatusBadGateway
 		}
+		return 0
+	default:
+		return 0
 	}
-	return 0
+	if !vmFailureWords.MatchString(vmQuotedText.ReplaceAllString(detail, "")) {
+		return 0
+	}
+	return status
 }

@@ -619,6 +619,7 @@ func (i *Instance) labelFormat(ctx context.Context, resp *VmLableValuesResponse,
 
 func (i *Instance) seriesFormat(ctx context.Context, resp *VmSeriesResponse, span *trace.Span) ([]map[string]string, error) {
 	if failure := vmBodyFailure(resp); failure != nil {
+		spanSetBkBaseFailure(span, resp.Code, resp.Errors.QueryId)
 		return nil, metadata.ErrorWithCauses(resp.Message, failure)
 	}
 

@@ -858,6 +858,30 @@ func TestFailedResponseRecordsBkBaseIdentity(t *testing.T) {
 		}
 	}
 
+	for name, format := range map[string]func(context.Context, *uqtrace.Span) error{
+		"series": func(ctx context.Context, span *uqtrace.Span) error {
+			resp := &VmSeriesResponse{Code: "1500999", Message: "query failed in storage"}
+			resp.Errors.QueryId = "bkbase-query-1"
+			_, err := (&Instance{}).seriesFormat(ctx, resp, span)
+			return err
+		},
+		"labels": func(ctx context.Context, span *uqtrace.Span) error {
+			resp := &VmLableValuesResponse{Code: "1500999", Message: "query failed in storage"}
+			resp.Errors.QueryId = "bkbase-query-1"
+			_, err := (&Instance{}).labelFormat(ctx, resp, span)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, span := uqtrace.NewSpan(context.Background(), name)
+			err := format(ctx, span)
+			span.End(&err)
+			require.Error(t, err)
+			require.Equal(t, "1500999", attrs(name)["bkbase-code"])
+			require.Equal(t, "bkbase-query-1", attrs(name)["bkbase-query-id"])
+		})
+	}
+
 	t.Run("success records no failure identity", func(t *testing.T) {
 		ctx, span := uqtrace.NewSpan(context.Background(), "success")
 		_, _, err := (&Instance{}).matrixFormat(ctx, &VmResponse{Result: true, Code: OK}, span, false, false)

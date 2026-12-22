@@ -63,7 +63,7 @@ var (
 
 // vmBodyFailureStatus 是查询引擎的业务码等价的 HTTP 状态码，0 是没认出来。
 //
-// 只认 VictoriaMetrics 专用的 15327xx：两代查询引擎里这一段含义相同，而 15320xx 段同一个码含义不同，
+// 只认 VictoriaMetrics 专用的 15327xx，和只有新一代引擎才有的 1532510：15327xx 在两代查询引擎里含义相同，而 15320xx 段同一个码含义不同，
 // 例如 1532016 在一代里是连接超时，在另一代里是 SQL 过长。样本数、内存、序列数超限（1532701 到 1532703）
 // 要改查询才行，不在其中。
 func vmBodyFailureStatus(code, detail string) int {

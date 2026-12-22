@@ -1005,8 +1005,10 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, route ro
 		allConditions = MergeConditionField(allConditions, target.conditions)
 		if target.doris {
 			q.DataSource = BkApm
-			q.OffsetForward = target.shift < 0
-			q.Offset = target.shift.Abs().String()
+			if target.shift != 0 {
+				q.OffsetForward = target.shift < 0
+				q.Offset = model.Duration(target.shift.Abs()).String()
+			}
 			aggregates[0].Field = q.FieldName
 		}
 	} else if tsDBs == nil {

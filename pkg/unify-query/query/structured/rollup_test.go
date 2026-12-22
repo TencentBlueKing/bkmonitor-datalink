@@ -127,6 +127,14 @@ func TestRollupRoutes(t *testing.T) {
 				require.Equal(t, "reduced", route.VmRt)
 				require.Contains(t, string(route.VmCondition), "reduced")
 			case "summary.sql":
+				t.Run("negative 1500ms shift", func(t *testing.T) {
+					target := *item.rollup
+					target.shift = -1500 * time.Millisecond
+					plan, err := item.toQueryMetricPlan(ctx, opt.SpaceUid, rollupPlan{target: &target}, timeSeriesQuery)
+					require.NoError(t, err)
+					require.Len(t, plan.queries.QueryList, 1)
+					require.Equal(t, 1500*time.Millisecond, plan.queries.QueryList[0].OffsetInfo.OffSet)
+				})
 				parsed, parseErr := NewQueryPromQLExpr(`sum by(service) (sum_over_time(bkmonitor:source:all:requests{app="demo"}[1m]))`).QueryTs()
 				require.NoError(t, parseErr)
 				parsed.SpaceUid, parsed.Start, parsed.End, parsed.Step = opt.SpaceUid, request.Start, request.End, request.Step

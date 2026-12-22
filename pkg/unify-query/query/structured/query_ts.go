@@ -1035,13 +1035,6 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		hasStorageSwitch = hasStorageSwitch || len(batch) > 1
 		batches = append(batches, batch)
 	}
-	legacyConflicts := legacyBkSqlConflicts(pendingQueries)
-	for _, query := range pendingQueries {
-		if resolveErr := q.resolveQueryPaginationAndDorisBackend(ctx, query, !legacyConflicts[query.BaseTableUUID()]); resolveErr != nil {
-			err = resolveErr
-			return queryMetricPlan{}, err
-		}
-	}
 	// 同一结果表命中多个历史路由时，下推的时序聚合与 reference 共用物理目标合并。
 	if mode == timeSeriesQuery && (qp.IsReference || (q.IsDomSampled && hasStorageSwitch)) &&
 		q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
@@ -1137,6 +1130,11 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 			qry.ResultTableOption = opt
 		}
 		queryMetric.QueryList = append(queryMetric.QueryList, qry)
+	}
+	if mode == rawQuery {
+		if bindErr := bindBkSqlPaginationTargets(queryMetric.QueryList, q.ResultTableOptions); bindErr != nil {
+			return queryMetricPlan{}, bindErr
+		}
 	}
 
 	span.Set("query_metric_length", len(queryMetric.QueryList))

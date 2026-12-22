@@ -368,17 +368,17 @@ func TestBKBaseSameClusterSwitchIsolatesTableUUIDAndCursors(t *testing.T) {
 			ctx, req, table := rawPlanFixture()
 			enabled := false
 			ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
-			table.TableID = "space_51_bklog.test_doris"
+			table.TableID = "demo.switched_doris"
 			table.StorageType = metadata.BkSqlStorageType
 			table.Measurement = metadata.DorisStorageType
-			table.StorageID = "43"
-			table.DB = "2_bkm_space_51_bklog_test_v2"
-			table.PhysicalTables = directTables("v2")
-			table.StorageClusterRecords = rawPlanRecords(table, "43", "43")
-			table.StorageClusterRecords[0].DB = "2_bklog_space_51_v1"
-			table.StorageClusterRecords[0].PhysicalTables = directTables("v1")
-			table.StorageClusterRecords[1].DB = "2_bkm_space_51_bklog_test_v2"
-			table.StorageClusterRecords[1].PhysicalTables = directTables("v2")
+			table.StorageID = "16"
+			table.DB = "1001_demo_v2"
+			table.PhysicalTables = directTables("demo_v2")
+			table.StorageClusterRecords = rawPlanRecords(table, "16", "16")
+			table.StorageClusterRecords[0].DB = "1001_demo_v1"
+			table.StorageClusterRecords[0].PhysicalTables = directTables("demo_v1")
+			table.StorageClusterRecords[1].DB = "1001_demo_v2"
+			table.StorageClusterRecords[1].PhysicalTables = directTables("demo_v2")
 			req.IsSearchAfter = true
 			req.IsMergeDB = false
 
@@ -390,15 +390,15 @@ func TestBKBaseSameClusterSwitchIsolatesTableUUIDAndCursors(t *testing.T) {
 			options := metadata.ResultTableOptions{}
 			plan.Queries.Range("", func(q *metadata.Query) {
 				require.Empty(t, q.QueryBackend)
-				require.Equal(t, "space_51_bklog.test_doris|43", q.BaseTableUUID())
+				require.Equal(t, "demo.switched_doris|16", q.BaseTableUUID())
 				uuidsByDB[q.DB] = q.TableUUID()
 				options[q.TableUUID()] = &metadata.ResultTableOption{
 					QueryBackend: metadata.BkSqlStorageType,
 					SearchAfter:  []any{q.DB + "_cursor"},
 				}
 			})
-			require.Equal(t, "space_51_bklog.test_doris|43|bk_sql|2_bklog_space_51_v1", uuidsByDB["2_bklog_space_51_v1"])
-			require.Equal(t, "space_51_bklog.test_doris|43|bk_sql|2_bkm_space_51_bklog_test_v2", uuidsByDB["2_bkm_space_51_bklog_test_v2"])
+			require.Equal(t, "demo.switched_doris|16|bk_sql|1001_demo_v1", uuidsByDB["1001_demo_v1"])
+			require.Equal(t, "demo.switched_doris|16|bk_sql|1001_demo_v2", uuidsByDB["1001_demo_v2"])
 			require.Len(t, options, 2)
 
 			req.ResultTableOptions = options
@@ -416,22 +416,22 @@ func TestBKBaseSameClusterSwitchIsolatesTableUUIDAndCursors(t *testing.T) {
 	}
 }
 
-func TestBKBaseLegacyCursorFallbackAndConflictIsolation(t *testing.T) {
-	t.Run("single table falls back to legacy key", func(t *testing.T) {
+func TestBKBasePaginationPlanBasedIsolationAndAmbiguityGuard(t *testing.T) {
+	t.Run("single table keeps legacy key unchanged", func(t *testing.T) {
 		ctx, req, table := rawPlanFixture()
 		enabled := true
 		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
-		table.TableID = "space_51_bklog.single"
+		table.TableID = "demo.single_doris"
 		table.StorageType = metadata.BkSqlStorageType
 		table.Measurement = metadata.DorisStorageType
-		table.StorageID = "43"
-		table.DB = "2_bklog_single_v1"
-		table.PhysicalTables = directTables("single")
+		table.StorageID = "16"
+		table.DB = "1001_single_v1"
+		table.PhysicalTables = directTables("single_v1")
 		table.StorageClusterRecords = nil
 		req.IsSearchAfter = true
 		legacyOpt := &metadata.ResultTableOption{SearchAfter: []any{101}}
 		req.ResultTableOptions = metadata.ResultTableOptions{
-			"space_51_bklog.single|43": legacyOpt,
+			"demo.single_doris|16": legacyOpt,
 		}
 
 		plan, err := req.ToRawQueryPlan(ctx)
@@ -440,78 +440,31 @@ func TestBKBaseLegacyCursorFallbackAndConflictIsolation(t *testing.T) {
 		plan.Queries.Range("", func(q *metadata.Query) {
 			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
 			require.Equal(t, legacyOpt, q.ResultTableOption)
-			require.Equal(t, "space_51_bklog.single|43|bk_sql|2_bklog_single_v1", q.TableUUID())
+			require.Equal(t, "demo.single_doris|16", q.TableUUID())
+			require.Empty(t, q.PaginationDB)
 		})
 	})
 
-	t.Run("repeated historical records with same db still fall back to legacy key", func(t *testing.T) {
-		ctx, req, table := rawPlanFixture()
-		table.TableID = "space_51_bklog.repeat"
-		table.StorageType = metadata.BkSqlStorageType
-		table.Measurement = metadata.DorisStorageType
-		table.StorageID = "43"
-		table.DB = "2_bklog_repeat_v1"
-		table.StorageClusterRecords = rawPlanRecords(table, "43", "43", "43")
-		req.IsSearchAfter = true
-		legacyOpt := &metadata.ResultTableOption{SearchAfter: []any{202}}
-		req.ResultTableOptions = metadata.ResultTableOptions{
-			"space_51_bklog.repeat|43": legacyOpt,
-		}
-
-		plan, err := req.ToRawQueryPlan(ctx)
-		require.NoError(t, err)
-		require.Equal(t, 1, plan.Queries.Count())
-		plan.Queries.Range("", func(q *metadata.Query) {
-			require.Equal(t, legacyOpt, q.ResultTableOption)
-		})
-	})
-
-	t.Run("same cluster multi-db unmerged does not fall back to ambiguous legacy key", func(t *testing.T) {
-		ctx, req, table := rawPlanFixture()
-		enabled := false
-		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
-		table.TableID = "space_51_bklog.test_doris"
-		table.StorageType = metadata.BkSqlStorageType
-		table.Measurement = metadata.DorisStorageType
-		table.StorageID = "43"
-		table.DB = "db_v2"
-		table.StorageClusterRecords = rawPlanRecords(table, "43", "43")
-		table.StorageClusterRecords[0].DB = "db_v1"
-		table.StorageClusterRecords[1].DB = "db_v2"
-		req.IsSearchAfter = true
-		req.IsMergeDB = false
-		req.ResultTableOptions = metadata.ResultTableOptions{
-			"space_51_bklog.test_doris|43": {SearchAfter: []any{999}},
-		}
-
-		plan, err := req.ToRawQueryPlan(ctx)
-		require.NoError(t, err)
-		require.Equal(t, 2, plan.Queries.Count())
-		plan.Queries.Range("", func(q *metadata.Query) {
-			require.Nil(t, q.ResultTableOption)
-		})
-	})
-
-	t.Run("same cluster multi-db merged falls back to legacy key", func(t *testing.T) {
+	t.Run("same cluster merged into one query keeps legacy key", func(t *testing.T) {
 		ctx, req, table := rawPlanFixture()
 		enabled := true
 		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
-		table.TableID = "space_51_bklog.test_doris"
+		table.TableID = "demo.merged_doris"
 		table.StorageType = metadata.BkSqlStorageType
 		table.Measurement = metadata.DorisStorageType
-		table.StorageID = "43"
-		table.DB = "db_v2"
-		table.PhysicalTables = directTables("v2")
-		table.StorageClusterRecords = rawPlanRecords(table, "43", "43")
-		table.StorageClusterRecords[0].DB = "db_v1"
-		table.StorageClusterRecords[0].PhysicalTables = directTables("v1")
-		table.StorageClusterRecords[1].DB = "db_v2"
-		table.StorageClusterRecords[1].PhysicalTables = directTables("v2")
+		table.StorageID = "16"
+		table.DB = "1001_demo_v2"
+		table.PhysicalTables = directTables("demo_v2")
+		table.StorageClusterRecords = rawPlanRecords(table, "16", "16")
+		table.StorageClusterRecords[0].DB = "1001_demo_v1"
+		table.StorageClusterRecords[0].PhysicalTables = directTables("demo_v1")
+		table.StorageClusterRecords[1].DB = "1001_demo_v2"
+		table.StorageClusterRecords[1].PhysicalTables = directTables("demo_v2")
 		req.IsSearchAfter = true
 		req.IsMergeDB = true
 		legacyOpt := &metadata.ResultTableOption{SearchAfter: []any{303}}
 		req.ResultTableOptions = metadata.ResultTableOptions{
-			"space_51_bklog.test_doris|43": legacyOpt,
+			"demo.merged_doris|16": legacyOpt,
 		}
 
 		plan, err := req.ToRawQueryPlan(ctx)
@@ -519,73 +472,129 @@ func TestBKBaseLegacyCursorFallbackAndConflictIsolation(t *testing.T) {
 		require.Equal(t, 1, plan.Queries.Count())
 		plan.Queries.Range("", func(q *metadata.Query) {
 			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
-			require.Equal(t, []string{"db_v1", "db_v2"}, q.DBs)
+			require.Equal(t, []string{"1001_demo_v1", "1001_demo_v2"}, q.DBs)
 			require.Equal(t, legacyOpt, q.ResultTableOption)
-			require.Equal(t, "space_51_bklog.test_doris|43|bk_sql|db_v1|db_v2", q.TableUUID())
+			require.Equal(t, "demo.merged_doris|16", q.TableUUID())
+			require.Empty(t, q.PaginationDB)
 		})
 	})
 
-	t.Run("cross-RT merged falls back to legacy primary key even when doris header enabled", func(t *testing.T) {
+	t.Run("is_merge_db enabled but unmergeable due to different StorageName isolates by DB and rejects ambiguous legacy key", func(t *testing.T) {
 		ctx, req, table := rawPlanFixture()
-		enabled := true
+		enabled := false
 		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
+		table.TableID = "demo.unmergeable_doris"
 		table.StorageType = metadata.BkSqlStorageType
 		table.Measurement = metadata.DorisStorageType
-		table.TableID, table.DB = "a", "1001_a"
-		table.PhysicalTables = directTables("a")
-		table.StorageClusterRecords = nil
-		second := *table
-		second.TableID, second.DB = "b", "1001_b"
-		second.PhysicalTables = directTables("b")
-		req.TsDBMap["A"] = TsDBs{&second, table}
+		table.StorageID = "16"
+		table.DB = "1001_demo_v2"
+		table.StorageClusterRecords = rawPlanRecords(table, "16", "16")
+		table.StorageClusterRecords[0].DB = "1001_demo_v1"
+		table.StorageClusterRecords[0].StorageName = "storage-alpha"
+		table.StorageClusterRecords[0].PhysicalTables = directTables("demo_v1")
+		table.StorageClusterRecords[1].DB = "1001_demo_v2"
+		table.StorageClusterRecords[1].StorageName = "storage-beta"
+		table.StorageClusterRecords[1].PhysicalTables = directTables("demo_v2")
 		req.IsSearchAfter = true
 		req.IsMergeDB = true
-		legacyOpt := &metadata.ResultTableOption{SearchAfter: []any{404}}
-		req.ResultTableOptions = metadata.ResultTableOptions{
-			"a|16": legacyOpt,
-		}
 
+		// 首页：因为 StorageName 不同，mergeTarget 产出 2 个独立目标，自动按 DB 隔离。
 		plan, err := req.ToRawQueryPlan(ctx)
 		require.NoError(t, err)
-		require.Equal(t, 1, plan.Queries.Count())
+		require.Equal(t, 2, plan.Queries.Count())
+		options := metadata.ResultTableOptions{}
 		plan.Queries.Range("", func(q *metadata.Query) {
-			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
-			require.Equal(t, []string{"1001_a", "1001_b"}, q.DBs)
-			require.Equal(t, legacyOpt, q.ResultTableOption)
-			require.Equal(t, "a|16|bk_sql|1001_a|1001_b", q.TableUUID())
-		})
-	})
-
-	t.Run("non-doris bk_sql falls back on single db and blocks on conflict", func(t *testing.T) {
-		ctx, req, table := rawPlanFixture()
-		table.TableID = "bkdata.tspider_tbl"
-		table.StorageType = metadata.BkSqlStorageType
-		table.Measurement = "tspider"
-		table.StorageID = "16"
-		table.DB = "1001_tspider"
-		table.StorageClusterRecords = nil
-		legacyOpt := &metadata.ResultTableOption{SearchAfter: []any{505}}
-		req.ResultTableOptions = metadata.ResultTableOptions{
-			"bkdata.tspider_tbl|16": legacyOpt,
-		}
-
-		plan, err := req.ToRawQueryPlan(ctx)
-		require.NoError(t, err)
-		require.Equal(t, 1, plan.Queries.Count())
-		plan.Queries.Range("", func(q *metadata.Query) {
-			require.Equal(t, legacyOpt, q.ResultTableOption)
-			require.Equal(t, "bkdata.tspider_tbl|16|bk_sql|1001_tspider", q.TableUUID())
+			require.Equal(t, "demo.unmergeable_doris|16|bk_sql|"+q.DB, q.TableUUID())
+			options[q.TableUUID()] = &metadata.ResultTableOption{
+				QueryBackend: metadata.BkSqlStorageType,
+				SearchAfter:  []any{q.DB + "_page1"},
+			}
 		})
 
-		table.StorageClusterRecords = rawPlanRecords(table, "16", "16")
-		table.StorageClusterRecords[0].DB = "1001_tspider_v1"
-		table.StorageClusterRecords[1].DB = "1001_tspider_v2"
+		// 续页切开 doris_direct_query：仍沿用 bk_sql 并各自绑定独立游标。
+		req.ResultTableOptions = options
+		enabled = true
+		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
 		plan, err = req.ToRawQueryPlan(ctx)
 		require.NoError(t, err)
 		require.Equal(t, 2, plan.Queries.Count())
 		plan.Queries.Range("", func(q *metadata.Query) {
-			require.Nil(t, q.ResultTableOption)
+			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
+			require.NotNil(t, q.ResultTableOption)
+			require.Equal(t, []any{q.DB + "_page1"}, q.ResultTableOption.SearchAfter)
 		})
+
+		// 传入有歧义的旧格式 key：明确报错，不静默复用。
+		req.ResultTableOptions = metadata.ResultTableOptions{
+			"demo.unmergeable_doris|16": {SearchAfter: []any{999}},
+		}
+		_, err = req.ToRawQueryPlan(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "ambiguous legacy pagination cursor")
+	})
+
+	t.Run("same cluster multi-db unmerged rejects ambiguous legacy key", func(t *testing.T) {
+		for _, nextDirect := range []bool{false, true} {
+			ctx, req, table := rawPlanFixture()
+			ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &nextDirect})
+			table.TableID = "demo.switched_doris"
+			table.StorageType = metadata.BkSqlStorageType
+			table.Measurement = metadata.DorisStorageType
+			table.StorageID = "16"
+			table.DB = "1001_demo_v2"
+			table.StorageClusterRecords = rawPlanRecords(table, "16", "16")
+			table.StorageClusterRecords[0].DB = "1001_demo_v1"
+			table.StorageClusterRecords[0].PhysicalTables = directTables("demo_v1")
+			table.StorageClusterRecords[1].DB = "1001_demo_v2"
+			table.StorageClusterRecords[1].PhysicalTables = directTables("demo_v2")
+			req.IsSearchAfter = true
+			req.IsMergeDB = false
+			req.ResultTableOptions = metadata.ResultTableOptions{
+				"demo.switched_doris|16": {SearchAfter: []any{999}},
+			}
+
+			_, err := req.ToRawQueryPlan(ctx)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "ambiguous legacy pagination cursor")
+		}
+	})
+
+	t.Run("remaining single target preserves isolated key and fails if active target disappears", func(t *testing.T) {
+		ctx, req, table := rawPlanFixture()
+		enabled := true
+		ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
+		table.TableID = "demo.switched_doris"
+		table.StorageType = metadata.BkSqlStorageType
+		table.Measurement = metadata.DorisStorageType
+		table.StorageID = "16"
+		table.DB = "1001_demo_v2"
+		table.PhysicalTables = directTables("demo_v2")
+		table.StorageClusterRecords = nil
+		req.IsSearchAfter = true
+
+		// v1 已完成（无活跃游标），当前路由只剩 v2：v2 必须继续保留隔离键而非退回基础键。
+		v2Opt := &metadata.ResultTableOption{QueryBackend: metadata.BkSqlStorageType, SearchAfter: []any{200}}
+		req.ResultTableOptions = metadata.ResultTableOptions{
+			"demo.switched_doris|16|bk_sql|1001_demo_v1": {QueryBackend: metadata.BkSqlStorageType},
+			"demo.switched_doris|16|bk_sql|1001_demo_v2": v2Opt,
+		}
+		plan, err := req.ToRawQueryPlan(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, plan.Queries.Count())
+		plan.Queries.Range("", func(q *metadata.Query) {
+			require.Equal(t, metadata.BkSqlStorageType, q.QueryBackend)
+			require.Equal(t, "demo.switched_doris|16|bk_sql|1001_demo_v2", q.TableUUID())
+			require.Equal(t, v2Opt, q.ResultTableOption)
+		})
+
+		// 若 v1 仍有活跃游标但已从授权路由中消失，明确报错。
+		req.ResultTableOptions = metadata.ResultTableOptions{
+			"demo.switched_doris|16|bk_sql|1001_demo_v1": {QueryBackend: metadata.BkSqlStorageType, SearchAfter: []any{100}},
+			"demo.switched_doris|16|bk_sql|1001_demo_v2": v2Opt,
+		}
+		_, err = req.ToRawQueryPlan(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "is no longer configured")
 	})
 }
 
@@ -593,16 +602,16 @@ func TestMergedDorisPaginationMatchesBasePrefixWithBkSqlStorageType(t *testing.T
 	ctx, req, table := rawPlanFixture()
 	enabled := true
 	ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &enabled})
-	table.TableID = "space_51_bklog.test_doris"
+	table.TableID = "demo.switched_doris"
 	table.StorageType = metadata.BkSqlStorageType
 	table.Measurement = metadata.DorisStorageType
-	table.StorageID = "43"
-	table.DB = "db_v2"
-	table.StorageClusterRecords = rawPlanRecords(table, "43", "43")
-	table.StorageClusterRecords[0].DB = "db_v1"
-	table.StorageClusterRecords[0].PhysicalTables = directTables("v1")
-	table.StorageClusterRecords[1].DB = "db_v2"
-	table.StorageClusterRecords[1].PhysicalTables = directTables("v2")
+	table.StorageID = "16"
+	table.DB = "1001_demo_v2"
+	table.StorageClusterRecords = rawPlanRecords(table, "16", "16")
+	table.StorageClusterRecords[0].DB = "1001_demo_v1"
+	table.StorageClusterRecords[0].PhysicalTables = directTables("demo_v1")
+	table.StorageClusterRecords[1].DB = "1001_demo_v2"
+	table.StorageClusterRecords[1].PhysicalTables = directTables("demo_v2")
 	req.IsMergeDB = true
 	req.IsSearchAfter = true
 
@@ -612,7 +621,7 @@ func TestMergedDorisPaginationMatchesBasePrefixWithBkSqlStorageType(t *testing.T
 	options := metadata.ResultTableOptions{}
 	plan.Queries.Range("", func(q *metadata.Query) {
 		require.Equal(t, metadata.DorisStorageType, q.QueryBackend)
-		require.Equal(t, "space_51_bklog.test_doris|43|doris|`logs`.`v2`|`logs`.`v1`", q.TableUUID())
+		require.Equal(t, "demo.switched_doris|16|doris|`logs`.`demo_v2`|`logs`.`demo_v1`", q.TableUUID())
 		options[q.TableUUID()] = &metadata.ResultTableOption{
 			QueryBackend: metadata.DorisStorageType,
 			DirectTables: q.DirectTables,

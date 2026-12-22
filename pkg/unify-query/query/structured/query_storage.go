@@ -118,137 +118,19 @@ func (q *Query) buildStorageQuery(
 			}
 		}
 	}
-	metadata.GetQueryParams(ctx).SetStorageType(query.StorageType)
-	return query, nil
-}
-
-// legacyBkSqlConflicts 找出同一基础键（table_id|storage_id）下对应多个不同 BKBase DB、
-// 且不会合并为同一路查询的路由，这些路由不得回退读取旧格式 key（table_id|storage_id）。
-func legacyBkSqlConflicts(queries []*metadata.Query) map[string]bool {
-	type mergeScope struct {
-		cluster string
-		meas    string
-		source  string
+	// 先按 BKSQL 隔离键查找游标，再回退基础键，随后按本次选定的后端和物理目标查找。
+	if (query.StorageType == metadata.BkSqlStorageType || query.StorageType == metadata.DorisStorageType) && query.DB != "" {
+		isolated := *query
+		isolated.QueryBackend = metadata.BkSqlStorageType
+		isolated.PaginationDB = query.DB
+		query.ResultTableOption = q.ResultTableOptions.GetOption(isolated.TableUUID())
 	}
-	dbsByBase := make(map[string]map[string]struct{})
-	scopesByBase := make(map[string]map[mergeScope]struct{})
-	hasUnmerged := make(map[string]bool)
-	for _, query := range queries {
-		if query.StorageType != metadata.BkSqlStorageType && query.StorageType != metadata.DorisStorageType {
-			continue
-		}
-		if query.DB == "" {
-			continue
-		}
-		base := query.BaseTableUUID()
-		if dbsByBase[base] == nil {
-			dbsByBase[base] = make(map[string]struct{})
-		}
-		dbsByBase[base][query.DB] = struct{}{}
-		if !query.GetMergeDBStatus() {
-			hasUnmerged[base] = true
-			continue
-		}
-		if scopesByBase[base] == nil {
-			scopesByBase[base] = make(map[mergeScope]struct{})
-		}
-		scopesByBase[base][mergeScope{
-			cluster: query.ClusterName,
-			meas:    query.Measurement,
-			source:  query.SourceType,
-		}] = struct{}{}
+	if query.ResultTableOption == nil {
+		query.ResultTableOption = q.ResultTableOptions.GetOption(query.BaseTableUUID())
 	}
-	conflicts := make(map[string]bool)
-	for base, dbs := range dbsByBase {
-		if len(dbs) <= 1 {
-			continue
-		}
-		if hasUnmerged[base] || len(scopesByBase[base]) > 1 {
-			conflicts[base] = true
-		}
-	}
-	return conflicts
-}
-
-func (q *Query) findMergedBkSqlOption(query *metadata.Query) *metadata.ResultTableOption {
-	if !query.GetMergeDBStatus() || query.DB == "" || len(q.ResultTableOptions) == 0 {
-		return nil
-	}
-	prefix := query.BaseTableUUID() + "|" + metadata.BkSqlStorageType + "|"
-	var matchedKey string
-	var matchedOpt *metadata.ResultTableOption
-	for key, option := range q.ResultTableOptions {
-		if option == nil || (option.QueryBackend != "" && option.QueryBackend != metadata.BkSqlStorageType) {
-			continue
-		}
-		if !strings.HasPrefix(key, prefix) {
-			continue
-		}
-		dbs := strings.Split(strings.TrimPrefix(key, prefix), "|")
-		if len(dbs) < 2 {
-			continue
-		}
-		for _, db := range dbs {
-			if db == query.DB {
-				if matchedOpt == nil || key < matchedKey {
-					matchedKey = key
-					matchedOpt = option
-				}
-				break
-			}
-		}
-	}
-	return matchedOpt
-}
-
-func (q *Query) findMergedDorisOption(query *metadata.Query) *metadata.ResultTableOption {
-	if len(q.ResultTableOptions) == 0 {
-		return nil
-	}
-	target := query.PhysicalTables["main"]
-	if target.Database == "" || target.Table == "" {
-		return nil
-	}
-	prefix := query.BaseTableUUID() + "|" + metadata.DorisStorageType + "|"
-	var matchedKey string
-	var matchedOpt *metadata.ResultTableOption
-	for key, option := range q.ResultTableOptions {
-		if option == nil || option.QueryBackend != metadata.DorisStorageType || !strings.HasPrefix(key, prefix) {
-			continue
-		}
-		for _, saved := range option.DirectTables {
-			if target.Database == saved.Database && target.Table == saved.Table {
-				if matchedOpt == nil || key < matchedKey {
-					matchedKey = key
-					matchedOpt = option
-				}
-				break
-			}
-		}
-	}
-	return matchedOpt
-}
-
-// resolveQueryPaginationAndDorisBackend 在所有路由的存储类型与历史 DB 确定后，
-// 恢复分页游标并固定 Doris/BKBase 后端；仅当基础键无多表冲突时回退查找旧格式 key。
-func (q *Query) resolveQueryPaginationAndDorisBackend(
-	ctx context.Context,
-	query *metadata.Query,
-	allowLegacyBkSql bool,
-) error {
-	isDorisCapable := query.Measurement == metadata.DorisStorageType &&
-		(query.StorageType == metadata.BkSqlStorageType || query.StorageType == metadata.DorisStorageType)
 
 	// 后续页保留首次选择的后端，不因 Header 改变而重用另一种游标。
-	if isDorisCapable {
-		if query.DB != "" {
-			bksql := *query
-			bksql.QueryBackend = metadata.BkSqlStorageType
-			query.ResultTableOption = q.ResultTableOptions.GetOption(bksql.TableUUID())
-		}
-		if query.ResultTableOption == nil {
-			query.ResultTableOption = q.findMergedBkSqlOption(query)
-		}
+	if query.Measurement == metadata.DorisStorageType && (query.StorageType == metadata.BkSqlStorageType || query.StorageType == metadata.DorisStorageType) {
 		if query.ResultTableOption == nil && len(query.PhysicalTables) > 0 {
 			direct := *query
 			direct.QueryBackend = metadata.DorisStorageType
@@ -257,44 +139,49 @@ func (q *Query) resolveQueryPaginationAndDorisBackend(
 		}
 		// 合并查询的游标列出了多个目标，仅用它匹配当前授权路由；不能从游标构造物理 SQL 目标。
 		if query.ResultTableOption == nil {
-			query.ResultTableOption = q.findMergedDorisOption(query)
-		}
-		if query.ResultTableOption == nil && allowLegacyBkSql {
-			query.ResultTableOption = q.ResultTableOptions.GetOption(query.BaseTableUUID())
+			target := query.PhysicalTables["main"]
+			prefix := query.BaseTableUUID() + "|" + metadata.DorisStorageType + "|"
+			for key, option := range q.ResultTableOptions {
+				if option == nil || option.QueryBackend != metadata.DorisStorageType || !strings.HasPrefix(key, prefix) {
+					continue
+				}
+				for _, saved := range option.DirectTables {
+					if target.Database != "" && target.Database == saved.Database && target.Table == saved.Table {
+						query.ResultTableOption = option
+						break
+					}
+				}
+				if query.ResultTableOption != nil {
+					break
+				}
+			}
 		}
 		if option := query.ResultTableOption; option != nil {
 			switch option.QueryBackend {
 			case metadata.DorisStorageType:
 				t := query.PhysicalTables["main"]
 				if t.Database == "" || t.Table == "" {
-					return fmt.Errorf("Doris pagination target is no longer configured")
+					return nil, fmt.Errorf("Doris pagination target is no longer configured")
 				}
 				query.QueryBackend = metadata.DorisStorageType
 				query.DirectTables = []metadata.PhysicalTable{t}
 			case "", metadata.BkSqlStorageType:
 				// 升级前的游标没有后端标记，必须继续使用生成它的 BKBase。
 				if query.DB == "" {
-					return fmt.Errorf("BKBase pagination target is no longer configured")
+					return nil, fmt.Errorf("BKBase pagination target is no longer configured")
 				}
 				query.QueryBackend = metadata.BkSqlStorageType
 			default:
-				return fmt.Errorf("unknown pagination backend %q", option.QueryBackend)
+				return nil, fmt.Errorf("unknown pagination backend %q", option.QueryBackend)
 			}
 		}
-	} else if query.StorageType == metadata.BkSqlStorageType {
-		query.ResultTableOption = q.ResultTableOptions.GetOption(query.TableUUID())
-		if query.ResultTableOption == nil && allowLegacyBkSql {
-			query.ResultTableOption = q.ResultTableOptions.GetOption(query.BaseTableUUID())
-		}
-	} else {
-		query.ResultTableOption = q.ResultTableOptions.GetOption(query.TableUUID())
 	}
-
 	if err := query.ResolveDorisBackend(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	if option := q.ResultTableOptions.GetOption(query.TableUUID()); option != nil {
 		query.ResultTableOption = option
 	}
-	return nil
+	metadata.GetQueryParams(ctx).SetStorageType(query.StorageType)
+	return query, nil
 }

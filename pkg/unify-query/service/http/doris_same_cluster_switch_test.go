@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,37 +85,37 @@ func formatMockDorisRowsResponse(rows []mockDorisLogRow, total int) string {
 
 func sameClusterDorisSwitchTsDB(storageID, dbV1, dbV2 string, switchTime int64) *queryPkg.TsDBV2 {
 	return &queryPkg.TsDBV2{
-		TableID:     "space_51_bklog.test_doris",
-		DataLabel:   "bklog_index_set_4412",
+		TableID:     "demo.switched_doris",
+		DataLabel:   "demo_switched_doris",
 		StorageType: metadata.BkSqlStorageType,
 		StorageID:   storageID,
-		ClusterName: "doris_bklog",
+		ClusterName: "doris_demo",
 		DB:          dbV2,
 		Measurement: metadata.DorisStorageType,
 		TimeField:   metadata.TimeField{Name: "dtEventTimeStamp", Type: "long", Unit: "millisecond"},
 		PhysicalTables: map[string]metadata.PhysicalTable{
-			"main": {Database: "mapleleaf_2", Table: "bkm_space_51_bklog_test_v2"},
+			"main": {Database: "logs", Table: "demo_v2"},
 		},
 		StorageClusterRecords: queryPkg.StorageClusterRecords{
 			{
 				StorageID:   storageID,
 				StorageType: metadata.BkSqlStorageType,
-				ClusterName: "doris_bklog",
+				ClusterName: "doris_demo",
 				DB:          dbV1,
 				Measurement: metadata.DorisStorageType,
 				PhysicalTables: map[string]metadata.PhysicalTable{
-					"main": {Database: "mapleleaf_2", Table: "bklog_space_51_v1"},
+					"main": {Database: "logs", Table: "demo_v1"},
 				},
 				EnableTime: switchTime - 3600,
 			},
 			{
 				StorageID:   storageID,
 				StorageType: metadata.BkSqlStorageType,
-				ClusterName: "doris_bklog",
+				ClusterName: "doris_demo",
 				DB:          dbV2,
 				Measurement: metadata.DorisStorageType,
 				PhysicalTables: map[string]metadata.PhysicalTable{
-					"main": {Database: "mapleleaf_2", Table: "bkm_space_51_bklog_test_v2"},
+					"main": {Database: "logs", Table: "demo_v2"},
 				},
 				EnableTime: switchTime,
 			},
@@ -124,27 +125,25 @@ func sameClusterDorisSwitchTsDB(storageID, dbV1, dbV2 string, switchTime int64) 
 
 // TestQueryRawSearchAfterSameClusterDorisSwitchBkSql 验证同集群 Doris 换表后，
 // 未开启 doris_direct_query（走 bk_sql）且 is_merge_db=false 时，
-// search_after 升序/降序翻页新旧两张表游标独立，全量数据 0 重复、0 漏数。
+// search_after 升序/降序翻页及其中一张表提前读完后另一张表游标稳定，全量数据 0 重复、0 漏数。
 func TestQueryRawSearchAfterSameClusterDorisSwitchBkSql(t *testing.T) {
 	const (
-		storageID = "43"
-		dbV1      = "2_bklog_space_51_87vi043ycnr7sqdq"
-		dbV2      = "2_bkm_space_51_bklog_test_r79q6j5voh_v2"
-		keyV1     = "space_51_bklog.test_doris|43|bk_sql|" + dbV1
-		keyV2     = "space_51_bklog.test_doris|43|bk_sql|" + dbV2
+		storageID = "16"
+		dbV1      = "1001_demo_v1"
+		dbV2      = "1001_demo_v2"
+		keyV1     = "demo.switched_doris|16|bk_sql|" + dbV1
+		keyV2     = "demo.switched_doris|16|bk_sql|" + dbV2
 	)
 
-	switchTime := int64(1766022333) // 2025-12-18 09:45:33 UTC+8
+	switchTime := int64(1760000000)
 	startMs := (switchTime - 120) * 1000
 	endMs := (switchTime + 120) * 1000
 
+	// v1 仅 2 条（第 2 页提前读完），v2 有 5 条（跨 3 页继续推进）。
 	tablesData := map[string][]mockDorisLogRow{
 		dbV1: {
 			{ts: startMs + 1000, gse: 1, iter: 1, msg: "v1-1"},
 			{ts: startMs + 2000, gse: 2, iter: 1, msg: "v1-2"},
-			{ts: startMs + 3000, gse: 3, iter: 1, msg: "v1-3"},
-			{ts: startMs + 4000, gse: 4, iter: 1, msg: "v1-4"},
-			{ts: startMs + 5000, gse: 5, iter: 1, msg: "v1-5"},
 		},
 		dbV2: {
 			{ts: switchTime*1000 + 1000, gse: 11, iter: 1, msg: "v2-1"},
@@ -174,6 +173,11 @@ func TestQueryRawSearchAfterSameClusterDorisSwitchBkSql(t *testing.T) {
 			ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{DorisDirectQuery: &direct})
 			tsdb.SetStorage(storageID, &tsdb.Storage{Type: metadata.BkSqlStorageType, Address: mock.BkBaseUrl})
 
+			var (
+				callsLock  sync.Mutex
+				queryCalls = map[string]int{}
+			)
+
 			matcher := httpmock.NewMatcher("same-cluster-doris-switch-search-after-"+name, func(req *http.Request) bool {
 				return req.URL.String() == mock.BkBaseUrl
 			})
@@ -197,6 +201,10 @@ func TestQueryRawSearchAfterSameClusterDorisSwitchBkSql(t *testing.T) {
 				default:
 					return nil, fmt.Errorf("unexpected SQL target: %s", body.SQL)
 				}
+
+				callsLock.Lock()
+				queryCalls[db]++
+				callsLock.Unlock()
 
 				rows := append([]mockDorisLogRow(nil), tablesData[db]...)
 				sort.Slice(rows, func(i, j int) bool {
@@ -262,7 +270,7 @@ func TestQueryRawSearchAfterSameClusterDorisSwitchBkSql(t *testing.T) {
 						{
 							ReferenceName: "a",
 							DataSource:    structured.BkLog,
-							TableID:       "space_51_bklog.test_doris",
+							TableID:       "demo.switched_doris",
 							FieldName:     "dtEventTimeStamp",
 							KeepColumns:   []string{"message", "dtEventTimeStamp", "gseIndex", "iterationIndex"},
 						},
@@ -279,6 +287,11 @@ func TestQueryRawSearchAfterSameClusterDorisSwitchBkSql(t *testing.T) {
 					require.Contains(t, nextOpts, keyV2)
 					require.NotEqual(t, nextOpts[keyV1].SearchAfter, nextOpts[keyV2].SearchAfter)
 				}
+				if page >= 2 && len(list) > 0 {
+					// v1 提前读完后，v2 仍使用隔离键推进，不退回基础键。
+					require.Contains(t, nextOpts, keyV2)
+					require.NotContains(t, nextOpts, "demo.switched_doris|16")
+				}
 				if len(list) == 0 {
 					break
 				}
@@ -290,11 +303,14 @@ func TestQueryRawSearchAfterSameClusterDorisSwitchBkSql(t *testing.T) {
 				options = nextOpts
 			}
 
-			require.Len(t, allMsgs, 10, "expected all 10 unique rows across both switched tables without duplicates or drops")
-			require.Len(t, seen, 10)
+			require.Len(t, allMsgs, 7, "expected all 7 unique rows across v1 (2) and v2 (5) without duplicates or drops")
+			require.Len(t, seen, 7)
 			for msg, count := range seen {
 				require.Equal(t, 1, count, "row %s appeared %d times", msg, count)
 			}
+			// v1 只有 2 条，第 1 页读完、第 2 页返回空即终止，后续页被跳过。
+			require.Equal(t, 2, queryCalls[dbV1])
+			require.Equal(t, 4, queryCalls[dbV2])
 		})
 	}
 }
@@ -315,11 +331,11 @@ func TestQueryRawWithScrollSameClusterDorisSwitchBkSql(t *testing.T) {
 	}
 
 	const (
-		storageID = "43"
-		dbV1      = "2_bklog_space_51_87vi043ycnr7sqdq"
-		dbV2      = "2_bkm_space_51_bklog_test_r79q6j5voh_v2"
-		sliceKey1 = "space_51_bklog.test_doris|43|0|bk_sql|" + dbV1
-		sliceKey2 = "space_51_bklog.test_doris|43|0|bk_sql|" + dbV2
+		storageID = "16"
+		dbV1      = "1001_demo_v1"
+		dbV2      = "1001_demo_v2"
+		sliceKey1 = "demo.switched_doris|16|0|bk_sql|" + dbV1
+		sliceKey2 = "demo.switched_doris|16|0|bk_sql|" + dbV2
 	)
 
 	mock.Init()
@@ -337,7 +353,7 @@ func TestQueryRawWithScrollSameClusterDorisSwitchBkSql(t *testing.T) {
 
 	tsdb.SetStorage(storageID, &tsdb.Storage{Type: metadata.BkSqlStorageType, Address: mock.BkBaseUrl})
 
-	switchTime := int64(1766022333)
+	switchTime := int64(1760000000)
 	startMs := (switchTime - 120) * 1000
 	endMs := (switchTime + 120) * 1000
 
@@ -419,7 +435,7 @@ func TestQueryRawWithScrollSameClusterDorisSwitchBkSql(t *testing.T) {
 			{
 				ReferenceName: "a",
 				DataSource:    structured.BkLog,
-				TableID:       "space_51_bklog.test_doris",
+				TableID:       "demo.switched_doris",
 				FieldName:     "dtEventTimeStamp",
 				KeepColumns:   []string{"message", "dtEventTimeStamp", "gseIndex", "iterationIndex"},
 			},

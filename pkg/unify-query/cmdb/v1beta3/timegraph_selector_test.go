@@ -285,13 +285,14 @@ func TestTopologySelectorDoesNotRestoreDisconnectedAttributeRoutes(t *testing.T)
 }
 
 // 首阶段读取不完整时保留质量状态并按后端不完整规划取数。VM 的 partial 位记 backend_partial；
-// 响应缺了请求的存储时 VM 实例只单独记录带存储名的覆盖原因、不置 partial 位，帧上只记这个原因，
-// 取数次数与 backend_partial 相同。
+// 响应缺了请求的存储时 VM 实例只单独记录带存储名的覆盖原因、不置 partial 位，帧上只记这个原因；
+// 两个信号同时出现时帧上两个原因都有。三种情况的取数次数相同。
 func TestTopologySelectorPartialFirstStageRetainsQualityAndChecksWideRoutes(t *testing.T) {
 	const coverageReason = "vm_storage_coverage_mismatch:monitor-op"
+	const bothReasons = "backend_partial;" + coverageReason
 	for _, hops := range []int{2, 6} {
 		for _, missing := range []bool{false, true} {
-			for _, signal := range []string{"backend_partial", coverageReason} {
+			for _, signal := range []string{"backend_partial", coverageReason, bothReasons} {
 				t.Run(fmt.Sprintf("hops=%d/missing=%v/signal=%s", hops, missing, signal), func(t *testing.T) {
 					model := &Model{schemaProvider: selectorProvider()}
 					preparations, fetches := map[string]int{}, map[string]int{}
@@ -307,10 +308,10 @@ func TestTopologySelectorPartialFirstStageRetainsQualityAndChecksWideRoutes(t *t
 						metric := ts.QueryList[0].FieldName
 						fetches[metric]++
 						if metric == "ab" {
-							if signal == coverageReason {
+							if signal != "backend_partial" {
 								metadata.AddStorageCoverageReason(ctx, coverageReason)
 							}
-							return contractMatrix(map[string]string{"a_id": "root", "b_id": "b0"}, 1700000000000), signal == "backend_partial", nil
+							return contractMatrix(map[string]string{"a_id": "root", "b_id": "b0"}, 1700000000000), signal != coverageReason, nil
 						}
 						return contractMatrix(map[string]string{"b_id": "b0", "c_id": "c0"}, 1700000000000), false, nil
 					}
@@ -323,7 +324,11 @@ func TestTopologySelectorPartialFirstStageRetainsQualityAndChecksWideRoutes(t *t
 						require.Len(t, result.Snapshots[0].Nodes, 2)
 						require.Len(t, result.Snapshots[0].Edges, 2)
 						require.True(t, result.Snapshots[0].Partial)
-						require.Equal(t, map[string]string{"backend_partial": "backend_partial;relation_no_physical_route:bc", coverageReason: "relation_no_physical_route:bc;" + coverageReason}[signal], result.Snapshots[0].PartialReason)
+						require.Equal(t, map[string]string{
+							"backend_partial": "backend_partial;relation_no_physical_route:bc",
+							coverageReason:    "relation_no_physical_route:bc;" + coverageReason,
+							bothReasons:       "backend_partial;relation_no_physical_route:bc;" + coverageReason,
+						}[signal], result.Snapshots[0].PartialReason)
 						require.Equal(t, map[string]int{"ab": 2}, fetches, "the remaining reads are unchanged and the unrouted relation is never fetched")
 						return
 					}

@@ -49,6 +49,11 @@ func (loader *timeGraphMatrixLoader) loadPrepared(ctx context.Context, query *st
 	loader.lastMatrix = timeGraphMatrixSlot{}
 	loader.physicalQueryCount++
 	matrix, partial, err := fetch()
+	// 覆盖原因并入后 partial 位必为真，看不出后端自己是否也报告了结果不完整；两者同时出现时先记下
+	// backend_partial，消费方可以只忽略单纯的覆盖不一致，而不漏掉真实的不完整。
+	if partial && len(metadata.GetStorageCoverageReasons(ctx)) > 0 {
+		addTimeGraphPartialReason(ctx, "backend_partial")
+	}
 	// 覆盖原因须在快照前并入，复用命中时才会随 status 写回。
 	addTimeGraphStorageCoverageReasons(ctx)
 	// 复用槽只记后端不完整；source_info_no_route 是路由状态，由 queryWithQuality 按原因单独记录。

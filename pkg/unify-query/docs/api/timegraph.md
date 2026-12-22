@@ -194,7 +194,7 @@ compact 版本为 `version:1`；timestamps 是整份网格，节点/边按属性
 | 显式根属性查询缺 info 路由 | 200 / 200 | 空帧且 partial=true、source_info_no_route；不能当确认无实体 |
 | 取数时遇到的缺路由关系 | 200 / 200 | 保留其他关系取得的图；所有帧 partial=true，partial_reason 含 relation_no_physical_route:<指标>，不宣称完整。实际读取的关系都缺路由时为空帧加同样标记 |
 | 后端 partial | 200 / 200 | 保留已有图并标记对应帧 backend_partial；不宣称完整 |
-| 响应缺了请求的存储 | 200 / 200 | 保留已有图，对应帧 partial_reason 为 `vm_storage_coverage_mismatch:<存储>`（最多列 3 个存储，其余记 `+N`），不再记成 backend_partial；取数路径仍按后端不完整处理，不宣称完整 |
+| 响应缺了请求的存储 | 200 / 200 | 保留已有图，对应帧 partial_reason 为 `vm_storage_coverage_mismatch:<存储>`（最多列 3 个存储，其余记 `+N`），不再记成 backend_partial；后端同时报告结果不完整时，两个原因都会列出；取数路径仍按后端不完整处理，不宣称完整 |
 | 一帧有多个不完整原因 | 200 / 200 | partial_reason 按字典序排列、以 `;` 连接，如 `backend_partial;relation_no_physical_route:<指标>`；compact 的 partial[].reason 相同 |
 | 参数非法或单项后端执行失败 | 200 / 400 | 此项无可用图，保留其他成功项；失败 compact=null 或 snapshots=[] |
 | JSON 错误、请求体/批次数量超限 | 400 / 无 data 项 | 整个请求失败，直接响应为 {error:...} |

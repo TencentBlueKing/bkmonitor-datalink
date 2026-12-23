@@ -952,6 +952,13 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, route ro
 		ReferenceName: referenceName,
 		MetricName:    metricName,
 	}
+	// Rewrite only after all references have matched. Aggregates builds the
+	// storage pushdown before the target field and conditions are applied.
+	if route.target != nil && route.target.doris && q.TimeAggregation.Function == rollupIncrease {
+		copyQuery := *q
+		copyQuery.TimeAggregation.Function = SumOT
+		q = &copyQuery
+	}
 	var aggregates metadata.Aggregates
 	aggregates, err = q.Aggregates()
 	if err != nil {

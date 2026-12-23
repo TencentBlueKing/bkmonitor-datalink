@@ -11,6 +11,7 @@ package structured
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,14 +29,18 @@ import (
 func TestRollupRoutes(t *testing.T) {
 	for _, tc := range []struct {
 		name, dimension, filter, function, expected string
-		mixed                                       bool
+		mixed, counter                              bool
 	}{
-		{"direct", "service", "app", "", "summary.vm", false},
-		{"excluded grouping", "host", "app", "", "source.all", false},
-		{"excluded filter", "service", "host", "", "source.all", false},
-		{"non additive", "service", "app", "increase", "source.all", false},
-		{"doris", "service", "app", SumOT, "summary.sql", false},
-		{"partial match", "service", "app", SumOT, "source.all", true},
+		{"direct", "service", "app", "", "summary.vm", false, false},
+		{"excluded grouping", "host", "app", "", "source.all", false, false},
+		{"excluded filter", "service", "host", "", "source.all", false, false},
+		{"non additive", "service", "app", "increase", "source.all", false, false},
+		{"counter", "service", "app", "increase", "summary.sql", false, true},
+		{"counter sum", "service", "app", SumOT, "summary.vm", false, true},
+		{"counter excluded", "host", "app", "increase", "source.all", false, true},
+		{"counter partial", "service", "app", "increase", "source.all", true, true},
+		{"doris", "service", "app", SumOT, "summary.sql", false, false},
+		{"partial match", "service", "app", SumOT, "source.all", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, opt := setupDataLabelMetricRoutes(t)
@@ -59,7 +64,7 @@ func TestRollupRoutes(t *testing.T) {
 				StorageId: 2, VmRt: "original", StorageType: metadata.VictoriaMetricsStorageType,
 				Fields: []string{"requests", "other"}, MeasurementType: redis.BkSplitMeasurement,
 			}
-			require.NoError(t, json.Unmarshal([]byte(`{"options":{"metric_rollup_query":[
+			rules := `{"options":{"metric_rollup_query":[
                 {"target_table_id":"private.vm","metrics":["requests"]},
                 {
                     "target_table_id":"summary.sql","metrics":["requests"],"exclude_dimensions":["host"],"window":"1m",
@@ -69,7 +74,11 @@ func TestRollupRoutes(t *testing.T) {
                     }
                 },
                 {"target_table_id":"summary.vm","metrics":["requests"],"exclude_dimensions":["host"]}
-            ]}}`), source))
+            ]}}`
+			if tc.counter {
+				rules = strings.Replace(rules, `"aggregate_method":"sum"`, `"aggregate_method":"sum","time_function":"increase"`, 1)
+			}
+			require.NoError(t, json.Unmarshal([]byte(rules), source))
 			for id, rt := range map[string]*ir.ResultTableDetail{
 				"source.all":  source,
 				"private.vm":  {StorageId: 2, VmRt: "hidden", Fields: source.Fields},
@@ -135,7 +144,8 @@ func TestRollupRoutes(t *testing.T) {
 					require.Len(t, plan.queries.QueryList, 1)
 					require.Equal(t, 1500*time.Millisecond, plan.queries.QueryList[0].OffsetInfo.OffSet)
 				})
-				parsed, parseErr := NewQueryPromQLExpr(`sum by(service) (sum_over_time(bkmonitor:source:all:requests{app="demo"}[1m]))`).QueryTs()
+				require.Equal(t, tc.function, item.TimeAggregation.Function)
+				parsed, parseErr := NewQueryPromQLExpr(`sum by(service) (` + tc.function + `(bkmonitor:source:all:requests{app="demo"}[1m]))`).QueryTs()
 				require.NoError(t, parseErr)
 				parsed.SpaceUid, parsed.Start, parsed.End, parsed.Step = opt.SpaceUid, request.Start, request.End, request.Step
 				promRefs, planErr := parsed.ToQueryReference(ctx)
@@ -151,10 +161,12 @@ func TestRollupRoutes(t *testing.T) {
 				require.Contains(t, sql, "CAST(`attrs`['app'] AS STRING)")
 				require.Contains(t, sql, "`svc` AS `service`")
 				require.Contains(t, sql, "`metric_value`")
+				require.Contains(t, sql, "SUM(`metric_value`)")
 				require.False(t, metadata.GetQueryParams(ctx).IsDirectQuery())
 				expr, err := request.ToPromExpr(ctx, &PromExprOption{IgnoreTimeAggregationEnable: true})
 				require.NoError(t, err)
 				require.Contains(t, expr.String(), "last_over_time")
+				require.NotContains(t, expr.String(), "increase(")
 			}
 		})
 	}
@@ -164,6 +176,12 @@ func TestRollupWindow(t *testing.T) {
 	start := time.Unix(1710000000, 0)
 	params := &metadata.QueryParams{AlignStart: start, End: start.Add(time.Hour), Step: time.Minute}
 	q := &Query{TimeAggregation: TimeAggregation{Function: SumOT, Window: "1m"}}
+	bounded := rollupRule{AvailableUntil: params.End.Unix()}
+	_, ok := bounded.matchTime(q, params)
+	require.True(t, ok)
+	bounded.AvailableUntil--
+	_, ok = bounded.matchTime(q, params)
+	require.False(t, ok)
 	var offsetRule rollupRule
 	offsetRule.Rewrite.Shift = "-500us"
 	_, valid := offsetRule.matchTime(q, params)
@@ -173,7 +191,7 @@ func TestRollupWindow(t *testing.T) {
 	require.True(t, valid)
 
 	rule := rollupRule{Window: "1m", AvailableFrom: start.Unix() + 60}
-	_, ok := rule.matchTime(q, params)
+	_, ok = rule.matchTime(q, params)
 	require.False(t, ok)
 	rule.Rewrite.Shift = "-1m"
 	shift, ok := rule.matchTime(q, params)

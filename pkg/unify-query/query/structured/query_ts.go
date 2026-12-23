@@ -25,6 +25,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	queryMod "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
@@ -1471,13 +1472,8 @@ func (q *Query) BuildMetadataQuery(
 	}
 
 	jsonString, _ := json.Marshal(query)
-	const maxSpanQueryJSONBytes = 16 * 1024
 	span.Set("query-json-size", len(jsonString))
-	if len(jsonString) > maxSpanQueryJSONBytes {
-		span.Set("query-json", fmt.Sprintf("%s...(truncated, total=%d bytes)", string(jsonString[:maxSpanQueryJSONBytes]), len(jsonString)))
-	} else {
-		span.Set("query-json", jsonString)
-	}
+	span.Set("query-json", log.Truncate(jsonString))
 
 	return query, renderErrs
 }

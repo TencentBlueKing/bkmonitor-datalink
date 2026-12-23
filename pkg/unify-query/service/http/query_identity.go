@@ -272,3 +272,16 @@ func queryFailedUnix(value int64) string {
 	}
 	return strconv.FormatInt(value, 10)
 }
+
+func requestAPIPath(c *gin.Context) string {
+	if c == nil {
+		return "unknown"
+	}
+	if p := c.FullPath(); p != "" {
+		return p
+	}
+	if c.Request != nil && c.Request.URL != nil && c.Request.URL.Path != "" {
+		return c.Request.URL.Path
+	}
+	return "unknown"
+}

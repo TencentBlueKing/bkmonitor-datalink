@@ -33,6 +33,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/promql_parser"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/query"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	uqMetric "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
@@ -784,6 +785,7 @@ func queryReferenceWithPromEngine(ctx context.Context, queryTs *structured.Query
 		}
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)
+		resp.TruncatedDimensions = metadata.GetTruncatedDimensions(ctx)
 		if resp.Status != nil && resp.Status.Code == metadata.QueryTsPartial {
 			resp.IsPartial = true
 		}
@@ -989,10 +991,6 @@ func queryTsToReference(ctx context.Context, queryTs *structured.QueryTs) (metad
 
 	// 转换成 queryRef
 	queryRef, err := queryTs.ToQueryReference(ctx)
-	if err == nil {
-		user := metadata.GetUser(ctx)
-		uqMetric.QueryRequestRTFanoutObserve(ctx, "query_ts", user.Source, queryRef.Count())
-	}
 	return queryRef, lookBackDelta, err
 }
 
@@ -1010,7 +1008,7 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 	}()
 
 	queryString, _ := json.Marshal(queryTs)
-	span.Set("query-ts", truncateForLog(string(queryString)))
+	span.Set("query-ts", log.Truncate(queryString))
 
 	queryRef, lookBackDelta, err := queryTsToReference(ctx, queryTs)
 	if err != nil {
@@ -1083,6 +1081,7 @@ func queryTsWithPromEngine(ctx context.Context, query *structured.QueryTs) (any,
 	defer func() {
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)
+		resp.TruncatedDimensions = metadata.GetTruncatedDimensions(ctx)
 		if resp.Status != nil && resp.Status.Code == metadata.QueryTsPartial {
 			resp.IsPartial = true
 		}
@@ -1327,10 +1326,6 @@ func queryPromQLNamedOutputs(ctx context.Context, request *structured.QueryPromQ
 		if err != nil {
 			uqMetric.NamedOutputsRejectInc(ctx, uqMetric.NamedOutputsRejectValidation)
 			return nil, fmt.Errorf("output %s conversion failed: %w", output.ReferenceName, err)
-		}
-		if err = validateQueryTsGuardrail(ctx, "/query/ts/promql", queries[output.ReferenceName]); err != nil {
-			uqMetric.NamedOutputsRejectInc(ctx, uqMetric.NamedOutputsRejectValidation)
-			return nil, err
 		}
 	}
 

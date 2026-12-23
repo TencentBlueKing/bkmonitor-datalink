@@ -143,6 +143,9 @@ type TimeAgg struct {
 type TermAgg struct {
 	Name   string
 	Orders metadata.Orders
+
+	// Requested 是请求里写的维度名，用于向调用方说明哪个维度被截断
+	Requested string
 }
 
 type ReverNested struct {
@@ -175,6 +178,9 @@ type FormatFactory struct {
 
 	aggInfoList aggInfoList
 	orders      metadata.Orders
+
+	// truncated 是解析聚合结果时，分组超出 size 没有全部返回的维度，用请求里写的名字
+	truncated []string
 
 	size     int
 	timezone string
@@ -480,9 +486,10 @@ func (f *FormatFactory) timeAgg(name string, window time.Duration, timezoneOffse
 	f.nestedAgg(name)
 }
 
-func (f *FormatFactory) termAgg(name string, isFirst bool) {
+func (f *FormatFactory) termAgg(name, requested string, isFirst bool) {
 	info := TermAgg{
-		Name: name,
+		Name:      name,
+		Requested: requested,
 	}
 
 	for _, order := range f.orders {
@@ -575,6 +582,7 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 	if err != nil {
 		return nil, err
 	}
+	f.truncated = af.truncated
 
 	timeSeriesMap := make(map[string]*prompb.TimeSeries)
 	keySort := make([]string, 0)
@@ -947,7 +955,7 @@ func (f *FormatFactory) EsAgg(aggregates metadata.Aggregates) (string, elastic.A
 				}
 				f.recordRequestedDimension(requested, dim)
 
-				f.termAgg(dim, idx == 0)
+				f.termAgg(dim, requested, idx == 0)
 			}
 		default:
 			err := fmt.Errorf("esAgg aggregation is not support with: %+v", am)

@@ -598,6 +598,13 @@ func (i *Instance) queryWithAgg(ctx context.Context, qo *queryOption, fact *Form
 
 	span.Set("time-series-length", len(qr.Timeseries))
 	recordPartialShardResult(ctx, sr)
+	// 调用方自己要求了更少的条数时，只返回前几组是它要的结果，不算截断。
+	if fact.size == i.maxSize {
+		decode := metadata.GetFieldFormat(ctx).DecodeFunc()
+		for _, requested := range fact.truncated {
+			metadata.AddTruncatedDimensions(ctx, decode(requested))
+		}
+	}
 
 	return fact.averageParts.SeriesSet(qr)
 }

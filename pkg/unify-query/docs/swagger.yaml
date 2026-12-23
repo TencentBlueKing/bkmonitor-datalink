@@ -1067,6 +1067,12 @@ definitions:
         allOf:
         - $ref: '#/definitions/metadata.Status'
         description: Status 保留本输出的路由或查询状态。
+      truncated_dimensions:
+        description: TruncatedDimensions 列出本输出里分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status
+          和 is_partial。
+        items:
+          type: string
+        type: array
     type: object
   service_http.OutputState:
     enum:
@@ -1146,6 +1152,11 @@ definitions:
         $ref: '#/definitions/metadata.Status'
       trace_id:
         type: string
+      truncated_dimensions:
+        description: TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。
+        items:
+          type: string
+        type: array
     type: object
   service_http.QueryTsResponse:
     properties:
@@ -1175,6 +1186,12 @@ definitions:
         $ref: '#/definitions/metadata.Status'
       trace_id:
         type: string
+      truncated_dimensions:
+        description: TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；named_outputs/v1
+          响应在各输出里返回；截断不影响 status 和 is_partial。
+        items:
+          type: string
+        type: array
     type: object
   service_http.SeriesData:
     properties:

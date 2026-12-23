@@ -52,6 +52,9 @@ type aggFormat struct {
 
 	timeFormat func(i int64) int64
 
+	// truncated 是没有返回全部分组的维度，用请求里写的名字
+	truncated []string
+
 	dims  []string
 	item  item
 	items items
@@ -130,6 +133,9 @@ func (a *aggFormat) ts(idx int, data elastic.Aggregations) error {
 		switch info := a.aggInfoList[idx].(type) {
 		case TermAgg:
 			if bucketRangeItems, ok := data.Range(info.Name); ok {
+				if bucketRangeItems.SumOfOtherDocCount > 0 && !slices.Contains(a.truncated, info.Requested) {
+					a.truncated = append(a.truncated, info.Requested)
+				}
 				if len(bucketRangeItems.Buckets) == 0 {
 					return nil
 				}

@@ -161,7 +161,6 @@ func GetTsDbInstance(ctx context.Context, qry *metadata.Query) tsdb.Instance {
 			Address:          bkData.QueryUrl(user.SpaceUID),
 			BkData:           bkData,
 			Headers:          map[string]string{victoriaMetrics.ContentType: tsDBService.VmContentType},
-			MaxConditionNum:  tsDBService.VmMaxConditionNum,
 			Timeout:          tsDBService.VmTimeout,
 			InfluxCompatible: tsDBService.VmInfluxCompatible,
 			UseNativeOr:      tsDBService.VmUseNativeOr,

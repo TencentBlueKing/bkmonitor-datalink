@@ -29,7 +29,7 @@ func TestHandleProxyPreservesQueryLimitCode(t *testing.T) {
 
 	limitPath := "/test/proxy-limit-code"
 	metadata.AddHandler(limitPath, func(c *gin.Context) {
-		c.Set(ContextKeyResponseError, metadata.NewQueryLimitError("max_condition_values", "too many condition values"))
+		c.Set(ContextKeyResponseError, metadata.NewQueryLimitError("query_list_limit", "too many query lists"))
 	})
 
 	w := httptest.NewRecorder()
@@ -46,7 +46,7 @@ func TestHandleProxyPreservesQueryLimitCode(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 	require.False(t, body.Result)
 	require.Equal(t, metadata.CodeQueryLimitExceeded, body.Code)
-	require.Contains(t, body.Message, "too many condition values")
+	require.Contains(t, body.Message, "too many query lists")
 
 	// 常规错误仍省略 code 字段以保持向后兼容。
 	plainPath := "/test/proxy-plain-error"
@@ -62,7 +62,7 @@ func TestHandleProxyPreservesQueryLimitCode(t *testing.T) {
 	require.NotContains(t, w2.Body.String(), `"code"`)
 }
 
-func TestHandleProxyPreservesLargePayloadAndTruncatesLog(t *testing.T) {
+func TestHandleProxyPreservesLargePayload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	// 超过 4 MiB 的代理载荷（如关系查询 16 MiB 契约范围）不应被外层代理拦截。
@@ -85,8 +85,4 @@ func TestHandleProxyPreservesLargePayloadAndTruncatesLog(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, len(largeInner), receivedLen)
-
-	// 代理调试日志仍受截断上限保护。
-	truncated := truncateProxyLog([]byte("0123456789abcdef"), 8)
-	require.Equal(t, "01234567...(truncated, total=16 bytes)", truncated)
 }

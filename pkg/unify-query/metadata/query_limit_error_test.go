@@ -19,12 +19,12 @@ import (
 
 func TestQueryLimitErrorWrappingAndStatus(t *testing.T) {
 	ctx := InitHashID(context.Background())
-	base := NewQueryLimitError("max_condition_values", "too many values")
+	base := NewQueryLimitError("query_list_limit", "too many values")
 	wrapped := NewMessage(MsgQueryTs, "请求体无效").Error(ctx, base)
 
 	got, ok := IsQueryLimitError(wrapped)
 	require.True(t, ok)
 	require.Equal(t, CodeQueryLimitExceeded, got.Code)
-	require.Equal(t, "max_condition_values", got.Reason)
+	require.Equal(t, "query_list_limit", got.Reason)
 	require.Equal(t, http.StatusBadRequest, FailureStatus(wrapped))
 }

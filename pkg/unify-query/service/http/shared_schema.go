@@ -59,6 +59,8 @@ type sharedEnd struct {
 	Status        *metadata.Status `json:"status,omitempty"`
 	ResultTableID *[]string        `json:"result_table_id,omitempty"`
 	TraceID       string           `json:"trace_id,omitempty"`
+
+	TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 }
 
 type sharedFrame struct {
@@ -199,6 +201,7 @@ func preflightSharedSchema(ctx context.Context, data *PromData) (*sharedSchemaPl
 		seq++
 	}
 	plan.end.IsPartial, plan.end.Status, plan.end.TraceID = data.IsPartial, data.Status, data.TraceID
+	plan.end.TruncatedDimensions = data.TruncatedDimensions
 	if data.includeResultTableID || len(data.ResultTableID) > 0 {
 		ids := nonNilStrings(data.ResultTableID)
 		plan.end.ResultTableID = &ids
@@ -602,6 +605,10 @@ func (c *sharedSizeCounter) end(end sharedEnd) {
 	if end.TraceID != "" {
 		c.add(len(`,"trace_id":`))
 		c.string(end.TraceID)
+	}
+	if len(end.TruncatedDimensions) > 0 {
+		c.add(len(`,"truncated_dimensions":`))
+		c.strings(end.TruncatedDimensions)
 	}
 	c.add(1)
 }

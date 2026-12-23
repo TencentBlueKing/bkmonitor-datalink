@@ -7,27 +7,24 @@
 // an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 // specific language governing permissions and limitations under the License.
 
-package tsdb
+package log
 
 import (
-	"testing"
-
-	"github.com/spf13/viper"
-	"github.com/stretchr/testify/require"
+	"fmt"
+	"unicode/utf8"
 )
 
-func TestVmMaxConditionNumDisabledByDefault(t *testing.T) {
-	prev := VmMaxConditionNum
-	prevViper := viper.Get(VmMaxConditionNumConfigPath)
-	t.Cleanup(func() {
-		VmMaxConditionNum = prev
-		viper.Set(VmMaxConditionNumConfigPath, prevViper)
-	})
+// maxTextBytes 是一段请求或查询文本写进日志和 Span 时保留的字节数。
+const maxTextBytes = 16 * 1024
 
-	viper.Reset()
-	setDefaultConfig()
-	initConfig()
-
-	require.Equal(t, 0, viper.GetInt(VmMaxConditionNumConfigPath))
-	require.Equal(t, 0, VmMaxConditionNum)
+// Truncate 返回写进日志和 Span 的文本：超过上限时只保留前面的部分，不切开多字节字符，并注明原来的字节数。
+func Truncate[T ~string | ~[]byte](text T) string {
+	if len(text) <= maxTextBytes {
+		return string(text)
+	}
+	cut := maxTextBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s...(truncated, total=%d bytes)", string(text[:cut]), len(text))
 }

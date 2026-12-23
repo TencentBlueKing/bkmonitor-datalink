@@ -19,6 +19,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/query"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/systemlabel"
@@ -63,7 +64,7 @@ func HandlerCheckQueryTs(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "check-query-ts")
 	defer span.End(&err)
 
-	queryTs, err := readBoundedQueryTs(ctx, c, rejectTsDBMap, false)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
@@ -75,10 +76,6 @@ func HandlerCheckQueryTs(c *gin.Context) {
 	user := metadata.GetUser(ctx)
 	if user.SpaceUID != "" {
 		queryTs.SpaceUid = user.SpaceUID
-	}
-	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), queryTs); err != nil {
-		resp.failed(ctx, err)
-		return
 	}
 
 	data, routeInfo, err := checkQueryTsData(ctx, queryTs)
@@ -115,7 +112,8 @@ func HandlerCheckQueryPromQL(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "check-query-promql")
 	defer span.End(&err)
 
-	queryPromQL, err := readBoundedQueryPromQL(ctx, c)
+	queryPromQL := &structured.QueryPromQL{}
+	err = json.NewDecoder(c.Request.Body).Decode(queryPromQL)
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgParserPromQL,
@@ -133,10 +131,6 @@ func HandlerCheckQueryPromQL(c *gin.Context) {
 	user := metadata.GetUser(ctx)
 	if user.SpaceUID != "" {
 		queryTs.SpaceUid = user.SpaceUID
-	}
-	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), queryTs); err != nil {
-		resp.failed(ctx, err)
-		return
 	}
 
 	data, routeInfo, err := checkQueryTsData(ctx, queryTs)

@@ -42,8 +42,6 @@ func setDefaultConfig() {
 	// victoriaMetrics 配置
 	viper.SetDefault(VmTimeoutConfigPath, "30s")
 	viper.SetDefault(VmContentTypeConfigPath, "application/json")
-	// 默认 0 关闭硬拒绝，避免升级后在未校准分布的缺省环境误伤存量查询；需要防护时按环境显式配置正值开启。
-	viper.SetDefault(VmMaxConditionNumConfigPath, 0)
 
 	// vm 支持 influxdb 的查询配置
 	viper.SetDefault(VmInfluxCompatibleConfigPath, true)
@@ -79,7 +77,6 @@ func initConfig() {
 	// victoriaMetrics 配置
 	VmTimeout = viper.GetDuration(VmTimeoutConfigPath)
 	VmContentType = viper.GetString(VmContentTypeConfigPath)
-	VmMaxConditionNum = viper.GetInt(VmMaxConditionNumConfigPath)
 
 	VmInfluxCompatible = viper.GetBool(VmInfluxCompatibleConfigPath)
 	VmUseNativeOr = viper.GetBool(VmUseNativeOrConfigPath)

@@ -90,14 +90,4 @@ func TestInstanceMaxConditionNumGuardrail(t *testing.T) {
 	_, ok = metadata.IsQueryLimitError(err)
 	require.True(t, ok)
 	require.Equal(t, 0, fakeCurl.calls)
-
-	// 通过 featureFlag 豁免指定空间后应放行
-	prevBypass := checkVMGuardrailBypass
-	checkVMGuardrailBypass = func(context.Context) bool { return true }
-	defer func() {
-		checkVMGuardrailBypass = prevBypass
-	}()
-
-	err = inst.checkConditionNumLimit(ctx, 3)
-	require.NoError(t, err)
 }

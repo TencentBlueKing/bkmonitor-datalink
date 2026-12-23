@@ -17,7 +17,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/featureFlag"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
@@ -35,8 +34,6 @@ const (
 	DefaultQueryGuardrailMaxConditionValues = 0
 	DefaultQueryGuardrailMaxLogBytes        = 16 * 1024
 )
-
-var checkQueryGuardrailBypass = featureFlag.GetQueryGuardrailBypassFeatureFlag
 
 type queryGuardrailSettings struct {
 	maxBodyBytes       int
@@ -74,7 +71,7 @@ func requestAPIPath(c *gin.Context) string {
 }
 
 // readBoundedRequestBody 读取 HTTP 请求体，记录请求体字节画像并执行物理上限护栏。
-// 命中上限且未通过 featureFlag 豁免时直接返回 QueryLimitError；若已豁免则继续读完剩余字节。
+// 超过上限时返回 QueryLimitError。
 func readBoundedRequestBody(ctx context.Context, c *gin.Context) ([]byte, error) {
 	if c == nil || c.Request == nil || c.Request.Body == nil {
 		return nil, io.EOF
@@ -98,15 +95,6 @@ func readBoundedRequestBody(ctx context.Context, c *gin.Context) ([]byte, error)
 		return nil, err
 	}
 	if int64(len(raw)) > limit {
-		if checkQueryGuardrailBypass(ctx) {
-			rest, restErr := io.ReadAll(c.Request.Body)
-			if restErr != nil {
-				return nil, restErr
-			}
-			raw = append(raw, rest...)
-			metric.QueryRequestBodyBytesObserve(ctx, apiPath, user.Source, len(raw))
-			return raw, nil
-		}
 		metric.QueryRequestBodyBytesObserve(ctx, apiPath, user.Source, len(raw))
 		metric.QueryGuardrailRejectInc(ctx, apiPath, user.Source, "max_body_bytes")
 		return nil, metadata.NewQueryLimitError(
@@ -209,7 +197,7 @@ func maxConditionValuesInQueryTs(queryTs *structured.QueryTs) (maxCount int, max
 	return maxCount, maxDim
 }
 
-// validateQueryTsGuardrail 记录单条件规模画像并在超限时拦截（支持 featureFlag 豁免）。
+// validateQueryTsGuardrail 记录单条件规模画像并在超限时拦截。
 func validateQueryTsGuardrail(ctx context.Context, apiPath string, queryTs *structured.QueryTs) error {
 	if queryTs == nil {
 		return nil
@@ -220,9 +208,6 @@ func validateQueryTsGuardrail(ctx context.Context, apiPath string, queryTs *stru
 	metric.QueryRequestMaxConditionValuesObserve(ctx, apiPath, user.Source, maxCount)
 
 	if settings.maxConditionValues <= 0 || maxCount <= settings.maxConditionValues {
-		return nil
-	}
-	if checkQueryGuardrailBypass(ctx) {
 		return nil
 	}
 	metric.QueryGuardrailRejectInc(ctx, apiPath, user.Source, "max_condition_values")

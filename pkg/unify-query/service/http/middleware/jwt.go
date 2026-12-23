@@ -168,7 +168,6 @@ func JwtAuthMiddleware(enabled bool, publicKey string, defaultAppCodeSpaces map[
 				c.JSON(http.StatusUnauthorized, res)
 				c.Abort()
 			} else {
-				metadata.SetAuthIdentity(ctx, appCode, payLoad.UserName())
 				metric.JWTRequestInc(ctx, c.Request.URL.Path, appCode, payLoad.UserName(), user.SpaceUID, metric.StatusSuccess)
 				c.Next()
 				return

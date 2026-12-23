@@ -25,7 +25,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/credential"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/curl"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/featureFlag"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb/decoder"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
@@ -147,13 +146,8 @@ func countVmExpandConditions(vmExpand *metadata.VmExpand) int {
 	return total
 }
 
-var checkVMGuardrailBypass = featureFlag.GetQueryGuardrailBypassFeatureFlag
-
 func (i *Instance) checkConditionNumLimit(ctx context.Context, conditionNum int) error {
 	if i.maxConditionNum <= 0 || conditionNum <= i.maxConditionNum {
-		return nil
-	}
-	if checkVMGuardrailBypass(ctx) {
 		return nil
 	}
 	user := metadata.GetUser(ctx)

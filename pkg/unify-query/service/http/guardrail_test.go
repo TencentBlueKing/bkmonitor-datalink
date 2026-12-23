@@ -97,7 +97,7 @@ func TestGuardrailDisabledByDefaultAllowsLargeBodyAndConditions(t *testing.T) {
 	require.NoError(t, validateQueryTsGuardrail(ctx, "/query/ts", queryTs))
 }
 
-func TestReadBoundedRequestBodyAndFeatureFlagBypass(t *testing.T) {
+func TestReadBoundedRequestBodyOverLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	metadata.InitMetadata()
 	withGuardrailSettings(t, queryGuardrailSettings{
@@ -120,13 +120,8 @@ func TestReadBoundedRequestBodyAndFeatureFlagBypass(t *testing.T) {
 	require.Equal(t, metadata.CodeQueryLimitExceeded, limitErr.Code)
 	require.Equal(t, "max_body_bytes", limitErr.Reason)
 
-	// 通过 featureFlag 豁免后应完整读出请求体
-	prevBypass := checkQueryGuardrailBypass
-	checkQueryGuardrailBypass = func(context.Context) bool { return true }
-	defer func() {
-		checkQueryGuardrailBypass = prevBypass
-	}()
-
+	// 恰好等于上限时完整读出请求体
+	payload = payload[:32]
 	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c2.Request = httptest.NewRequest(http.MethodPost, "/query/ts", strings.NewReader(payload))
 	raw, err := readBoundedRequestBody(ctx, c2)

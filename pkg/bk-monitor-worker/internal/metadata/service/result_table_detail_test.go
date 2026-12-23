@@ -11,6 +11,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"testing"
@@ -61,6 +62,8 @@ func setupResultTableDetailMySQL(t *testing.T) *gorm.DB {
 		`CREATE TEMPORARY TABLE metadata_datasourceoption (bk_data_id BIGINT, bk_tenant_id VARCHAR(256), name VARCHAR(128), value TEXT)`,
 		`CREATE TEMPORARY TABLE metadata_esfieldqueryaliasoption (table_id VARCHAR(128), bk_tenant_id VARCHAR(256), field_path VARCHAR(255), query_alias VARCHAR(255), is_deleted BOOLEAN)`,
 		`CREATE TEMPORARY TABLE metadata_esstorage (table_id VARCHAR(128), bk_tenant_id VARCHAR(256), storage_cluster_id INTEGER, source_type VARCHAR(32), index_set VARCHAR(128), origin_table_id VARCHAR(128))`,
+		`CREATE TEMPORARY TABLE metadata_vmresulttableconfig (bk_tenant_id VARCHAR(256), namespace VARCHAR(64), name VARCHAR(64), bkbase_table_id VARCHAR(128))`,
+		`CREATE TEMPORARY TABLE metadata_dorisstoragebindingconfig (id INTEGER AUTO_INCREMENT PRIMARY KEY, table_id VARCHAR(128), bk_tenant_id VARCHAR(256), namespace VARCHAR(64), bkbase_result_table_name VARCHAR(64), status VARCHAR(32), doris_cluster_name VARCHAR(128), physical_tables JSON, analyzed_fields JSON)`,
 		`CREATE TEMPORARY TABLE metadata_dorisstorage (table_id VARCHAR(128), bk_tenant_id VARCHAR(256), storage_cluster_id INTEGER, bkbase_table_id VARCHAR(128), origin_table_id VARCHAR(128), physical_tables JSON)`,
 		`CREATE TEMPORARY TABLE metadata_storageclusterrecord (id INTEGER, table_id VARCHAR(128), bk_tenant_id VARCHAR(256), cluster_id BIGINT, enable_time DATETIME(6), is_deleted BOOLEAN, bkbase_table_id VARCHAR(255) DEFAULT '', physical_tables JSON)`,
 		`CREATE TEMPORARY TABLE metadata_clusterinfo (cluster_id INTEGER, bk_tenant_id VARCHAR(64), cluster_name VARCHAR(128), cluster_type VARCHAR(32))`,
@@ -481,6 +484,57 @@ func TestComposeLogTableIdDetailDorisPhysicalTables(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDorisBindingAnalyzedFields(t *testing.T) {
+	oldKey := cfg.ResultTableDetailKey
+	cfg.ResultTableDetailKey = "test:result_table_detail:doris"
+	t.Cleanup(func() { cfg.ResultTableDetailKey = oldKey })
+	db := setupResultTableDetailMySQL(t)
+	const tenant, entity, virtual = "tenant", "example.logs", "example.view"
+	seedMixedLogRoute(t, db, tenant, entity, models.StorageTypeDoris)
+	insertResultTable(t, db, virtual, tenant, models.StorageTypeDoris, nil, "")
+	insertDorisStorage(t, db, virtual, tenant, 2, "", entity)
+	execResultTableDetailSQL(t, db, `UPDATE metadata_dorisstorage SET physical_tables = ? WHERE table_id = ?`, `{"main":"db.current"}`, entity)
+	execResultTableDetailSQL(t, db, `UPDATE metadata_storageclusterrecord SET physical_tables = ? WHERE id = 10`, `{"main":"db.old"}`)
+	execResultTableDetailSQL(t, db, `UPDATE metadata_storageclusterrecord SET bkbase_table_id = 'previous_rt' WHERE id = 10`)
+	execResultTableDetailSQL(t, db, `INSERT INTO metadata_vmresulttableconfig VALUES
+		('tenant','logs','current','mixed_doris_table'), ('tenant','logs','old','previous_rt'),
+		('other','logs','current','mixed_doris_table')`)
+	execResultTableDetailSQL(t, db, `INSERT INTO metadata_dorisstoragebindingconfig VALUES
+		(NULL,'example.logs','tenant','logs','current','Ok','doris-prod','{"main":"db.current"}','["body"]'),
+		(NULL,'example.logs','tenant','logs','old','Ok','doris-prod','{"main":"db.old"}','["title"]'),
+		(NULL,'example.logs','other','logs','current','Ok','doris-prod','{"main":"db.current"}','["other"]'),
+		(NULL,'example.logs','tenant','logs','old','Ok','other','{"main":"db.old"}','["other"]'),
+		(NULL,'example.logs','tenant','logs','old','Ok','doris-prod','{"main":"db.current"}','["other"]'),
+		(NULL,'example.logs','tenant','logs','current','Terminated','doris-prod','{"main":"db.current"}','["other"]')`)
+
+	setupStorageRedisForTest(t)
+	setMultiTenantModeForTest(t, true)
+	client := redis.GetStorageRedisInstance()
+	readDetail := func(id string) map[string]any {
+		t.Helper()
+		var detail map[string]any
+		require.NoError(t, json.Unmarshal([]byte(client.HGet(cfg.ResultTableDetailKey, id+"|"+tenant)), &detail))
+		return detail
+	}
+	pusher := NewSpacePusher()
+	require.NoError(t, pusher.PushTableIdDetail(tenant, []string{entity, virtual}, false))
+	for _, id := range []string{entity, virtual} {
+		detail := readDetail(id)
+		assert.Equal(t, map[string]any{
+			"main": map[string]any{"database": "db", "table": "current", "analyzed_fields": []any{"body"}},
+		}, detail["physical_tables"])
+		history := detail["storage_cluster_records"].([]any)
+		assert.NotContains(t, history[0], "physical_tables")
+		assert.Equal(t, map[string]any{
+			"main": map[string]any{"database": "db", "table": "old", "analyzed_fields": []any{"title"}},
+		}, history[1].(map[string]any)["physical_tables"])
+	}
+	execResultTableDetailSQL(t, db, `INSERT INTO metadata_dorisstoragebindingconfig VALUES
+		(NULL,'example.logs','tenant','logs','current','Ok','doris-prod','{"main":"db.current"}','[]')`)
+	require.NoError(t, pusher.PushTableIdDetail(tenant, []string{virtual}, false))
+	assert.Equal(t, map[string]any{"main": "db.current"}, readDetail(virtual)["physical_tables"])
 }
 
 func TestComposeLogTableIdDetailDorisPhysicalTablesFollowCurrentStorage(t *testing.T) {

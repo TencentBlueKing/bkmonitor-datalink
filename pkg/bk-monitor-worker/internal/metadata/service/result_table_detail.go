@@ -545,7 +545,77 @@ func (s *SpacePusher) composeLogTableIdDetail(
 		}
 	}
 
+	if err := appendDorisAnalyzedFields(db, bkTenantId, result, recordSourceTableID); err != nil {
+		return nil, nil, err
+	}
 	return result, claimed, nil
+}
+
+// 虚拟表使用实体表的 Binding，当前及历史分段按各自的集群和物理表匹配。
+func appendDorisAnalyzedFields(db *gorm.DB, tenant string, details map[string]map[string]any, sources map[string]string) error {
+	type routeKey struct{ tableID, cluster, rt, main string }
+	routes := make(map[routeKey][]map[string]any)
+	var tableIDs []string
+	for id, detail := range details {
+		history := detail["storage_cluster_records"].([]map[string]any)
+		for _, route := range append(history, detail) {
+			tables, _ := route["physical_tables"].(map[string]string)
+			if main := tables["main"]; main != "" {
+				key := routeKey{sources[id], route["cluster_name"].(string), route["db"].(string), main}
+				routes[key] = append(routes[key], route)
+				tableIDs = append(tableIDs, sources[id])
+			}
+		}
+	}
+	if len(routes) == 0 {
+		return nil
+	}
+
+	var bindings []struct {
+		TableID          string
+		BkbaseTableID    string
+		DorisClusterName string
+		PhysicalTables   json.RawMessage
+		AnalyzedFields   json.RawMessage
+	}
+	if err := db.Table("metadata_dorisstoragebindingconfig AS b").
+		Select("b.table_id, b.doris_cluster_name, rt.bkbase_table_id, b.physical_tables, b.analyzed_fields").
+		Joins("JOIN metadata_vmresulttableconfig AS rt ON rt.bk_tenant_id = b.bk_tenant_id AND rt.namespace = b.namespace AND rt.name = b.bkbase_result_table_name").
+		Where("b.bk_tenant_id = ? AND b.table_id IN (?) AND b.status = ?", tenant, uniqueSortedTableIDs(tableIDs), "Ok").
+		Order("b.id DESC").
+		Scan(&bindings).Error; err != nil {
+		return err
+	}
+	for _, binding := range bindings {
+		main := parseDorisPhysicalTables(binding.TableID, binding.PhysicalTables)["main"]
+		key := routeKey{binding.TableID, binding.DorisClusterName, binding.BkbaseTableID, main}
+		matched := routes[key]
+		if len(matched) == 0 {
+			continue
+		}
+		// 只采用最新就绪的 Binding，空列表表示已经取消分词。
+		delete(routes, key)
+		var fields []string
+		if err := json.Unmarshal(binding.AnalyzedFields, &fields); err != nil {
+			return err
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		database, table, _ := strings.Cut(main, ".")
+		if database == "" || table == "" {
+			continue
+		}
+		for _, route := range matched {
+			tables := make(map[string]any)
+			for role, name := range route["physical_tables"].(map[string]string) {
+				tables[role] = name
+			}
+			tables["main"] = map[string]any{"database": database, "table": table, "analyzed_fields": fields}
+			route["physical_tables"] = tables
+		}
+	}
+	return nil
 }
 
 // writeTableIdDetail 集中处理 key 规范化、租户后缀、稳定 JSON 编码和批量 compare/publish。

@@ -41,7 +41,8 @@ func MetaData(p *Params) gin.HandlerFunc {
 			err error
 		)
 
-		ctx = metadata.InitHashID(ctx)
+		// 请求的用户、查询引用、状态等跟着请求留到结束：进程级缓存会过期，过期后读到的是空值。
+		ctx = metadata.WithQueryMetadata(metadata.InitHashID(ctx))
 		// Older callers may still send a signature. Discard it before tracing headers.
 		c.Request.Header.Del("X-Bk-Query-Signature")
 		ctx = bkapi.WithQueryUser(ctx, tenantID, spaceUID, skipSpace, c.Request.Header.Get(metadata.QueryUsernameHeader))

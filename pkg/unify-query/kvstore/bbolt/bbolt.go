@@ -171,7 +171,9 @@ func (c *Client) Delete(key []byte) error {
 
 // BatchWrite batch write key value pairs
 func (c *Client) BatchWrite(keys [][]byte, vals [][]byte) error {
-	err := c.DB.Batch(func(tx *bolt.Tx) error {
+	// Not DB.Batch: it waits up to 10 ms for other goroutines to join the transaction. One call here is already a
+	// whole batch, and callers write one at a time under the router lock, so nobody ever joins.
+	err := c.DB.Update(func(tx *bolt.Tx) error {
 		// check bucket
 		b := tx.Bucket(c.BucketName)
 		if b == nil {

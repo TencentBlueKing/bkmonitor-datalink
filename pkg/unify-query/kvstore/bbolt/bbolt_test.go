@@ -14,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func NewTestClient(t *testing.T) (*Client, func(), error) {
@@ -144,6 +146,26 @@ func TestClientBatchPutAndGetAll(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatalf("unable to close database %s: %v", path, err)
 	}
+}
+
+// One call is already a whole batch: it must be written at once, however long bbolt would wait for others to join.
+func TestClientBatchWriteDoesNotWaitForOtherWriters(t *testing.T) {
+	c, closeFn, err := NewTestClient(t)
+	require.NoError(t, err)
+	defer closeFn()
+	c.DB.MaxBatchDelay = time.Minute
+
+	done := make(chan error, 1)
+	go func() { done <- c.BatchWrite([][]byte{[]byte("key")}, [][]byte{[]byte("val")}) }()
+	select {
+	case err = <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("BatchWrite is waiting for other writers")
+	}
+	val, err := c.Get([]byte("key"))
+	require.NoError(t, err)
+	require.Equal(t, "val", string(val))
 }
 
 func newTmpFile() (string, string, error) {

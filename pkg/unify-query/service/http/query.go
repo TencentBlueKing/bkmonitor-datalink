@@ -784,6 +784,7 @@ func queryReferenceWithPromEngine(ctx context.Context, queryTs *structured.Query
 		}
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)
+		resp.TruncatedDimensions = metadata.GetTruncatedDimensions(ctx)
 		if resp.Status != nil && resp.Status.Code == metadata.QueryTsPartial {
 			resp.IsPartial = true
 		}
@@ -1083,6 +1084,7 @@ func queryTsWithPromEngine(ctx context.Context, query *structured.QueryTs) (any,
 	defer func() {
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)
+		resp.TruncatedDimensions = metadata.GetTruncatedDimensions(ctx)
 		if resp.Status != nil && resp.Status.Code == metadata.QueryTsPartial {
 			resp.IsPartial = true
 		}

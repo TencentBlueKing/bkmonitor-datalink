@@ -598,8 +598,23 @@ func (i *Instance) queryWithAgg(ctx context.Context, qo *queryOption, fact *Form
 
 	span.Set("time-series-length", len(qr.Timeseries))
 	recordPartialShardResult(ctx, sr)
+	i.recordTruncatedDimensions(ctx, qo.query, fact)
 
 	return fact.averageParts.SeriesSet(qr)
+}
+
+// recordTruncatedDimensions 记录因超出单次查询上限而没有返回全部分组的维度。
+// 调用方自己要求了更小的 size 时，只返回前几组是它要的结果，不记录。
+func (i *Instance) recordTruncatedDimensions(ctx context.Context, query *metadata.Query, fact *FormatFactory) {
+	if len(fact.omittedDocCounts) == 0 || (query.Size > 0 && query.Size < i.maxSize) {
+		return
+	}
+	decode := metadata.GetFieldFormat(ctx).DecodeFunc()
+	omitted := make(map[string]int64, len(fact.omittedDocCounts))
+	for requested, count := range fact.omittedDocCounts {
+		omitted[decode(requested)] += count
+	}
+	metadata.AddTruncatedDimensions(ctx, omitted)
 }
 
 func (i *Instance) getAlias(ctx context.Context, query *metadata.Query, start, end time.Time) ([]string, error) {

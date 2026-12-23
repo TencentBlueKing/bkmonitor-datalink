@@ -237,6 +237,19 @@ BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提�
 | `trace_id` | string | 链路追踪 ID |
 | `is_partial` | bool | 是否为部分成功 |
 | `result_table_id` | string[] | 本次请求实际检索的结果表 ID 列表；成功响应默认返回，无可检索结果表时为空数组 |
+| `truncated_dimensions` | object[] | 分组没有全部返回的维度，没有截断时不返回该字段，见下 |
+
+`truncated_dimensions` 说明 ES 查询里哪些维度的分组超出了单次查询上限（配置项 `elasticsearch.max_size`），排在上限之后的分组没有返回：
+
+```json
+"truncated_dimensions": [{"dimension": "host", "omitted_doc_count": 1024}]
+```
+
+- `dimension` 是请求里写的维度名。
+- `omitted_doc_count` 是没有返回的分组里的文档数，不是分组数。同一维度在多个父分组下被截断、或一次请求有多路查询被截断时累加，同一份数据被查两次就计两次。
+- 已返回的分组和数值不受影响，所以不改变 `status` 和 `is_partial`。
+- 请求自己指定了小于上限的返回条数时，只返回前几组是请求的结果，不返回该字段。
+- `named_outputs/v1` 响应在 `outputs[]` 的各输出里返回，顶层不返回。
 
 #### `named_outputs/v1` 命名多输出
 

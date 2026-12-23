@@ -52,6 +52,9 @@ type aggFormat struct {
 
 	timeFormat func(i int64) int64
 
+	// omittedDocCounts 按请求的维度名累加各层 terms 聚合没有返回的文档数，没有截断时为 nil
+	omittedDocCounts map[string]int64
+
 	dims  []string
 	item  item
 	items items
@@ -130,6 +133,12 @@ func (a *aggFormat) ts(idx int, data elastic.Aggregations) error {
 		switch info := a.aggInfoList[idx].(type) {
 		case TermAgg:
 			if bucketRangeItems, ok := data.Range(info.Name); ok {
+				if bucketRangeItems.SumOfOtherDocCount > 0 {
+					if a.omittedDocCounts == nil {
+						a.omittedDocCounts = make(map[string]int64)
+					}
+					a.omittedDocCounts[info.Requested] += bucketRangeItems.SumOfOtherDocCount
+				}
 				if len(bucketRangeItems.Buckets) == 0 {
 					return nil
 				}

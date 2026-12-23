@@ -18,6 +18,8 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
@@ -190,9 +192,21 @@ func TestDirectIndexQueryCancellation(t *testing.T) {
 	m.ExpectExec("SET").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectQuery("DESC").WillReturnRows(sqlmock.NewRows([]string{"Field", "Type"}).AddRow("body", "TEXT"))
 	m.ExpectQuery("SHOW INDEX").WillDelayFor(time.Second).WillReturnRows(sqlmock.NewRows([]string{"Properties"}))
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { require.NoError(t, provider.Shutdown(context.Background())) }()
+	ctx, span := provider.Tracer("test").Start(context.Background(), "describe")
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
 	_, err = (&Client{db: db}).query(ctx, "DESC t")
+	span.End()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Len(t, recorder.Ended(), 1)
+	var keys []string
+	for _, attr := range recorder.Ended()[0].Attributes() {
+		keys = append(keys, string(attr.Key))
+	}
+	require.Contains(t, keys, "doris-index-duration-ms")
+	require.NotContains(t, keys, "doris-index-fallback")
 	require.NoError(t, m.ExpectationsWereMet())
 }

@@ -123,13 +123,13 @@ func (c *Client) query(ctx context.Context, statement string) (*bksql.QuerySyncR
 		fields, err := indexAnalyzedFields(ctx, conn, tableName)
 		span := trace.SpanFromContext(ctx)
 		span.Set("doris-index-duration-ms", float64(time.Since(indexStart))/float64(time.Millisecond))
-		span.Set("doris-index-fallback", err != nil)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			fields = c.tables[tableName].AnalyzedFields
 		}
+		span.Set("doris-index-fallback", err != nil)
 		for _, row := range data.List {
 			field, _ := row["Field"].(string)
 			row["Analyzed"] = strconv.FormatBool(slices.Contains(fields, field))

@@ -73,6 +73,8 @@ func (m *MetricProcessor) findSpanMetric(
 	var discoverSpanIds []string
 	flowMetricCount := make(map[string]int)
 	flowMetricRecordMapping := make(map[string]*storage.FlowMetricRecordStats)
+	// A span with both a component and a peer service is a call to each.
+	componentCalls, customServiceCalls := make(countedCalls), make(countedCalls)
 	for _, span := range fullTreeGraph.StandardSpans() {
 		if !span.IsFromHistory() {
 			// RELATION: apm_service_with_apm_service_instance_relation
@@ -139,10 +141,10 @@ func (m *MetricProcessor) findSpanMetric(
 			}
 		}
 
-		discoverComponentSpanIds, discoverComponentLabels := m.findComponentFlowAndRelationMetric(span, flowMetricRecordMapping, flowMetricCount, metricCount, componentLabels)
+		discoverComponentSpanIds, discoverComponentLabels := m.findComponentFlowAndRelationMetric(span, componentCalls, flowMetricRecordMapping, flowMetricCount, metricCount, componentLabels)
 		componentLabels = discoverComponentLabels
 		discoverSpanIds = append(discoverSpanIds, discoverComponentSpanIds...)
-		discoverSpanIds = append(discoverSpanIds, m.findCustomServiceFlowMetric(span, flowMetricRecordMapping, flowMetricCount)...)
+		discoverSpanIds = append(discoverSpanIds, m.findCustomServiceFlowMetric(span, customServiceCalls, flowMetricRecordMapping, flowMetricCount)...)
 	}
 
 	labels = append(labels, componentLabels...)
@@ -165,6 +167,7 @@ func (m *MetricProcessor) findParentChildAndAloneFlowMetric(
 	metricCount := make(map[string]int)
 	relationLabels := make([]string, 0)
 	relationMetricCount := make(map[string]int)
+	calls := make(countedCalls)
 
 	parentChildPairs, aloneNodes := fullTreeGraph.FindDirectParentChildParisAndAloneNodes(CallerKinds, CalleeKinds)
 	for _, pairs := range parentChildPairs {
@@ -229,6 +232,7 @@ func (m *MetricProcessor) findParentChildAndAloneFlowMetric(
 				",",
 			)
 			m.addToStats(labelKey, duration, metricRecordMapping)
+			calls.add(metricRecordMapping[labelKey], pairs[0].StandardSpan, pairs[1].StandardSpan)
 			metricCount[storage.ApmServiceFlow]++
 		}
 
@@ -489,6 +493,7 @@ func (m *MetricProcessor) findParentChildAndAloneFlowMetric(
 				",",
 			)
 			m.addToStats(labelKey, aloneNode.Elapsed(), metricRecordMapping)
+			calls.add(metricRecordMapping[labelKey], aloneNode.StandardSpan)
 			metricCount[storage.ApmServiceFlow]++
 			continue
 		}
@@ -518,6 +523,7 @@ func (m *MetricProcessor) findParentChildAndAloneFlowMetric(
 				",",
 			)
 			m.addToStats(labelKey, aloneNode.Elapsed(), metricRecordMapping)
+			calls.add(metricRecordMapping[labelKey], aloneNode.StandardSpan)
 			metricCount[storage.ApmServiceFlow]++
 			continue
 		}
@@ -637,6 +643,7 @@ func (m *MetricProcessor) getOppositeSpanKind(kind int) int {
 
 func (m *MetricProcessor) findComponentFlowAndRelationMetric(
 	span StandardSpan,
+	calls countedCalls,
 	flowMetricRecordMapping map[string]*storage.FlowMetricRecordStats,
 	flowMetricCount map[string]int,
 	metricCount map[string]int,
@@ -681,6 +688,7 @@ func (m *MetricProcessor) findComponentFlowAndRelationMetric(
 			",",
 		)
 		m.addToStats(dbFlowLabelKey, span.Elapsed(), flowMetricRecordMapping)
+		calls.add(flowMetricRecordMapping[dbFlowLabelKey], span)
 		flowMetricCount[storage.ApmServiceFlow]++
 
 		labels = m.findComponentInstanceRelation(storage.CategoryDb, componentName, span, metricCount, labels)
@@ -716,6 +724,7 @@ func (m *MetricProcessor) findComponentFlowAndRelationMetric(
 				",",
 			)
 			m.addToStats(messageCalleeFlowLabelKey, span.Elapsed(), flowMetricRecordMapping)
+			calls.add(flowMetricRecordMapping[messageCalleeFlowLabelKey], span)
 			flowMetricCount[storage.ApmServiceFlow]++
 			labels = m.findComponentInstanceRelation(storage.CategoryMessaging, componentName, span, metricCount, labels)
 			return discoverSpanIds, labels
@@ -750,6 +759,7 @@ func (m *MetricProcessor) findComponentFlowAndRelationMetric(
 			// and does not include the subsequent processing time of the message,
 			// so we get the elapsedTime
 			m.addToStats(messageCallerFlowLabelKey, span.Elapsed(), flowMetricRecordMapping)
+			calls.add(flowMetricRecordMapping[messageCallerFlowLabelKey], span)
 			flowMetricCount[storage.ApmServiceFlow]++
 			labels = m.findComponentInstanceRelation(storage.CategoryMessaging, componentName, span, metricCount, labels)
 			return discoverSpanIds, labels
@@ -811,6 +821,7 @@ func (m *MetricProcessor) findComponentInstanceRelation(
 
 func (m *MetricProcessor) findCustomServiceFlowMetric(
 	span StandardSpan,
+	calls countedCalls,
 	metricRecordMapping map[string]*storage.FlowMetricRecordStats,
 	metricCount map[string]int,
 ) (discoverSpanIds []string) {
@@ -873,6 +884,7 @@ func (m *MetricProcessor) findCustomServiceFlowMetric(
 		",",
 	)
 	m.addToStats(customServiceLabelKey, span.Elapsed(), metricRecordMapping)
+	calls.add(metricRecordMapping[customServiceLabelKey], span)
 	metricCount[storage.ApmServiceFlow]++
 	discoverSpanIds = append(discoverSpanIds, span.SpanId)
 	return discoverSpanIds
@@ -897,6 +909,33 @@ func (m *MetricProcessor) addToStats(labelKey string, duration int, metricRecord
 	} else {
 		c.DurationValues = append(c.DurationValues, float64(duration))
 	}
+}
+
+// countedCalls are the calls of a trace that were counted, by the spans of their two ends.
+// When later spans of a trace arrive, the spans stored so far are added to the graph again: those counted before, and
+// those that just arrived a second time. A call of which one end arrives after the other was counted is counted with an
+// unknown service at that end first, then with the service it is.
+type countedCalls map[[2]string]struct{}
+
+// add counts the call that these spans, the caller first, are the two ends or the only known end of, in the minute it
+// started. It does not if neither arrived since the last time.
+func (c countedCalls) add(stats *storage.FlowMetricRecordStats, spans ...StandardSpan) {
+	var key [2]string
+	arrived := false
+	for i := range spans {
+		key[i] = spans[i].SpanId
+		arrived = arrived || !spans[i].IsFromHistory()
+	}
+	if _, ok := c[key]; ok || !arrived {
+		return
+	}
+	c[key] = struct{}{}
+
+	if stats.CallCounts == nil {
+		stats.CallCounts = make(map[int64]int)
+	}
+	// unit: μs
+	stats.CallCounts[int64(spans[0].StartTime)/6e7*60]++
 }
 
 // refreshCustomService refresh custom service config from db, expire in 10min.

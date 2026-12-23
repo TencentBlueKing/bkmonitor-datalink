@@ -140,7 +140,8 @@ func TestReferenceEventESPartialAverageAcrossRoutes(t *testing.T) {
 			}
 			assert.EqualValues(t, 1, calls[1].Load())
 			if !tc.enabled && tc.partialOld && tc.partialNew {
-				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				// 两路都因节点断连缺分片，是存储后端的失败。
+				require.Equal(t, http.StatusBadGateway, recorder.Code, recorder.Body.String())
 				return
 			}
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())

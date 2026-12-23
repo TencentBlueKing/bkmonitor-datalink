@@ -26,6 +26,8 @@ query:
 
 该开关同时控制普通汇总与 Counter 增量汇总。不影响显式指定表的直接访问。已有自动分流的环境升级时，如需保留原行为，请设置 `query.flags.metric_rollup_query: true`，再按请求关闭进行对照。
 
+注册候选不会自动打开查询开关。调用方可以在预计算运行一周并完成对账后再开启，无需更改路由。候选中的 `retention_days` 来自 Doris 表的静态保留天数，UQ 按 UTC+8 日分区判断历史范围。已命中 Doris 的查询即使返回空数据或报错，也不会重新查询 VM。
+
 ## Doris 后端选择
 
 选中 Doris 表后，`doris_direct_query` 独立决定查询后端。

@@ -86,7 +86,9 @@ func TestKeyBase64(t *testing.T) {
 func TestNormalBloom(t *testing.T) {
 	var blooms []boom.Filter
 
-	sbf := boom.NewBloomFilter(uint(10000000000), 0.01)
+	// Each wrapper resets the filter as soon as it is made. For ten billion keys that is another 12 GB, and all of
+	// it is written when the collector has just freed the last one.
+	sbf := boom.NewBloomFilter(10000, 0.01)
 	bloom1 := newBloomClient(sbf, func() { sbf.Reset() }, BloomOptions{})
 	bloom2 := newBloomClient(sbf, func() { sbf.Reset() }, BloomOptions{})
 	blooms = append(blooms, bloom1)

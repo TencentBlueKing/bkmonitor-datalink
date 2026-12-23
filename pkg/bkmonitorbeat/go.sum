@@ -10,8 +10,6 @@ github.com/TencentBlueKing/beats v7.1.61-bk+incompatible h1:Ftv3moGyR9ncN3Hy0Y5M
 github.com/TencentBlueKing/beats v7.1.61-bk+incompatible/go.mod h1:ZMsX71rXxEo52YtXTamkUBNY4BmgxFY1NSZL1l1dNts=
 github.com/TencentBlueKing/bk-gse-sdk/go v0.0.3 h1:qR2sSybI2Sx/AFdje+L03mHIYlNvQ5Lqwx6+aEdCmXA=
 github.com/TencentBlueKing/bk-gse-sdk/go v0.0.3/go.mod h1:ocsvsjRwMLhVJlfty5Xwuywg8z6o1lfvzXgll9IlDS0=
-github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.4.0-rc.1 h1:Qat0qQx29h1sLUKWHugSzJevrHU6z3wNKLrCl4Be/IA=
-github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.4.0-rc.1/go.mod h1:GHkb8EqJzcFHsZ4i2nI+ZNFvxv0oRbMsI/0me0Djstg=
 github.com/TencentBlueKing/gopsutil/v3 v3.26.9-bk h1:2sRH6VsfUTszP4+o1IaMJTx4wstTUI8r2AGrtm7QUp4=
 github.com/TencentBlueKing/gopsutil/v3 v3.26.9-bk/go.mod h1:7hmCaBn+2ZwaZOr6jmPBZDfawwMGuo1id3C6aM8EDqQ=
 github.com/TencentBlueKing/gosnmp v1.30.0-bk h1:BgXW4Vm1fr90L70lPKU+K+N3ckaz10o5a3uNDZ0yWHQ=

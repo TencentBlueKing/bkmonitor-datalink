@@ -23,7 +23,6 @@ import (
 
 	elastic "github.com/olivere/elastic/v7"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 )
@@ -230,7 +229,6 @@ func newRawFormatFactory(
 	fieldMap metadata.FieldsMap,
 ) *FormatFactory {
 	unit := metadata.GetQueryParams(ctx).TimeUnit
-	labelMap := function.LabelMap(ctx, rawQuery)
 	reverseAlias := make(map[string]string, len(rawQuery.FieldAlias))
 	for alias, original := range rawQuery.FieldAlias {
 		reverseAlias[original] = alias
@@ -257,8 +255,7 @@ func newRawFormatFactory(
 		WithIsReference(metadata.GetQueryParams(ctx).IsReference).
 		WithQuery(rawQuery.Field, rawQuery.TimeField, qo.start, qo.end, unit, rawQuery.Size).
 		WithFieldMap(cloneFieldsMap(fieldMap)).
-		WithOrders(append(metadata.Orders(nil), rawQuery.Orders...)).
-		WithIncludeValues(labelMap)
+		WithOrders(append(metadata.Orders(nil), rawQuery.Orders...))
 }
 
 func marshalSearchSource(source *elastic.SearchSource) (string, error) {

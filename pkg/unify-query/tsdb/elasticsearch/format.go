@@ -21,6 +21,7 @@ import (
 	elastic "github.com/olivere/elastic/v7"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
+	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/esquery"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/esregexpcompat"
@@ -186,7 +187,7 @@ type FormatFactory struct {
 	isReference                   bool
 	explicitDateHistogramInterval bool
 
-	labelMap map[string][]function.LabelMapValue
+	includeValues map[string][]string
 }
 
 func NewFormatFactory(ctx context.Context) *FormatFactory {
@@ -216,23 +217,27 @@ func (f *FormatFactory) WithExplicitDateHistogramInterval(supported bool) *Forma
 	return f
 }
 
-func (f *FormatFactory) WithIncludeValues(labelMap map[string][]function.LabelMapValue) *FormatFactory {
-	if labelMap == nil {
-		return f
-	}
-
-	var newLabelMap map[string][]function.LabelMapValue
-	if f.decode == nil {
-		newLabelMap = labelMap
-	} else {
-		newLabelMap = make(map[string][]function.LabelMapValue, len(labelMap))
-		for k, v := range labelMap {
-			newLabelMap[f.decode(k)] = v
-		}
-	}
-
-	f.labelMap = newLabelMap
+// WithIncludeValues 设置各字段分组时只保留的取值，见 function.IncludeValues。
+func (f *FormatFactory) WithIncludeValues(values map[string][]string) *FormatFactory {
+	f.includeValues = values
 	return f
+}
+
+// includesByValue 表示 include 里写条件的取值能对上字段的分组名。
+// 分词和归一化会改写取值，日期、浮点、IP 的条件可以命中写法不同的值（当天、最接近的浮点数、网段）：
+// ES 查询时按这些规则匹配，include 只按原样比较。各索引类型不同时只留下其中一种，看不出另一种，也不算。
+func (f *FormatFactory) includesByValue(field string) bool {
+	option, ok := f.fieldsMap[field]
+	if !ok {
+		return true
+	}
+	switch option.FieldType {
+	case KeyWord, "wildcard", "byte", "short", Integer, Long, "boolean":
+	default:
+		return false
+	}
+	_, someNormalized := option.WildcardIndexGroups[metadata.WildcardFieldNormalization]
+	return !option.HasMixedTypes && option.WildcardCase != metadata.WildcardFieldNormalization && !someNormalized
 }
 
 func (f *FormatFactory) WithIsReference(isReference bool) *FormatFactory {
@@ -878,20 +883,8 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 			if f.size > 0 {
 				curAgg = curAgg.Size(f.size)
 			}
-			fieldLabelValues, ok := f.labelMap[info.Name]
-			if ok && len(fieldLabelValues) > 0 {
-				var filteredFieldLabelValues []any
-				for _, labelMapValue := range fieldLabelValues {
-					// 只有为非空的值并且操作符为等于时才添加到include子句
-					value := labelMapValue.Value
-					operator := labelMapValue.Operator
-					if value != "" && operator == metadata.ConditionEqual {
-						filteredFieldLabelValues = append(filteredFieldLabelValues, value)
-					}
-				}
-				if len(filteredFieldLabelValues) > 0 {
-					curAgg = curAgg.IncludeValues(filteredFieldLabelValues...)
-				}
+			if values := f.includeValues[info.Name]; len(values) > 0 && f.includesByValue(info.Name) {
+				curAgg = curAgg.IncludeValues(lo.ToAnySlice(values)...)
 			}
 
 			for _, order := range info.Orders {

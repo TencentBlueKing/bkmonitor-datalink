@@ -959,6 +959,19 @@ func newSeriesFormatFactory(
 	for k, v := range query.FieldAlias {
 		reverseAlias[v] = k
 	}
+	decode := func(s string) string {
+		ns := s
+		// 格式转换
+		if decodeFunc != nil {
+			ns = decodeFunc(ns)
+		}
+
+		// 别名替换
+		if alias, ok := query.FieldAlias[ns]; ok {
+			ns = alias
+		}
+		return ns
+	}
 
 	return NewFormatFactory(ctx).
 		WithTransform(func(s string) string {
@@ -973,20 +986,7 @@ func newSeriesFormatFactory(
 				ns = encodeFunc(ns)
 			}
 			return ns
-		}, func(s string) string {
-			ns := s
-			// 格式转换
-			if decodeFunc != nil {
-				ns = decodeFunc(ns)
-			}
-
-			// 别名替换
-			if alias, ok := query.FieldAlias[ns]; ok {
-				ns = alias
-			}
-			return ns
-		},
-		).
+		}, decode).
 		// PromQL 的 by 子句只做格式转换、不认别名（见 structured.QueryTs 生成语句处），
 		// 出端若只留别名键，按原始字段名分组就会匹配不上而丢维度，这里补一份同口径的键。
 		WithAliasFreeEncode(func(s string) string {
@@ -995,7 +995,7 @@ func newSeriesFormatFactory(
 			}
 			return s
 		}).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, decode)).
 		WithIsReference(metadata.GetQueryParams(ctx).IsReference).
 		WithQuery(query.Field, query.TimeField, start, end, unit, size).
 		WithFieldMap(fieldMap).

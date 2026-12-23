@@ -154,7 +154,8 @@ func indexAnalyzedFields(ctx context.Context, conn *sql.Conn, tableName string) 
 	var fields []string
 	for _, index := range indexes.List {
 		indexType, _ := index["Index_type"].(string)
-		if !strings.EqualFold(strings.TrimSpace(indexType), "INVERTED") {
+		field, _ := index["Column_name"].(string)
+		if field == "" || !strings.EqualFold(strings.TrimSpace(indexType), "INVERTED") {
 			continue
 		}
 		properties, _ := index["Properties"].(string)
@@ -163,7 +164,6 @@ func indexAnalyzedFields(ctx context.Context, conn *sql.Conn, tableName string) 
 			continue
 		}
 		if name := strings.TrimSpace(parser[1]); name != "" && !strings.EqualFold(name, "none") {
-			field, _ := index["Column_name"].(string)
 			fields = append(fields, field)
 		}
 	}

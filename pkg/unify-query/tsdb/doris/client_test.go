@@ -244,3 +244,24 @@ func TestDirectIndexQueryTrace(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexAnalyzedFieldsIgnoresEmptyColumnNames(t *testing.T) {
+	db, m, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	const parser = `("parser"="english")`
+	m.ExpectQuery("SHOW INDEX FROM sample").WillReturnRows(
+		sqlmock.NewRows([]string{"Column_name", "Index_type", "Properties"}).
+			AddRow("", "INVERTED", parser).
+			AddRow(nil, "INVERTED", parser).
+			AddRow("Body", " InVeRtEd ", parser))
+	fields, err := indexAnalyzedFields(ctx, conn, "sample")
+	require.NoError(t, err)
+	require.Equal(t, []string{"Body"}, fields)
+	require.NoError(t, m.ExpectationsWereMet())
+}

@@ -245,7 +245,7 @@ BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提�
 "truncated_dimensions": [{"dimension": "host", "omitted_doc_count": 1024}]
 ```
 
-- `dimension` 是请求里写的维度名。
+- `dimension` 是请求里写的维度名，和返回的 `group_keys` 写法一致，不是别名对应的 ES 字段名。
 - `omitted_doc_count` 是没有返回的分组里的文档数，不是分组数。同一维度在多个父分组下被截断、或一次请求有多路查询被截断时累加，同一份数据被查两次就计两次（例如 `/query/ts/reference` 跨存储分段求平均，要各查一次总和与条数）。
 - 截断不是查询失败，不改变 `status` 和 `is_partial`。返回的分组可用，但结果只含这些分组：在它们之上再聚合（如 `sum(a)`、不分组的合计）会偏小。
 - 分组远多于上限时，ES 各分片先各自取前几组再合并，返回的分组的数值和 `omitted_doc_count` 都是近似值。

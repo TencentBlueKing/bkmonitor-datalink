@@ -109,6 +109,11 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 			name: "a dimension with a dot in its name", node: "node.name", stores: map[string]structured.TsDBs{"a": first}, merge: "a",
 			want: []string{`[{"dimension":"node.name","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`},
 		},
+		{
+			// 和响应的 group_keys 一样写成还原后的名字。
+			name: "the dot written as PromQL has to", node: "node__bk_46__name", stores: map[string]structured.TsDBs{"a": first}, merge: "a",
+			want: []string{`[{"dimension":"node.name","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`},
+		},
 		{name: "nothing omitted", stores: map[string]structured.TsDBs{"a": whole}, merge: "a"},
 		{name: "fewer asked for", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: 2},
 		{name: "one fewer than the most", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: tsdbservice.EsMaxSize - 1},

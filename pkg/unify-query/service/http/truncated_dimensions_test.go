@@ -33,9 +33,9 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 )
 
-// truncatedStore 注册一个 ES：host 分组里没有返回的文档数是 hostOmitted，
-// 每个 host 下的 service 分组各有 serviceOmitted 个文档没有返回。
-func truncatedStore(t *testing.T, id string, hostOmitted, serviceOmitted int64, at time.Time) structured.TsDBs {
+// truncatedStore 注册一个 ES，按 host、service 分组时 service 在外层（写在后面的维度在外层，与真实 ES 的应答一致）：
+// 外层没有返回的文档数是 serviceOmitted，返回的两个 service 下各有 hostOmitted 个文档没有返回。
+func truncatedStore(t *testing.T, id string, serviceOmitted, hostOmitted int64, at time.Time) structured.TsDBs {
 	t.Helper()
 	address := fmt.Sprintf("http://%s.example.test", id)
 	index := strings.ReplaceAll(id, "-", "_")
@@ -61,12 +61,10 @@ func truncatedStore(t *testing.T, id string, hostOmitted, serviceOmitted int64, 
 			}
 			return out
 		}
-		services := map[string]any{"service": map[string]any{
-			"sum_other_doc_count": serviceOmitted, "buckets": []any{bucket("api", values)},
-		}}
-		hosts := map[string]any{"sum_other_doc_count": hostOmitted, "buckets": []any{bucket("h1", services), bucket("h2", services)}}
+		hosts := map[string]any{"host": map[string]any{"sum_other_doc_count": hostOmitted, "buckets": []any{bucket("h1", values)}}}
+		services := map[string]any{"sum_other_doc_count": serviceOmitted, "buckets": []any{bucket("api", hosts), bucket("web", hosts)}}
 		return httpmock.NewJsonResponse(http.StatusOK, map[string]any{
-			"_shards": map[string]any{"total": 1, "successful": 1, "failed": 0}, "aggregations": map[string]any{"host": hosts},
+			"_shards": map[string]any{"total": 1, "successful": 1, "failed": 0}, "aggregations": map[string]any{"service": services},
 		})
 	})
 	return structured.TsDBs{{
@@ -86,8 +84,8 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 	second := truncatedStore(t, "truncated-second", 5, 0, start)
 	whole := truncatedStore(t, "truncated-whole", 0, 0, start)
 
-	const hostAndService = `[{"dimension":"host","omitted_doc_count":7},{"dimension":"service","omitted_doc_count":6}]`
-	const both = `[{"dimension":"host","omitted_doc_count":12},{"dimension":"service","omitted_doc_count":6}]`
+	const hostAndService = `[{"dimension":"host","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`
+	const both = `[{"dimension":"host","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":12}]`
 	for _, tc := range []struct {
 		name      string
 		stores    map[string]structured.TsDBs
@@ -143,11 +141,16 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 			if tc.shared {
 				request.Header.Set("Accept", sharedSchemaV1MediaType+", application/json")
 			}
-			recorder := runCheckHandler(t, request, handler)
+			// shared-schema 只在底层能报告刷新错误时才用。
+			recorder := &sharedErrorAwareRecorder{ResponseRecorder: httptest.NewRecorder()}
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = request
+			handler(c)
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			answer := recorder.Body.String()
 			require.NotContains(t, answer, `"is_partial":true`)
 			require.NotContains(t, answer, `"status"`)
+			require.NotContains(t, answer, `"series":[]`)
 			if tc.shared {
 				require.Contains(t, recorder.Header().Get("Content-Type"), sharedSchemaV1MediaType)
 				lines := strings.Split(strings.TrimSpace(answer), "\n")

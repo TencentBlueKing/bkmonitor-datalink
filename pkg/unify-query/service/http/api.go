@@ -114,10 +114,8 @@ func HandlerFieldKeys(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		limitErr error
-		lbl      = set.New[string]()
+		wg  sync.WaitGroup
+		lbl = set.New[string]()
 	)
 
 	qb := metadata.GetQueryParams(ctx)
@@ -132,7 +130,6 @@ func HandlerFieldKeys(c *gin.Context) {
 
 			res, qErr := instance.QueryLabelValues(ctx, qry, labels.MetricName, qb.Start, qb.End)
 			if qErr != nil {
-				captureQueryLimitError(&errMu, &limitErr, qErr)
 				return
 			}
 			lbl.Add(res...)
@@ -140,11 +137,6 @@ func HandlerFieldKeys(c *gin.Context) {
 	})
 
 	wg.Wait()
-	if limitErr != nil {
-		err = limitErr
-		resp.failed(ctx, limitErr)
-		return
-	}
 
 	data := lbl.ToArray()
 	sort.Strings(data)
@@ -204,10 +196,8 @@ func HandlerTagKeys(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		limitErr error
-		lbl      = set.New[string]()
+		wg  sync.WaitGroup
+		lbl = set.New[string]()
 	)
 
 	qb := metadata.GetQueryParams(ctx)
@@ -222,18 +212,12 @@ func HandlerTagKeys(c *gin.Context) {
 
 			res, qErr := instance.QueryLabelNames(ctx, qry, qb.Start, qb.End)
 			if qErr != nil {
-				captureQueryLimitError(&errMu, &limitErr, qErr)
 				return
 			}
 			lbl.Add(res...)
 		})
 	})
 	wg.Wait()
-	if limitErr != nil {
-		err = limitErr
-		resp.failed(ctx, limitErr)
-		return
-	}
 
 	data := lbl.ToArray()
 	sort.Strings(data)
@@ -297,10 +281,8 @@ func HandlerTagValues(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		limitErr error
-		data     = TagValuesData{
+		wg   sync.WaitGroup
+		data = TagValuesData{
 			Values: make(map[string][]string),
 		}
 
@@ -328,7 +310,6 @@ func HandlerTagValues(c *gin.Context) {
 
 				res, queryErr := instance.QueryLabelValues(ctx, qry, name, qb.Start, qb.End)
 				if queryErr != nil {
-					captureQueryLimitError(&errMu, &limitErr, queryErr)
 					return
 				}
 
@@ -338,11 +319,6 @@ func HandlerTagValues(c *gin.Context) {
 		})
 	}
 	wg.Wait()
-	if limitErr != nil {
-		err = limitErr
-		resp.failed(ctx, limitErr)
-		return
-	}
 
 	lblMap.Range(func(key, value any) bool {
 		name := key.(string)
@@ -457,11 +433,9 @@ func HandlerSeries(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		errMu    sync.Mutex
-		limitErr error
-		data     = &SeriesData{
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		data = &SeriesData{
 			Measurement: "",
 			Keys:        make([]string, 0),
 			Series:      make([][]string, 0),
@@ -510,7 +484,6 @@ func HandlerSeries(c *gin.Context) {
 
 			res, qErr := instance.QuerySeries(ctx, &seriesQuery, qb.Start, qb.End)
 			if qErr != nil {
-				captureQueryLimitError(&errMu, &limitErr, qErr)
 				return
 			}
 
@@ -561,11 +534,6 @@ func HandlerSeries(c *gin.Context) {
 	})
 
 	wg.Wait()
-	if limitErr != nil {
-		err = limitErr
-		resp.failed(ctx, limitErr)
-		return
-	}
 	if paramsSet.Size() > 0 {
 		keep := make([]bool, len(data.Keys))
 		for i, k := range data.Keys {
@@ -753,12 +721,10 @@ func HandlerFieldMap(c *gin.Context) {
 	defer p.Release()
 
 	var (
-		wg       sync.WaitGroup
-		lock     sync.Mutex
-		errMu    sync.Mutex
-		limitErr error
-		dataMap  = make(metadata.FieldsMap)
-		keys     []string
+		wg      sync.WaitGroup
+		lock    sync.Mutex
+		dataMap = make(metadata.FieldsMap)
+		keys    []string
 	)
 
 	qb := metadata.GetQueryParams(ctx)
@@ -774,7 +740,6 @@ func HandlerFieldMap(c *gin.Context) {
 
 			res, qErr := instance.QueryFieldMap(ctx, qry, qb.Start, qb.End)
 			if qErr != nil {
-				captureQueryLimitError(&errMu, &limitErr, qErr)
 				_ = metadata.NewMessage(
 					metadata.MsgQueryInfo,
 					"查询字段列表接口报错",
@@ -799,10 +764,6 @@ func HandlerFieldMap(c *gin.Context) {
 		}
 	})
 	wg.Wait()
-	if limitErr != nil {
-		err = limitErr
-		return
-	}
 
 	sort.Strings(keys)
 
@@ -819,17 +780,6 @@ func HandlerFieldMap(c *gin.Context) {
 		Data:    data,
 		TraceID: span.TraceID(),
 	})
-}
-
-func captureQueryLimitError(mu *sync.Mutex, dst *error, qErr error) {
-	if _, ok := metadata.IsQueryLimitError(qErr); !ok {
-		return
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if *dst == nil {
-		*dst = qErr
-	}
 }
 
 func infoParamsToQueryRef(ctx context.Context, params *Params) (metadata.QueryReference, error) {

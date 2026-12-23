@@ -36,8 +36,6 @@ const (
 
 	VmContentTypeConfigPath = "victoria_metrics.content_type"
 
-	VmMaxConditionNumConfigPath = "victoria_metrics.max_condition_num"
-
 	VmInfluxCompatibleConfigPath = "victoria_metrics.influx_compatible"
 	VmUseNativeOrConfigPath      = "victoria_metrics.use_native_or"
 
@@ -84,8 +82,7 @@ var (
 	// victoriaMetrics 配置
 	VmTimeout time.Duration
 
-	VmContentType     string
-	VmMaxConditionNum int
+	VmContentType string
 
 	VmInfluxCompatible bool
 	VmUseNativeOr      bool

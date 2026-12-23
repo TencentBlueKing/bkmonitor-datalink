@@ -13,11 +13,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -235,13 +233,4 @@ func TestInfoAndLabelHandlersRejectQueryLimitInsteadOfEmptySuccess(t *testing.T)
 			require.Equal(t, metadata.CodeQueryLimitExceeded, errResp.Code)
 		})
 	}
-
-	// 验证 captureQueryLimitError 只捕获 QueryLimitError，不影响普通多路局部容错。
-	var mu sync.Mutex
-	var captured error
-	captureQueryLimitError(&mu, &captured, errors.New("transient backend error"))
-	require.Nil(t, captured)
-	limitErr := metadata.NewQueryLimitError("vm_max_condition_num", "too many vm conditions")
-	captureQueryLimitError(&mu, &captured, limitErr)
-	require.Equal(t, limitErr, captured)
 }

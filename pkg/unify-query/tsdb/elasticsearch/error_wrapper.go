@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"reflect"
 	"strings"
 
@@ -57,13 +58,13 @@ func handleESError(ctx context.Context, url string, err error, res *elastic.Sear
 
 	if err == nil && partialShardResults(ctx) != nil && res != nil {
 		if res.TimedOut {
-			err = fmt.Errorf("ES search timed out")
+			err = metadata.ErrorWithCauses("ES search timed out", searchBodyFailure(res))
 		} else if hasFailedSearchShards(res) {
 			if canAcceptPartialShardResult(res) {
 				return nil
 			}
 			if len(shardFailures) == 0 {
-				err = fmt.Errorf("ES search has %d failed shards", res.Shards.Failed)
+				err = metadata.ErrorWithCauses(fmt.Sprintf("ES search has %d failed shards", res.Shards.Failed), searchBodyFailure(res))
 			}
 		}
 	}
@@ -151,8 +152,64 @@ func handleESError(ctx context.Context, url string, err error, res *elastic.Sear
 	var cause error
 	if err != nil && !isTypedNilError(err) {
 		cause = withBackendStatus(err)
+	} else {
+		cause = searchBodyFailure(res)
 	}
 	return metadata.NewMessage(metadata.MsgQueryES, "es 查询失败").Error(ctx, metadata.ErrorWithCauses(msgBuilder.String(), cause))
+}
+
+// shardFailureStatuses 是分片因 ES 自身原因没有答复时的错误类型，以及等价的状态码：节点间请求超时为 504；
+// 节点断连、没有可用副本、搜索线程池或熔断器拒绝为 502，与整次查询失败时 ES 答复 5xx、429 的归类一致。
+var shardFailureStatuses = map[string]int{
+	"receive_timeout_transport_exception": http.StatusGatewayTimeout,
+	"circuit_breaking_exception":          http.StatusBadGateway,
+	"connect_transport_exception":         http.StatusBadGateway,
+	"es_rejected_execution_exception":     http.StatusBadGateway,
+	"no_shard_available_action_exception": http.StatusBadGateway,
+	"node_disconnected_exception":         http.StatusBadGateway,
+	"node_not_connected_exception":        http.StatusBadGateway,
+}
+
+// searchBodyFailure 给「ES 以 200 答复，但搜索超时或部分分片失败」的查询补上类型化原因，供失败响应分类：
+//   - 有失败分片的错误类型不在 shardFailureStatuses 里（如 query_shard_exception、too_many_buckets_exception），
+//     是查询本身的问题，原样重试还会失败，返回 nil，仍归为 400；
+//   - 其余的，搜索或任一分片超时为 504，否则为 502。旧版本 ES 对没有可用副本的分片只计入 failed、不给明细，
+//     归为 502。
+//
+// 它只给已经判为失败的查询分类，不决定查询算不算失败。
+func searchBodyFailure(res *elastic.SearchResult) error {
+	if res == nil || (!res.TimedOut && !hasFailedSearchShards(res)) {
+		return nil
+	}
+	failure := &metadata.BackendBodyError{Message: "search incomplete", Status: http.StatusBadGateway}
+	if res.Shards != nil {
+		for _, shard := range res.Shards.Failures {
+			status, errType := shardFailureStatus(shard.Reason)
+			if status == 0 {
+				return nil
+			}
+			// 与 FailureStatus 一致，超时优先。
+			if failure.Status != http.StatusGatewayTimeout {
+				failure.Code, failure.Status = errType, status
+			}
+		}
+	}
+	if res.TimedOut {
+		failure.Status = http.StatusGatewayTimeout
+	}
+	return failure
+}
+
+// shardFailureStatus 沿 caused_by 找第一个认得的错误类型：ES 可能把它包在一层通用的传输异常里。
+func shardFailureStatus(reason map[string]any) (int, string) {
+	for depth := 0; reason != nil && depth < 16; depth++ {
+		errType, _ := reason[TypeField].(string)
+		if status, ok := shardFailureStatuses[errType]; ok {
+			return status, errType
+		}
+		reason, _ = reason[CausedByField].(map[string]any)
+	}
+	return 0, ""
 }
 
 // withBackendStatus 在 err 带有 ES 自己的错误（*elastic.Error）时，把它的状态码作为类型化原因附上，

@@ -32,6 +32,13 @@ import (
 const (
 	rawESHealthyShards = `{"total":1,"successful":1,"failed":0}`
 	rawESPartialShards = `{"total":98,"successful":90,"skipped":0,"failed":8,"failures":[{"shard":2,"reason":{"type":"node_not_connected_exception","reason":"test shard unavailable"}}]}`
+	// 节点间请求等满 30 秒：ES 仍答复 200，只在分片明细里写超时。
+	rawESTimedOutShards = `{"total":242,"successful":240,"skipped":0,"failed":2,"failures":[` +
+		`{"shard":6,"index":"trace_index","reason":{"type":"receive_timeout_transport_exception","reason":"[indices:data/read/search[phase/query]] request_id [1] timed out after [30016ms]"}},` +
+		`{"shard":7,"index":"trace_index","reason":{"type":"node_not_connected_exception","reason":"test shard unavailable"}}]}`
+	rawESQueryErrorShards = `{"total":242,"successful":240,"skipped":0,"failed":2,"failures":[` +
+		`{"shard":6,"index":"trace_index","reason":{"type":"receive_timeout_transport_exception","reason":"timed out after [30016ms]"}},` +
+		`{"shard":7,"index":"trace_index","reason":{"type":"query_shard_exception","reason":"failed to create query"}}]}`
 )
 
 func runRawESPartialRequest(t *testing.T, query *structured.QueryTs, allowPartial *bool) *httptest.ResponseRecorder {
@@ -109,22 +116,24 @@ func TestQueryRawESPartialShardResults(t *testing.T) {
 		timedOut    bool
 		empty       bool
 		wantPartial bool
-		wantError   bool
+		wantStatus  int
 		decodeError bool
 	}{
-		{name: "omitted", shards: rawESPartialShards, wantError: true},
-		{name: "disabled", allow: &disabled, shards: rawESPartialShards, wantError: true},
+		{name: "omitted", shards: rawESPartialShards, wantStatus: http.StatusBadGateway},
+		{name: "disabled", allow: &disabled, shards: rawESPartialShards, wantStatus: http.StatusBadGateway},
+		{name: "shard timed out", shards: rawESTimedOutShards, wantStatus: http.StatusGatewayTimeout},
+		{name: "a shard rejects the query", shards: rawESQueryErrorShards, wantStatus: http.StatusBadRequest},
 		{name: "enabled", allow: &enabled, shards: rawESPartialShards, wantPartial: true},
 		{name: "failed count without details", allow: &enabled, shards: `{"total":2,"successful":1,"failed":1}`, wantPartial: true},
 		{name: "search after", allow: &enabled, shards: rawESPartialShards, searchAfter: true, wantPartial: true},
 		{name: "no hits", allow: &enabled, shards: rawESPartialShards, empty: true, wantPartial: true},
 		{name: "healthy", allow: &enabled, shards: rawESHealthyShards},
-		{name: "all shards failed", allow: &enabled, shards: `{"total":1,"successful":0,"failed":1}`, wantError: true},
-		{name: "only skipped shards succeeded", allow: &enabled, shards: `{"total":2,"successful":1,"skipped":1,"failed":1}`, wantError: true},
-		{name: "timed out with failed shards", allow: &enabled, shards: rawESPartialShards, timedOut: true, wantError: true},
-		{name: "timed out without failed shards", allow: &enabled, shards: rawESHealthyShards, timedOut: true, wantError: true},
+		{name: "all shards failed", allow: &enabled, shards: `{"total":1,"successful":0,"failed":1}`, wantStatus: http.StatusBadGateway},
+		{name: "only skipped shards succeeded", allow: &enabled, shards: `{"total":2,"successful":1,"skipped":1,"failed":1}`, wantStatus: http.StatusBadGateway},
+		{name: "timed out with failed shards", allow: &enabled, shards: rawESPartialShards, timedOut: true, wantStatus: http.StatusGatewayTimeout},
+		{name: "timed out without failed shards", allow: &enabled, shards: rawESHealthyShards, timedOut: true, wantStatus: http.StatusGatewayTimeout},
 		{name: "legacy timeout", shards: rawESHealthyShards, timedOut: true},
-		{name: "malformed partial hit", allow: &enabled, shards: rawESPartialShards, decodeError: true, wantError: true},
+		{name: "malformed partial hit", allow: &enabled, shards: rawESPartialShards, decodeError: true, wantStatus: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hits := `[{"_id":"partial-hit","_source":{"start_time":1700000000100},"sort":[1700000000100]}]`
@@ -160,8 +169,8 @@ func TestQueryRawESPartialShardResults(t *testing.T) {
 			}
 
 			recorder := runRawESPartialRequest(t, query, tc.allow)
-			if tc.wantError {
-				assert.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			if tc.wantStatus != 0 {
+				assert.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
 				assert.NotContains(t, recorder.Body.String(), "partial-hit")
 				return
 			}
@@ -407,7 +416,7 @@ func TestQueryRawESBatchPartialShardResultsTimeoutAndDecodeErrors(t *testing.T) 
 			query.IsESBatch = true
 			recorder := runRawESPartialRequest(t, query, tc.allow)
 			if tc.wantError {
-				assert.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				assert.Equal(t, http.StatusGatewayTimeout, recorder.Code, recorder.Body.String())
 				return
 			}
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())

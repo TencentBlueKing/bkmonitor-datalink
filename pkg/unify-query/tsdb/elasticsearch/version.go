@@ -60,7 +60,7 @@ func (i *Instance) serverVersion(ctx context.Context) (version semver.Version, e
 		if errors.As(err, &responseError) {
 			span.Set("http-status", responseError.Status)
 		}
-		return semver.Version{}, fmt.Errorf("get Elasticsearch version: %w", err)
+		return semver.Version{}, fmt.Errorf("get Elasticsearch version: %w", withBackendStatus(err))
 	}
 	span.Set("http-status", response.StatusCode)
 	var info elastic.PingResult

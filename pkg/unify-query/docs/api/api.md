@@ -92,7 +92,8 @@ BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提�
 - `400 Bad Request`: 请求参数错误
 - `404 Not Found`: 资源不存在
 - `500 Internal Server Error`: 服务器内部错误
-- `504 Gateway Timeout`: 查询超时
+- `502 Bad Gateway`: 查询的存储后端失败，与请求内容无关，可以重试
+- `504 Gateway Timeout`: 查询超时，包括存储后端只有部分分片超时
 
 ---
 

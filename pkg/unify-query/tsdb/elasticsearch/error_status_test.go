@@ -64,6 +64,49 @@ func TestAnElasticsearchFailureKeepsItsStatus(t *testing.T) {
 	}
 }
 
+// ES answers 200 when only some shards failed, or the search timed out, and
+// states it in the body. Whether that is ES failing or the query being wrong
+// is read from the type of each failed shard, on a search and on a batch member.
+func TestAnIncompleteSearchIsClassifiedByItsShardFailures(t *testing.T) {
+	typed := func(kind string) *elastic.ShardOperationFailedException {
+		return &elastic.ShardOperationFailedException{Index: "es_index", Reason: map[string]any{"type": kind, "reason": "stated"}}
+	}
+	shards := func(failures ...*elastic.ShardOperationFailedException) *elastic.SearchResult {
+		return &elastic.SearchResult{Shards: &elastic.ShardsInfo{Total: 9, Successful: 9 - len(failures), Failed: len(failures), Failures: failures}}
+	}
+	timedOut := shards(typed("node_not_connected_exception"))
+	timedOut.TimedOut = true
+	cases := map[string]struct {
+		res  *elastic.SearchResult
+		want int
+	}{
+		"a shard request timed out":  {shards(typed("receive_timeout_transport_exception")), http.StatusGatewayTimeout},
+		"a node is gone":             {shards(typed("node_not_connected_exception")), http.StatusBadGateway},
+		"the search queue is full":   {shards(typed("es_rejected_execution_exception")), http.StatusBadGateway},
+		"a timeout beside a refusal": {shards(typed("es_rejected_execution_exception"), typed("receive_timeout_transport_exception")), http.StatusGatewayTimeout},
+		"a refusal beside a timeout": {shards(typed("receive_timeout_transport_exception"), typed("es_rejected_execution_exception")), http.StatusGatewayTimeout},
+		"wrapped in another exception": {shards(&elastic.ShardOperationFailedException{Reason: map[string]any{"type": "transport_exception",
+			"caused_by": map[string]any{"type": "circuit_breaking_exception"}}}), http.StatusBadGateway},
+		"the search itself timed out": {timedOut, http.StatusGatewayTimeout},
+		// Retried as it is, each of these fails the same way.
+		"the query is wrong":             {shards(typed("query_shard_exception")), http.StatusBadRequest},
+		"too many buckets":               {shards(typed("too_many_buckets_exception")), http.StatusBadRequest},
+		"a wrong query beside a timeout": {shards(typed("receive_timeout_transport_exception"), typed("query_shard_exception")), http.StatusBadRequest},
+		"a failure without a reason":     {shards(&elastic.ShardOperationFailedException{Index: "es_index"}), http.StatusBadRequest},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := handleESError(t.Context(), "", nil, c.res)
+			require.Error(t, got)
+			require.Equal(t, c.want, metadata.FailureStatus(got), got.Error())
+			member := rawBatchChildError(c.res)
+			require.EqualError(t, member, "elasticsearch raw batch child failed (type=shard_failure)")
+			require.Equal(t, c.want, metadata.FailureStatus(member))
+		})
+	}
+	require.NoError(t, handleESError(t.Context(), "", nil, shards()))
+}
+
 // A failure fetching an index's mapping is ES's too: answering 503 there is
 // the backend's, the same as on a search.
 func TestAMappingFetchFailureKeepsItsStatus(t *testing.T) {
@@ -87,6 +130,42 @@ func TestAMappingFetchFailureKeepsItsStatus(t *testing.T) {
 			_, got := resolveIndexMetadataSnapshot(ctx, span, client, "es_index")
 			require.Error(t, got)
 			require.Equal(t, want, metadata.FailureStatus(got), got.Error())
+		})
+	}
+}
+
+// 查询前先探测 ES 支持哪种时间分桶写法；探测时 ES 自己失败，同样是后端失败，不是查询的问题。
+func TestDateHistogramProbeFailureKeepsItsStatus(t *testing.T) {
+	const incomplete = `{"took":1,"timed_out":false,"_shards":{"total":2,"successful":1,"failed":1,"failures":[{"shard":0,` +
+		`"index":"es_index","reason":{"type":"receive_timeout_transport_exception","reason":"timed out"}}]},"hits":{"hits":[]}}`
+	for name, c := range map[string]struct {
+		root, probe int
+		body        string
+		want        int
+	}{
+		"version is unavailable":         {root: http.StatusServiceUnavailable, want: http.StatusBadGateway},
+		"probe is unavailable":           {root: http.StatusForbidden, probe: http.StatusServiceUnavailable, body: `{}`, want: http.StatusBadGateway},
+		"a shard of the probe timed out": {root: http.StatusForbidden, probe: http.StatusOK, body: incomplete, want: http.StatusGatewayTimeout},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/" {
+					w.WriteHeader(c.root)
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+				w.WriteHeader(c.probe)
+				_, _ = w.Write([]byte(c.body))
+			}))
+			defer server.Close()
+			instance := rawBatchInstance(t, Connect{Address: server.URL})
+			_, err := instance.serverVersion(t.Context())
+			if c.root == http.StatusForbidden {
+				_, err = instance.probeDateHistogramInterval(t.Context(), []string{"es_index"}, "time")
+			}
+			require.Error(t, err)
+			require.Equal(t, c.want, metadata.FailureStatus(err), err.Error())
 		})
 	}
 }

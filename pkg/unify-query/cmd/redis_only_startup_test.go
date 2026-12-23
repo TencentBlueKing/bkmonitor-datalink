@@ -318,7 +318,7 @@ func testRedisOnlyFreshStartup(t *testing.T, legacySwitch bool) {
 		t.Errorf("cross-source storage refresh returned %d, want 400", response.StatusCode)
 	}
 
-	if err := process.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := process.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -328,7 +328,7 @@ func testRedisOnlyFreshStartup(t *testing.T, legacySwitch bool) {
 			t.Errorf("root command did not stop cleanly: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("root command did not stop after SIGTERM")
+		t.Error("root command did not stop after SIGINT")
 	}
 	if calls := unexpectedConsulRequests.Load(); calls != 0 {
 		t.Errorf("Redis Storage must not register services, renew TTL or read Consul Storage; unexpected requests=%d", calls)

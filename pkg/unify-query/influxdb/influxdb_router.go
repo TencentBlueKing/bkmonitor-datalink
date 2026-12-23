@@ -133,7 +133,7 @@ func (r *Router) Ping(ctx context.Context, timeout time.Duration, pingCount int)
 		var read bool
 		for i := 0; i < pingCount; i++ {
 			addr := fmt.Sprintf("%s://%s:%d/ping", HTTP, v.DomainName, v.Port)
-			req, err := http.NewRequest("GET", addr, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
 			if err != nil {
 				continue
 			}
@@ -153,6 +153,10 @@ func (r *Router) Ping(ctx context.Context, timeout time.Duration, pingCount int)
 				read = true
 				break
 			}
+		}
+		// 停机时立即返回，没有探测完的主机不改状态
+		if ctx.Err() != nil {
+			return
 		}
 
 		r.lock.RLock()

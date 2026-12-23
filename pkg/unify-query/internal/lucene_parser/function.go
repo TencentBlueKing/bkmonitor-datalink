@@ -227,6 +227,34 @@ func ConditionNodeWalk(node Node, fn func(key string, operator string, isWildcar
 	conditionNodeWalk(node, false, fn)
 }
 
+// SelectedValuesWalk 对查询串里每个没有被取反的条件调用一次 fn，不管它是不是每个命中的文档都满足。
+// equal 为假表示选中的取值列不出来（通配、正则、范围、比较、模糊、判断非空）。
+func SelectedValuesWalk(node Node, fn func(field string, equal bool, values ...string)) {
+	selectedValuesWalk(node, false, fn)
+}
+
+func selectedValuesWalk(node Node, reversed bool, fn func(field string, equal bool, values ...string)) {
+	switch n := node.(type) {
+	case *LogicNode:
+		reversed = toggleReverse(reversed, n.reverseOp)
+		for _, child := range n.Nodes {
+			selectedValuesWalk(child, reversed, fn)
+		}
+	case *ConditionNode:
+		reversed = toggleReverse(reversed, n.reverseOp)
+		if v, ok := n.value.(*LogicNode); ok {
+			v.SetField(n.field)
+			selectedValuesWalk(v, reversed, fn)
+			return
+		}
+		if n.value == nil || n.field == nil || reversed {
+			return
+		}
+		label, ok := conditionNodeLabel(n, false)
+		fn(n.field.String(), ok && label.isEqual, label.values...)
+	}
+}
+
 func conditionNodeWalk(node Node, reversed bool, fn func(key string, operator string, isWildcard bool, values ...string)) {
 	if node == nil {
 		return
@@ -320,7 +348,9 @@ type conditionWalkLabel struct {
 	field      string
 	operator   string
 	isWildcard bool
-	values     []string
+	// isEqual 表示条件就是字段等于 values；operator 不区分比较、模糊匹配和判断非空，不能用来判断。
+	isEqual bool
+	values  []string
 }
 
 func logicNodeIsConjunction(n *LogicNode) bool {
@@ -415,6 +445,7 @@ func conditionNodeLabel(n *ConditionNode, reversed bool) (conditionWalkLabel, bo
 		field      string
 		op         string
 		isWildcard bool
+		isEqual    bool
 	)
 	if n.field != nil {
 		field = n.field.String()
@@ -433,8 +464,10 @@ func conditionNodeLabel(n *ConditionNode, reversed bool) (conditionWalkLabel, bo
 	case *RegexpNode:
 		op = metadata.ConditionRegEqual
 	case *StringNode:
-		op = metadata.ConditionEqual
 		value = normalizeStringConditionValue(value, n.isQuoted)
+		// field:"" 查的是字段存在，不是等于空串。
+		isEqual = op == "" && n.fuzziness == "" && value != ""
+		op = metadata.ConditionEqual
 	default:
 		return conditionWalkLabel{}, false
 	}
@@ -447,6 +480,7 @@ func conditionNodeLabel(n *ConditionNode, reversed bool) (conditionWalkLabel, bo
 		field:      field,
 		operator:   op,
 		isWildcard: isWildcard,
+		isEqual:    isEqual,
 		values:     []string{value},
 	}, true
 }

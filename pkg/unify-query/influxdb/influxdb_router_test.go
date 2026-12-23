@@ -11,9 +11,11 @@ package influxdb
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
+	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -95,4 +97,21 @@ func TestRouterPingInfluxdb(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRouterPingStopsWithContext(t *testing.T) {
+	mock.Init()
+	const host = "influxdb-that-never-answers"
+	httpmock.RegisterResponder(http.MethodGet, "http://"+host+":8086/ping", func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	ir := MockRouterWithHostInfo(influxdb.HostInfo{host: {DomainName: host, Port: 8086, Protocol: "http"}})
+	before := *ir.hostStatusInfo[host]
+	ctx, cancel := context.WithCancel(metadata.InitHashID(context.Background()))
+	time.AfterFunc(100*time.Millisecond, cancel)
+	started := time.Now()
+	ir.Ping(ctx, 5*time.Second, 3)
+	assert.Less(t, time.Since(started), 2*time.Second)
+	assert.Equal(t, before, *ir.hostStatusInfo[host])
 }

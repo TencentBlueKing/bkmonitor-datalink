@@ -216,6 +216,82 @@ func TestServiceInstanceSystemRelationHostIP(t *testing.T) {
 	}
 }
 
+// Every edge counts a call of a trace once, in the minute its caller started, also when the trace comes back with later
+// spans: the stored spans are then added to the graph again, those that just arrived among them.
+func TestCallsCountedOnceInTheMinuteTheyStarted(t *testing.T) {
+	const minute = 1_797_953_040
+	span := func(id, parent, service string, kind core.SpanKind, second int, attributes map[string]any) StandardSpan {
+		start := (minute + second) * 1e6
+		return ToStandardSpan(Span{
+			TraceId: "trace", SpanId: id, ParentSpanId: parent, SpanName: "operation",
+			Resource: map[string]any{"service.name": service}, Attributes: attributes,
+			Kind: int(kind), StartTime: start, EndTime: start + 1,
+		})
+	}
+	first := []StandardSpan{
+		span("web-1", "", "web", core.KindServer, 1, nil),
+		span("web-2", "web-1", "web", core.KindClient, 59, nil),
+		span("api-1", "web-2", "api", core.KindServer, 61, nil), // starts a minute after its caller
+		span("api-2", "api-1", "api", core.KindClient, 62, map[string]any{"db.system": "mysql"}),
+		span("api-3", "api-1", "api", core.KindClient, 63, map[string]any{"peer.service": "pay"}),
+		span("api-4", "api-1", "api", core.KindClient, 64, nil), // nobody reports its other end, so far
+		span("api-6", "api-1", "api", core.KindProducer, 65, map[string]any{"messaging.system": "kafka"}),
+		span("api-7", "api-1", "api", core.KindClient, 67, map[string]any{"db.system": "redis", "peer.service": "cache"}),
+		span("job-2", "", "job", core.KindConsumer, 66, map[string]any{"messaging.system": "kafka"}),
+	}
+	later := []StandardSpan{
+		span("api-5", "api-1", "api", core.KindClient, 180, nil),
+		span("job-1", "api-5", "job", core.KindServer, 181, nil),
+		span("stock-1", "api-4", "stock", core.KindServer, 182, nil), // the other end of a call that came before
+	}
+	processor := MetricProcessor{baseInfo: core.BaseInfo{BkBizId: "2", AppName: "app"}, customServiceDiscoverType: MatchFromSpan}
+	counted := func(arrived, stored []StandardSpan) map[string]map[int64]int {
+		graph := NewDiGraph()
+		for _, item := range arrived {
+			graph.AddNode(Node{StandardSpan: item})
+		}
+		for _, item := range stored {
+			item.fromHistory = true
+			graph.AddNode(Node{StandardSpan: item})
+		}
+		graph.RefreshEdges()
+		receiver := make(chan storage.SaveRequest, 10)
+		processor.ToMetrics(receiver, graph)
+		res := make(map[string]map[int64]int)
+		for _, request := range drainSaveRequests(receiver, len(receiver)) {
+			stats, _ := request.Data.(storage.PrometheusStorageData).Value.(map[string]*storage.FlowMetricRecordStats)
+			for key, item := range stats {
+				labels := make(map[string]string)
+				for _, label := range strings.Split(key, ",") {
+					name, value, _ := strings.Cut(label, "=")
+					labels[name] = value
+				}
+				for at, count := range item.CallCounts {
+					edge := labels["from_apm_service_name"] + ">" + labels["to_apm_service_name"]
+					if res[edge] == nil {
+						res[edge] = make(map[int64]int)
+					}
+					res[edge][at-minute] += count
+				}
+			}
+		}
+		return res
+	}
+
+	assert.Equal(t, map[string]map[int64]int{
+		"web-bk_vServiceCaller>web": {0: 1},
+		"web>api":                   {0: 1},
+		"api>api-mysql":             {60: 1},
+		"api>http:pay":              {60: 1},
+		"api>api-bk_vServiceCallee": {60: 1},
+		"api>api-kafka":             {60: 1},
+		"api>api-redis":             {60: 1},
+		"api>http:cache":            {60: 1},
+		"job-kafka>job":             {60: 1},
+	}, counted(first, nil))
+	assert.Equal(t, map[string]map[int64]int{"api>job": {180: 1}, "api>stock": {60: 1}}, counted(later, append(append([]StandardSpan(nil), first...), later...)))
+}
+
 func runMetricCase(p Processor, traceFileName string) []storage.SaveRequest {
 	event := fileTracesToEvent(traceFileName)
 	resultChan := make(chan storage.SaveRequest, 1000)

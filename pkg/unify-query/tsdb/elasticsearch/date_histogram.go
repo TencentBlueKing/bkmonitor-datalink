@@ -122,11 +122,11 @@ func (i *Instance) probeDateHistogramInterval(ctx context.Context, indexes []str
 			span.Set("es-explicit-interval", false)
 			return false, nil
 		}
-		return false, fmt.Errorf("probe Elasticsearch date histogram interval: %w", err)
+		return false, fmt.Errorf("probe Elasticsearch date histogram interval: %w", withBackendStatus(err))
 	}
 	span.Set("http-status", http.StatusOK)
 	if result.Shards == nil || result.Error != nil || result.Status >= http.StatusBadRequest || result.TimedOut || hasFailedSearchShards(result) {
-		return false, fmt.Errorf("incomplete Elasticsearch date histogram capability response")
+		return false, metadata.ErrorWithCauses("incomplete Elasticsearch date histogram capability response", searchBodyFailure(result))
 	}
 	span.Set("es-explicit-interval", true)
 	return true, nil

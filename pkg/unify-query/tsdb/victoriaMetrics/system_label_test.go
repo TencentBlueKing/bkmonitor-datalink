@@ -386,9 +386,8 @@ func TestRelabeledResultIsNotMerged(t *testing.T) {
 	assert.Equal(t, []float64{2}, values(got))
 }
 
-// The result paths take the request's decision before the storage call: the query params live in a cache whose entries
-// expire after a minute, and a query running longer would read fresh, empty params when VM answers. Here the params are
-// emptied while VM answers; the salted series still comes back without the label.
+// The result paths take the request's decision before the storage call, so the answer is read by what the query was sent
+// with. Here the params are emptied while VM answers; the salted series still comes back without the label.
 func TestDecisionIsTakenBeforeTheStorageCall(t *testing.T) {
 	switchSystemLabel(t, true)
 	mock.Init()

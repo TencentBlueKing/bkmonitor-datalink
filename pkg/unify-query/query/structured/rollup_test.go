@@ -180,12 +180,6 @@ func TestRollupWindow(t *testing.T) {
 	start := time.Unix(1710000000, 0)
 	params := &metadata.QueryParams{AlignStart: start, End: start.Add(time.Hour), Step: time.Minute}
 	q := &Query{TimeAggregation: TimeAggregation{Function: SumOT, Window: "1m"}}
-	bounded := rollupRule{AvailableUntil: params.End.Unix()}
-	_, ok := bounded.matchTime(q, params)
-	require.True(t, ok)
-	bounded.AvailableUntil--
-	_, ok = bounded.matchTime(q, params)
-	require.False(t, ok)
 	var offsetRule rollupRule
 	offsetRule.Rewrite.Shift = "-500us"
 	_, valid := offsetRule.matchTime(q, params)
@@ -195,7 +189,7 @@ func TestRollupWindow(t *testing.T) {
 	require.True(t, valid)
 
 	rule := rollupRule{Window: "1m", AvailableFrom: start.Unix() + 60}
-	_, ok = rule.matchTime(q, params)
+	_, ok := rule.matchTime(q, params)
 	require.False(t, ok)
 	rule.Rewrite.Shift = "-1m"
 	shift, ok := rule.matchTime(q, params)
@@ -212,4 +206,22 @@ func TestRollupWindow(t *testing.T) {
 	params.End = time.Now().Truncate(time.Minute)
 	_, ok = rule.matchTime(q, params)
 	require.False(t, ok)
+}
+
+func TestRollupRetention(t *testing.T) {
+	var rule rollupRule
+	require.NoError(t, json.Unmarshal([]byte(`{"window":"1m","retention_days":7}`), &rule))
+	loc := time.FixedZone("UTC+8", 8*3600)
+	now := time.Now().In(loc)
+	first := time.Date(now.Year(), now.Month(), now.Day()-7, 0, 0, 0, 0, loc)
+	q := &Query{TimeAggregation: TimeAggregation{Function: SumOT, Window: "1m"}}
+	params := &metadata.QueryParams{AlignStart: first, End: now.Truncate(time.Minute), Step: time.Minute}
+	_, ok := rule.matchTime(q, params)
+	require.True(t, ok)
+	params.AlignStart = first.Add(-time.Minute)
+	_, ok = rule.matchTime(q, params)
+	require.False(t, ok)
+	rule.RetentionDays = 0
+	_, ok = rule.matchTime(q, params)
+	require.True(t, ok)
 }

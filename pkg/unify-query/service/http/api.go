@@ -104,7 +104,7 @@ func HandlerFieldKeys(c *gin.Context) {
 		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
+	queryRef, err := infoParamsToQueryRef(ctx, params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -186,7 +186,7 @@ func HandlerTagKeys(c *gin.Context) {
 		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
+	queryRef, err := infoParamsToQueryRef(ctx, params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -271,7 +271,7 @@ func HandlerTagValues(c *gin.Context) {
 		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
+	queryRef, err := infoParamsToQueryRef(ctx, params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -423,7 +423,7 @@ func HandlerSeries(c *gin.Context) {
 		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
+	queryRef, err := infoParamsToQueryRef(ctx, params)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -638,9 +638,6 @@ func HandlerLabelValues(c *gin.Context) {
 	if err != nil {
 		return
 	}
-	if err = validateQueryTsGuardrail(ctx, requestAPIPath(c), query); err != nil {
-		return
-	}
 
 	instance, stmt, _, err := queryTsToInstanceAndStmt(ctx, query)
 	if err != nil {
@@ -712,7 +709,7 @@ func HandlerFieldMap(c *gin.Context) {
 		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
-	queryRef, err := infoParamsToQueryRefWithAPI(ctx, requestAPIPath(c), params)
+	queryRef, err := infoParamsToQueryRef(ctx, params)
 	if err != nil {
 		return
 	}
@@ -782,11 +779,7 @@ func HandlerFieldMap(c *gin.Context) {
 	})
 }
 
-func infoParamsToQueryRef(ctx context.Context, params *Params) (metadata.QueryReference, error) {
-	return infoParamsToQueryRefWithAPI(ctx, "/query/ts/info", params)
-}
-
-func infoParamsToQueryRefWithAPI(ctx context.Context, apiPath string, params *Params) (queryRef metadata.QueryReference, err error) {
+func infoParamsToQueryRef(ctx context.Context, params *Params) (queryRef metadata.QueryReference, err error) {
 	user := metadata.GetUser(ctx)
 
 	queryTs := &structured.QueryTs{
@@ -811,15 +804,10 @@ func infoParamsToQueryRefWithAPI(ctx context.Context, apiPath string, params *Pa
 		Timezone:    params.Timezone,
 	}
 
-	if err = validateQueryTsGuardrail(ctx, apiPath, queryTs); err != nil {
-		return nil, err
-	}
-
 	queryRef, err = queryTs.ToQueryReference(ctx)
 	if err != nil {
 		return queryRef, err
 	}
-	metric.QueryRequestRTFanoutObserve(ctx, apiPath, user.Source, queryRef.Count())
 	// 与 query/raw、raw_with_scroll 一致：db/dbs 都为空的 ES 结果表没有可读的索引，跳过并告警，
 	// 不让同一 data_label 下的其他结果表因它报错。
 	return excludeElasticsearchIndexPrefixMissingQueries(ctx, queryRef, metadata.MsgQueryInfo, nil), nil

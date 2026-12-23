@@ -991,10 +991,6 @@ func queryTsToReference(ctx context.Context, queryTs *structured.QueryTs) (metad
 
 	// 转换成 queryRef
 	queryRef, err := queryTs.ToQueryReference(ctx)
-	if err == nil {
-		user := metadata.GetUser(ctx)
-		uqMetric.QueryRequestRTFanoutObserve(ctx, "query_ts", user.Source, queryRef.Count())
-	}
 	return queryRef, lookBackDelta, err
 }
 
@@ -1330,10 +1326,6 @@ func queryPromQLNamedOutputs(ctx context.Context, request *structured.QueryPromQ
 		if err != nil {
 			uqMetric.NamedOutputsRejectInc(ctx, uqMetric.NamedOutputsRejectValidation)
 			return nil, fmt.Errorf("output %s conversion failed: %w", output.ReferenceName, err)
-		}
-		if err = validateQueryTsGuardrail(ctx, "/query/ts/promql", queries[output.ReferenceName]); err != nil {
-			uqMetric.NamedOutputsRejectInc(ctx, uqMetric.NamedOutputsRejectValidation)
-			return nil, err
 		}
 	}
 

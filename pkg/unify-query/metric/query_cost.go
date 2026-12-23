@@ -118,33 +118,6 @@ var (
 		},
 		[]string{"query_type"},
 	)
-	queryRequestBodyBytes = promauto.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "unify_query",
-			Name:      "query_request_body_bytes",
-			Help:      "Incoming HTTP query request body size in bytes.",
-			Buckets:   []float64{KB, 4 * KB, 16 * KB, 64 * KB, 256 * KB, 512 * KB, MB, 2 * MB, 4 * MB, 8 * MB, 16 * MB},
-		},
-		[]string{"api", "source_type"},
-	)
-	queryRequestMaxConditionValues = promauto.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "unify_query",
-			Name:      "query_request_max_condition_values",
-			Help:      "Maximum number of values or regex branches in a single condition field of a query request.",
-			Buckets:   []float64{1, 10, 50, 100, 500, 1000, 2500, 5000, 10000, 20000, 50000},
-		},
-		[]string{"api", "source_type"},
-	)
-	queryRequestRTFanout = promauto.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: "unify_query",
-			Name:      "query_request_rt_fanout",
-			Help:      "Number of resolved result-table queries fanned out from a single query request.",
-			Buckets:   []float64{1, 2, 5, 10, 20, 50, 100, 200, 500},
-		},
-		[]string{"api", "source_type"},
-	)
 	queryGuardrailRejectTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "unify_query",
@@ -213,30 +186,6 @@ func normalizeRequestSourceType(sourceType string) string {
 	default:
 		return "other"
 	}
-}
-
-// QueryRequestBodyBytesObserve 记录入口查询请求体大小分布（低基数标签）。
-func QueryRequestBodyBytesObserve(ctx context.Context, api, sourceType string, bodyBytes int) {
-	if bodyBytes < 0 {
-		return
-	}
-	observe(ctx, queryRequestBodyBytes.WithLabelValues(api, normalizeRequestSourceType(sourceType)), float64(bodyBytes))
-}
-
-// QueryRequestMaxConditionValuesObserve 记录单条条件的最大值个数/正则分支数分布。
-func QueryRequestMaxConditionValuesObserve(ctx context.Context, api, sourceType string, maxConditionValues int) {
-	if maxConditionValues <= 0 {
-		return
-	}
-	observe(ctx, queryRequestMaxConditionValues.WithLabelValues(api, normalizeRequestSourceType(sourceType)), float64(maxConditionValues))
-}
-
-// QueryRequestRTFanoutObserve 记录单次请求解析出的结果表扇出数量分布。
-func QueryRequestRTFanoutObserve(ctx context.Context, api, sourceType string, rtFanout int) {
-	if rtFanout <= 0 {
-		return
-	}
-	observe(ctx, queryRequestRTFanout.WithLabelValues(api, normalizeRequestSourceType(sourceType)), float64(rtFanout))
 }
 
 // QueryGuardrailRejectInc 记录命中查询保护护栏被拒绝的次数。

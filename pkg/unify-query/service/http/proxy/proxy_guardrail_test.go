@@ -29,7 +29,7 @@ func TestHandleProxyPreservesQueryLimitCode(t *testing.T) {
 
 	limitPath := "/test/proxy-limit-code"
 	metadata.AddHandler(limitPath, func(c *gin.Context) {
-		c.Set(ContextKeyResponseError, metadata.NewQueryLimitError("max_condition_values", "too many condition values"))
+		c.Set(ContextKeyResponseError, metadata.NewQueryLimitError("query_list_limit", "too many query lists"))
 	})
 
 	w := httptest.NewRecorder()
@@ -46,7 +46,7 @@ func TestHandleProxyPreservesQueryLimitCode(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 	require.False(t, body.Result)
 	require.Equal(t, metadata.CodeQueryLimitExceeded, body.Code)
-	require.Contains(t, body.Message, "too many condition values")
+	require.Contains(t, body.Message, "too many query lists")
 
 	// 常规错误仍省略 code 字段以保持向后兼容。
 	plainPath := "/test/proxy-plain-error"

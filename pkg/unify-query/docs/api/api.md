@@ -237,18 +237,18 @@ BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提�
 | `trace_id` | string | 链路追踪 ID |
 | `is_partial` | bool | 是否为部分成功 |
 | `result_table_id` | string[] | 本次请求实际检索的结果表 ID 列表；成功响应默认返回，无可检索结果表时为空数组 |
-| `truncated_dimensions` | object[] | 分组没有全部返回的维度，没有截断时不返回该字段，见下 |
+| `truncated_dimensions` | string[] | 分组没有全部返回的维度，没有截断时不返回该字段，见下 |
 
 `truncated_dimensions` 说明 ES 查询里哪些维度的分组超出了单次查询上限（配置项 `elasticsearch.max_size`），排在上限之后的分组没有返回：
 
 ```json
-"truncated_dimensions": [{"dimension": "host", "omitted_doc_count": 1024}]
+"truncated_dimensions": ["host"]
 ```
 
-- `dimension` 是请求里写的维度名，和返回的 `group_keys` 写法一致，不是别名对应的 ES 字段名。
-- `omitted_doc_count` 是没有返回的分组里的文档数，不是分组数。同一维度在多个父分组下被截断、或一次请求有多路查询被截断时累加，同一份数据被查两次就计两次（例如 `/query/ts/reference` 跨存储分段求平均，要各查一次总和与条数）。
-- 截断不是查询失败，不改变 `status` 和 `is_partial`。返回的分组可用，但结果只含这些分组：在它们之上再聚合（如 `sum(a)`、不分组的合计）会偏小。
-- 分组远多于上限时，ES 各分片先各自取前几组再合并，返回的分组的数值和 `omitted_doc_count` 都是近似值。
+- 列的是请求里写的维度名，和返回的 `group_keys` 写法一致，不是别名对应的 ES 字段名。
+- 截断不是查询失败，不改变 `status` 和 `is_partial`。结果只含返回的分组：在它们之上再聚合（如 `sum(a)`、不分组的合计）会偏小。
+- 一个查询读多个存储时，每个存储各自截断：返回的分组可能缺了某个存储里的那部分数据，数值也不完整。
+- 分组远多于上限时，ES 各分片先各自取前几组再合并，返回的分组的数值是近似值。
 - 请求自己指定了小于上限的返回条数时，只返回前几组是请求的结果，不返回该字段。
 - `named_outputs/v1` 响应在 `outputs[]` 的各输出里返回，顶层不返回。
 

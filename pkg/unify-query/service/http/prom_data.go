@@ -30,7 +30,7 @@ type PromData struct {
 	// ResultTableID 来自 QueryReference 路由解析结果；查询响应只暴露 RT 列表，不返回完整 RouteInfo。
 	ResultTableID []string `json:"result_table_id,omitempty"`
 	// TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。
-	TruncatedDimensions []metadata.TruncatedDimension `json:"truncated_dimensions,omitempty"`
+	TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 }
 
 // NewPromData
@@ -73,7 +73,7 @@ func (d *PromData) MarshalJSON() ([]byte, error) {
 		IsPartial     bool             `json:"is_partial"`
 		ResultTableID []string         `json:"result_table_id,omitempty"`
 
-		TruncatedDimensions []metadata.TruncatedDimension `json:"truncated_dimensions,omitempty"`
+		TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 	}
 	if d.includeResultTableID {
 		type promDataWithResultTableID struct {
@@ -83,7 +83,7 @@ func (d *PromData) MarshalJSON() ([]byte, error) {
 			IsPartial     bool             `json:"is_partial"`
 			ResultTableID []string         `json:"result_table_id"`
 
-			TruncatedDimensions []metadata.TruncatedDimension `json:"truncated_dimensions,omitempty"`
+			TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 		}
 		return json.Marshal(promDataWithResultTableID{
 			Tables:        d.Tables,

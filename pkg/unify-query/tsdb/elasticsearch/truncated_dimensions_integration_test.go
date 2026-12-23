@@ -26,7 +26,7 @@ import (
 
 // 独立运行：设置 BKMONITOR_TEST_ES_URL，可另设 BKMONITOR_TEST_ES_SECOND_URL 比较新旧集群。
 // 只创建和删除本次测试命名的索引；未配置真实 ES 时跳过。
-// 每个用例的文档分布不同，没有返回的文档数按写入的文档独立算出，不取自被测代码。
+// 哪些维度没有返回全部分组，按写入的分组数和上限算出，不取自被测代码。
 func TestTruncatedDimensionsIntegration(t *testing.T) {
 	if os.Getenv("BKMONITOR_TEST_ES_URL") == "" {
 		t.Skip("设置 BKMONITOR_TEST_ES_URL 后独立运行真实 ES 分组截断测试")
@@ -70,30 +70,26 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 				services map[string]int
 				size     int
 				include  []string
-				want     []metadata.TruncatedDimension
+				want     []string
 			}{
 				{name: "exactly_at_the_limit", hosts: names("h", maxSize)},
-				// 6 个分组只返回文档最多的 5 个，剩下 1 个文档。
-				{name: "one_over", hosts: names("h", maxSize+1), want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 1}}},
-				// 9 个分组剩下 1+2+3+4 个文档：计的是文档，不是 4 个分组。
-				{name: "documents_not_groups", hosts: names("h", maxSize+4), want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 10}}},
-				// 条件是「host 属于这几个，或 value=1」：全部文档都命中，只有 terms 的 include 把其余分组排除在外，它们不算没有返回。
+				{name: "one_over", hosts: names("h", maxSize+1), want: []string{"host"}},
+				// 条件是 host 属于这几个，文档的 host 是数组，另有一个没有选中的值：terms 的 include 把没有选中的分组排除在外，它们不算没有返回。
 				{name: "include_within_the_limit", hosts: names("h", maxSize+4), include: []string{"h-01", "h-02", "h-03"}},
-				{name: "include_over_the_limit", hosts: names("h", maxSize+4), include: []string{"h-02", "h-03", "h-04", "h-05", "h-06", "h-07"}, want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 2}}},
+				{name: "include_over_the_limit", hosts: names("h", maxSize+4), include: []string{"h-02", "h-03", "h-04", "h-05", "h-06", "h-07"}, want: []string{"host"}},
 				// 没有这个字段的文档自成一组：文档最多时占掉一个名额，最少时就是没有返回的那组。
-				{name: "missing_field_returned", hosts: map[string]int{"": 9, "h-1": 1, "h-2": 2, "h-3": 3, "h-4": 4, "h-5": 5}, want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 1}}},
-				{name: "missing_field_omitted", hosts: map[string]int{"": 1, "h-2": 2, "h-3": 3, "h-4": 4, "h-5": 5, "h-6": 6}, want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 1}}},
-				// 写在后面的维度在外层。外层的 service 有 6 组，没有返回的 s-01 有 1×(1+2) 个文档；内层的 host 只有 2 组。
-				{name: "outer_level_only", hosts: names("h", 2), services: names("s", maxSize+1), want: []metadata.TruncatedDimension{{Dimension: "service", OmittedDocCount: 3}}},
-				// 外层 2 组都返回，各自少了内层的 h-01：1×(1+2) 个文档。
-				{name: "inner_level_only", hosts: names("h", maxSize+1), services: names("s", 2), want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 3}}},
-				// 外层没有返回 s-01、s-02：(1+2)×(1+…+6) 个文档；内层只计返回的 s-03…s-07 各自少的 h-01：3+4+5+6+7 个。
-				{name: "both_levels", hosts: names("h", maxSize+1), services: names("s", maxSize+2), want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 25}, {Dimension: "service", OmittedDocCount: 63}}},
+				{name: "missing_field_returned", hosts: map[string]int{"": 9, "h-1": 1, "h-2": 2, "h-3": 3, "h-4": 4, "h-5": 5}, want: []string{"host"}},
+				{name: "missing_field_omitted", hosts: map[string]int{"": 1, "h-2": 2, "h-3": 3, "h-4": 4, "h-5": 5, "h-6": 6}, want: []string{"host"}},
+				// 写在后面的维度在外层。外层的 service 超出上限，内层的 host 只有 2 组。
+				{name: "outer_level_only", hosts: names("h", 2), services: names("s", maxSize+1), want: []string{"service"}},
+				// 外层 2 组都返回，各自少了内层的 h-01。
+				{name: "inner_level_only", hosts: names("h", maxSize+1), services: names("s", 2), want: []string{"host"}},
+				{name: "both_levels", hosts: names("h", maxSize+1), services: names("s", maxSize+2), want: []string{"host", "service"}},
 				{name: "fewer_asked_for", hosts: names("h", maxSize+1), size: 2},
-				{name: "more_asked_for_than_allowed", hosts: names("h", maxSize+1), size: maxSize + 1, want: []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 1}}},
+				{name: "more_asked_for_than_allowed", hosts: names("h", maxSize+1), size: maxSize + 1, want: []string{"host"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(metadata.InitHashID(context.Background()), time.Minute)
+					ctx, cancel := context.WithTimeout(metadata.WithTruncatedDimensions(metadata.InitHashID(context.Background())), time.Minute)
 					defer cancel()
 					start, end := time.Unix(1700000040, 0), time.Unix(1700000100, 0)
 					metadata.GetQueryParams(ctx).SetTime(start, start, end, time.Minute, function.Millisecond, "UTC")
@@ -131,6 +127,9 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 						if host != "" {
 							document["host"] = host
 						}
+						if len(tc.include) > 0 {
+							document["host"] = []string{host, "not-selected-" + host}
+						}
 						if len(tc.services) == 0 {
 							add(document, documents)
 							continue
@@ -153,10 +152,7 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 						Aggregates: metadata.Aggregates{{Name: Sum, Dimensions: dimensions, Window: time.Minute, TimeZone: "UTC"}},
 					}
 					if len(tc.include) > 0 {
-						query.AllConditions = metadata.AllConditions{
-							{{DimensionName: "host", Value: tc.include, Operator: metadata.ConditionEqual}},
-							{{DimensionName: "value", Value: []string{"1"}, Operator: metadata.ConditionEqual}},
-						}
+						query.AllConditions = metadata.AllConditions{{{DimensionName: "host", Value: tc.include, Operator: metadata.ConditionEqual}}}
 					}
 					series := instance.QuerySeriesSet(ctx, query, start, end)
 					returned := 0

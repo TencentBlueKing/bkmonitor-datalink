@@ -67,15 +67,15 @@ func TestPromData_MarshalResultTableIDWhenEnabled(t *testing.T) {
 // 带不带 result_table_id 是两份结构，截断的维度两份里都要有。
 func TestPromData_MarshalTruncatedDimensions(t *testing.T) {
 	d := NewPromData(nil)
-	d.TruncatedDimensions = []metadata.TruncatedDimension{{Dimension: "host", OmittedDocCount: 7}}
+	d.TruncatedDimensions = []string{"host"}
 	out, err := json.Marshal(d)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"series":[],"is_partial":false,"truncated_dimensions":[{"dimension":"host","omitted_doc_count":7}]}`, string(out))
+	assert.JSONEq(t, `{"series":[],"is_partial":false,"truncated_dimensions":["host"]}`, string(out))
 
 	d.SetResultTableID(nil)
 	out, err = json.Marshal(d)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"series":[],"is_partial":false,"result_table_id":[],"truncated_dimensions":[{"dimension":"host","omitted_doc_count":7}]}`, string(out))
+	assert.JSONEq(t, `{"series":[],"is_partial":false,"result_table_id":[],"truncated_dimensions":["host"]}`, string(out))
 }
 
 // Fill 已写入 Stat；Downsample 只缩减 Values，Stat 仍为降采样前点集统计。

@@ -60,7 +60,7 @@ type sharedEnd struct {
 	ResultTableID *[]string        `json:"result_table_id,omitempty"`
 	TraceID       string           `json:"trace_id,omitempty"`
 
-	TruncatedDimensions []metadata.TruncatedDimension `json:"truncated_dimensions,omitempty"`
+	TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 }
 
 type sharedFrame struct {
@@ -607,12 +607,8 @@ func (c *sharedSizeCounter) end(end sharedEnd) {
 		c.string(end.TraceID)
 	}
 	if len(end.TruncatedDimensions) > 0 {
-		c.add(len(`,"truncated_dimensions":[`) + len(end.TruncatedDimensions)) // Commas and the closing bracket.
-		for _, truncated := range end.TruncatedDimensions {
-			c.add(len(`{"dimension":`))
-			c.string(truncated.Dimension)
-			c.add(len(`,"omitted_doc_count":`) + len(strconv.FormatInt(truncated.OmittedDocCount, 10)) + 1)
-		}
+		c.add(len(`,"truncated_dimensions":`))
+		c.strings(end.TruncatedDimensions)
 	}
 	c.add(1)
 }

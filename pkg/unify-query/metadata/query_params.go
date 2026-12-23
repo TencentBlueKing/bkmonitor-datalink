@@ -59,7 +59,7 @@ type namedOutputScopeContextKey struct{}
 
 // WithNamedOutputScope isolates mutable query metadata while retaining request metadata.
 func WithNamedOutputScope(ctx context.Context, index int) context.Context {
-	scoped := context.WithValue(ctx, namedOutputScopeContextKey{}, strconv.Itoa(index))
+	scoped := WithTruncatedDimensions(context.WithValue(ctx, namedOutputScopeContextKey{}, strconv.Itoa(index)))
 	params := *GetQueryParams(ctx)
 	params.ctx = scoped
 	params.StorageType = set.New[string]()

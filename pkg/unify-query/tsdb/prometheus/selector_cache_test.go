@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -241,6 +242,39 @@ func TestSelectorCacheSingleflightAndCapacity(t *testing.T) {
 	stats := cache.Stats()
 	require.Equal(t, int64(1), stats.Misses)
 	require.Equal(t, int64(1), stats.Waits)
+}
+
+// 截断的维度跟着缓存项走：读取它的、等同一次读取的、之后命中的，每个输出都记下；读取之前那个输出记过别的，不带进缓存项。
+func TestSelectorCacheHandsTruncatedDimensionsToEveryOutput(t *testing.T) {
+	metadata.InitMetadata()
+	ctx := metadata.InitHashID(context.Background())
+	cache := NewSelectorCache(SelectorCacheLimits{MaxSeries: 10, MaxPoints: 10, MaxBytes: 1024 * 1024})
+	started, release := make(chan struct{}), make(chan struct{})
+	loader := func(loadCtx context.Context) storage.SeriesSet {
+		close(started)
+		<-release
+		metadata.AddTruncatedDimensions(loadCtx, "host")
+		return generatedFloatSeriesSet(1, 1)
+	}
+	read := func(outputCtx context.Context) {
+		_, err := consumeFloatSeriesSet(cache.GetOrLoad(outputCtx, "same", loader))
+		assert.NoError(t, err)
+	}
+
+	loading, waiting, later := metadata.WithTruncatedDimensions(ctx), metadata.WithTruncatedDimensions(ctx), metadata.WithTruncatedDimensions(ctx)
+	metadata.AddTruncatedDimensions(loading, "earlier")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); read(loading) }()
+	<-started
+	go func() { defer wg.Done(); read(waiting) }()
+	require.Eventually(t, func() bool { return cache.Stats().Waits == 1 }, 5*time.Second, time.Millisecond)
+	close(release)
+	wg.Wait()
+	read(later)
+	require.Equal(t, []string{"earlier", "host"}, metadata.GetTruncatedDimensions(loading))
+	require.Equal(t, []string{"host"}, metadata.GetTruncatedDimensions(waiting))
+	require.Equal(t, []string{"host"}, metadata.GetTruncatedDimensions(later))
 }
 
 func TestSelectorCacheKeepsSelectorStatusLocal(t *testing.T) {

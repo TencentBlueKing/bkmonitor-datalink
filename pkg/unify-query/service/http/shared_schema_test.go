@@ -216,8 +216,7 @@ func TestSharedSchemaCounterMatchesEncoder(t *testing.T) {
 	require.Equal(t, len(body), counter.size)
 	ids := []string{"<&example.result", "second.result"}
 	end := sharedEnd{Series: 123, Points: 123456, IsPartial: true, Status: &metadata.Status{Code: "EXAMPLE", Message: "<&message"}, ResultTableID: &ids, TraceID: "example-trace"}
-	for _, truncated := range [][]metadata.TruncatedDimension{nil, {{Dimension: "host", OmittedDocCount: 7}},
-		{{Dimension: "<&汉字", OmittedDocCount: 1234567}, {Dimension: "path", OmittedDocCount: 1}}} {
+	for _, truncated := range [][]string{nil, {"host"}, {"<&汉字", "path"}} {
 		end.TruncatedDimensions = truncated
 		counter = newSharedSizeCounter(ctx)
 		counter.end(end)

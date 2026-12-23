@@ -11,7 +11,6 @@ package metadata
 
 import (
 	"context"
-	"time"
 
 	cache "github.com/patrickmn/go-cache"
 )
@@ -35,15 +34,10 @@ func (m *metaData) get(ctx context.Context, key string) (any, bool) {
 
 // Set 通过 traceID + key 写入缓存
 func (m *metaData) set(ctx context.Context, key string, value any) {
-	m.setFor(ctx, key, value, cache.DefaultExpiration)
-}
-
-// setFor 同 set，保留 lifetime 这么久。
-func (m *metaData) setFor(ctx context.Context, key string, value any, lifetime time.Duration) {
 	id := hashID(ctx)
 	if scope, ok := ctx.Value(namedOutputScopeContextKey{}).(string); ok {
 		id += "_output:" + scope
 	}
 	k := id + "_" + key
-	m.cache(ctx).Set(k, value, lifetime)
+	m.cache(ctx).SetDefault(k, value)
 }

@@ -55,7 +55,7 @@ type NamedOutputData struct {
 	// InvalidPoints 是被过滤的 NaN/Inf 点数。
 	InvalidPoints int `json:"invalid_points"`
 	// TruncatedDimensions 列出本输出里分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。
-	TruncatedDimensions []metadata.TruncatedDimension `json:"truncated_dimensions,omitempty"`
+	TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 }
 
 // NamedOutputsData 是显式请求 named_outputs/v1 时的响应。
@@ -88,7 +88,7 @@ type QueryTsResponse struct {
 	IsPartial     bool              `json:"is_partial"`
 	ResultTableID []string          `json:"result_table_id,omitempty"`
 	// TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；named_outputs/v1 响应在各输出里返回；截断不影响 status 和 is_partial。
-	TruncatedDimensions []metadata.TruncatedDimension `json:"truncated_dimensions,omitempty"`
+	TruncatedDimensions []string `json:"truncated_dimensions,omitempty"`
 }
 
 type namedOutputSettings struct {

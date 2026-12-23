@@ -36,7 +36,7 @@ import (
 )
 
 // truncatedStore 注册一个 ES，按 node（或 node.name，都是字段 host 的别名）、service 分组时 service 在外层（写在后面的维度在外层，
-// 与真实 ES 的应答一致）：外层没有返回的文档数是 serviceOmitted，返回的两个 service 下各有 hostOmitted 个文档没有返回。
+// 与真实 ES 的应答一致）：外层没有返回的文档数是 serviceOmitted，返回的两个 service 下各有 hostOmitted 个文档没有返回，0 表示没有截断。
 func truncatedStore(t *testing.T, id string, serviceOmitted, hostOmitted int64, at time.Time) structured.TsDBs {
 	t.Helper()
 	address := fmt.Sprintf("http://%s.example.test", id)
@@ -75,7 +75,7 @@ func truncatedStore(t *testing.T, id string, serviceOmitted, hostOmitted int64, 
 	}}
 }
 
-// 截断从 ES 的应答一直带到每种响应：按请求的维度名写，多路读取累加，named_outputs 各输出只带自己用到的，
+// 截断从 ES 的应答一直带到每种响应：按请求的维度名写，多路读取合在一起，named_outputs 各输出只带自己用到的，
 // 不改变 status 和 is_partial；没有截断、或请求自己要的更少时不出现。
 func TestTruncatedDimensionsInResponses(t *testing.T) {
 	mock.Init()
@@ -83,11 +83,11 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	start := time.Unix(1700000040, 0)
 	first := truncatedStore(t, "truncated-first", 7, 3, start)
-	second := truncatedStore(t, "truncated-second", 5, 0, start)
+	nodeOnly := truncatedStore(t, "truncated-node", 0, 3, start)
+	serviceOnly := truncatedStore(t, "truncated-service", 5, 0, start)
 	whole := truncatedStore(t, "truncated-whole", 0, 0, start)
 
-	const nodeAndService = `[{"dimension":"node","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`
-	const both = `[{"dimension":"node","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":12}]`
+	const nodeAndService = `["node","service"]`
 	for _, tc := range []struct {
 		name string
 		// node 是第一个维度在请求里的名字，空为 node。
@@ -103,16 +103,16 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 	}{
 		{name: "one store", stores: map[string]structured.TsDBs{"a": first}, merge: "a", want: []string{nodeAndService}},
 		{name: "aggregated again by PromQL", stores: map[string]structured.TsDBs{"a": first}, merge: "sum(a)", want: []string{nodeAndService}},
-		{name: "two stores of one reference", stores: map[string]structured.TsDBs{"a": append(append(structured.TsDBs{}, first...), second...)}, merge: "a", want: []string{both}},
-		{name: "two references", stores: map[string]structured.TsDBs{"a": first, "b": second}, merge: "a / b", want: []string{both}},
+		{name: "two stores of one reference", stores: map[string]structured.TsDBs{"a": append(append(structured.TsDBs{}, nodeOnly...), serviceOnly...)}, merge: "a", want: []string{nodeAndService}},
+		{name: "two references", stores: map[string]structured.TsDBs{"a": nodeOnly, "b": serviceOnly}, merge: "a / b", want: []string{nodeAndService}},
 		{
 			name: "a dimension with a dot in its name", node: "node.name", stores: map[string]structured.TsDBs{"a": first}, merge: "a",
-			want: []string{`[{"dimension":"node.name","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`},
+			want: []string{`["node.name","service"]`},
 		},
 		{
 			// 和响应的 group_keys 一样写成还原后的名字。
 			name: "the dot written as PromQL has to", node: "node__bk_46__name", stores: map[string]structured.TsDBs{"a": first}, merge: "a",
-			want: []string{`[{"dimension":"node.name","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`},
+			want: []string{`["node.name","service"]`},
 		},
 		{name: "nothing omitted", stores: map[string]structured.TsDBs{"a": whole}, merge: "a"},
 		{name: "fewer asked for", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: 2},
@@ -120,16 +120,21 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 		{name: "the most asked for", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: tsdbservice.EsMaxSize, want: []string{nodeAndService}},
 		{name: "more asked for than the most", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: tsdbservice.EsMaxSize + 1, want: []string{nodeAndService}},
 		{name: "reference", stores: map[string]structured.TsDBs{"a": first}, merge: "a", reference: true, want: []string{nodeAndService}},
+		{
+			name: "reference of two stores", stores: map[string]structured.TsDBs{"a": append(append(structured.TsDBs{}, nodeOnly...), serviceOnly...)}, merge: "a",
+			reference: true, want: []string{nodeAndService},
+		},
 		{name: "shared schema", stores: map[string]structured.TsDBs{"a": first}, merge: "a", shared: true, want: []string{nodeAndService}},
 		{
-			name: "named outputs", stores: map[string]structured.TsDBs{"a": first, "b": whole}, merge: "a / b",
+			// 后两个输出命中第一个输出读过的缓存。
+			name: "named outputs", stores: map[string]structured.TsDBs{"a": nodeOnly, "b": serviceOnly}, merge: "a / b",
 			outputs: []structured.QueryOutput{{ReferenceName: "C", Expression: "a / b"}, {ReferenceName: "A", Expression: "a"}, {ReferenceName: "B", Expression: "b"}},
-			want:    []string{nodeAndService, nodeAndService, ""},
+			want:    []string{nodeAndService, `["node"]`, `["service"]`},
 		},
 		{
-			name: "one read in both operands of a named output", stores: map[string]structured.TsDBs{"a": first}, merge: "a / a",
-			outputs: []structured.QueryOutput{{ReferenceName: "C", Expression: "a / a"}, {ReferenceName: "A", Expression: "a"}},
-			want:    []string{nodeAndService, nodeAndService},
+			name: "a named output with nothing omitted", stores: map[string]structured.TsDBs{"a": first, "b": whole}, merge: "a",
+			outputs: []structured.QueryOutput{{ReferenceName: "A", Expression: "a"}, {ReferenceName: "B", Expression: "b"}},
+			want:    []string{nodeAndService, ""},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

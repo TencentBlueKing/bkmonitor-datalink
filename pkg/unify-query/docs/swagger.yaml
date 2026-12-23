@@ -892,17 +892,6 @@ definitions:
       unit:
         type: string
     type: object
-  metadata.TruncatedDimension:
-    properties:
-      dimension:
-        description: Dimension 是请求里写的维度名。
-        example: host
-        type: string
-      omitted_doc_count:
-        description: OmittedDocCount 是没有返回的分组里的文档数，不是分组数；同一维度有多个父分组、多路查询时累加。
-        example: 1024
-        type: integer
-    type: object
   query.Filter:
     additionalProperties:
       type: string
@@ -1082,7 +1071,7 @@ definitions:
         description: TruncatedDimensions 列出本输出里分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status
           和 is_partial。
         items:
-          $ref: '#/definitions/metadata.TruncatedDimension'
+          type: string
         type: array
     type: object
   service_http.OutputState:
@@ -1166,7 +1155,7 @@ definitions:
       truncated_dimensions:
         description: TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。
         items:
-          $ref: '#/definitions/metadata.TruncatedDimension'
+          type: string
         type: array
     type: object
   service_http.QueryTsResponse:
@@ -1201,7 +1190,7 @@ definitions:
         description: TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；named_outputs/v1
           响应在各输出里返回；截断不影响 status 和 is_partial。
         items:
-          $ref: '#/definitions/metadata.TruncatedDimension'
+          type: string
         type: array
     type: object
   service_http.SeriesData:

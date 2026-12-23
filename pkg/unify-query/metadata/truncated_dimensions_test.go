@@ -13,46 +13,29 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
-	cache "github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
 )
 
-// 并发的子查询同时记录，一次也不丢；同一次读取被多处引用时只计一次。
-func TestTruncatedDimensionsAddUpAcrossConcurrentReads(t *testing.T) {
+// 并发的子查询往同一处记，同名只留一个；另一个输出、另一个请求各记各的；没有开始记录时忽略。
+func TestTruncatedDimensions(t *testing.T) {
 	InitMetadata()
-	ctx := InitHashID(context.Background())
-	// 几路同时开始、各写很多次：漏掉先读后写的保护，几乎每次运行都会丢。
+	request := WithTruncatedDimensions(InitHashID(context.Background()))
+	first, second := WithNamedOutputScope(request, 0), WithNamedOutputScope(request, 1)
 	var wait sync.WaitGroup
-	start := make(chan struct{})
 	for range 8 {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			<-start
-			for range 500 {
-				AddTruncatedDimensions(ctx, map[string]int64{"host": 2, "service": 3})
-			}
+			AddTruncatedDimensions(first, "service", "host")
+			AddTruncatedDimensions(second, "path")
 		}()
 	}
-	close(start)
 	wait.Wait()
-	AddTruncatedReads(ctx, GetTruncatedReads(ctx))
-	require.Equal(t, []TruncatedDimension{{Dimension: "host", OmittedDocCount: 8000}, {Dimension: "service", OmittedDocCount: 12000}}, GetTruncatedDimensions(ctx))
-	require.Nil(t, GetTruncatedDimensions(InitHashID(context.Background())))
-}
+	require.Equal(t, []string{"host", "service"}, GetTruncatedDimensions(first))
+	require.Equal(t, []string{"path"}, GetTruncatedDimensions(second))
+	require.Nil(t, GetTruncatedDimensions(request))
 
-// 先返回的一路记下截断后，其余几路过了缓存的缺省时长才返回：截断还在。
-func TestTruncatedDimensionsOutliveTheDefaultExpiration(t *testing.T) {
-	InitMetadata()
-	md.c = cache.New(time.Millisecond, 0)
-	ctx := InitHashID(context.Background())
-	AddTruncatedDimensions(ctx, map[string]int64{"host": 2})
-	md.set(ctx, "beside", 1)
-	require.Eventually(t, func() bool {
-		_, found := md.get(ctx, "beside")
-		return !found
-	}, time.Second, time.Millisecond)
-	require.Equal(t, []TruncatedDimension{{Dimension: "host", OmittedDocCount: 2}}, GetTruncatedDimensions(ctx))
+	AddTruncatedDimensions(context.Background(), "host")
+	require.Nil(t, GetTruncatedDimensions(context.Background()))
 }

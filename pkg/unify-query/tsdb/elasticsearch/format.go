@@ -176,10 +176,10 @@ type FormatFactory struct {
 	data map[string]any
 
 	aggInfoList aggInfoList
+	orders      metadata.Orders
 
-	// omittedDocCounts 是解析聚合结果时，各维度因超出 size 没有返回的分组里的文档数
-	omittedDocCounts map[string]int64
-	orders           metadata.Orders
+	// truncated 是解析聚合结果时，分组超出 size 没有全部返回的维度，用请求里写的名字
+	truncated []string
 
 	size     int
 	timezone string
@@ -577,7 +577,7 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 	if err != nil {
 		return nil, err
 	}
-	f.omittedDocCounts = af.omittedDocCounts
+	f.truncated = af.truncated
 
 	timeSeriesMap := make(map[string]*prompb.TimeSeries)
 	keySort := make([]string, 0)

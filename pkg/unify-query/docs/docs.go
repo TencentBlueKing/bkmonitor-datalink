@@ -2639,21 +2639,6 @@ const docTemplate = `{
                 }
             }
         },
-        "metadata.TruncatedDimension": {
-            "type": "object",
-            "properties": {
-                "dimension": {
-                    "description": "Dimension 是请求里写的维度名。",
-                    "type": "string",
-                    "example": "host"
-                },
-                "omitted_doc_count": {
-                    "description": "OmittedDocCount 是没有返回的分组里的文档数，不是分组数；同一维度有多个父分组、多路查询时累加。",
-                    "type": "integer",
-                    "example": 1024
-                }
-            }
-        },
         "query.Filter": {
             "type": "object",
             "additionalProperties": {
@@ -2910,7 +2895,7 @@ const docTemplate = `{
                     "description": "TruncatedDimensions 列出本输出里分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/metadata.TruncatedDimension"
+                        "type": "string"
                     }
                 }
             }
@@ -3027,7 +3012,7 @@ const docTemplate = `{
                     "description": "TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/metadata.TruncatedDimension"
+                        "type": "string"
                     }
                 }
             }
@@ -3076,7 +3061,7 @@ const docTemplate = `{
                     "description": "TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；named_outputs/v1 响应在各输出里返回；截断不影响 status 和 is_partial。",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/metadata.TruncatedDimension"
+                        "type": "string"
                     }
                 }
             }

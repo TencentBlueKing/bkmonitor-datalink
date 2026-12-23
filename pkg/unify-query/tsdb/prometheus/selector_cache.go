@@ -52,8 +52,8 @@ type selectorCacheEntry struct {
 	data   *materializedSelectorData
 	state  SelectorCacheState
 	status *metadata.Status
-	// truncated 是加载时被截断的读取，每次命中都要带给当次的输出
-	truncated []*metadata.TruncatedRead
+	// truncated 是加载时被截断的维度，每次命中都要带给当次的输出
+	truncated []string
 	err       error
 }
 
@@ -97,7 +97,7 @@ func (c *SelectorCache) GetOrLoad(
 		c.entries[key] = entry
 		c.mu.Unlock()
 
-		selectorCtx := metadata.WithSelectorStatusScope(ctx)
+		selectorCtx := metadata.WithTruncatedDimensions(metadata.WithSelectorStatusScope(ctx))
 		statusBefore := cloneSelectorStatus(metadata.GetStatus(selectorCtx))
 		usage := selectorCacheUsage{}
 		entry.data, entry.err = materializeSelectorSet(selectorCtx, load(selectorCtx), func(series, points int, bytes int64) error {
@@ -112,7 +112,7 @@ func (c *SelectorCache) GetOrLoad(
 			entry.status = status
 			entry.state = SelectorCachePartial
 		}
-		entry.truncated = metadata.GetTruncatedReads(selectorCtx)
+		entry.truncated = metadata.GetTruncatedDimensions(selectorCtx)
 		metric.NamedOutputsSelectorCacheStateInc(ctx, selectorCacheMetricState(entry.state))
 		close(entry.ready)
 		return c.entryView(ctx, entry)
@@ -200,7 +200,7 @@ func (c *SelectorCache) entryView(ctx context.Context, entry *selectorCacheEntry
 	if entry.status != nil {
 		mergeSelectorStatus(ctx, entry.status)
 	}
-	metadata.AddTruncatedReads(ctx, entry.truncated)
+	metadata.AddTruncatedDimensions(ctx, entry.truncated...)
 	if entry.err != nil {
 		return storage.ErrSeriesSet(entry.err)
 	}

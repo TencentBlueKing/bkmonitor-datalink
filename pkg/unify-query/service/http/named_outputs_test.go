@@ -169,6 +169,7 @@ func TestExecuteNamedOutputsParallelOptionalAfterLegacy(t *testing.T) {
 						return nil, false, errors.New("output query params crossed")
 					}
 				}
+				metadata.AddTruncatedDimensions(outputCtx, "only-"+output.ReferenceName)
 				return promPromql.Vector{{Point: promPromql.Point{T: 1, V: 1}}}, false, nil
 			}, true,
 		)
@@ -192,6 +193,9 @@ func TestExecuteNamedOutputsParallelOptionalAfterLegacy(t *testing.T) {
 		response.Outputs[1].ReferenceName,
 		response.Outputs[2].ReferenceName,
 	})
+	for _, output := range response.Outputs {
+		require.Equal(t, []string{"only-" + output.ReferenceName}, output.TruncatedDimensions)
+	}
 }
 
 func TestExecuteNamedOutputsParallelKeepsCompletedOptionalOnDeadline(t *testing.T) {

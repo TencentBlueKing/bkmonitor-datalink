@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strconv"
 	"sync/atomic"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
 )
 
 type statusScopeContextKey struct{}
@@ -97,6 +99,36 @@ func GetStorageCoverageReasons(ctx context.Context) []string {
 	if r, ok := md.get(ctx, storageCoverageKey(ctx)); ok {
 		if v, ok := r.([]string); ok {
 			return v
+		}
+	}
+	return nil
+}
+
+func truncatedDimensionsKey(ctx context.Context) string {
+	return statusKey(ctx) + ":truncated-dimensions"
+}
+
+// AddTruncatedDimensions 记录分组超出单次查询上限、没有全部返回的维度，子查询可以并发调用。它与 Status 分开存放：
+// 已发布的调用方把 Status 和 is_partial 当成查询失败处理，而截断时查询本身是成功的。
+func AddTruncatedDimensions(ctx context.Context, dimensions ...string) {
+	if md == nil || len(dimensions) == 0 {
+		return
+	}
+	if recorded, ok := md.getOrSet(ctx, truncatedDimensionsKey(ctx), set.New[string]()).(*set.Set[string]); ok {
+		recorded.Add(dimensions...)
+	}
+}
+
+// GetTruncatedDimensions 按名字排序返回当前状态作用域内记录的维度，没有截断时返回 nil。
+func GetTruncatedDimensions(ctx context.Context) []string {
+	if md == nil {
+		return nil
+	}
+	if r, ok := md.get(ctx, truncatedDimensionsKey(ctx)); ok {
+		if recorded, ok := r.(*set.Set[string]); ok {
+			dimensions := recorded.ToArray()
+			slices.Sort(dimensions)
+			return dimensions
 		}
 	}
 	return nil

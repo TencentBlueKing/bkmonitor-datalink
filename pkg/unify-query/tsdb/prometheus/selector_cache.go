@@ -97,7 +97,7 @@ func (c *SelectorCache) GetOrLoad(
 		c.entries[key] = entry
 		c.mu.Unlock()
 
-		selectorCtx := metadata.WithTruncatedDimensions(metadata.WithSelectorStatusScope(ctx))
+		selectorCtx := metadata.WithSelectorStatusScope(ctx)
 		statusBefore := cloneSelectorStatus(metadata.GetStatus(selectorCtx))
 		usage := selectorCacheUsage{}
 		entry.data, entry.err = materializeSelectorSet(selectorCtx, load(selectorCtx), func(series, points int, bytes int64) error {

@@ -70,13 +70,16 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 				services map[string]int
 				size     int
 				include  []string
-				want     []string
+				// orAny 是条件的另一个 OR 分支命中所有文档：include 没有限制所有命中的文档，terms 不再只要那几个分组。
+				orAny bool
+				want  []string
 			}{
 				{name: "exactly_at_the_limit", hosts: names("h", maxSize)},
 				{name: "one_over", hosts: names("h", maxSize+1), want: []string{"host"}},
 				// 条件是 host 属于这几个，文档的 host 是数组，另有一个没有选中的值：terms 的 include 把没有选中的分组排除在外，它们不算没有返回。
 				{name: "include_within_the_limit", hosts: names("h", maxSize+4), include: []string{"h-01", "h-02", "h-03"}},
 				{name: "include_over_the_limit", hosts: names("h", maxSize+4), include: []string{"h-02", "h-03", "h-04", "h-05", "h-06", "h-07"}, want: []string{"host"}},
+				{name: "or_with_a_condition_on_another_field", hosts: names("h", maxSize+4), include: []string{"h-01", "h-02", "h-03"}, orAny: true, want: []string{"host"}},
 				// 没有这个字段的文档自成一组：文档最多时占掉一个名额，最少时就是没有返回的那组。
 				{name: "missing_field_returned", hosts: map[string]int{"": 9, "h-1": 1, "h-2": 2, "h-3": 3, "h-4": 4, "h-5": 5}, want: []string{"host"}},
 				{name: "missing_field_omitted", hosts: map[string]int{"": 1, "h-2": 2, "h-3": 3, "h-4": 4, "h-5": 5, "h-6": 6}, want: []string{"host"}},
@@ -89,7 +92,7 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 				{name: "more_asked_for_than_allowed", hosts: names("h", maxSize+1), size: maxSize + 1, want: []string{"host"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(metadata.WithTruncatedDimensions(metadata.InitHashID(context.Background())), time.Minute)
+					ctx, cancel := context.WithTimeout(metadata.InitHashID(context.Background()), time.Minute)
 					defer cancel()
 					start, end := time.Unix(1700000040, 0), time.Unix(1700000100, 0)
 					metadata.GetQueryParams(ctx).SetTime(start, start, end, time.Minute, function.Millisecond, "UTC")
@@ -153,6 +156,9 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 					}
 					if len(tc.include) > 0 {
 						query.AllConditions = metadata.AllConditions{{{DimensionName: "host", Value: tc.include, Operator: metadata.ConditionEqual}}}
+						if tc.orAny {
+							query.AllConditions = append(query.AllConditions, []metadata.ConditionField{{DimensionName: "value", Value: []string{"0"}, Operator: metadata.ConditionGte}})
+						}
 					}
 					series := instance.QuerySeriesSet(ctx, query, start, end)
 					returned := 0
@@ -170,7 +176,7 @@ func TestTruncatedDimensionsIntegration(t *testing.T) {
 					}
 					within := func(groups int) int { return min(groups, limit) }
 					want := within(len(tc.hosts))
-					if len(tc.include) > 0 {
+					if len(tc.include) > 0 && !tc.orAny {
 						want = within(len(tc.include))
 					}
 					if len(tc.services) > 0 {

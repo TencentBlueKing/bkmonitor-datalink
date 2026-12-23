@@ -261,7 +261,7 @@ func TestSelectorCacheHandsTruncatedDimensionsToEveryOutput(t *testing.T) {
 		assert.NoError(t, err)
 	}
 
-	loading, waiting, later := metadata.WithTruncatedDimensions(ctx), metadata.WithTruncatedDimensions(ctx), metadata.WithTruncatedDimensions(ctx)
+	loading, waiting, later := metadata.WithStatusScope(ctx, 0), metadata.WithStatusScope(ctx, 1), metadata.WithStatusScope(ctx, 2)
 	metadata.AddTruncatedDimensions(loading, "earlier")
 	var wg sync.WaitGroup
 	wg.Add(2)

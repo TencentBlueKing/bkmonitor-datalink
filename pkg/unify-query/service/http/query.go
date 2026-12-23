@@ -771,7 +771,7 @@ func queryReferenceWithPromEngine(ctx context.Context, queryTs *structured.Query
 	if queryTs.AllowPartialESResults {
 		ctx, partialESResults = elasticsearch.WithPartialShardResults(ctx)
 	}
-	ctx, span := trace.NewSpan(metadata.WithTruncatedDimensions(ctx), "query-reference-with-prom-engine")
+	ctx, span := trace.NewSpan(ctx, "query-reference-with-prom-engine")
 	defer func() {
 		if err == nil && partialESResults != nil {
 			if count := partialESResults.Load(); count > 0 {
@@ -1080,7 +1080,7 @@ func queryTsWithPromEngine(ctx context.Context, query *structured.QueryTs) (any,
 		isPartial bool
 	)
 
-	ctx, span := trace.NewSpan(metadata.WithTruncatedDimensions(ctx), "query-ts")
+	ctx, span := trace.NewSpan(ctx, "query-ts")
 	defer func() {
 		resp.TraceID = span.TraceID()
 		resp.Status = metadata.GetStatus(ctx)

@@ -17,25 +17,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 并发的子查询往同一处记，同名只留一个；另一个输出、另一个请求各记各的；没有开始记录时忽略。
+// 并发的子查询往同一处记，同名只留一个，不改变 Status；另一个输出、另一个请求各记各的。
 func TestTruncatedDimensions(t *testing.T) {
 	InitMetadata()
-	request := WithTruncatedDimensions(InitHashID(context.Background()))
-	first, second := WithNamedOutputScope(request, 0), WithNamedOutputScope(request, 1)
+	request := WithQueryMetadata(InitHashID(context.Background()))
+	first, second := WithStatusScope(WithNamedOutputScope(request, 0), 0), WithStatusScope(WithNamedOutputScope(request, 1), 1)
 	var wait sync.WaitGroup
-	for range 8 {
+	begin := make(chan struct{})
+	for _, dimension := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			AddTruncatedDimensions(first, "service", "host")
+			<-begin
+			AddTruncatedDimensions(first, dimension, "same")
 			AddTruncatedDimensions(second, "path")
 		}()
 	}
+	close(begin)
 	wait.Wait()
-	require.Equal(t, []string{"host", "service"}, GetTruncatedDimensions(first))
+	require.Equal(t, []string{"a", "b", "c", "d", "e", "f", "g", "h", "same"}, GetTruncatedDimensions(first))
 	require.Equal(t, []string{"path"}, GetTruncatedDimensions(second))
 	require.Nil(t, GetTruncatedDimensions(request))
+	require.Nil(t, GetStatus(first))
 
-	AddTruncatedDimensions(context.Background(), "host")
-	require.Nil(t, GetTruncatedDimensions(context.Background()))
+	AddTruncatedDimensions(request, "host")
+	require.Equal(t, []string{"host"}, GetTruncatedDimensions(request))
+	require.Nil(t, GetTruncatedDimensions(InitHashID(context.Background())))
 }

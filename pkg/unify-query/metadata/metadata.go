@@ -34,10 +34,21 @@ func (m *metaData) get(ctx context.Context, key string) (any, bool) {
 
 // Set 通过 traceID + key 写入缓存
 func (m *metaData) set(ctx context.Context, key string, value any) {
+	m.cache(ctx).SetDefault(writeKey(ctx, key), value)
+}
+
+// getOrSet 返回 key 当前的值，没有时写入 value；并发调用拿到同一个值。
+func (m *metaData) getOrSet(ctx context.Context, key string, value any) any {
+	k := writeKey(ctx, key)
+	_ = m.cache(ctx).Add(k, value, cache.DefaultExpiration) // 已经有值时不改
+	stored, _ := m.cache(ctx).Get(k)
+	return stored
+}
+
+func writeKey(ctx context.Context, key string) string {
 	id := hashID(ctx)
 	if scope, ok := ctx.Value(namedOutputScopeContextKey{}).(string); ok {
 		id += "_output:" + scope
 	}
-	k := id + "_" + key
-	m.cache(ctx).SetDefault(k, value)
+	return id + "_" + key
 }

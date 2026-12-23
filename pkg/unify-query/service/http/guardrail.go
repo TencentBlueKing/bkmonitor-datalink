@@ -26,26 +26,22 @@ import (
 const (
 	QueryGuardrailMaxBodyBytesConfigPath       = "http.query.max_body_bytes"
 	QueryGuardrailMaxConditionValuesConfigPath = "http.query.max_condition_values"
-	QueryGuardrailMaxLogBytesConfigPath        = "http.query.max_log_bytes"
 
 	// 请求体与单条件值数护栏默认关闭（0 表示仅采集成本画像、不硬拒绝），避免在缺乏历史分布依据前误伤存量查询；
-	// 完成历史分布校准或应急止血时可通过配置热开。日志/Span 截断（16 KB）不影响查询语义，默认开启。
+	// 完成历史分布校准或应急止血时可通过配置热开。
 	DefaultQueryGuardrailMaxBodyBytes       = 0
 	DefaultQueryGuardrailMaxConditionValues = 0
-	DefaultQueryGuardrailMaxLogBytes        = 16 * 1024
 )
 
 type queryGuardrailSettings struct {
 	maxBodyBytes       int
 	maxConditionValues int
-	maxLogBytes        int
 }
 
 func defaultQueryGuardrailSettings() *queryGuardrailSettings {
 	return &queryGuardrailSettings{
 		maxBodyBytes:       DefaultQueryGuardrailMaxBodyBytes,
 		maxConditionValues: DefaultQueryGuardrailMaxConditionValues,
-		maxLogBytes:        DefaultQueryGuardrailMaxLogBytes,
 	}
 }
 
@@ -221,13 +217,4 @@ func validateQueryTsGuardrail(ctx context.Context, apiPath string, queryTs *stru
 		"max_condition_values",
 		fmt.Sprintf("condition has %d values/branches, exceeding limit %d", maxCount, settings.maxConditionValues),
 	)
-}
-
-// truncateForLog 对超大请求日志与 Span 属性做长度截断摘要，保留完整字节数信息。
-func truncateForLog(s string) string {
-	maxBytes := getQueryGuardrailSettings().maxLogBytes
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	return fmt.Sprintf("%s...(truncated, total=%d bytes)", s[:maxBytes], len(s))
 }

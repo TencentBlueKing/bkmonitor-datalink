@@ -33,6 +33,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/promql_parser"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/query"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	uqMetric "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
@@ -1011,7 +1012,7 @@ func queryTsToInstanceAndStmtWithCache(ctx context.Context, queryTs *structured.
 	}()
 
 	queryString, _ := json.Marshal(queryTs)
-	span.Set("query-ts", truncateForLog(string(queryString)))
+	span.Set("query-ts", log.Truncate(queryString))
 
 	queryRef, lookBackDelta, err := queryTsToReference(ctx, queryTs)
 	if err != nil {

@@ -19,7 +19,6 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/eventbus"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/proxy"
 )
 
 var warnQueryRawESBatchConfig = func(field, reason string) {
@@ -100,7 +99,6 @@ func setDefaultConfig() {
 	viper.SetDefault(QueryMaxRoutingConfigPath, 4)
 	viper.SetDefault(QueryGuardrailMaxBodyBytesConfigPath, DefaultQueryGuardrailMaxBodyBytes)
 	viper.SetDefault(QueryGuardrailMaxConditionValuesConfigPath, DefaultQueryGuardrailMaxConditionValues)
-	viper.SetDefault(QueryGuardrailMaxLogBytesConfigPath, DefaultQueryGuardrailMaxLogBytes)
 	viper.SetDefault(NamedOutputsMaxOutputsConfigPath, 4)
 	viper.SetDefault(NamedOutputsTimeoutConfigPath, "30s")
 	viper.SetDefault(NamedOutputsMaxSeriesConfigPath, 10000)
@@ -229,11 +227,7 @@ func loadQueryGuardrailSettings() {
 	if value := viper.GetInt(QueryGuardrailMaxConditionValuesConfigPath); value >= 0 {
 		settings.maxConditionValues = value
 	}
-	if value := viper.GetInt(QueryGuardrailMaxLogBytesConfigPath); value >= 0 {
-		settings.maxLogBytes = value
-	}
 	queryGuardrailSettingsSnapshot.Store(settings)
-	proxy.SetMaxLogBytes(settings.maxLogBytes)
 }
 
 // LoadConfig
@@ -275,7 +269,6 @@ func init() {
 	settings := defaultNamedOutputSettings()
 	namedOutputSettingsSnapshot.Store(&settings)
 	queryGuardrailSettingsSnapshot.Store(defaultQueryGuardrailSettings())
-	proxy.SetMaxLogBytes(DefaultQueryGuardrailMaxLogBytes)
 
 	if err := eventbus.EventBus.Subscribe(eventbus.EventSignalConfigPreParse, setDefaultConfig); err != nil {
 		fmt.Printf(

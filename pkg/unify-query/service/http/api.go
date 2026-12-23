@@ -26,6 +26,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
@@ -92,7 +93,7 @@ func HandlerFieldKeys(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
-	paramsLogStr := truncateForLog(string(paramsStr))
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
 	span.Set("request-data", paramsLogStr)
@@ -182,7 +183,7 @@ func HandlerTagKeys(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
-	paramsLogStr := truncateForLog(string(paramsStr))
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
 	span.Set("request-data", paramsLogStr)
@@ -274,7 +275,7 @@ func HandlerTagValues(c *gin.Context) {
 	params.Limit = effectiveLimit
 
 	paramsStr, _ := json.Marshal(params)
-	paramsLogStr := truncateForLog(string(paramsStr))
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
 	span.Set("request-data", paramsLogStr)
@@ -387,7 +388,7 @@ func HandlerTimeSeries(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
-	paramsLogStr := truncateForLog(string(paramsStr))
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
 	span.Set("request-data", paramsLogStr)
@@ -435,7 +436,7 @@ func HandlerSeries(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
-	paramsLogStr := truncateForLog(string(paramsStr))
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
 	span.Set("request-data", paramsLogStr)
@@ -732,7 +733,7 @@ func HandlerFieldMap(c *gin.Context) {
 	}
 
 	paramsStr, _ := json.Marshal(params)
-	paramsLogStr := truncateForLog(string(paramsStr))
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
 	span.Set("request-data", paramsLogStr)

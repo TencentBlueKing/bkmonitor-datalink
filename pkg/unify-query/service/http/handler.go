@@ -18,6 +18,7 @@ import (
 
 	influxdbRouter "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
@@ -181,7 +182,7 @@ func HandlerQueryExemplar(c *gin.Context) {
 		query.SpaceUid = user.SpaceUID
 	}
 	queryStr, _ := json.Marshal(query)
-	queryLogStr := truncateForLog(string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
 	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 
@@ -265,7 +266,7 @@ func HandlerQueryRaw(c *gin.Context) {
 	}
 
 	queryStr, _ := json.Marshal(queryTs)
-	span.Set("query-body", truncateForLog(string(queryStr)))
+	span.Set("query-body", log.Truncate(queryStr))
 	span.Set("query-body-size", len(queryStr))
 
 	listData.TraceID = span.TraceID()
@@ -457,7 +458,7 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 		return
 	}
 
-	span.Set("query-body", truncateForLog(queryStr))
+	span.Set("query-body", log.Truncate(queryStr))
 	span.Set("query-body-size", len(queryStr))
 
 	if clearCache {
@@ -542,7 +543,7 @@ func HandlerQueryTs(c *gin.Context) {
 	}
 	ctx = setQueryIdentity(ctx, span, queryTsIdentity(query))
 	queryStr, _ := json.Marshal(query)
-	queryLogStr := truncateForLog(string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
 	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 
@@ -665,10 +666,10 @@ func HandlerQueryPromQL(c *gin.Context) {
 	ctx = setQueryIdentity(ctx, span, identity)
 
 	queryStr, _ := json.Marshal(queryPromQL)
-	queryLogStr := truncateForLog(string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
 	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
-	span.Set("query-promql", truncateForLog(queryPromQL.PromQL))
+	span.Set("query-promql", log.Truncate(queryPromQL.PromQL))
 
 	metadata.NewMessage(
 		metadata.MsgParserPromQL,
@@ -771,7 +772,7 @@ func HandlerQueryReference(c *gin.Context) {
 	ctx = setQueryIdentity(ctx, span, queryTsIdentity(query))
 
 	queryStr, _ := json.Marshal(query)
-	queryLogStr := truncateForLog(string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
 	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 

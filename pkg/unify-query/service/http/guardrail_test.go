@@ -46,13 +46,6 @@ func TestCountRegexBranches(t *testing.T) {
 	require.Equal(t, 2, countRegexBranches(`foo\\|bar`))
 }
 
-func TestTruncateForLog(t *testing.T) {
-	withGuardrailSettings(t, queryGuardrailSettings{maxLogBytes: 10})
-	require.Equal(t, "short", truncateForLog("short"))
-	got := truncateForLog("0123456789abcdef")
-	require.Equal(t, "0123456789...(truncated, total=16 bytes)", got)
-}
-
 func TestGuardrailDisabledByDefaultAllowsLargeBodyAndConditions(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	metadata.InitMetadata()
@@ -60,7 +53,6 @@ func TestGuardrailDisabledByDefaultAllowsLargeBodyAndConditions(t *testing.T) {
 	defaults := defaultQueryGuardrailSettings()
 	require.Equal(t, 0, defaults.maxBodyBytes)
 	require.Equal(t, 0, defaults.maxConditionValues)
-	require.Equal(t, 16*1024, defaults.maxLogBytes)
 	withGuardrailSettings(t, *defaults)
 
 	// 默认关闭时不拦截大请求体（例如超 4 MiB 空白常量请求）
@@ -103,7 +95,6 @@ func TestReadBoundedRequestBodyOverLimit(t *testing.T) {
 	withGuardrailSettings(t, queryGuardrailSettings{
 		maxBodyBytes:       32,
 		maxConditionValues: 10,
-		maxLogBytes:        1024,
 	})
 
 	payload := strings.Repeat("a", 64)
@@ -135,7 +126,6 @@ func TestHandlerQueryTsGuardrailReturnsStructuredErrorCode(t *testing.T) {
 	withGuardrailSettings(t, queryGuardrailSettings{
 		maxBodyBytes:       1024 * 1024,
 		maxConditionValues: 3,
-		maxLogBytes:        256,
 	})
 
 	body := map[string]any{
@@ -196,7 +186,6 @@ func TestInfoAndLabelHandlersRejectQueryLimitInsteadOfEmptySuccess(t *testing.T)
 	withGuardrailSettings(t, queryGuardrailSettings{
 		maxBodyBytes:       1024 * 1024,
 		maxConditionValues: 3,
-		maxLogBytes:        256,
 	})
 
 	infoBody := map[string]any{

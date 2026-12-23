@@ -14,6 +14,8 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,8 +106,7 @@ func (c *Client) query(ctx context.Context, statement string) (*bksql.QuerySyncR
 		return nil, err
 	}
 	defer conn.Close()
-	tableName := strings.TrimPrefix(statement, "DESC ")
-	describing := strings.HasPrefix(statement, "DESC ")
+	tableName, describing := strings.CutPrefix(statement, "DESC ")
 	if describing {
 		// SET 与 DESC 必须在同一连接中；失败不视为缺字段。
 		if _, err = conn.ExecContext(ctx, "SET describe_extend_variant_column = true"); err != nil {
@@ -113,6 +114,58 @@ func (c *Client) query(ctx context.Context, statement string) (*bksql.QuerySyncR
 		}
 	}
 	start := time.Now()
+	data, err := queryRows(ctx, conn, statement, describing)
+	if err != nil {
+		return nil, err
+	}
+	if describing {
+		indexStart := time.Now()
+		fields, err := indexAnalyzedFields(ctx, conn, tableName)
+		span := trace.SpanFromContext(ctx)
+		span.Set("doris-index-duration-ms", float64(time.Since(indexStart))/float64(time.Millisecond))
+		span.Set("doris-index-fallback", err != nil)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			fields = c.tables[tableName].AnalyzedFields
+		}
+		for _, row := range data.List {
+			field, _ := row["Field"].(string)
+			row["Analyzed"] = strconv.FormatBool(slices.Contains(fields, field))
+		}
+	}
+	data.Timetaken = time.Since(start).Seconds()
+	return data, nil
+}
+
+// SHOW INDEX 的 Properties 是带引号的键值对，其他属性的值也可能含有逗号。
+var parserProperty = regexp.MustCompile(`(?i)"parser"\s*=\s*"([^"]+)"`)
+
+func indexAnalyzedFields(ctx context.Context, conn *sql.Conn, tableName string) ([]string, error) {
+	indexes, err := queryRows(ctx, conn, "SHOW INDEX FROM "+tableName, false)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(indexes.SelectFieldsOrder, "Properties") {
+		return nil, fmt.Errorf("SHOW INDEX does not expose Properties")
+	}
+	var fields []string
+	for _, index := range indexes.List {
+		if index["Index_type"] != "INVERTED" {
+			continue
+		}
+		properties, _ := index["Properties"].(string)
+		parser := parserProperty.FindStringSubmatch(properties)
+		if len(parser) > 0 && !strings.EqualFold(parser[1], "none") {
+			field, _ := index["Column_name"].(string)
+			fields = append(fields, field)
+		}
+	}
+	return fields, nil
+}
+
+func queryRows(ctx context.Context, conn *sql.Conn, statement string, describing bool) (*bksql.QuerySyncResultData, error) {
 	rows, err := conn.QueryContext(ctx, statement)
 	if err != nil {
 		return nil, err
@@ -152,13 +205,6 @@ func (c *Client) query(ctx context.Context, statement string) (*bksql.QuerySyncR
 			if typ, ok := row["Type"].(string); ok {
 				row["Type"] = strings.ToLower(typ)
 			}
-			row["Analyzed"] = "false"
-			for _, field := range c.tables[tableName].AnalyzedFields {
-				if row["Field"] == field {
-					row["Analyzed"] = "true"
-					break
-				}
-			}
 		}
 		data.List = append(data.List, row)
 	}
@@ -166,7 +212,6 @@ func (c *Client) query(ctx context.Context, statement string) (*bksql.QuerySyncR
 		return nil, err
 	}
 	data.TotalRecords = len(data.List)
-	data.Timetaken = time.Since(start).Seconds()
 	return data, nil
 }
 

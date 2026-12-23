@@ -231,7 +231,7 @@ func newTracerProvider(exporter sdktrace.SpanExporter, res *resource.Resource) (
 	}
 	return sdktrace.NewTracerProvider(
 		sdktrace.WithSampler(sampler),
-		sdktrace.WithBatcher(exporter),
+		sdktrace.WithBatcher(validUTF8Exporter{exporter}),
 		sdktrace.WithResource(res),
 	), nil
 }

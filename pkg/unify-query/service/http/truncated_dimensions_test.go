@@ -30,11 +30,12 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
+	tsdbservice "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/tsdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 )
 
-// truncatedStore 注册一个 ES，按 host、service 分组时 service 在外层（写在后面的维度在外层，与真实 ES 的应答一致）：
-// 外层没有返回的文档数是 serviceOmitted，返回的两个 service 下各有 hostOmitted 个文档没有返回。
+// truncatedStore 注册一个 ES，按 node（字段 host 的别名）、service 分组时 service 在外层（写在后面的维度在外层，
+// 与真实 ES 的应答一致）：外层没有返回的文档数是 serviceOmitted，返回的两个 service 下各有 hostOmitted 个文档没有返回。
 func truncatedStore(t *testing.T, id string, serviceOmitted, hostOmitted int64, at time.Time) structured.TsDBs {
 	t.Helper()
 	address := fmt.Sprintf("http://%s.example.test", id)
@@ -69,7 +70,7 @@ func truncatedStore(t *testing.T, id string, serviceOmitted, hostOmitted int64, 
 	})
 	return structured.TsDBs{{
 		TableID: "truncated." + index, DB: index, StorageID: id, StorageType: metadata.ElasticsearchStorageType,
-		TimeField: metadata.TimeField{Name: "event_time", Type: "long", Unit: "millisecond"},
+		TimeField: metadata.TimeField{Name: "event_time", Type: "long", Unit: "millisecond"}, FieldAlias: metadata.FieldAlias{"node": "host"},
 	}}
 }
 
@@ -84,8 +85,8 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 	second := truncatedStore(t, "truncated-second", 5, 0, start)
 	whole := truncatedStore(t, "truncated-whole", 0, 0, start)
 
-	const hostAndService = `[{"dimension":"host","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`
-	const both = `[{"dimension":"host","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":12}]`
+	const nodeAndService = `[{"dimension":"node","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":7}]`
+	const both = `[{"dimension":"node","omitted_doc_count":6},{"dimension":"service","omitted_doc_count":12}]`
 	for _, tc := range []struct {
 		name      string
 		stores    map[string]structured.TsDBs
@@ -97,18 +98,26 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 		// want 是整个响应里依次出现的 truncated_dimensions，按输出顺序。
 		want []string
 	}{
-		{name: "one store", stores: map[string]structured.TsDBs{"a": first}, merge: "a", want: []string{hostAndService}},
-		{name: "aggregated again by PromQL", stores: map[string]structured.TsDBs{"a": first}, merge: "sum(a)", want: []string{hostAndService}},
+		{name: "one store", stores: map[string]structured.TsDBs{"a": first}, merge: "a", want: []string{nodeAndService}},
+		{name: "aggregated again by PromQL", stores: map[string]structured.TsDBs{"a": first}, merge: "sum(a)", want: []string{nodeAndService}},
 		{name: "two stores of one reference", stores: map[string]structured.TsDBs{"a": append(append(structured.TsDBs{}, first...), second...)}, merge: "a", want: []string{both}},
 		{name: "two references", stores: map[string]structured.TsDBs{"a": first, "b": second}, merge: "a / b", want: []string{both}},
 		{name: "nothing omitted", stores: map[string]structured.TsDBs{"a": whole}, merge: "a"},
 		{name: "fewer asked for", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: 2},
-		{name: "reference", stores: map[string]structured.TsDBs{"a": first}, merge: "a", reference: true, want: []string{hostAndService}},
-		{name: "shared schema", stores: map[string]structured.TsDBs{"a": first}, merge: "a", shared: true, want: []string{hostAndService}},
+		{name: "one fewer than the most", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: tsdbservice.EsMaxSize - 1},
+		{name: "the most asked for", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: tsdbservice.EsMaxSize, want: []string{nodeAndService}},
+		{name: "more asked for than the most", stores: map[string]structured.TsDBs{"a": first}, merge: "a", limit: tsdbservice.EsMaxSize + 1, want: []string{nodeAndService}},
+		{name: "reference", stores: map[string]structured.TsDBs{"a": first}, merge: "a", reference: true, want: []string{nodeAndService}},
+		{name: "shared schema", stores: map[string]structured.TsDBs{"a": first}, merge: "a", shared: true, want: []string{nodeAndService}},
 		{
 			name: "named outputs", stores: map[string]structured.TsDBs{"a": first, "b": whole}, merge: "a / b",
 			outputs: []structured.QueryOutput{{ReferenceName: "C", Expression: "a / b"}, {ReferenceName: "A", Expression: "a"}, {ReferenceName: "B", Expression: "b"}},
-			want:    []string{hostAndService, hostAndService, ""},
+			want:    []string{nodeAndService, nodeAndService, ""},
+		},
+		{
+			name: "one read in both operands of a named output", stores: map[string]structured.TsDBs{"a": first}, merge: "a / a",
+			outputs: []structured.QueryOutput{{ReferenceName: "C", Expression: "a / a"}, {ReferenceName: "A", Expression: "a"}},
+			want:    []string{nodeAndService, nodeAndService},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,7 +132,7 @@ func TestTruncatedDimensionsInResponses(t *testing.T) {
 				query.QueryList = append(query.QueryList, &structured.Query{
 					TableID: "truncated.dimensions", FieldName: "value", ReferenceName: name, Limit: tc.limit,
 					TimeAggregation:     structured.TimeAggregation{Function: "sum_over_time", Window: "60s"},
-					AggregateMethodList: structured.AggregateMethodList{{Method: "sum", Dimensions: []string{"host", "service"}}},
+					AggregateMethodList: structured.AggregateMethodList{{Method: "sum", Dimensions: []string{"node", "service"}}},
 				})
 			}
 			if len(tc.outputs) > 0 {

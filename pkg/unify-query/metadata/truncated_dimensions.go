@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 )
 
 // TruncatedDimension 是一个分组超出单次查询上限的维度：排在上限之后的分组没有返回。
@@ -32,12 +33,16 @@ type TruncatedRead struct {
 // truncatedReadsMu 保护同一作用域内的先读后写：子查询并发执行，会同时往里加。
 var truncatedReadsMu sync.Mutex
 
+// truncatedReadsLifetime 是记录保留的时长，要长过一次查询。缓存缺省只留 1 分钟，而查询的时限（promql.timeout）
+// 可以配成几分钟：一路先返回并记下截断，另一路过了 1 分钟才返回，记录就过期了，响应会当成没有截断。
+const truncatedReadsLifetime = 10 * time.Minute
+
 func truncatedReadsKey(ctx context.Context) string {
 	return statusKey(ctx) + ":truncated-reads"
 }
 
 // AddTruncatedDimensions 记录一次成功读取里被截断的维度和没有返回的文档数。它与 Status 分开存放：
-// 已发布的调用方把 Status 和 is_partial 当成查询失败处理，而截断不是失败，已返回的分组和数值可用。
+// 已发布的调用方把 Status 和 is_partial 当成查询失败处理，而截断不是失败，已返回的分组仍然可用。
 func AddTruncatedDimensions(ctx context.Context, omitted map[string]int64) {
 	if len(omitted) == 0 {
 		return
@@ -58,7 +63,7 @@ func AddTruncatedReads(ctx context.Context, reads []*TruncatedRead) {
 			merged = append(merged, read)
 		}
 	}
-	md.set(ctx, truncatedReadsKey(ctx), merged)
+	md.setFor(ctx, truncatedReadsKey(ctx), merged, truncatedReadsLifetime)
 }
 
 // GetTruncatedReads 返回当前状态作用域内被截断的各次读取。

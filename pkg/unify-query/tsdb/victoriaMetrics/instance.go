@@ -851,8 +851,7 @@ func (i *Instance) DirectQueryRange(
 		return nil, false, err
 	}
 
-	// Taken before the storage call: the query params live in a cache whose entries expire (a minute by default), and a
-	// query running longer would read fresh, empty params afterwards.
+	// Taken before the storage call: the answer is read by what the query was sent with.
 	keepLabels, relabels := keepSystemLabels(ctx), metadata.GetQueryParams(ctx).SystemLabelRelabels
 	err = i.vmQuery(ctx, string(sql), vmResp, span)
 	if err != nil {

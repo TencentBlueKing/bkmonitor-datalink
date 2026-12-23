@@ -23,17 +23,23 @@ import (
 func TestTruncatedDimensionsAddUpAcrossConcurrentReads(t *testing.T) {
 	InitMetadata()
 	ctx := InitHashID(context.Background())
+	// 几路同时开始、各写很多次：漏掉先读后写的保护，几乎每次运行都会丢。
 	var wait sync.WaitGroup
-	for range 50 {
+	start := make(chan struct{})
+	for range 8 {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			AddTruncatedDimensions(ctx, map[string]int64{"host": 2, "service": 3})
+			<-start
+			for range 500 {
+				AddTruncatedDimensions(ctx, map[string]int64{"host": 2, "service": 3})
+			}
 		}()
 	}
+	close(start)
 	wait.Wait()
 	AddTruncatedReads(ctx, GetTruncatedReads(ctx))
-	require.Equal(t, []TruncatedDimension{{Dimension: "host", OmittedDocCount: 100}, {Dimension: "service", OmittedDocCount: 150}}, GetTruncatedDimensions(ctx))
+	require.Equal(t, []TruncatedDimension{{Dimension: "host", OmittedDocCount: 8000}, {Dimension: "service", OmittedDocCount: 12000}}, GetTruncatedDimensions(ctx))
 	require.Nil(t, GetTruncatedDimensions(InitHashID(context.Background())))
 }
 

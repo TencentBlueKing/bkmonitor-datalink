@@ -82,7 +82,10 @@ func (q *Query) resolveMetricTables(ctx context.Context, space string, condition
 // Resolve sources before buildStorageQuery records the request-wide VM execution mode.
 // A partial match must leave every reference on its original route.
 func (q *QueryTs) planRollups(ctx context.Context, mode queryMode) ([]rollupPlan, error) {
-	if mode != timeSeriesQuery || q.Reference || len(q.TsDBMap) > 0 || metadata.GetUser(ctx).IsSkipSpace() {
+	if mode != timeSeriesQuery || !metadata.GetQueryFlags(ctx).MetricRollupQuery {
+		return nil, nil
+	}
+	if q.Reference || len(q.TsDBMap) > 0 || metadata.GetUser(ctx).IsSkipSpace() {
 		return nil, nil
 	}
 	for _, item := range q.QueryList {

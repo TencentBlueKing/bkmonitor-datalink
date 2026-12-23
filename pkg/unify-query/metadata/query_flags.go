@@ -24,13 +24,17 @@ const QueryFlagsHeader = "X-Bk-Query-Flags"
 
 const DorisDirectQueryConfigPath = "query.flags.doris_direct_query"
 
+const MetricRollupQueryConfigPath = "query.flags.metric_rollup_query"
+
 // QueryFlags 是请求偏好；nil 表示使用服务默认配置。
 type QueryFlags struct {
-	DorisDirectQuery *bool `json:"doris_direct_query,omitempty"`
+	MetricRollupQuery *bool `json:"metric_rollup_query,omitempty"`
+	DorisDirectQuery  *bool `json:"doris_direct_query,omitempty"`
 }
 
 type EffectiveQueryFlags struct {
-	DorisDirectQuery bool
+	MetricRollupQuery bool
+	DorisDirectQuery  bool
 }
 
 type queryFlagsContextKey struct{}
@@ -49,11 +53,21 @@ func ParseQueryFlags(header string) (QueryFlags, error) {
 	return flags, nil
 }
 
+func defaultQueryFlags() EffectiveQueryFlags {
+	return EffectiveQueryFlags{
+		DorisDirectQuery:  viper.GetBool(DorisDirectQueryConfigPath),
+		MetricRollupQuery: viper.GetBool(MetricRollupQueryConfigPath),
+	}
+}
+
 // WithQueryFlags 在请求入口固定有效值，派生 context 会自动继承。
 func WithQueryFlags(ctx context.Context, flags QueryFlags) context.Context {
-	effective := EffectiveQueryFlags{DorisDirectQuery: viper.GetBool(DorisDirectQueryConfigPath)}
+	effective := defaultQueryFlags()
 	if flags.DorisDirectQuery != nil {
 		effective.DorisDirectQuery = *flags.DorisDirectQuery
+	}
+	if flags.MetricRollupQuery != nil {
+		effective.MetricRollupQuery = *flags.MetricRollupQuery
 	}
 	return context.WithValue(ctx, queryFlagsContextKey{}, effective)
 }
@@ -62,7 +76,7 @@ func GetQueryFlags(ctx context.Context) EffectiveQueryFlags {
 	if flags, ok := ctx.Value(queryFlagsContextKey{}).(EffectiveQueryFlags); ok {
 		return flags
 	}
-	return EffectiveQueryFlags{DorisDirectQuery: viper.GetBool(DorisDirectQueryConfigPath)}
+	return defaultQueryFlags()
 }
 
 // SelectDorisQueryBackend 只依据偏好和目标配置选路，不因执行失败切换后端。

@@ -23,16 +23,22 @@ import (
 
 func TestQueryFlagsMiddleware(t *testing.T) {
 	original := viper.GetBool(metadata.DorisDirectQueryConfigPath)
+	originalRollup := viper.GetBool(metadata.MetricRollupQueryConfigPath)
+	viper.Set(metadata.MetricRollupQueryConfigPath, false)
+	t.Cleanup(func() { viper.Set(metadata.MetricRollupQueryConfigPath, originalRollup) })
 	viper.Set(metadata.DorisDirectQueryConfigPath, false)
 	t.Cleanup(func() { viper.Set(metadata.DorisDirectQueryConfigPath, original) })
 	for _, tc := range []struct {
-		header string
-		status int
-		direct bool
+		header         string
+		status         int
+		direct, rollup bool
 	}{
-		{"", 200, false}, {`{"doris_direct_query":true}`, 200, true},
-		{`{"doris_direct_query":false}`, 200, false}, {`{"future_flag":123}`, 200, false},
-		{`{"doris_direct_query":"true"}`, 400, false}, {`[]`, 400, false},
+		{"", 200, false, false}, {`{"doris_direct_query":true}`, 200, true, false},
+		{`{"doris_direct_query":false}`, 200, false, false}, {`{"future_flag":123}`, 200, false, false},
+		{`{"doris_direct_query":"true"}`, 400, false, false}, {`[]`, 400, false, false},
+		{`{"metric_rollup_query":true}`, 200, false, true},
+		{`{"metric_rollup_query":true,"doris_direct_query":true}`, 200, true, true},
+		{`{"metric_rollup_query":1}`, 400, false, false},
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			called := false
@@ -40,7 +46,9 @@ func TestQueryFlagsMiddleware(t *testing.T) {
 			g.Use(QueryFlags())
 			g.Handle(method, "/query", func(c *gin.Context) {
 				called = true
-				require.Equal(t, tc.direct, metadata.GetQueryFlags(c.Request.Context()).DorisDirectQuery)
+				flags := metadata.GetQueryFlags(c.Request.Context())
+				require.Equal(t, tc.direct, flags.DorisDirectQuery)
+				require.Equal(t, tc.rollup, flags.MetricRollupQuery)
 				c.Status(http.StatusOK)
 			})
 			r := httptest.NewRequest(method, "/query", nil)

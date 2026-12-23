@@ -29,21 +29,25 @@ import (
 func TestRollupRoutes(t *testing.T) {
 	for _, tc := range []struct {
 		name, dimension, filter, function, expected string
-		mixed, counter                              bool
+		mixed, counter, enabled                     bool
 	}{
-		{"direct", "service", "app", "", "summary.vm", false, false},
-		{"excluded grouping", "host", "app", "", "source.all", false, false},
-		{"excluded filter", "service", "host", "", "source.all", false, false},
-		{"non additive", "service", "app", "increase", "source.all", false, false},
-		{"counter", "service", "app", "increase", "summary.sql", false, true},
-		{"counter sum", "service", "app", SumOT, "summary.vm", false, true},
-		{"counter excluded", "host", "app", "increase", "source.all", false, true},
-		{"counter partial", "service", "app", "increase", "source.all", true, true},
-		{"doris", "service", "app", SumOT, "summary.sql", false, false},
-		{"partial match", "service", "app", SumOT, "source.all", true, false},
+		{"disabled vm", "service", "app", "", "source.all", false, false, false},
+		{"disabled doris", "service", "app", SumOT, "source.all", false, false, false},
+		{"disabled counter", "service", "app", "increase", "source.all", false, true, false},
+		{"direct", "service", "app", "", "summary.vm", false, false, true},
+		{"excluded grouping", "host", "app", "", "source.all", false, false, true},
+		{"excluded filter", "service", "host", "", "source.all", false, false, true},
+		{"non additive", "service", "app", "increase", "source.all", false, false, true},
+		{"counter", "service", "app", "increase", "summary.sql", false, true, true},
+		{"counter sum", "service", "app", SumOT, "summary.vm", false, true, true},
+		{"counter excluded", "host", "app", "increase", "source.all", false, true, true},
+		{"counter partial", "service", "app", "increase", "source.all", true, true, true},
+		{"doris", "service", "app", SumOT, "summary.sql", false, false, true},
+		{"partial match", "service", "app", SumOT, "source.all", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, opt := setupDataLabelMetricRoutes(t)
+			ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{MetricRollupQuery: &tc.enabled})
 			var savedFlags []byte
 			require.NoError(t, featureFlag.WithClientLock(func() error {
 				flags, err := ffclient.GetFlagsFromCache()

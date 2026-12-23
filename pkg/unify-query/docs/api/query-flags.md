@@ -3,20 +3,32 @@
 所有公共查询、检查和 API 网关代理入口统一支持以下 Header，无需修改原有请求体：
 
 ```http
-X-Bk-Query-Flags: {"doris_direct_query":true}
+X-Bk-Query-Flags: {"metric_rollup_query":true,"doris_direct_query":false}
 ```
 
-`doris_direct_query` 为可选布尔值。未传 Header、空 Header、空对象或未传该字段时使用服务默认配置；显式 `true/false` 覆盖默认值。未知字段忽略，非法 JSON、非对象或已知字段类型错误返回 HTTP 400。字段值为 `null` 与未传相同。
+两个字段均为可选布尔值。未传 Header、空 Header、空对象或未传该字段时使用服务默认配置；显式 `true/false` 覆盖默认值。未知字段忽略，非法 JSON、非对象或已知字段类型错误返回 HTTP 400。字段值为 `null` 与未传相同。
 
 ```yaml
 query:
   flags:
     doris_direct_query: false
+    metric_rollup_query: false
 ```
 
-默认值为 `false`，保持现有 BKBase 查询行为。有效值在公共 middleware 中固定，派生 context 和子查询继承，不受请求中途配置变化影响。内部调用可以使用 `metadata.WithQueryFlags` 固定有效值。
+两个开关默认均为 `false`。有效值在公共 middleware 中固定，派生 context 和子查询继承，不受请求中途配置变化影响。内部调用可以使用 `metadata.WithQueryFlags` 固定有效值。
 
-## 后端选择
+## 指标汇总自动选表
+
+对同一条时序查询，可分别发送以下请求头做灰度对账。
+
+- 对照组使用 `X-Bk-Query-Flags: {"metric_rollup_query":false}`，跳过汇总候选，沿用原表查询。
+- 灰度组使用 `X-Bk-Query-Flags: {"metric_rollup_query":true}`，按原表已发布的规则自动选择 VM 或 Doris 汇总表。指标、维度、聚合函数或时间范围不匹配时仍走原表。
+
+该开关同时控制普通汇总与 Counter 增量汇总。不影响显式指定表的直接访问。已有自动分流的环境升级时，如需保留原行为，请设置 `query.flags.metric_rollup_query: true`，再按请求关闭进行对照。
+
+## Doris 后端选择
+
+选中 Doris 表后，`doris_direct_query` 独立决定查询后端。
 
 | 目标配置 | true | false |
 |---|---|---|

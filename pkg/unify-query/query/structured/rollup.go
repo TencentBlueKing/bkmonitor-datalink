@@ -25,13 +25,14 @@ import (
 
 // Rules live on the source RT. Only the target's own space route supplies storage coordinates.
 type rollupRule struct {
-	Target        string   `json:"target_table_id"`
-	Metrics       []string `json:"metrics"`
-	Exclude       []string `json:"exclude_dimensions"`
-	Window        string   `json:"window"`
-	Delay         string   `json:"data_delay"`
-	AvailableFrom int64    `json:"available_from"`
-	Rewrite       struct {
+	Target         string   `json:"target_table_id"`
+	Metrics        []string `json:"metrics"`
+	Exclude        []string `json:"exclude_dimensions"`
+	Window         string   `json:"window"`
+	Delay          string   `json:"data_delay"`
+	AvailableFrom  int64    `json:"available_from"`
+	AvailableUntil int64    `json:"available_until"`
+	Rewrite        struct {
 		Metrics    map[string]rollupMetric `json:"metrics"`
 		Dimensions struct {
 			Mapping map[string]string        `json:"mapping"`
@@ -41,10 +42,13 @@ type rollupRule struct {
 	} `json:"rewrite"`
 }
 
+const rollupIncrease = "increase"
+
 type rollupMetric struct {
-	Field   string            `json:"field"`
-	Filters map[string]string `json:"filters"`
-	Method  string            `json:"aggregate_method"`
+	TimeFunction string            `json:"time_function"`
+	Field        string            `json:"field"`
+	Filters      map[string]string `json:"filters"`
+	Method       string            `json:"aggregate_method"`
 }
 
 type rollupTarget struct {
@@ -78,7 +82,10 @@ func (q *Query) resolveMetricTables(ctx context.Context, space string, condition
 // Resolve sources before buildStorageQuery records the request-wide VM execution mode.
 // A partial match must leave every reference on its original route.
 func (q *QueryTs) planRollups(ctx context.Context, mode queryMode) ([]rollupPlan, error) {
-	if mode != timeSeriesQuery || q.Reference || len(q.TsDBMap) > 0 || metadata.GetUser(ctx).IsSkipSpace() {
+	if mode != timeSeriesQuery || !metadata.GetQueryFlags(ctx).MetricRollupQuery {
+		return nil, nil
+	}
+	if q.Reference || len(q.TsDBMap) > 0 || metadata.GetUser(ctx).IsSkipSpace() {
 		return nil, nil
 	}
 	for _, item := range q.QueryList {
@@ -139,7 +146,7 @@ func (q *Query) rollupEligible() bool {
 	}
 	switch method.Method {
 	case SUM:
-		return q.TimeAggregation.Function == "" || q.TimeAggregation.Function == SumOT
+		return q.TimeAggregation.Function == "" || q.TimeAggregation.Function == SumOT || q.TimeAggregation.Function == rollupIncrease
 	case MAX:
 		return q.TimeAggregation.Function == MaxOT
 	case MIN:
@@ -202,6 +209,13 @@ func (r rollupRule) match(ctx context.Context, q *Query, sf *SpaceFilter, dims [
 		return nil
 	}
 	doris := detail.Measurement == metadata.DorisStorageType && (detail.StorageType == metadata.BkSqlStorageType || detail.StorageType == metadata.DorisStorageType)
+	// A minute delta is only interchangeable with increase on the same window.
+	// In particular, legacy rules must not match a counter query (or vice versa).
+	if metric.TimeFunction != "" || q.TimeAggregation.Function == rollupIncrease {
+		if !doris || method != SUM || metric.TimeFunction != rollupIncrease || q.TimeAggregation.Function != rollupIncrease {
+			return nil
+		}
+	}
 	if doris {
 		// Doris 必须能复用 Aggregates 的时间下推，避免把累计计数器当成分钟增量。
 		if metric.Field == "" || r.Window == "" || q.TimeAggregation.Function == "" || StepParse(q.Step) < q.windowDuration(q.TimeAggregation.Window) {
@@ -278,7 +292,7 @@ func (r rollupRule) matchTime(q *Query, qp *metadata.QueryParams) (time.Duration
 		}
 	}
 	start, end := qp.AlignStart.Add(-shift), qp.End.Add(-shift)
-	if end.After(time.Now().Add(-delay)) {
+	if end.After(time.Now().Add(-delay)) || (r.AvailableUntil != 0 && end.After(time.Unix(r.AvailableUntil, 0))) {
 		return 0, false
 	}
 	if r.Window != "" {

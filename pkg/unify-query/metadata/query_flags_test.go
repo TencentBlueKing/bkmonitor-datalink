@@ -43,8 +43,32 @@ func TestQueryFlagsDefaultsAndInheritance(t *testing.T) {
 	}
 }
 
+func TestMetricRollupQueryFlag(t *testing.T) {
+	original := viper.GetBool(MetricRollupQueryConfigPath)
+	t.Cleanup(func() { viper.Set(MetricRollupQueryConfigPath, original) })
+	for _, def := range []bool{false, true} {
+		for _, tc := range []struct {
+			header string
+			want   bool
+		}{
+			{"", def}, {`{"doris_direct_query":true}`, def}, {`{"metric_rollup_query":null}`, def},
+			{`{"metric_rollup_query":true}`, true}, {`{"metric_rollup_query":false}`, false},
+		} {
+			viper.Set(MetricRollupQueryConfigPath, def)
+			require.Equal(t, def, GetQueryFlags(context.Background()).MetricRollupQuery)
+			flags, err := ParseQueryFlags(tc.header)
+			require.NoError(t, err)
+			ctx := WithQueryFlags(context.Background(), flags)
+			viper.Set(MetricRollupQueryConfigPath, !def)
+			child, cancel := context.WithCancel(ctx)
+			require.Equal(t, tc.want, GetQueryFlags(child).MetricRollupQuery)
+			cancel()
+		}
+	}
+}
+
 func TestQueryFlagsInvalidHeader(t *testing.T) {
-	for _, header := range []string{`null`, `[]`, `true`, `{`, `{} {}`, `{"doris_direct_query":"true"}`, `{"doris_direct_query":1}`} {
+	for _, header := range []string{`null`, `[]`, `true`, `{`, `{} {}`, `{"doris_direct_query":"true"}`, `{"doris_direct_query":1}`, `{"metric_rollup_query":"true"}`} {
 		_, err := ParseQueryFlags(header)
 		require.Error(t, err, header)
 	}

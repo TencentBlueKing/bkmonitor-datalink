@@ -64,7 +64,7 @@ query:
 
 Redis 原始路由的 storage_id 保持原来的整数类型；上面的示例是查询侧 TsDBV2 格式。db 继续保存 BKBase table ID，不能改成物理表名。历史记录各自携带当时的 physical_tables；没有历史物理配置时不会借用当前表，继续走该记录的 BKBase ID。同集群换表通过真实库表区分，不再只按 BKBase RT 去重。
 
-直查对每张物理表执行 `DESC` 后，在同一连接上执行一次 `SHOW INDEX FROM`。只有倒排索引配置了非空且非 `none` 的 `parser`，对应字段才标记为分词。查询成功但没有分词索引时，以物理表为准。
+直查对每张物理表执行 `DESC` 后，在同一连接上执行一次 `SHOW INDEX FROM`。只有倒排索引配置了非空且非 `none` 的 `parser`，对应字段才标记为分词。列名按完整名称匹配，忽略大小写。VARIANT 容器上的索引只标记容器本身，展开的子列不会继承该标记。查询成功但没有分词索引时，以物理表为准。
 
 账号需能查看索引属性。trace 中的 `doris-index-duration-ms` 记录索引查询耗时。索引查询失败或结果不提供 `Properties` 列时，回退到该物理表路由中的 `analyzed_fields`，并在 trace 标记 `doris-index-fallback=true`。未配置该列表时按非分词处理。
 

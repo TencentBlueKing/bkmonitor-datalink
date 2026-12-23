@@ -132,7 +132,8 @@ func (c *Client) query(ctx context.Context, statement string) (*bksql.QuerySyncR
 		span.Set("doris-index-fallback", err != nil)
 		for _, row := range data.List {
 			field, _ := row["Field"].(string)
-			row["Analyzed"] = strconv.FormatBool(slices.Contains(fields, field))
+			analyzed := slices.ContainsFunc(fields, func(name string) bool { return strings.EqualFold(name, field) })
+			row["Analyzed"] = strconv.FormatBool(analyzed)
 		}
 	}
 	data.Timetaken = time.Since(start).Seconds()
@@ -152,12 +153,16 @@ func indexAnalyzedFields(ctx context.Context, conn *sql.Conn, tableName string) 
 	}
 	var fields []string
 	for _, index := range indexes.List {
-		if index["Index_type"] != "INVERTED" {
+		indexType, _ := index["Index_type"].(string)
+		if !strings.EqualFold(strings.TrimSpace(indexType), "INVERTED") {
 			continue
 		}
 		properties, _ := index["Properties"].(string)
 		parser := parserProperty.FindStringSubmatch(properties)
-		if len(parser) > 0 && !strings.EqualFold(parser[1], "none") {
+		if parser == nil {
+			continue
+		}
+		if name := strings.TrimSpace(parser[1]); name != "" && !strings.EqualFold(name, "none") {
 			field, _ := index["Column_name"].(string)
 			fields = append(fields, field)
 		}

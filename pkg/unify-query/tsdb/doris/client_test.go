@@ -139,7 +139,7 @@ func TestDirectFieldMapUsesPhysicalIndexes(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	ctx := metadata.InitHashID(context.Background())
 	current := metadata.PhysicalTable{Database: "sample", Table: "current"}
-	previous := metadata.PhysicalTable{Database: "sample", Table: "previous", AnalyzedFields: []string{"code"}}
+	previous := metadata.PhysicalTable{Database: "sample", Table: "previous", AnalyzedFields: []string{"CODE"}}
 	c := &Client{db: db, tables: map[string]metadata.PhysicalTable{
 		metadata.PhysicalTableSQL(current): current, metadata.PhysicalTableSQL(previous): previous,
 	}}
@@ -151,7 +151,8 @@ func TestDirectFieldMapUsesPhysicalIndexes(t *testing.T) {
 		name := metadata.PhysicalTableSQL(table)
 		m.ExpectExec("SET describe_extend_variant_column = true").WillReturnResult(sqlmock.NewResult(0, 0))
 		m.ExpectQuery("DESC " + name).WillReturnRows(sqlmock.NewRows([]string{"Field", "Type"}).
-			AddRow("body", "TEXT").AddRow("code", "TEXT").AddRow("tag", "TEXT"))
+			AddRow("body", "TEXT").AddRow("code", "TEXT").AddRow("tag", "TEXT").
+			AddRow("count", "BIGINT").AddRow("attrs", "VARIANT").AddRow("attrs.title", "TEXT"))
 		show := m.ExpectQuery("SHOW INDEX FROM " + name)
 		if indexErr != nil {
 			show.WillReturnError(indexErr)
@@ -164,7 +165,7 @@ func TestDirectFieldMapUsesPhysicalIndexes(t *testing.T) {
 		}
 		fields, err := i.QueryFieldMap(ctx, q, time.Time{}, time.Time{})
 		require.NoError(t, err)
-		require.Len(t, fields, 3)
+		require.Len(t, fields, 6)
 		require.NoError(t, m.ExpectationsWereMet())
 		return fields
 	}
@@ -178,6 +179,20 @@ func TestDirectFieldMapUsesPhysicalIndexes(t *testing.T) {
 	require.False(t, fields["code"].IsAnalyzed)
 	require.False(t, fields["tag"].IsAnalyzed)
 
+	fields = query(current, sqlmock.NewRows(columns).
+		AddRow("body", "INVERTED", nil).
+		AddRow("Body", "INVERTED", `("parser"="english")`).
+		AddRow("code", "INVERTED", `("PARSER"=" NONE ")`).
+		AddRow("tag", "INVERTED", `("parser"="  ")`).
+		AddRow("count", "INVERTED", nil).
+		AddRow("attrs", "inverted", `("parser"="unicode")`), nil)
+	require.True(t, fields["body"].IsAnalyzed)
+	require.False(t, fields["code"].IsAnalyzed)
+	require.False(t, fields["tag"].IsAnalyzed)
+	require.False(t, fields["count"].IsAnalyzed)
+	require.True(t, fields["attrs"].IsAnalyzed)
+	require.False(t, fields["attrs.title"].IsAnalyzed)
+
 	// 物理表已移除分词，旧路由不能覆盖空索引结果。
 	require.False(t, query(previous, sqlmock.NewRows(columns), nil)["code"].IsAnalyzed)
 	require.True(t, query(previous, nil, errors.New("permission denied"))["code"].IsAnalyzed)
@@ -185,28 +200,47 @@ func TestDirectFieldMapUsesPhysicalIndexes(t *testing.T) {
 	require.False(t, query(current, nil, errors.New("permission denied"))["code"].IsAnalyzed)
 }
 
-func TestDirectIndexQueryCancellation(t *testing.T) {
-	db, m, err := sqlmock.New()
-	require.NoError(t, err)
-	defer db.Close()
-	m.ExpectExec("SET").WillReturnResult(sqlmock.NewResult(0, 0))
-	m.ExpectQuery("DESC").WillReturnRows(sqlmock.NewRows([]string{"Field", "Type"}).AddRow("body", "TEXT"))
-	m.ExpectQuery("SHOW INDEX").WillDelayFor(time.Second).WillReturnRows(sqlmock.NewRows([]string{"Properties"}))
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	defer func() { require.NoError(t, provider.Shutdown(context.Background())) }()
-	ctx, span := provider.Tracer("test").Start(context.Background(), "describe")
-	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	_, err = (&Client{db: db}).query(ctx, "DESC t")
-	span.End()
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Len(t, recorder.Ended(), 1)
-	var keys []string
-	for _, attr := range recorder.Ended()[0].Attributes() {
-		keys = append(keys, string(attr.Key))
+func TestDirectIndexQueryTrace(t *testing.T) {
+	for _, scenario := range []string{"success", "fallback", "cancellation"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, m, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			m.ExpectExec("SET").WillReturnResult(sqlmock.NewResult(0, 0))
+			m.ExpectQuery("DESC").WillReturnRows(sqlmock.NewRows([]string{"Field", "Type"}).AddRow("body", "TEXT"))
+			show := m.ExpectQuery("SHOW INDEX")
+			if scenario == "fallback" {
+				show.WillReturnError(errors.New("permission denied"))
+			} else {
+				show.WillReturnRows(sqlmock.NewRows([]string{"Properties"}))
+			}
+
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			defer func() { require.NoError(t, provider.Shutdown(context.Background())) }()
+			ctx, span := provider.Tracer("test").Start(context.Background(), "describe")
+			if scenario == "cancellation" {
+				show.WillDelayFor(time.Second)
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+				defer cancel()
+			}
+			_, err = (&Client{db: db}).query(ctx, "DESC t")
+			span.End()
+			require.Len(t, recorder.Ended(), 1)
+			attrs := make(map[string]any)
+			for _, attr := range recorder.Ended()[0].Attributes() {
+				attrs[string(attr.Key)] = attr.Value.AsInterface()
+			}
+			require.Contains(t, attrs, "doris-index-duration-ms")
+			if scenario == "cancellation" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.NotContains(t, attrs, "doris-index-fallback")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, scenario == "fallback", attrs["doris-index-fallback"])
+			}
+			require.NoError(t, m.ExpectationsWereMet())
+		})
 	}
-	require.Contains(t, keys, "doris-index-duration-ms")
-	require.NotContains(t, keys, "doris-index-fallback")
-	require.NoError(t, m.ExpectationsWereMet())
 }

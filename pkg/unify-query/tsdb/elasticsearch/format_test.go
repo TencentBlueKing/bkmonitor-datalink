@@ -1854,7 +1854,7 @@ func TestFormatFactory_AggIncludeValuesSkipsNegatedQueryStringValues(t *testing.
 	}
 
 	fact := NewFormatFactory(ctx).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, NewFormatFactory(ctx).decode)).
 		WithQuery("_index", metadata.TimeField{}, time.Time{}, time.Time{}, function.Millisecond, 10000)
 
 	name, agg, err := fact.EsAgg(query.Aggregates)
@@ -1912,7 +1912,7 @@ func TestFormatFactory_AggIncludeValuesKeepsImplicitOrSameFieldGroup(t *testing.
 	}
 
 	fact := NewFormatFactory(ctx).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, NewFormatFactory(ctx).decode)).
 		WithQuery("_index", metadata.TimeField{}, time.Time{}, time.Time{}, function.Millisecond, 10000)
 
 	name, agg, err := fact.EsAgg(query.Aggregates)
@@ -1961,7 +1961,7 @@ func TestFormatFactory_AggIncludeValuesKeepsMustModifierInMixedExpression(t *tes
 	}
 
 	fact := NewFormatFactory(ctx).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, NewFormatFactory(ctx).decode)).
 		WithQuery("_index", metadata.TimeField{}, time.Time{}, time.Time{}, function.Millisecond, 10000)
 
 	name, agg, err := fact.EsAgg(query.Aggregates)
@@ -2019,7 +2019,7 @@ func TestFormatFactory_AggIncludeValuesSkipsMustModifierUnderExplicitOr(t *testi
 	}
 
 	fact := NewFormatFactory(ctx).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, NewFormatFactory(ctx).decode)).
 		WithQuery("_index", metadata.TimeField{}, time.Time{}, time.Time{}, function.Millisecond, 10000)
 
 	name, agg, err := fact.EsAgg(query.Aggregates)
@@ -2067,7 +2067,7 @@ func TestFormatFactory_AggIncludeValuesSkipsOptionalPositiveLeafFromNegatedMixed
 	}
 
 	fact := NewFormatFactory(ctx).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, NewFormatFactory(ctx).decode)).
 		WithQuery("_index", metadata.TimeField{}, time.Time{}, time.Time{}, function.Millisecond, 10000)
 
 	name, agg, err := fact.EsAgg(query.Aggregates)

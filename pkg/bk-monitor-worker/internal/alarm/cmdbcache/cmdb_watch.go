@@ -134,9 +134,8 @@ func (w *CmdbResourceWatcher) setBkCursor(ctx context.Context, resourceType Cmdb
 // Watch 监听资源变更事件并记录
 func (w *CmdbResourceWatcher) Watch(ctx context.Context, resourceType CmdbResourceType) (bool, error) {
 	params := map[string]any{
-		"bk_fields":           CmdbResourceTypeFields[resourceType],
-		"bk_resource":         resourceType,
-		"bk_supplier_account": "0",
+		"bk_fields":   CmdbResourceTypeFields[resourceType],
+		"bk_resource": resourceType,
 	}
 
 	// 获取资源变更事件游标

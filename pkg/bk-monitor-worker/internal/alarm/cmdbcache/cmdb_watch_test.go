@@ -46,6 +46,9 @@ func TestResourceWatchWithConfiguredAdmin(t *testing.T) {
 			var auth map[string]string
 			assert.NoError(t, json.Unmarshal([]byte(r.Header.Get("X-Bkapi-Authorization")), &auth))
 			assert.Equal(t, "watcher-account", auth["bk_username"])
+			var body map[string]any
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			assert.NotContains(t, body, "bk_supplier_account")
 			fmt.Fprint(w, `{"result":true,"data":{"bk_watched":false}}`)
 		default:
 			http.NotFound(w, r)

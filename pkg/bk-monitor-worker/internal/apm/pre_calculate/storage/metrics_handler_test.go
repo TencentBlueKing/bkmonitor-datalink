@@ -11,18 +11,23 @@ package storage
 
 import (
 	"context"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/metrics"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/remote"
 )
 
 const (
@@ -503,5 +508,83 @@ func TestCallCountTimestampsDifferWithinTheirMinute(t *testing.T) {
 		assert.Less(t, at, (minute+60)*1000, "written %s later", delay)
 		assert.NotContains(t, written, at, "written %s later", delay)
 		written[at] = delay
+	}
+}
+
+// Hold the relation request open while the receiver reads the flow batch and
+// drops its response. The sender cannot infer whether that batch was stored.
+func TestMetricHandlerConcurrentFlowLostResponse(t *testing.T) {
+	relationStarted := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var received []prompb.WriteRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		raw, err := snappy.Decode(nil, body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var req prompb.WriteRequest
+		if !assert.NoError(t, req.Unmarshal(raw)) {
+			return
+		}
+		mu.Lock()
+		received = append(received, req)
+		first := len(received) == 1
+		mu.Unlock()
+		if first {
+			close(relationStarted)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		} else if len(samplesOf(req, relationSeriesA)) == 0 {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	writer := remote.NewPrometheusWriterClient("test", server.URL, nil)
+	defer writer.Close(context.Background())
+	h, _ := newTestMetricHandler(t, "lost-response", 10*time.Minute, time.Minute, writer)
+	defer h.relationMetricDimensions.reset()
+	observeRelations(h, relationKeyA)
+	h.Add(PrometheusStorageData{Kind: PromFlowMetric, Value: map[string]*FlowMetricRecordStats{
+		"__name__=apm_service_to_apm_service_flow,from_apm_service_name=svc-a,to_apm_service_name=svc-b": {
+			DurationValues: []float64{5, 7},
+			CallCounts:     map[int64]int{1_797_953_040: 2},
+		},
+	}})
+	const failed = "bmw_apm_pre_calc_operate_storage_failed"
+	before, _ := selfMetricValue(t, failed, h.dataId)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.cleanUpAndReport(h.relationMetricDimensions)
+	}()
+	select {
+	case <-relationStarted:
+	case <-done:
+		t.Fatal("relation request failed to reach receiver")
+	}
+	h.cleanUpAndReport(h.flowMetricCollector)
+	close(release)
+	<-done
+	h.cleanUpAndReport(h.flowMetricCollector)
+	h.cleanUpAndReport(h.relationMetricDimensions)
+	after, _ := selfMetricValue(t, failed, h.dataId)
+	require.Equal(t, before+1, after)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, received, 3)
+	require.Len(t, samplesInAll(received, relationSeriesA), 2)
+	for _, name := range []string{ApmServiceFlow + "_count", ApmServiceCallCount} {
+		samples := samplesOf(received[1], map[string]string{"__name__": name, "from_apm_service_name": "svc-a", "to_apm_service_name": "svc-b"})
+		require.Len(t, samples, 1, name)
+		require.Equal(t, 2.0, samples[0].Value)
 	}
 }

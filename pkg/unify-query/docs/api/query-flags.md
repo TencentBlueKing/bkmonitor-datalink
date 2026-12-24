@@ -26,6 +26,8 @@ query:
 
 该开关同时控制普通汇总与 Counter 增量汇总。不影响显式指定表的直接访问。已有自动分流的环境升级时，如需保留原行为，请设置 `query.flags.metric_rollup_query: true`，再按请求关闭进行对照。
 
+注册候选不会自动打开查询开关。调用方可以在预计算运行一周并完成对账后再开启，无需更改路由。候选中的 `retention_days` 来自 Doris 表的静态保留天数，UQ 按 UTC+8 日分区判断历史范围。已命中 Doris 的查询即使返回空数据或报错，也不会重新查询 VM。
+
 ## Doris 后端选择
 
 选中 Doris 表后，`doris_direct_query` 独立决定查询后端。
@@ -64,7 +66,9 @@ query:
 
 Redis 原始路由的 storage_id 保持原来的整数类型；上面的示例是查询侧 TsDBV2 格式。db 继续保存 BKBase table ID，不能改成物理表名。历史记录各自携带当时的 physical_tables；没有历史物理配置时不会借用当前表，继续走该记录的 BKBase ID。同集群换表通过真实库表区分，不再只按 BKBase RT 去重。
 
-`analyzed_fields` 由路由提供，用于恢复 BKBase 返回的 Analyzed 信息；不根据 TEXT 类型推定分词。应与目标表真实倒排索引和 BKBase storage_config 保持相同口径。未列出的字段按非分词字段处理。
+直查对每张物理表执行 `DESC` 后，在同一连接上执行一次 `SHOW INDEX FROM`。只有倒排索引配置了非空且非 `none` 的 `parser`，对应字段才标记为分词。列名按完整名称匹配，忽略大小写。VARIANT 容器上的索引只标记容器本身，展开的子列不会继承该标记。查询成功但没有分词索引时，以物理表为准。
+
+账号需能查看索引属性。trace 中的 `doris-index-duration-ms` 记录索引查询耗时。索引查询失败或结果不提供 `Properties` 列时，回退到该物理表路由中的 `analyzed_fields`，并在 trace 标记 `doris-index-fallback=true`。未配置该列表时按非分词处理。
 
 storage_id 对应现有存储配置中的 address、username、password。address 支持 `host:9030` 和配置下发的 `http://host:9030`，两者均使用 Doris FE 的 MySQL 协议端口，账号需要查询及字段描述权限。客户端按集群复用连接池；配置变化时替换旧连接池，凭据不进入路由或 trace。会话时区按现有平台默认口径使用 `+08:00`。
 

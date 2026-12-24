@@ -25,14 +25,14 @@ import (
 
 // Rules live on the source RT. Only the target's own space route supplies storage coordinates.
 type rollupRule struct {
-	Target         string   `json:"target_table_id"`
-	Metrics        []string `json:"metrics"`
-	Exclude        []string `json:"exclude_dimensions"`
-	Window         string   `json:"window"`
-	Delay          string   `json:"data_delay"`
-	AvailableFrom  int64    `json:"available_from"`
-	AvailableUntil int64    `json:"available_until"`
-	Rewrite        struct {
+	Target        string   `json:"target_table_id"`
+	Metrics       []string `json:"metrics"`
+	Exclude       []string `json:"exclude_dimensions"`
+	Window        string   `json:"window"`
+	Delay         string   `json:"data_delay"`
+	AvailableFrom int64    `json:"available_from"`
+	RetentionDays int      `json:"retention_days"`
+	Rewrite       struct {
 		Metrics    map[string]rollupMetric `json:"metrics"`
 		Dimensions struct {
 			Mapping map[string]string        `json:"mapping"`
@@ -292,7 +292,16 @@ func (r rollupRule) matchTime(q *Query, qp *metadata.QueryParams) (time.Duration
 		}
 	}
 	start, end := qp.AlignStart.Add(-shift), qp.End.Add(-shift)
-	if end.After(time.Now().Add(-delay)) || (r.AvailableUntil != 0 && end.After(time.Unix(r.AvailableUntil, 0))) {
+	now := time.Now()
+	if r.RetentionDays > 0 {
+		// Doris 的日分区按 UTC+8 划分，首个保留分区的零点也可命中。
+		const offset = 8 * time.Hour
+		midnight := now.UTC().Add(offset).Truncate(24 * time.Hour).Add(-offset)
+		if start.Before(midnight.AddDate(0, 0, -r.RetentionDays)) {
+			return 0, false
+		}
+	}
+	if end.After(now.Add(-delay)) {
 		return 0, false
 	}
 	if r.Window != "" {

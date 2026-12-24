@@ -25,6 +25,7 @@ helper。当前实现覆盖四种采集方式：
 | `executor/gopprof/` | Go pprof endpoint |
 | `executor/java/` | Java attach 流水线、安全预检、库投放；`java/asyncprofiler/` 内嵌官方 tarball，`java/jfr/` 是 JFR 预检与转换（转换子进程的入口） |
 | `executor/python/` | 每进程一条 py-spy、落后截止与提醒、raw 转 pprof、非 Python 进程剔除；`python/pyspy/` 内嵌 PyPI 发布的 wheel |
+| `executor/elffile/` | 读取被采集进程的 ELF 文件，不把整张符号表读进内存：地址换算、符号表大小、debuginfo 位置、按地址查函数名 |
 | `executor/procfs/` | 目标进程身份（starttime、euid、NStgid、mount namespace、SIGQUIT）、映射文件（`map_files`）与 `/proc/<pid>/root` 下的安全访问，容器场景通用 |
 | `executor/internal/executortest/` | 测试辅助：假资源探针、任务配置构造 |
 
@@ -372,9 +373,9 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
 
 每个 JVM 独立执行 start → 等待 `duration_sec` → stop → 取回，各自计时；同时运行的 asprof
 进程最多 8 个，等待采样窗口不占名额，单条命令限 15 秒，超时只让该 JVM 失败。等待采样窗口期间
-每 2 秒复查一次本轮 JFR 与目标 `/tmp`：JFR 超过为它预留的估算体积，或 `/tmp` 的余量低于 32 MiB
-（预检留出的 64 MiB 被吃掉一半）时提前 stop、删除本轮 JFR，该 JVM 以 attach 失败上报。预留因此
-是每个录制的上限，同一文件系统的合计才站得住；不限制 JVM 数量。
+每 2 秒复查一次本轮 JFR、目标 `/tmp` 与目标内存：JFR 超过为它预留的估算体积，或 `/tmp`、内存的余量
+低于 32 MiB（预检留出的 64 MiB 被吃掉一半）时提前 stop、删除本轮 JFR，该 JVM 以 attach 失败上报。
+目标内存只在开启资源保护时看。预留因此是每个录制的上限，同一文件系统的合计才站得住；不限制 JVM 数量。
 
 1. **预检**，不通过就跳过该 JVM 且不发任何信号：
    - 缓存进程身份：`/proc/<pid>/stat` 第 22 列 `starttime` 的原始 clock ticks（不用只精确到
@@ -405,6 +406,15 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
      覆盖容器私有 mount namespace、chroot 前缀与 `(deleted)`。本版本的库被清理后会重新投放，
      glibc 按路径名认出已加载的那份；musl（如 Alpine 镜像）只按 inode 认，会装进第二份，这种
      JVM 跳过，要重启才能再采。
+   - 目标的内存放得下 async-profiler（只在开启资源保护时检查）：它运行在 JVM 里，占的是业务自己的内存，停止后也不归还，贴着容器
+     上限的 JVM 会因此被 OOM killer 杀掉。占用按两部分估算：录制本身 56 MiB（加载与缓冲 8 MiB，调用栈
+     按 `memlimit` 32 MiB 的 1.5 倍计，实测峰值合计 42 MiB）；本地库的符号，async-profiler 第一次开始
+     录制时会把每个本地库的符号全部复制进 JVM，按各映射文件的字符串表加 4 倍符号表项计（实测 150 万
+     符号的库让 JVM 多占 251 MiB，估算 310 MiB）；剥离过的库它改读 debuginfo（`/usr/lib/debug` 下按
+     build-id 存放的，或 `.gnu_debuglink` 指向的文件），按 debuginfo 里的符号表计。余量取宿主可用内存与
+     JVM 所在 cgroup 各层余量中最小的一个，扣掉占用后至少还要给业务留 64 MiB，否则跳过，`message`
+     写明余量、上限与所需。与 `/tmp` 一样按 cgroup 记账，同一容器里的多个 JVM 合计。读不到余量、看不到
+     JVM 所在的 cgroup 时同样跳过。开关关闭表示无条件采集，余量不足的 JVM 也照采，可能因此被 OOM。
    - 目标 `/tmp` 在内存里（tmpfs、ramfs）时跳过：文件占的是 JVM 所在 memory cgroup 的内存，
      准入时放得下，录制期间业务自己的内存涨上来，这份 JFR 仍可能把容器推到 OOM，而录制期间的
      复查只看文件体积与 `/tmp` 余量。`/tmp` 在内存里的部署不多见，不为它在窗口内轮询 cgroup。
@@ -427,7 +437,7 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
    库目录按内容寻址、跨执行复用，不清理：被采过的 JVM 仍映射着它。
 3. **start / stop 都走 `asprof load <pid> <库路径> true <agent 选项>` 透传给内嵌的 jattach**，
    绕过 asprof 自己在可预测路径上的临时文件读写。两次用同一个库路径（内嵌库或已加载的那份）：
-   - start：`start,event=ctimer,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，
+   - start：`start,event=ctimer,interval=10ms`（或 `event=alloc,alloc=524288`）`,jfr,file=<随机 JFR>,timeout=<duration_sec+30>`，开启资源保护时再加 `,memlimit=32m`，
      Beat 崩溃时会话通常也会自己停下（不是硬截止，见「已知边界」）。CPU 用 `ctimer`（每线程一个 CPU 时间定时器），不用 perf_events
      的 `cpu`：后者每个线程占 JVM 一个 fd，线程多、`ulimit -n` 小的业务 JVM 会被挤到 "Too many
      open files"，见「已知边界」；
@@ -693,7 +703,8 @@ Beat 进程内完成，实测内存放大为最终 pprof 的 38~49 倍（perf）
   之前按产物大小的 4 倍（Golang 的产物已在内存里，3 倍）单独过一次内存准入，不够以 `memory_limit`
   失败、不读回也不上报；文件按大小一次读出，不走倍增扩容。各采集方式共用。
 
-开关关闭时以上都不生效，进程内转换的内存不受约束。
+开关关闭时以上都不生效，进程内转换的内存不受约束。Java 采集对目标 JVM 的内存预检、窗口内复查与
+`memlimit` 同样不生效。
 
 开关关闭还表示无条件采集。常驻 Beat 处在主配置 `resource_limit` 创建的 `collector-*`
 cgroup 里时，本次采集拉起的 preflight 探测、perf record、perf script 和
@@ -840,6 +851,12 @@ DSO，符号结果缓存估算上限 64 MiB，最多打开 128 个不超过 1 Gi
 符号链接，并拒绝非 root/Beat 账号所有或组/其他账号可写的命令及父目录。`off` 完全禁止
 启动外部符号化工具。
 
+perf 与外部工具都解不出名字的帧，由 Beat 按 ELF 符号表查。符号表的大小由业务决定，文件本身在容器里
+还是不可信输入，所以 `executor/elffile` 不按文件写的数量与大小分配内存：头部逐条读取，函数索引每个
+函数 8 字节，函数名查到时才从文件里读。开启资源保护时，建索引前先按 Beat 当时的余量在进程级账本里
+占住这部分内存，占不住的文件里这些帧记为未知并记本机日志，采集照常完成。整张符号表读进
+内存的做法约占符号表的 3.7 倍：219 MB、150 万符号的二进制实测让 Beat 涨到 803 MiB，现在是 45 MiB。
+
 符号化统计只进本机日志，不进 Event。`unknown=<帧数>/<总帧数>` 统计的是**帧出现次数**，
 同一地址在多个样本里重复出现会重复计入，不等于样本占比；没有函数名的 location 在渲染侧
 通常被丢弃而不是显示成 `[unknown]`，因此这个计数偏高不代表火焰图一定难看。定位要看紧随
@@ -916,6 +933,15 @@ Location 1,000,000、Function 1,000,000、唯一 Sample 500,000、唯一 Sample 
   本身的文件系统类型，overlayfs 的可写层落在 tmpfs 上（极少见）时识别不出。体积按估算预留，
   录制期间超过估算或 `/tmp` 余量见底时提前停下并删除，同样以 attach 失败上报；stop 时写入的
   常量池（调用栈、方法名）由预检留出的余量承担。
+- async-profiler 占用的内存在 JVM 里不归还，常驻约 36 MiB 加上本地库的符号。预检按当时的余量判断，
+  业务自己的内存在采集期间或之后继续上涨、最终离上限只差几十 MiB 时，这部分仍会占掉最后的余量；录制期间
+  余量低于 32 MiB 会提前停下，但已经占用的收不回来。
+- 录制期间 JVM 才加载的本地库，async-profiler 在加载的同时就读入它的符号：预检算不到，2 秒一次的复查也
+  来不及。窗口内恰好首次加载符号特别多的库时仍可能 OOM（实测 150 万符号的库，余量 300 MiB 时被杀，
+  600 MiB 时正常）。debuginfod 客户端缓存目录里的 debuginfo 也不计入估算。
+- 开启资源保护时的 `memlimit` 32 MiB 放得下约 2.4 万种 60 层的调用栈。更长的窗口、更多的核或更深的栈会放不下：已经记录
+  的调用栈照常计数，新的都归到一个 `storage_overflow` 帧，占比达到 5% 时在 `message` 里提醒缩短时长。
+  复用的旧版本 async-profiler 不认识 `memlimit`（只打一条告警），由录制期间的内存复查兜底。
 - 提前 stop 与其他命令共用 8 个执行名额排队；stop 失败时只记 Warn 日志，会话可能继续录制（见下文
   `timeout` 一条），期间已删除的文件仍被 JVM 里的 profiler 持有、空间不释放。这要求超出估算与
   stop 失败同时发生，不再额外处理。

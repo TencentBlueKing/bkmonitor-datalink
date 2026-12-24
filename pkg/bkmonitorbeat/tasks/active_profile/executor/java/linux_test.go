@@ -733,6 +733,10 @@ func TestJavaSessionFinishConvergesOutcomes(t *testing.T) {
 	attachFailed := target(3, javaAttachFailed, "the target /tmp is read-only")
 	exitedBefore := target(4, javaExitedBeforeStart, "")
 	exitedDuring := target(5, javaExitedDuringWindow, "")
+	overflowed := target(6, javaCollected, "")
+	overflowed.samples, overflowed.overflow = 100, 40
+	barelyOverflowed := target(7, javaCollected, "")
+	barelyOverflowed.samples, barelyOverflowed.overflow = 100, 4
 
 	for _, test := range []struct {
 		name             string
@@ -742,9 +746,14 @@ func TestJavaSessionFinishConvergesOutcomes(t *testing.T) {
 		wantCollected    []int32
 		wantAttachFailed bool
 		wantMessage      string
+		wantNotice       string
 	}{
 		{name: "every JVM collected, idle ones included", outcomes: []javaTargetOutcome{collected, idle}, samples: 10,
 			wantCollected: []int32{1, 2}},
+		// 成功终态只带 Notice，部分成功带 Message，两处都要看得到。
+		{name: "call stacks overflowed", outcomes: []javaTargetOutcome{overflowed, barelyOverflowed}, samples: 200,
+			wantCollected: []int32{6, 7}, wantMessage: "shown as storage_overflow (pid 6 (java) 40%)",
+			wantNotice: "shown as storage_overflow (pid 6 (java) 40%)"},
 		{name: "partial with an attach failure", outcomes: []javaTargetOutcome{collected, attachFailed, exitedBefore}, samples: 10,
 			wantCollected: []int32{1}, wantAttachFailed: true, wantMessage: "pid 3 (java): the target /tmp is read-only"},
 		{name: "partial with exits only", outcomes: []javaTargetOutcome{collected, exitedDuring}, samples: 10,
@@ -773,6 +782,9 @@ func TestJavaSessionFinishConvergesOutcomes(t *testing.T) {
 			if result.JavaAttachFailed != test.wantAttachFailed || !strings.Contains(result.Message, test.wantMessage) {
 				t.Fatalf("attach failed = %t, message = %q, want %t and %q",
 					result.JavaAttachFailed, result.Message, test.wantAttachFailed, test.wantMessage)
+			}
+			if (test.wantNotice == "") != (result.Notice == "") || !strings.Contains(result.Notice, test.wantNotice) {
+				t.Fatalf("notice = %q, want %q", result.Notice, test.wantNotice)
 			}
 		})
 	}

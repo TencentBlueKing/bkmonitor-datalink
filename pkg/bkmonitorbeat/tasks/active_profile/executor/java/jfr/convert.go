@@ -37,6 +37,8 @@ const (
 	// javaMaxFramesPerSample 是 Java 每个样本的栈深上限。async-profiler 默认最多 2048 层
 	// Java 帧，另有一百多层 native 帧；perf 的 1024 层上限会让常见的深栈直接失败。
 	javaMaxFramesPerSample = 4_096
+	// overflowFrame 是 async-profiler 到达 memlimit 之后给新调用栈统一记的帧名。
+	overflowFrame = "storage_overflow"
 	// MaxPayloadBytes 限制父进程读取的转换摘要大小。
 	MaxPayloadBytes = 1 << 20
 )
@@ -90,7 +92,9 @@ type FileResult struct {
 	PID     int32  `json:"pid"`
 	Status  string `json:"status"`
 	Samples int64  `json:"samples"`
-	Reason  string `json:"reason,omitempty"`
+	// OverflowSamples 是 Samples 里没有记下调用栈的样本数：async-profiler 在 JVM 里的内存到达 memlimit。
+	OverflowSamples int64  `json:"overflow_samples,omitempty"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // Run 是转换子进程的入口：先限制自身的地址空间，再按 stdin 的参数解析 JFR、
@@ -118,11 +122,11 @@ func convertJFRFiles(request Request) (Summary, error) {
 	summary := Summary{Files: make([]FileResult, 0, len(request.Files))}
 	for _, input := range request.Files {
 		result := FileResult{PID: input.PID}
-		samples, err := builder.addFile(input)
+		samples, overflow, err := builder.addFile(input)
 		switch {
 		case err == nil:
 			result.Status = StatusParsed
-			result.Samples = samples
+			result.Samples, result.OverflowSamples = samples, overflow
 		case executor.IsProfileConversionLimitError(err):
 			summary.LimitError = err.Error()
 			return summary, nil
@@ -212,19 +216,19 @@ func newJFRProfileBuilder(request Request) *jfrProfileBuilder {
 	}
 }
 
-// addFile 解析一个 JFR 并把它的样本合入产物，返回该文件计入的样本数。样本先在文件内
-// 暂存，整份文件解析成功后才合入：中途失败的文件不会留下一部分样本。
-func (b *jfrProfileBuilder) addFile(input Input) (int64, error) {
+// addFile 解析一个 JFR 并把它的样本合入产物，返回该文件计入的样本数与其中没有调用栈的样本数。样本先
+// 在文件内暂存，整份文件解析成功后才合入：中途失败的文件不会留下一部分样本。
+func (b *jfrProfileBuilder) addFile(input Input) (samples, overflow int64, returnErr error) {
 	data, err := os.ReadFile(input.Path)
 	if b.removeInputs {
 		_ = os.Remove(input.Path)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("%w: read %s: %v", errJFRCorrupt, input.Path, err)
+		return 0, 0, fmt.Errorf("%w: read %s: %v", errJFRCorrupt, input.Path, err)
 	}
 	chunks, err := scanJFRChunks(data)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	frames := &jfrFileFrames{ids: make(map[string]int32)}
@@ -235,7 +239,7 @@ func (b *jfrProfileBuilder) addFile(input Input) (int64, error) {
 	for _, chunk := range chunks {
 		chunkEvents, err := b.parseChunk(data[chunk.Start:chunk.End], frames, staged, &stagedOrder, &families)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		events += chunkEvents
 	}
@@ -244,13 +248,29 @@ func (b *jfrProfileBuilder) addFile(input Input) (int64, error) {
 	labels := b.sampleLabels(input)
 	for _, sample := range stagedOrder {
 		if err := b.commit(input, frames.names, labels, sample); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	b.sampleCount += events
 	b.allocFamilies[0] = b.allocFamilies[0] || families[0]
 	b.allocFamilies[1] = b.allocFamilies[1] || families[1]
-	return events, nil
+	return events, b.overflowSamples(frames.names, stagedOrder), nil
+}
+
+// overflowSamples 返回一个文件里只有 overflowFrame 一帧的样本数。
+func (b *jfrProfileBuilder) overflowSamples(names []string, staged []*jfrStagedSample) int64 {
+	var total int64
+	for _, sample := range staged {
+		if len(sample.frames) != 1 || names[sample.frames[0]] != overflowFrame {
+			continue
+		}
+		if b.cpu {
+			total += sample.values[0] / int64(CPUInterval)
+		} else {
+			total += sample.values[0] + sample.values[2]
+		}
+	}
+	return total
 }
 
 // parseChunk 用独立的 parser 解析一个 chunk。jfr-parser 每读一个 chunk 都会重置类、方法、

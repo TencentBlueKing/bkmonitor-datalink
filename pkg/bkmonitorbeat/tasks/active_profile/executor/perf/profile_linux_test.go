@@ -13,27 +13,23 @@ import (
 	"testing"
 )
 
-func TestELFResolverUsesRegularSymbolTable(t *testing.T) {
+func TestProfileBuilderResolvesFunctionsOfARealExecutable(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolver, err := newELFResolver(executable)
-	if err != nil {
-		t.Fatal(err)
+	address, ok := addressOf(t, executable, "TestProfileBuilderResolvesFunctionsOfARealExecutable")
+	if !ok {
+		t.Skip("test function not present in the ELF symbol table")
 	}
-	defer resolver.close()
-	resolver.loadSymbols()
-
-	for _, symbol := range resolver.symbols {
-		if !strings.Contains(symbol.Name, "TestELFResolverUsesRegularSymbolTable") {
-			continue
-		}
-		name, _, _, ok := resolver.resolve(perfFrame{IP: symbol.Value, DSO: executable})
-		if !ok || name == "" {
-			t.Fatalf("failed to resolve symbol at %#x", symbol.Value)
-		}
-		return
+	builder := newProfileBuilderWithSymbolizer(validPerfConfig(), nil)
+	defer builder.close()
+	name, _, _, ok := builder.resolve(perfFrame{IP: address, DSO: executable, Object: dsoObject{path: executable}})
+	if !ok || !strings.HasSuffix(name, "TestProfileBuilderResolvesFunctionsOfARealExecutable") {
+		t.Fatalf("resolve() = %q, %t for the test function at %#x", name, ok, address)
 	}
-	t.Fatal("test function not present in ELF symbol table")
+	resolver := builder.getELFResolver(executable)
+	if entries, names := resolver.file.SymbolTableBytes(); resolver.functions.Bytes() >= entries+names {
+		t.Fatalf("the function index takes %d bytes, as much as the %d byte symbol table", resolver.functions.Bytes(), entries+names)
+	}
 }

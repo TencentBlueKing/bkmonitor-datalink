@@ -10,7 +10,6 @@ package java
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -58,45 +57,11 @@ func newTmpSpaceKey(fs *unix.Statfs_t, dev uint64) tmpSpaceKey {
 	return tmpSpaceKey{fsid: fs.Fsid}
 }
 
-// tmpSpaceLedger 记录本进程里各目标 /tmp 已经预留给在途录制的空间。宿主上的 JVM 都写宿主的
-// /tmp，同一容器的 JVM 共用容器的 /tmp：各自只看当时的剩余空间，会一起通过预检、合起来写满
-// 文件系统。预留从预检通过开始，到本轮 JFR 从目标 /tmp 删除为止，同时运行的多个执行共用这
-// 一份账本。预留按估算体积计，录制期间超出估算会被提前停下（见 checkRecordingGrowth），所以
-// 它是每个录制的上限；已经写入的部分同时体现在剩余空间与预留里，判断偏保守。轻量 CLI 是独立
-// 进程，不与常驻 Beat 共用账本。
-type tmpSpaceLedger struct {
-	mu       sync.Mutex
-	reserved map[tmpSpaceKey]uint64
-}
-
-var targetTmpSpace = newTmpSpaceLedger()
-
-func newTmpSpaceLedger() *tmpSpaceLedger {
-	return &tmpSpaceLedger{reserved: make(map[tmpSpaceKey]uint64)}
-}
-
-// reserve 把 key 上已有的预留交给 check 判断能否再放下一次录制，放得下就预留 bytes 并返回
-// 释放函数（可重复调用）。判断与登记在同一把锁里，并发的预检不会同时看到同一份余量。
-func (l *tmpSpaceLedger) reserve(key tmpSpaceKey, bytes uint64, check func(reserved uint64) error) (func(), error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if err := check(l.reserved[key]); err != nil {
-		return nil, err
-	}
-	l.reserved[key] = executor.SaturatingAdd(l.reserved[key], bytes)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			l.mu.Lock()
-			defer l.mu.Unlock()
-			if l.reserved[key] <= bytes {
-				delete(l.reserved, key)
-				return
-			}
-			l.reserved[key] -= bytes
-		})
-	}, nil
-}
+// targetTmpSpace 记录各目标 /tmp 已经预留给在途录制的空间。宿主上的 JVM 都写宿主的 /tmp，同一容器的
+// JVM 共用容器的 /tmp：各自只看当时的剩余空间，会一起通过预检、合起来写满文件系统。预留从预检通过
+// 开始，到本轮 JFR 从目标 /tmp 删除为止，按估算体积计，录制期间超出估算会被提前停下（见
+// checkRecordingGrowth），所以它是每个录制的上限。
+var targetTmpSpace = newLedger[tmpSpaceKey]()
 
 // reserveTargetTmpSpace 在 attach 之前确认目标 /tmp 放得下本轮 JFR，并在账本里为它预留空间；
 // 放不下时跳过该 JVM：不发任何信号，也不投放库文件。返回的释放函数要在本轮 JFR 从目标 /tmp

@@ -10,6 +10,7 @@ package executor
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/moby/sys/mountinfo"
@@ -52,6 +53,31 @@ func TestResolveCgroupMountPathHonorsMountRoot(t *testing.T) {
 	}
 	if _, ok := resolveCgroupMountPath(mount, "/other.slice/process"); ok {
 		t.Fatal("path outside mount root must be rejected")
+	}
+	// Beat 自己在容器里、看不到宿主的 cgroup 命名空间时，其他容器的进程就是这种路径。
+	mount.Root = "/"
+	if got, ok := resolveCgroupMountPath(mount, "/../pod-2/container-1"); ok {
+		t.Fatalf("resolveCgroupMountPath() = %q for a cgroup outside the namespace", got)
+	}
+}
+
+// 有 memory cgroup 却定位不到它的目录时要报错，不能当成没有上限放行。
+func TestDiscoverCgroupMemoryLocationReportsHiddenCgroups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cgroup")
+	for _, test := range []struct {
+		raw     string
+		wantErr bool
+	}{
+		{raw: "4:memory:/../pod-2/container-1\n0::/../pod-2/container-1\n", wantErr: true},
+		{raw: "0::/../pod-2/container-1\n", wantErr: true},
+		{raw: "3:cpu,cpuacct:/pod-2\n"},
+	} {
+		if err := os.WriteFile(path, []byte(test.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if location, err := discoverCgroupMemoryLocation(path); (err != nil) != test.wantErr || location != nil {
+			t.Errorf("discoverCgroupMemoryLocation(%q) = %+v, %v", test.raw, location, err)
+		}
 	}
 }
 
@@ -115,6 +141,78 @@ func TestLinuxResourceProbeUsesMinimumOfHostAndCgroup(t *testing.T) {
 	}
 	if want := uint64(500 * 1024); available != want {
 		t.Fatalf("available = %d, want %d", available, want)
+	}
+}
+
+// hybrid 模式同时挂着 cgroup v1 与 cgroup2，memory 控制器在 v1：先看 cgroup2 会读不到 memory.max、误判成
+// 没有上限，资源保护就拦不住 Beat 被自己的 cgroup OOM。
+func TestLocateCgroupMemoryFollowsTheMemoryController(t *testing.T) {
+	v1 := &mountinfo.Info{FSType: "cgroup", VFSOptions: "rw,memory", Root: "/", Mountpoint: "/sys/fs/cgroup/memory"}
+	cpu := &mountinfo.Info{FSType: "cgroup", VFSOptions: "rw,cpu,cpuacct", Root: "/", Mountpoint: "/sys/fs/cgroup/cpu"}
+	v2 := &mountinfo.Info{FSType: "cgroup2", VFSOptions: "rw", Root: "/", Mountpoint: "/sys/fs/cgroup/unified"}
+	for _, test := range []struct {
+		name           string
+		mounts         []*mountinfo.Info
+		v2Path, v1Path string
+		want           *cgroupMemoryLocation
+	}{
+		{name: "hybrid", mounts: []*mountinfo.Info{v2, cpu, v1}, v2Path: "/beat", v1Path: "/collector-beat",
+			want: &cgroupMemoryLocation{version: 1, mountpoint: v1.Mountpoint, path: "/sys/fs/cgroup/memory/collector-beat"}},
+		{name: "legacy", mounts: []*mountinfo.Info{cpu, v1}, v1Path: "/collector-beat",
+			want: &cgroupMemoryLocation{version: 1, mountpoint: v1.Mountpoint, path: "/sys/fs/cgroup/memory/collector-beat"}},
+		{name: "unified", mounts: []*mountinfo.Info{v2}, v2Path: "/beat",
+			want: &cgroupMemoryLocation{version: 2, mountpoint: v2.Mountpoint, path: "/sys/fs/cgroup/unified/beat"}},
+		// 上限在 v1 却看不到它的挂载点，不能退回 cgroup2：那边没有上限。
+		{name: "hybrid without the v1 mount", mounts: []*mountinfo.Info{v2, cpu}, v2Path: "/beat", v1Path: "/collector-beat"},
+		{name: "no memory controller", mounts: []*mountinfo.Info{cpu}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := locateCgroupMemory(test.mounts, test.v2Path, test.v1Path)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("locateCgroupMemory() = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+// ProcessMemory 取宿主可用内存与 cgroup 各层余量中最小的一个，并说明是哪一层。
+func TestProcessMemoryRoom(t *testing.T) {
+	mountpoint := t.TempDir()
+	leaf := filepath.Join(mountpoint, "pod", "container")
+	if err := os.MkdirAll(leaf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCgroupV2Memory(t, mountpoint, "max", "0", "0")
+	writeCgroupV2Memory(t, filepath.Dir(leaf), "4096000", "2048000", "0")
+	writeCgroupV2Memory(t, leaf, "2048000", "1536000", "102400")
+	location := &cgroupMemoryLocation{version: 2, mountpoint: mountpoint, path: leaf}
+	meminfo := filepath.Join(t.TempDir(), "meminfo")
+	for _, test := range []struct {
+		name     string
+		host     string
+		location *cgroupMemoryLocation
+		want     MemoryRoom
+	}{
+		{name: "container", host: "10000", location: location, want: MemoryRoom{Available: 614400, Cgroup: leaf, Limit: 2048000}},
+		{name: "host is tighter", host: "500", location: location, want: MemoryRoom{Available: 500 * 1024}},
+		{name: "no cgroup", host: "10000", want: MemoryRoom{Available: 10000 * 1024}},
+		{name: "unlimited cgroup", host: "10000", location: &cgroupMemoryLocation{version: 2, mountpoint: mountpoint, path: mountpoint},
+			want: MemoryRoom{Available: 10000 * 1024}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := os.WriteFile(meminfo, []byte("MemAvailable: "+test.host+" kB\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			memory := &ProcessMemory{meminfoPath: meminfo, location: test.location}
+			if got, err := memory.Room(); err != nil || got != test.want {
+				t.Fatalf("Room() = %+v, %v, want %+v", got, err, test.want)
+			}
+		})
+	}
+	if room, err := NewProcessMemory(int32(os.Getpid())); err != nil {
+		t.Fatal(err)
+	} else if got, err := room.Room(); err != nil || got.Available == 0 {
+		t.Fatalf("Room() of this process = %+v, %v", got, err)
 	}
 }
 

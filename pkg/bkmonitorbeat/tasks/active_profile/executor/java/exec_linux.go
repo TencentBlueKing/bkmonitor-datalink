@@ -56,6 +56,8 @@ const (
 	javaConvertBudgetFactor  = 16
 	// maxJavaReasonBytes 限制每个 JVM 写进 message 的原因长度。
 	maxJavaReasonBytes = 512
+	// minJavaOverflowPercent 是没有调用栈的样本达到多少才写进 message。
+	minJavaOverflowPercent = 5
 	// selfExecutable 让转换子进程跑当前镜像，Beat 升级替换文件时也不会拉起新版本。
 	selfExecutable = "/proc/self/exe"
 )
@@ -82,6 +84,8 @@ type javaTargetOutcome struct {
 	// 不等其他 JVM 都转换完再查，避免这段时间里进程正常退出造成归类漂移。
 	aliveAtFetch bool
 	samples      int64
+	// overflow 是 samples 里没有调用栈的样本数，见 javaCallTraceLimitMB。
+	overflow int64
 }
 
 type javaSession struct {
@@ -200,6 +204,16 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 	if err != nil {
 		return failedBeforeStart(outcome, err)
 	}
+	// 关闭"资源不足时停止"表示无条件采集，不看目标还剩多少内存。
+	var memory memoryReader
+	if s.conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+		reader, release, err := reserveTargetMemory(process.PID)
+		if err != nil {
+			return failedBeforeStart(outcome, err)
+		}
+		defer release()
+		memory = reader
+	}
 	releaseTmpSpace, err := reserveTargetTmpSpace(tmp, s.conf.CollectorConfig.DurationSec)
 	if err != nil {
 		return failedBeforeStart(outcome, err)
@@ -228,7 +242,7 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 		return s.afterFailedStart(outcome, identity, tmp, library, recording, err)
 	}
 
-	if err := s.waitWindow(tmp, recording); err != nil {
+	if err := s.waitWindow(tmp, recording, memory); err != nil {
 		// stop 失败时会话可能继续录制（见 javaSessionGrace），本轮 JFR 即使删了文件名也还占着
 		// 空间，单独记一条，不让它淹没在提前停录的原因里。
 		if stopErr := s.stop(process.PID, identity, tmp, library, recording); stopErr != nil && !errors.Is(stopErr, procfs.ErrExited) {
@@ -270,10 +284,11 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 	return outcome
 }
 
-// waitWindow 等待本 JVM 的采集时长，期间每隔 javaRecordingCheckInterval 复查本轮 JFR 与目标
-// /tmp：预检只按估算放行，JFR 的实际增长取决于业务负载。超出为它预留的体积或 /tmp 余量见底时
-// 返回错误，调用方提前 stop，本轮 JFR 随后删除，把空间还给业务。取消时返回取消原因。
-func (s *javaSession) waitWindow(tmp int, recording string) error {
+// waitWindow 等待本 JVM 的采集时长，期间每隔 javaRecordingCheckInterval 复查本轮 JFR、目标 /tmp 与
+// 目标内存：预检只按估算放行，JFR 的实际增长与业务自己的内存取决于负载。JFR 超出为它预留的体积、
+// /tmp 或内存余量见底时返回错误，调用方提前 stop，本轮 JFR 随后删除，把空间还给业务。memory 为 nil 时
+// 不看目标内存。取消时返回取消原因。
+func (s *javaSession) waitWindow(tmp int, recording string, memory memoryReader) error {
 	budget := estimateRecordingBytes(s.conf.CollectorConfig.DurationSec)
 	timer := time.NewTimer(time.Duration(s.conf.CollectorConfig.DurationSec) * time.Second)
 	defer timer.Stop()
@@ -287,6 +302,12 @@ func (s *javaSession) waitWindow(tmp int, recording string) error {
 			return executor.ContextCause(s.ctx)
 		case <-check.C:
 			if err := checkRecordingGrowth(tmp, recording, budget); err != nil {
+				return err
+			}
+			if memory == nil {
+				continue
+			}
+			if err := checkTargetMemory(memory); err != nil {
 				return err
 			}
 		}
@@ -336,14 +357,19 @@ func (s *javaSession) afterFailedStart(
 // cpu 事件口径相同。cpu 事件在拿得到 perf_events 时每个线程要占 JVM 一个 fd，线程多、
 // ulimit -n 小的业务 JVM 会被挤到 "Too many open files"；拿不到时（容器 seccomp、
 // perf_event_paranoid 过高）async-profiler 4.x 本来也退到 ctimer。固定用 ctimer，宿主与容器、
-// 各内核版本行为一致，代价是没有内核栈帧。
+// 各内核版本行为一致，代价是没有内核栈帧。开启资源保护时用 memlimit 限制它在 JVM 里保存调用栈的内存，
+// 复用的旧版本不认识这个选项时只打一条告警，由录制期间的内存复查兜底。
 func (s *javaSession) startOptions(recording string) string {
 	event := "event=ctimer,interval=" + strconv.FormatInt(jfr.CPUInterval.Milliseconds(), 10) + "ms"
 	if s.conf.CollectionType == configs.ActiveProfileTypeJavaAllocation {
 		event = "event=alloc,alloc=" + strconv.Itoa(jfr.AllocInterval)
 	}
 	timeout := s.conf.CollectorConfig.DurationSec + int(javaSessionGrace/time.Second)
-	return fmt.Sprintf("start,%s,jfr,file=/tmp/%s,timeout=%d", event, recording, timeout)
+	options := fmt.Sprintf("start,%s,jfr,file=/tmp/%s,timeout=%d", event, recording, timeout)
+	if s.conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+		options += fmt.Sprintf(",memlimit=%dm", javaCallTraceLimitMB)
+	}
+	return options
 }
 
 // stop 停掉本轮的会话。复核身份不一致时绝不执行：PID 可能已被复用，root 的 attach 落到
@@ -510,7 +536,7 @@ func (s *javaSession) convert(outcomes []javaTargetOutcome, windowStart time.Tim
 		}
 		switch {
 		case file.Status == jfr.StatusParsed:
-			outcomes[i].state, outcomes[i].samples = javaCollected, file.Samples
+			outcomes[i].state, outcomes[i].samples, outcomes[i].overflow = javaCollected, file.Samples, file.OverflowSamples
 		case outcomes[i].aliveAtFetch:
 			outcomes[i].state = javaAttachFailed
 			outcomes[i].reason = fmt.Sprintf("the JFR recording is %s: %s", file.Status, file.Reason)
@@ -548,12 +574,15 @@ func javaConvertBudget(total int64) uint64 {
 func (s *javaSession) finish(outcomes []javaTargetOutcome, result *executor.Result) (*executor.Result, error) {
 	var collected []int32
 	var attachFailures, exitedDuringWindow int
-	var notes []string
+	var notes, overflowed []string
 	for _, outcome := range outcomes {
 		label := fmt.Sprintf("pid %d (%s)", outcome.process.PID, outcome.process.Comm)
 		switch outcome.state {
 		case javaCollected:
 			collected = append(collected, outcome.process.PID)
+			if outcome.overflow > 0 && outcome.overflow*100 >= outcome.samples*minJavaOverflowPercent {
+				overflowed = append(overflowed, fmt.Sprintf("%s %d%%", label, outcome.overflow*100/outcome.samples))
+			}
 		case javaAttachFailed:
 			attachFailures++
 			notes = append(notes, label+": "+truncateReason(outcome.reason))
@@ -564,15 +593,21 @@ func (s *javaSession) finish(outcomes []javaTargetOutcome, result *executor.Resu
 			notes = append(notes, fmt.Sprintf("%s: exited during the %ds sampling window", label, s.conf.CollectorConfig.DurationSec))
 		}
 	}
-	message := strings.Join(notes, "; ")
 	result.JavaAttachFailed = attachFailures > 0
 	result.CollectedPIDs = collected
 	if result.SampleCount > 0 {
+		if len(overflowed) > 0 {
+			result.Notice = fmt.Sprintf("async-profiler reached the %d MB it may use for call stacks inside the JVM, so some samples "+
+				"have no stack and are shown as storage_overflow (%s); use a shorter duration for complete stacks",
+				javaCallTraceLimitMB, strings.Join(overflowed, ", "))
+			notes = append(notes, result.Notice)
+		}
 		result.Success = true
-		result.Message = message
+		result.Message = strings.Join(notes, "; ")
 		return result, nil
 	}
 
+	message := strings.Join(notes, "; ")
 	var err error
 	switch {
 	case attachFailures > 0:

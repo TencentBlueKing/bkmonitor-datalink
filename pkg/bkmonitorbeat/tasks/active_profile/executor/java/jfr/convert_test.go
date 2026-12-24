@@ -275,9 +275,34 @@ func TestConvertJavaWithoutSamplesWritesNoProfile(t *testing.T) {
 func TestJavaConversionStopsAtLimits(t *testing.T) {
 	builder := newJFRProfileBuilder(newJFRConvertRequest(t, "java_cpu"))
 	builder.limits.MaxUniqueSamples = 1
-	_, err := builder.addFile(Input{Path: writeJFRFile(t, loadJFRFixture(t)), PID: 1, Comm: "java"})
+	_, _, err := builder.addFile(Input{Path: writeJFRFile(t, loadJFRFixture(t)), PID: 1, Comm: "java"})
 	if !executor.IsProfileConversionLimitError(err) {
 		t.Fatalf("addFile() error = %v, want a conversion limit error", err)
+	}
+}
+
+// async-profiler 到达 memlimit 之后，新调用栈的样本只剩 storage_overflow 一帧，要单独计数告诉用户。
+func TestOverflowSamplesCountsOnlyTheOverflowFrame(t *testing.T) {
+	names := []string{"Main.run", overflowFrame}
+	interval := int64(CPUInterval)
+	for _, test := range []struct {
+		collectionType string
+		staged         []*jfrStagedSample
+	}{
+		{collectionType: "java_cpu", staged: []*jfrStagedSample{
+			{frames: []int32{0}, values: [4]int64{5 * interval}},
+			{frames: []int32{1}, values: [4]int64{7 * interval}},
+			{frames: []int32{1, 0}, values: [4]int64{9 * interval}},
+		}},
+		{collectionType: "java_allocation", staged: []*jfrStagedSample{
+			{frames: []int32{0}, values: [4]int64{5, 1024, 0, 0}},
+			{frames: []int32{1}, values: [4]int64{3, 4096, 4, 8192}},
+		}},
+	} {
+		builder := newJFRProfileBuilder(newJFRConvertRequest(t, test.collectionType))
+		if got := builder.overflowSamples(names, test.staged); got != 7 {
+			t.Errorf("%s: overflowSamples() = %d, want 7", test.collectionType, got)
+		}
 	}
 }
 

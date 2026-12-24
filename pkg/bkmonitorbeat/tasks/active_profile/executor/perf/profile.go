@@ -23,6 +23,8 @@ import (
 	pprofprofile "github.com/google/pprof/profile"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/elffile"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
 type profileStats struct {
@@ -458,6 +460,7 @@ type processKey struct {
 }
 
 type profileBuilder struct {
+	ctx     context.Context
 	profile *pprofprofile.Profile
 	// baseSampleLabels 是本次执行的定位标签，与具体样本无关，因此只构造一次并在
 	// 所有样本间共享。
@@ -483,7 +486,7 @@ type profileBuilder struct {
 	uniqueSampleFrameRefs int
 	// checkMemory 在开启内存保护时按新增唯一样本同步复查内存，未开启时为 nil。
 	checkMemory func() error
-	// reserveMemory 在开启内存保护时于写出前占住估算的内存，未开启时为 nil。
+	// reserveMemory 在开启内存保护时于写出前、建函数索引前占住估算的内存，未开启时为 nil。
 	reserveMemory func(bytes uint64) (func(), error)
 
 	symbolizer               inlineSymbolizer
@@ -510,7 +513,9 @@ func newProfileBuilder(ctx context.Context, conf perfConfig) *profileBuilder {
 	if conf.InlineSymbolization == inlineSymbolizationAuto {
 		symbolizer = newAutoSymbolizer(ctx, discoverSymbolizerOptions())
 	}
-	return newProfileBuilderWithSymbolizer(conf, symbolizer)
+	builder := newProfileBuilderWithSymbolizer(conf, symbolizer)
+	builder.ctx = ctx
+	return builder
 }
 
 func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolizer) *profileBuilder {
@@ -520,6 +525,7 @@ func newProfileBuilderWithSymbolizer(conf perfConfig, symbolizer inlineSymbolize
 		duration = conf.RecordDuration
 	}
 	builder := &profileBuilder{
+		ctx: context.Background(),
 		profile: &pprofprofile.Profile{
 			SampleType: []*pprofprofile.ValueType{
 				{Type: "samples", Unit: "count"},
@@ -691,7 +697,43 @@ func (b *profileBuilder) resolve(frame perfFrame) (string, string, int64, bool) 
 	if resolver == nil {
 		return "", "", 0, false
 	}
-	return resolver.resolve(frame)
+	address, ok := resolver.objectAddress(frame)
+	if !ok {
+		return "", "", 0, false
+	}
+	index := b.functionIndex(resolver, frame.DSO)
+	if index == nil {
+		return "", "", 0, false
+	}
+	name, ok := index.Lookup(address)
+	if !ok {
+		return "", "", 0, false
+	}
+	return name, frame.DSO, 0, true
+}
+
+// functionIndex 返回 resolver 的函数索引，第一次按地址查函数名时才建。符号表的大小由业务决定，所以开启
+// 内存保护时要先按 Beat 当时的余量占得住这部分内存；占不住的文件不在 Beat 里查函数名，这些帧记为未知，
+// 采集照常完成。
+func (b *profileBuilder) functionIndex(resolver *elfResolver, dso string) *elffile.FunctionIndex {
+	if resolver.indexed {
+		return resolver.functions
+	}
+	resolver.indexed = true
+	index, err := resolver.file.IndexFunctions(b.ctx, func(bytes uint64) (func(), error) {
+		if b.reserveMemory == nil {
+			return func() {}, nil
+		}
+		return b.reserveMemory(bytes)
+	})
+	if err != nil {
+		if b.ctx.Err() == nil {
+			logger.Warnf("[active_profile] functions of %s are not resolved in bkmonitorbeat: %v", dso, err)
+		}
+		return nil
+	}
+	resolver.functions = index
+	return index
 }
 
 func (b *profileBuilder) getELFResolver(path string) *elfResolver {
@@ -998,83 +1040,25 @@ func (b *profileBuilder) function(name, file string, startLine int64) (*pprofpro
 }
 
 type elfResolver struct {
-	file        *elf.File
-	rawFile     *os.File
-	symbols     []elf.Symbol
-	symbolsOnce sync.Once
+	file *elffile.File
+	// functions 在 indexed 为 true 之后有效，建不了索引时为 nil，见 profileBuilder.functionIndex。
+	functions *elffile.FunctionIndex
+	indexed   bool
 }
 
 func newELFResolver(path string) (*elfResolver, error) {
-	rawFile, err := os.Open(path)
+	file, err := elffile.Open(path, maxSymbolizerDSOFileBytes)
 	if err != nil {
 		return nil, err
 	}
-	stat, err := rawFile.Stat()
-	if err != nil {
-		_ = rawFile.Close()
-		return nil, err
-	}
-	if !stat.Mode().IsRegular() {
-		_ = rawFile.Close()
-		return nil, fmt.Errorf("ELF path is not a regular file")
-	}
-	if stat.Size() <= 0 || stat.Size() > maxSymbolizerDSOFileBytes {
-		_ = rawFile.Close()
-		return nil, fmt.Errorf("ELF size %d is outside the supported range", stat.Size())
-	}
-	file, err := elf.NewFile(rawFile)
-	if err != nil {
-		_ = rawFile.Close()
-		return nil, err
-	}
-	return &elfResolver{file: file, rawFile: rawFile}, nil
+	return &elfResolver{file: file}, nil
 }
 
 func (r *elfResolver) close() error {
-	if r == nil || r.rawFile == nil {
+	if r == nil {
 		return nil
 	}
-	err := r.rawFile.Close()
-	r.rawFile = nil
-	return err
-}
-
-func (r *elfResolver) loadSymbols() {
-	r.symbolsOnce.Do(func() {
-		symbols, _ := r.file.Symbols()
-		dynamic, _ := r.file.DynamicSymbols()
-		symbols = append(symbols, dynamic...)
-		functions := make([]elf.Symbol, 0, len(symbols))
-		for _, symbol := range symbols {
-			if elf.ST_TYPE(symbol.Info) == elf.STT_FUNC && symbol.Value > 0 && symbol.Name != "" {
-				functions = append(functions, symbol)
-			}
-		}
-		sort.Slice(functions, func(i, j int) bool {
-			return functions[i].Value < functions[j].Value
-		})
-		r.symbols = functions
-	})
-}
-
-func (r *elfResolver) resolve(frame perfFrame) (string, string, int64, bool) {
-	r.loadSymbols()
-	address, ok := r.objectAddress(frame)
-	if !ok {
-		return "", "", 0, false
-	}
-
-	index := sort.Search(len(r.symbols), func(i int) bool {
-		return r.symbols[i].Value > address
-	}) - 1
-	if index < 0 {
-		return "", "", 0, false
-	}
-	symbol := r.symbols[index]
-	if symbol.Size > 0 && address >= symbol.Value+symbol.Size {
-		return "", "", 0, false
-	}
-	return symbol.Name, frame.DSO, 0, symbol.Name != ""
+	return r.file.Close()
 }
 
 // objectAddress 把一帧换算成可用于查符号表的 ELF 虚拟地址。
@@ -1086,24 +1070,12 @@ func (r *elfResolver) resolve(frame perfFrame) (string, string, int64, bool) {
 // 则无法反推加载基址，只能放弃。
 func (r *elfResolver) objectAddress(frame perfFrame) (uint64, bool) {
 	if frame.HasDSOOffset {
-		if address, ok := r.offsetToVirtualAddress(frame.DSOOffset); ok {
+		if address, ok := r.file.VirtualAddress(frame.DSOOffset); ok {
 			return address, true
 		}
 	}
 	if r.file.Type != elf.ET_DYN {
 		return frame.IP, true
-	}
-	return 0, false
-}
-
-func (r *elfResolver) offsetToVirtualAddress(offset uint64) (uint64, bool) {
-	for _, program := range r.file.Progs {
-		if program.Type != elf.PT_LOAD {
-			continue
-		}
-		if offset >= program.Off && offset < program.Off+program.Filesz {
-			return program.Vaddr + offset - program.Off, true
-		}
 	}
 	return 0, false
 }

@@ -113,7 +113,7 @@ func TestReserveTargetTmpSpaceSkipsTmpfs(t *testing.T) {
 	}
 }
 
-func reservedOn(ledger *tmpSpaceLedger, key tmpSpaceKey) uint64 {
+func reservedOn[K comparable](ledger *ledger[K], key K) uint64 {
 	ledger.mu.Lock()
 	defer ledger.mu.Unlock()
 	return ledger.reserved[key]
@@ -121,7 +121,7 @@ func reservedOn(ledger *tmpSpaceLedger, key tmpSpaceKey) uint64 {
 
 // 同一文件系统上的录制合计预留：各自只看剩余空间会一起放行，合起来写满 /tmp。
 func TestTmpSpaceLedgerSumsReservationsOnTheSameFilesystem(t *testing.T) {
-	ledger := newTmpSpaceLedger()
+	ledger := newLedger[tmpSpaceKey]()
 	host := tmpSpaceKey{fsid: unix.Fsid{Val: [2]int32{1, 2}}}
 	container := tmpSpaceKey{dev: 42}
 	const free = 300 << 20

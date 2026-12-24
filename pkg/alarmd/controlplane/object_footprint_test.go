@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/racedetector"
 )
 
 // objectFootprintPlans are the Plan counts per Query Group the charge is
@@ -32,6 +33,13 @@ var objectFootprintPlans = []int{1, 2, 3, 5, 9, 14, 18, 19, 40, 80}
 // than it holds is the failure that matters: the observation memory line
 // would leave detection's caches less room than they can take.
 func TestDecodedQueryGroupObjectHeapFootprint(t *testing.T) {
+	if racedetector.Enabled {
+		// Measured under the race detector the same object holds more: 9
+		// Plans retain 24792 bytes with it, 22936 without, past the charge
+		// the production build is held to. The charge is the production
+		// build's, so is its measurement.
+		t.Skip("the race detector grows the heap a decoded object retains")
+	}
 	documents := realThresholdDocuments(t)
 	for _, plans := range objectFootprintPlans {
 		sources := make([]controlplane.SourceStrategy, 0, plans)

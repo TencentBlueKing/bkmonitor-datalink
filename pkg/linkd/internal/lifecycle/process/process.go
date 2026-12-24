@@ -267,7 +267,7 @@ func Run(
 
 }
 
-// ValidateConfig 校验 lifecycle 命令实际需要的 MySQL、Redis 和输出配置。
+// ValidateConfig 校验 lifecycle 命令实际需要的存储、Redis 和输出配置。
 func ValidateConfig(cfg config.Config) error {
 	if cfg.Lifecycle == nil {
 		return fmt.Errorf("run lifecycle process: lifecycle config is required")

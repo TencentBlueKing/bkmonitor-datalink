@@ -52,7 +52,9 @@ type selectorCacheEntry struct {
 	data   *materializedSelectorData
 	state  SelectorCacheState
 	status *metadata.Status
-	err    error
+	// truncated 是加载时被截断的维度，每次命中都要带给当次的输出
+	truncated []string
+	err       error
 }
 
 type SelectorCache struct {
@@ -110,6 +112,7 @@ func (c *SelectorCache) GetOrLoad(
 			entry.status = status
 			entry.state = SelectorCachePartial
 		}
+		entry.truncated = metadata.GetTruncatedDimensions(selectorCtx)
 		metric.NamedOutputsSelectorCacheStateInc(ctx, selectorCacheMetricState(entry.state))
 		close(entry.ready)
 		return c.entryView(ctx, entry)
@@ -197,6 +200,7 @@ func (c *SelectorCache) entryView(ctx context.Context, entry *selectorCacheEntry
 	if entry.status != nil {
 		mergeSelectorStatus(ctx, entry.status)
 	}
+	metadata.AddTruncatedDimensions(ctx, entry.truncated...)
 	if entry.err != nil {
 		return storage.ErrSeriesSet(entry.err)
 	}

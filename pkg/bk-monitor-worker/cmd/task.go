@@ -10,17 +10,19 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	bmwHttp "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/http"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/sourcepush"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/runtimex"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
@@ -44,7 +46,8 @@ func startTask(cmd *cobra.Command, args []string) {
 	// 初始化日志
 	log.InitLogger()
 
-	r := bmwHttp.NewHTTPService()
+	receiver := &sourcepush.Receiver{}
+	r := bmwHttp.NewHTTPService(receiver)
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", config.TaskListenHost, config.TaskListenPort),
@@ -58,14 +61,19 @@ func startTask(cmd *cobra.Command, args []string) {
 		}
 	}()
 
-	s := make(chan os.Signal, 1)
-	signal.Notify(s, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGINT)
-	for {
-		switch <-s {
-		case syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGINT:
-			srv.Close()
-			logger.Info("Bye")
-			os.Exit(0)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	// Keep producers available until HTTP requests drain or the shutdown deadline expires.
+	receiverCtx, stopReceiver := context.WithCancel(context.Background())
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
 		}
-	}
+		stopReceiver()
+	}()
+	receiver.Run(receiverCtx)
+	logger.Info("Bye")
 }

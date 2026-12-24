@@ -55,7 +55,7 @@ func TestQueryReferenceESPartialAverageAcrossRoutes(t *testing.T) {
 		{name: "healthy weighted average", instant: true, want: 390.0 / 7},
 		{name: "healthy grouped weighted average", grouped: true, want: 390.0 / 7},
 		{name: "all routes partial", instant: true, partialSum: true, partialNew: true, wantError: true},
-		{name: "disabled keeps route errors", instant: true, disabled: true, partialSum: true, partialCount: true, want: 10},
+		{name: "disabled keeps route errors", instant: true, disabled: true, partialSum: true, partialCount: true, want: 10, wantPartial: true},
 		{name: "single route native average", instant: true, singleRoute: true, partialNew: true, want: 10, wantPartial: true},
 		{name: "sum still accepts partial shards", instant: true, method: "sum", partialSum: true, want: 30, wantPartial: true},
 	} {
@@ -245,13 +245,8 @@ func TestQueryReferenceESPartialAverageAcrossRoutes(t *testing.T) {
 			if tc.wantPartial {
 				require.NotNil(t, response.Status)
 				assert.Equal(t, metadata.QueryTsPartial, response.Status.Code)
-			}
-			if !tc.wantPartial && !tc.disabled {
+			} else {
 				assert.Nil(t, response.Status)
-			}
-			if tc.disabled {
-				require.NotNil(t, response.Status)
-				assert.Equal(t, metadata.QueryTsPartial, response.Status.Code)
 			}
 			if tc.singleRoute {
 				assert.Empty(t, gotQueries["partial-average-0"])

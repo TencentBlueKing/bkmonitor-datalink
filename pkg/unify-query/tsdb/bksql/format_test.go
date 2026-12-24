@@ -1100,3 +1100,56 @@ func TestFormatDataToQueryResultDynamicLabelsIncreaseSeriesRowsRatio(t *testing.
 	require.Equal(t, 5, dynamicPoints)
 	require.Greater(t, dynamicLabelBytes, stableLabelBytes)
 }
+
+// 反斜杠紧跟单引号的值按路由区分：经计算平台时 BuildWhere 具名报错；UQ 直连 Doris（QueryBackend 为 doris）时 SQL
+// 不经平台的查询引擎，照常渲染。直连的期望是 #1641 合入后的提交（a473d8350）在同一组输入上的实际输出。
+func TestBuildWhereBackslashQuoteByRoute(t *testing.T) {
+	ctx := metadata.InitHashID(context.Background())
+	start, end := time.Unix(1741795260, 0), time.Unix(1741796260, 0)
+	fieldsMap := metadata.FieldsMap{"f": {FieldType: sql_expr.DorisTypeString}, "g": {FieldType: sql_expr.DorisTypeString}}
+	const timeRange = "`dtEventTimeStamp` >= 1741795260000 AND `dtEventTimeStamp` <= 1741796260000 AND "
+	for name, c := range map[string]struct {
+		queryString string
+		conditions  metadata.AllConditions
+		native      string
+	}{
+		"regexp": {
+			conditions: metadata.AllConditions{{{DimensionName: "f", Operator: metadata.ConditionRegEqual, Value: []string{`a\'b`}}}},
+			native:     "`f` REGEXP 'a\\\\''b'",
+		},
+		"or": {
+			conditions: metadata.AllConditions{
+				{{DimensionName: "f", Operator: metadata.ConditionEqual, Value: []string{`a\'b`}}},
+				{{DimensionName: "g", Operator: metadata.ConditionNotEqual, Value: []string{`\'`, "w"}}},
+			},
+			native: "(`f` = 'a\\\\''b' OR `g` NOT IN ('\\\\''', 'w'))",
+		},
+		"upper bound": {
+			conditions: metadata.AllConditions{{{DimensionName: "f", Operator: metadata.ConditionLte, Value: []string{`z\'`}}}},
+			native:     "`f` <= 'z\\\\'''",
+		},
+		"query_string": {
+			queryString: `f:/a\'b/ OR (g:x AND f:[a TO z\\\'])`,
+			native:      "(`f` REGEXP 'a\\\\''b' OR (`g` = 'x' AND `f` >= 'a' AND `f` <= 'z\\\\'''))",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			build := func(backend string) (string, error) {
+				query := &metadata.Query{
+					DB: "db", Measurement: sql_expr.Doris, QueryBackend: backend,
+					QueryString: c.queryString, AllConditions: c.conditions,
+				}
+				return bksql.NewQueryFactory(ctx, query).WithRangeTime(start, end).WithFieldsMap(fieldsMap).BuildWhere()
+			}
+
+			where, err := build(metadata.DorisStorageType)
+			require.NoError(t, err)
+			assert.Equal(t, timeRange+c.native, where)
+
+			where, err = build("")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "backslash followed by a single quote")
+			assert.Empty(t, where)
+		})
+	}
+}

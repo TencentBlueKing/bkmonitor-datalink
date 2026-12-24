@@ -67,6 +67,14 @@ func isSameRouteSource(a, b *Query) bool {
 }
 
 func (ql QueryList) mergeFuncName(hints *storage.SelectHints) string {
+	// reference 外层的 PromQL 算子与各库之间的合并方法独立。
+	for _, query := range ql {
+		if query != nil && query.qry != nil {
+			if method := query.qry.Aggregates.TargetMethod(); method != "" {
+				return method
+			}
+		}
+	}
 	outerAggName := ql.outerAggName()
 	if hints != nil && hints.Func != "" {
 		hintFunc := strings.ToLower(hints.Func)

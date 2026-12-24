@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"unsafe"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -228,6 +229,30 @@ func seriesRecordIDs(series string) func(int64) (string, error) {
 	}
 }
 
+// seriesRecordIDMatches is seriesRecordIDs for a caller that only compares:
+// whether the id the series and sourceTime derive is id, derived into one
+// buffer of the series and compared as bytes, no string made a point (014
+// next9 ⑤ R). Refused as seriesRecordIDs refuses.
+func seriesRecordIDMatches(series string) func(sourceTime int64, id string) (bool, error) {
+	var deriver *contract.RecordIDDeriverV2
+	var buffer []byte
+	return func(sourceTime int64, id string) (bool, error) {
+		if deriver == nil {
+			built, err := contract.NewRecordIDDeriverV2(series)
+			if err != nil {
+				return false, err
+			}
+			deriver = built
+		}
+		derived, err := deriver.AppendDerive(buffer[:0], sourceTime)
+		if err != nil {
+			return false, err
+		}
+		buffer = derived
+		return string(derived) == id, nil
+	}
+}
+
 // levelFingerprints picks each Level's one detect fingerprint out of the points
 // and refuses a mutation whose points disagree with each other.
 //
@@ -277,16 +302,63 @@ func levelFingerprints(mutation execution.StateMutation, levels []execution.Runt
 // carried an id the derivation could not rebuild, which is how the deployment
 // learns how much such state it holds and which objects hold it.
 func encodeRuntimePackedCounted(mutation execution.StateMutation, revision uint64) ([]byte, int, error) {
+	encoded, _, legacy, err := encodeRuntimePackedParts(mutation, revision)
+	return encoded, legacy, err
+}
+
+// packedParts is what a frame was framed from: its header as encoded, its
+// frame schema, and where its points start in its bytes. Kept beside the
+// frame by the store that framed it (execution.EncodedStateFrame.Parts), it
+// is what a value written is taken into the State cache compact from
+// (compactOfHeader), its header not parsed back out of the bytes just framed
+// (014 next9 1, the third step). The header's strings are the mutation's
+// own; what it holds beside them is the struct, its Levels and its legacy
+// ids (RetainedBytes).
+type packedParts struct {
+	header   packedHeader
+	schema   byte
+	pointsAt int
+}
+
+var (
+	packedPartsSize          = int(unsafe.Sizeof(packedParts{}))
+	packedLevelSize          = int(unsafe.Sizeof(packedLevel{}))
+	packedLegacyRecordIDSize = int(unsafe.Sizeof(packedLegacyRecordID{}))
+)
+
+// RetainedBytes is what parts hold of the heap beside the frame's bytes and
+// the mutation's strings: each allocation at its size class.
+func (parts *packedParts) RetainedBytes() uint64 {
+	if parts == nil {
+		return 0
+	}
+	return uint64(sizeClass(packedPartsSize) + sizeClass(cap(parts.header.Levels)*packedLevelSize) +
+		sizeClass(cap(parts.header.LegacyRecordIDs)*packedLegacyRecordIDSize))
+}
+
+// partsOf is the parts a frame carries when this store framed them, nil
+// otherwise - a frame from elsewhere, or parts that do not fit its bytes.
+func partsOf(frame *execution.EncodedStateFrame) *packedParts {
+	parts, _ := frame.Parts.(*packedParts)
+	if parts == nil || parts.pointsAt < 0 || parts.pointsAt > len(frame.Bytes) {
+		return nil
+	}
+	return parts
+}
+
+// encodeRuntimePackedParts is encodeRuntimePackedCounted with the parts the
+// frame was framed from.
+func encodeRuntimePackedParts(mutation execution.StateMutation, revision uint64) ([]byte, *packedParts, int, error) {
 	levels := append([]execution.RuntimeLevelStateMutation(nil), mutation.Levels...)
 	sort.Slice(levels, func(i, j int) bool { return levels[i].LevelID < levels[j].LevelID })
 	for index := 1; index < len(levels); index++ {
 		if levels[index].LevelID == levels[index-1].LevelID {
-			return nil, 0, packedRefusal(PackedRuleDuplicateLevel, "Level %d appears twice", levels[index].LevelID)
+			return nil, nil, 0, packedRefusal(PackedRuleDuplicateLevel, "Level %d appears twice", levels[index].LevelID)
 		}
 	}
 	fingerprints, err := levelFingerprints(mutation, levels)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	last := int64(0)
 	for _, level := range levels {
@@ -310,7 +382,7 @@ func encodeRuntimePackedCounted(mutation execution.StateMutation, revision uint6
 	previous := int64(0)
 	pointIndex := -1
 	pointCount := 0
-	derive := seriesRecordIDs(string(mutation.Identity.SeriesIdentityDigest))
+	derives := seriesRecordIDMatches(string(mutation.Identity.SeriesIdentityDigest))
 	if err := walkRecordPoints(mutation, func(point execution.StateHistoryPoint) error {
 		pointIndex++
 		pointCount++
@@ -320,11 +392,11 @@ func encodeRuntimePackedCounted(mutation execution.StateMutation, revision uint6
 		// The id is not stored. It is checked here against the derivation every
 		// producer uses, so a producer that stops deriving it is refused where
 		// it writes rather than read back as a different record later.
-		expected, deriveErr := derive(point.SourceTime)
+		derived, deriveErr := derives(point.SourceTime, point.RecordID)
 		if deriveErr != nil {
 			return packedRefusal(PackedRuleRecordIDUnderivable, "derive record id at %d: %v", point.SourceTime, deriveErr)
 		}
-		if point.RecordID != expected {
+		if !derived {
 			// A point this round produced must derive: that is the check that
 			// catches a producer which has stopped deriving, and it has to
 			// refuse where the write happens or the record reads back as a
@@ -378,7 +450,7 @@ func encodeRuntimePackedCounted(mutation execution.StateMutation, revision uint6
 		previous = point.SourceTime
 		return nil
 	}); err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 
 	// The header is built after the points, because only encoding them says
@@ -394,7 +466,7 @@ func encodeRuntimePackedCounted(mutation execution.StateMutation, revision uint6
 	}
 	headerBytes, err := json.Marshal(header)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	// Only a record that needs the table is written at the newer schema, so a
 	// build that knows only the older one goes on reading every record that
@@ -408,7 +480,8 @@ func encodeRuntimePackedCounted(mutation execution.StateMutation, revision uint6
 	buffer = append(buffer, schema, packedFrameCodecNone)
 	buffer = appendUvarint(buffer, uint64(len(headerBytes)))
 	buffer = append(buffer, headerBytes...)
-	return append(buffer, points...), len(legacy), nil
+	pointsAt := len(buffer)
+	return append(buffer, points...), &packedParts{header: header, schema: schema, pointsAt: pointsAt}, len(legacy), nil
 }
 
 // packedFrame reports whether these bytes are a framed record, by their first
@@ -417,29 +490,39 @@ func packedFrame(raw []byte) bool {
 	return len(raw) >= packedFrameHeaderLen && string(raw[:4]) == packedFrameMagic
 }
 
+// parsePackedFrame splits a framed record into its header, its frame schema
+// and the bytes of its points, refusing one this binary does not read.
+func parsePackedFrame(raw []byte) (packedHeader, byte, []byte, error) {
+	if !packedFrame(raw) {
+		return packedHeader{}, 0, nil, fmt.Errorf("%w: not a framed record", ErrCorruptState)
+	}
+	if (raw[4] != packedFrameSchemaV1 && raw[4] != packedFrameSchemaV2) || raw[5] != packedFrameCodecNone {
+		return packedHeader{}, 0, nil, fmt.Errorf("%w: frame schema %d codec %d", ErrUnsupportedState, raw[4], raw[5])
+	}
+	headerLen, rest, err := consumeUvarint(raw[packedFrameHeaderLen:])
+	if err != nil {
+		return packedHeader{}, 0, nil, err
+	}
+	if headerLen > uint64(len(rest)) {
+		return packedHeader{}, 0, nil, fmt.Errorf("%w: truncated header", ErrCorruptState)
+	}
+	var header packedHeader
+	if err := json.Unmarshal(rest[:headerLen], &header); err != nil {
+		return packedHeader{}, 0, nil, fmt.Errorf("%w: header: %v", ErrCorruptState, err)
+	}
+	if header.Schema != executionStateSchemaV3 {
+		return packedHeader{}, 0, nil, fmt.Errorf("%w: schema %q", ErrUnsupportedState, header.Schema)
+	}
+	return header, raw[4], rest[headerLen:], nil
+}
+
 // decodeRuntimePacked reads the framed record back into the same view the JSON
 // envelope produces, reconstructing each point's record id and each fact's
 // detect fingerprint.
 func decodeRuntimePacked(raw []byte, identity execution.StateKeyIdentity) (execution.RuntimeStateView, error) {
-	if !packedFrame(raw) {
-		return execution.RuntimeStateView{}, fmt.Errorf("%w: not a framed record", ErrCorruptState)
-	}
-	if (raw[4] != packedFrameSchemaV1 && raw[4] != packedFrameSchemaV2) || raw[5] != packedFrameCodecNone {
-		return execution.RuntimeStateView{}, fmt.Errorf("%w: frame schema %d codec %d", ErrUnsupportedState, raw[4], raw[5])
-	}
-	headerLen, rest, err := consumeUvarint(raw[packedFrameHeaderLen:])
+	header, _, rest, err := parsePackedFrame(raw)
 	if err != nil {
 		return execution.RuntimeStateView{}, err
-	}
-	if headerLen > uint64(len(rest)) {
-		return execution.RuntimeStateView{}, fmt.Errorf("%w: truncated header", ErrCorruptState)
-	}
-	var header packedHeader
-	if err := json.Unmarshal(rest[:headerLen], &header); err != nil {
-		return execution.RuntimeStateView{}, fmt.Errorf("%w: header: %v", ErrCorruptState, err)
-	}
-	if header.Schema != executionStateSchemaV3 {
-		return execution.RuntimeStateView{}, fmt.Errorf("%w: schema %q", ErrUnsupportedState, header.Schema)
 	}
 	legacyByIndex := make(map[int]string, len(header.LegacyRecordIDs))
 	for _, entry := range header.LegacyRecordIDs {
@@ -454,10 +537,9 @@ func decodeRuntimePacked(raw []byte, identity execution.StateKeyIdentity) (execu
 	if header.Identity != identity || header.BlobRevision == 0 {
 		return execution.RuntimeStateView{}, fmt.Errorf("%w: identity or revision", ErrCorruptState)
 	}
-	rest = rest[headerLen:]
-
-	bitmapBytes := (len(header.Levels) + 7) / 8
 	levels := make([]execution.RuntimeLevelStateView, len(header.Levels))
+	levelIDs := make([]uint32, len(header.Levels))
+	fingerprints := make([]string, len(header.Levels))
 	for index, level := range header.Levels {
 		levels[index] = execution.RuntimeLevelStateView{LevelID: level.Mutation.LevelID,
 			LevelStateCompatibility: level.Mutation.LevelStateCompatibility,
@@ -466,18 +548,37 @@ func decodeRuntimePacked(raw []byte, identity execution.StateKeyIdentity) (execu
 			LastProcessedEventTime: level.Mutation.LastProcessedEventTime,
 			GapReasonOriginSlot:    level.Mutation.GapReasonOriginSlot,
 			LastRealPointTime:      level.Mutation.LastRealPointTime}
+		levelIDs[index], fingerprints[index] = level.Mutation.LevelID, level.DetectFingerprint
 	}
-	history := make([]execution.StateHistoryPoint, 0, header.PointCount)
+	history, err := decodePackedHistory(rest, levelIDs, fingerprints, header.PointCount, identity.SeriesIdentityDigest, legacyByIndex)
+	if err != nil {
+		return execution.RuntimeStateView{}, err
+	}
+	return execution.RuntimeStateView{Identity: identity, BlobRevision: header.BlobRevision,
+		PersistedApplyVersion: header.ApplyVersion, PersistedMutationDigest: header.MutationDigest,
+		LastProcessedEventTime: header.LastEventTime, SeriesGuard: header.SeriesGuard,
+		Levels: levels, History: history}, nil
+}
+
+// decodePackedHistory reads a framed record's points - pointCount of them,
+// over the Levels levelIDs names in their order, each with its detect
+// fingerprint - back into the history, every byte of rest read. A point's
+// record id is the one legacy holds at its index, else derived from the
+// series and its source time.
+func decodePackedHistory(rest []byte, levelIDs []uint32, fingerprints []string, pointCount int, series execution.SeriesIdentityDigest,
+	legacy map[int]string) ([]execution.StateHistoryPoint, error) {
+	bitmapBytes := (len(levelIDs) + 7) / 8
+	history := make([]execution.StateHistoryPoint, 0, pointCount)
 	previous := int64(0)
-	derive := seriesRecordIDs(string(identity.SeriesIdentityDigest))
-	for point := 0; point < header.PointCount; point++ {
+	derive := seriesRecordIDs(string(series))
+	for point := 0; point < pointCount; point++ {
 		delta, next, decodeErr := consumeUvarint(rest)
 		if decodeErr != nil {
-			return execution.RuntimeStateView{}, decodeErr
+			return nil, decodeErr
 		}
 		rest = next
 		if len(rest) < 3*bitmapBytes {
-			return execution.RuntimeStateView{}, fmt.Errorf("%w: truncated point %d", ErrCorruptState, point)
+			return nil, fmt.Errorf("%w: truncated point %d", ErrCorruptState, point)
 		}
 		sourceTime := int64(delta)
 		if point > 0 {
@@ -488,16 +589,16 @@ func decodeRuntimePacked(raw []byte, identity execution.StateKeyIdentity) (execu
 		// The stored id wins where there is one: a point the derivation cannot
 		// rebuild carries its id in the header, and handing back the derived
 		// one instead would return a different record than was written.
-		recordID, stored := legacyByIndex[point]
+		recordID, stored := legacy[point]
 		if !stored {
 			derived, deriveErr := derive(sourceTime)
 			if deriveErr != nil {
-				return execution.RuntimeStateView{}, fmt.Errorf("%w: derive record id: %v", ErrCorruptState, deriveErr)
+				return nil, fmt.Errorf("%w: derive record id: %v", ErrCorruptState, deriveErr)
 			}
 			recordID = derived
 		}
-		facts := make([]execution.StateLevelFact, 0, len(header.Levels))
-		for position, level := range header.Levels {
+		facts := make([]execution.StateLevelFact, 0, len(levelIDs))
+		for position, levelID := range levelIDs {
 			if !bitSet(present, position) {
 				continue
 			}
@@ -510,17 +611,13 @@ func decodeRuntimePacked(raw []byte, identity execution.StateKeyIdentity) (execu
 			case bitSet(anomalous, position):
 				result = execution.LevelFactError
 			}
-			facts = append(facts, execution.StateLevelFact{LevelID: level.Mutation.LevelID,
-				DetectFingerprint: level.DetectFingerprint, Result: result})
+			facts = append(facts, execution.StateLevelFact{LevelID: levelID, DetectFingerprint: fingerprints[position], Result: result})
 		}
 		history = append(history, execution.StateHistoryPoint{RecordID: recordID, SourceTime: sourceTime, Levels: facts})
 		previous = sourceTime
 	}
 	if len(rest) != 0 {
-		return execution.RuntimeStateView{}, fmt.Errorf("%w: %d trailing bytes", ErrCorruptState, len(rest))
+		return nil, fmt.Errorf("%w: %d trailing bytes", ErrCorruptState, len(rest))
 	}
-	return execution.RuntimeStateView{Identity: identity, BlobRevision: header.BlobRevision,
-		PersistedApplyVersion: header.ApplyVersion, PersistedMutationDigest: header.MutationDigest,
-		LastProcessedEventTime: header.LastEventTime, SeriesGuard: header.SeriesGuard,
-		Levels: levels, History: history}, nil
+	return history, nil
 }

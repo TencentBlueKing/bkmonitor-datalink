@@ -105,6 +105,10 @@ type FrozenSlot struct {
 	Dispatch                       SlotDispatchContext
 	ExpectedNextSlot               execution.EvaluationTime
 	Recovery                       SlotRecoveryFacts
+	// SourcesConsumed is which of the group's Plans consumed their pieces'
+	// sources, as the Progress this Slot was navigated from said them, for
+	// its request (execution.SlotExecutionRequest.SourcesConsumed).
+	SourcesConsumed *execution.PlansConsumed
 	// FollowingSlot is the Slot the frozen schedule has after this one, zero
 	// when the Segment it was frozen from ends first. Observation only: the
 	// lookback reads it to know when the Query Group reads next.
@@ -122,6 +126,14 @@ type SlotDispatchContext struct {
 	// (execution.SlotExecutionRequest.ContentScope). Empty for a Segment
 	// that predates content addressing.
 	ContentScope string
+	// SegmentSkip is the Assignment record's segment skip word as the Slot
+	// read it with its fence (ownership.AssignmentRecord.SegmentSkip): the
+	// epoch of the Leader that let the Slot leave its stable members'
+	// writes out, zero for none (execution.SlotExecutionRequest.SegmentSkip).
+	SegmentSkip uint64
+	// SegmentSkipNoData is the record's word for the no-data family, read
+	// with it (ownership.AssignmentRecord.SegmentSkipNoData).
+	SegmentSkipNoData uint64
 }
 
 func (slot FrozenSlot) Validate(queryGroup execution.QueryGroupIdentity) error {
@@ -256,10 +268,16 @@ type SlotDueFacts struct {
 	// return; zero means the call carries no bound and the Query Group must be
 	// treated as due now. Truncation to the second is toward the past, which is
 	// the safe direction: an early bound costs one more call, a late one would
-	// hold back a Slot that is already due. A Slot waiting for its read is the
-	// exception: its bound is rounded up, and the source judges by the same second,
-	// so the bound is still the second it first answers due.
+	// hold back a Slot that is already due. A Slot waiting for its read is
+	// judged by the millisecond (DueAtUnixMilli) and carries the second before
+	// the one its read falls in, so the due index offers its Query Group ahead
+	// of the read rather than at the tick after it.
 	NotDueUntilUnix int64
+	// DueAtUnixMilli is the instant a first round waiting for its read first
+	// answers due, on a not-due return of that wait; zero otherwise. The Runner
+	// reports it as its readiness once it is near (NextReadyAt), and the
+	// dispatcher's recovery queue starts the round at it.
+	DueAtUnixMilli int64
 	// IntervalSeconds is the shortest evaluation interval among the Plans due at
 	// the Slot this call resolved. It is the number shortPeriodCohort already
 	// derives its cohort from, so carrying it out costs no extra read, and it is
@@ -302,7 +320,8 @@ type FlightCoordinator struct {
 	// holds is the last day's normal permit holds (HoldReference).
 	holds HourlyDurations
 	// postQueryTails is the last day's post-query tails: from a Slot's query
-	// returning to the Slot returning (PostQueryTail).
+	// returning - for a Slot read in slices, its last slice returning - to the
+	// Slot returning (PostQueryTail).
 	postQueryTails HourlyDurations
 	// live is the runtime's live reserve, which also keeps each Query
 	// Group's own tails and the Slots that overran (SetLiveReserve); nil
@@ -569,6 +588,11 @@ type Runner struct {
 	stage      execution.StageMarker
 	queryGroup execution.QueryGroupIdentity
 	session    OwnerSession
+	// local, when set, answers an attempt's ownership check from the lease
+	// and the installed view before the store is asked (local_ownership.go);
+	// countLocal counts each check.
+	local      LocalOwnership
+	countLocal func(outcome, reason string)
 	source     SlotSource
 	executor   Executor
 	flights    *FlightCoordinator
@@ -579,6 +603,10 @@ type Runner struct {
 	shareRefusal   *shareRefusalState
 	sourceFailures uint32
 	sourceNextAt   time.Time
+	// nextDueAt is the read the next Slot's first round waits for, from the
+	// source's last not-due answer (SlotDueFacts.DueAtUnixMilli); zero when
+	// that answer named none.
+	nextDueAt time.Time
 	// lastExecutionReturnedAt is when this Runner's latest execution came
 	// back: until then the Runner could start nothing else of its Query Group.
 	lastExecutionReturnedAt time.Time
@@ -824,8 +852,23 @@ func (runner *Runner) NextReadyAt() time.Time {
 	if runner.attempt != nil && runner.attempt.nextAt.After(nextAt) {
 		nextAt = runner.attempt.nextAt
 	}
+	// The read a first round waits for, once it is near: the dispatcher then
+	// queues the Query Group for that instant and its timer starts the round
+	// there, rather than on the tick after the second it falls in. Further
+	// off it is not a readiness - the Query Group would wait the rest of its
+	// period in the recovery queue - and the due index's bound, the second
+	// before the read's, brings the walk to it inside this lead.
+	if !runner.nextDueAt.IsZero() && runner.nextDueAt.Sub(runner.now()) <= nextDueLead && runner.nextDueAt.After(nextAt) {
+		nextAt = runner.nextDueAt
+	}
 	return nextAt
 }
+
+// nextDueLead is how near a first round's read must be for the Runner to
+// report it as its readiness: the two seconds within which a walk on the
+// dispatcher's one-second tick, offered the Query Group at the second before
+// the read's, reaches it.
+const nextDueLead = 2 * time.Second
 
 func (runner *Runner) RunOne(
 	ctx context.Context,
@@ -963,8 +1006,9 @@ func (runner *Runner) runOneTracked(
 	// returns sets a new one or none; one left behind would be a ready time
 	// already gone, and the dispatcher queues a Runner ready since then again
 	// on every return, without asking the index. The failed attempt itself is
-	// kept, so its failure count still grows its next backoff.
-	runner.sourceNextAt = time.Time{}
+	// kept, so its failure count still grows its next backoff. The read a
+	// first round waited for is spent the same way: this round asks again.
+	runner.sourceNextAt, runner.nextDueAt = time.Time{}, time.Time{}
 	if runner.attempt != nil && !runner.now().Before(runner.attempt.nextAt) {
 		runner.attempt.nextAt = time.Time{}
 	}
@@ -974,7 +1018,7 @@ func (runner *Runner) runOneTracked(
 	// source failure, and the run_one return mix would stop distinguishing the
 	// two. The SlotSource opens with the same question, so the answer is
 	// carried into it instead of being asked again.
-	confirmedFence, confirmedAssignment, err := runner.session.ValidateCurrentWithAssignment(ctx, runner.now())
+	confirmedFence, confirmedAssignment, err := runner.validateOwnership(ctx)
 	if err != nil {
 		decision = "ownership_rejected"
 		return execution.SlotExecutionResult{}, false, err
@@ -982,9 +1026,29 @@ func (runner *Runner) runOneTracked(
 	ctx = withVerifiedOwnership(ctx, runner.queryGroup, confirmedAssignment, confirmedFence)
 	runner.restoreQueryCooldown(ctx, confirmedFence)
 	decision = "source_next"
-	slot, due, facts, err := runner.source.Next(withQueryCooldownHeld(ctx, runner.queryCooldownHolds()), runner.queryGroup)
+	// What the source gives up for a pooled Query Group names the pool
+	// (held_by) on its expiry, whatever the round before this one did.
+	var pool *observability.HeldByFacts
+	if runner.queryCooldownPooled() {
+		facts := runner.heldByQueryCooldown()
+		pool = &facts
+	}
+	sourceCtx := withQueryCooldownPooled(withQueryCooldownHeld(ctx, runner.queryCooldownHolds()), pool)
+	slot, due, facts, err := runner.source.Next(sourceCtx, runner.queryGroup)
+	if pool != nil && err == nil && due && (slot.ExpiredRange != nil || slot.Recovery.Disposition == ReplayExpired) {
+		// And so do the skip and completion lines of a Slot it gives up; a
+		// probe that runs keeps what the round before it did.
+		ctx = withHeldBy(ctx, *pool)
+	}
 	sourceFacts = facts
 	if err != nil {
+		// The source's own fenced write - the read hold's freeze - refused
+		// by the fence is the owner's refusal, as the check above would
+		// have had it: not a source failure, no backoff (014 ⑩ F1).
+		if _, refused := ownership.RefusalReason(err); refused {
+			decision = "ownership_rejected"
+			return execution.SlotExecutionResult{}, false, err
+		}
 		if isViewNotExecutable(err) {
 			decision, *refusal = "view_not_executable", err
 			return runner.refuseViewNotExecutable(err), true, nil
@@ -1017,6 +1081,9 @@ func (runner *Runner) runOneTracked(
 			// The source answered, so the failures that grew its backoff are
 			// over, as they are below for a due Slot.
 			runner.sourceFailures = 0
+			if facts.DueAtUnixMilli > 0 {
+				runner.nextDueAt = time.UnixMilli(facts.DueAtUnixMilli)
+			}
 		}
 		return execution.SlotExecutionResult{}, false, err
 	}
@@ -1060,7 +1127,12 @@ func (runner *Runner) runOneTracked(
 		ShareExceeded:     runner.shareExceeded(slot) && slot.Recovery.Disposition != ReplayExpired && slot.ExpiredRange == nil,
 		QueryCooldownHeld: runner.queryCooldownHolds(), QueryCooldownProbe: runner.queryCooldownProbes(),
 		Operation: operation, AttemptNo: runner.attemptNo(slot), OwnerFence: fence, ExpectedNextSlot: slot.ExpectedNextSlot,
-		ContentScope: slot.Dispatch.ContentScope,
+		ContentScope: slot.Dispatch.ContentScope, SegmentSkip: slot.Dispatch.SegmentSkip, SegmentSkipNoData: slot.Dispatch.SegmentSkipNoData,
+		SourcesConsumed: slot.SourcesConsumed,
+	}
+	if operation == execution.OperationReplay {
+		// What the worker tells a replay short of time by (ReplayShortOfTime).
+		request.ReplayDistance, request.ReplayAgeMillis = slot.Recovery.Distance, max(slot.Recovery.Age.Milliseconds(), 0)
 	}
 	if err := request.Validate(); err != nil {
 		return execution.SlotExecutionResult{}, false, err
@@ -1109,7 +1181,12 @@ func (runner *Runner) runOneTracked(
 	if err == nil && result.Completed && result.QueryFreeCause != "" {
 		runner.observeSlotSkipped(ctx, slot, operation, fence, result)
 	}
-	if queried := runner.stage.QueryReturnedAt(); err == nil && !queried.IsZero() {
+	// The live reserve sizes the deadline a normal round's query runs under,
+	// so only a normal round's tail sizes it: a replay rewrites the group
+	// whole, its tail far past a normal round's, and judged under the replay
+	// deadline it would move the next normal round's live deadline earlier,
+	// toward another divert.
+	if queried := runner.stage.QueryReturnedAt(); err == nil && !queried.IsZero() && operation == execution.OperationNormal {
 		runner.flights.RecordPostQueryTail(runner.lastExecutionReturnedAt, runner.queryGroup, runner.lastExecutionReturnedAt.Sub(queried))
 	}
 	if due := runner.stage.CompletionDeadline(); !due.IsZero() && runner.lastExecutionReturnedAt.After(due) {
@@ -1117,6 +1194,13 @@ func (runner *Runner) runOneTracked(
 	}
 	decidesPool, poolResult := runner.queryCooldownDecision(operation, result, busyUntil)
 	if err != nil {
+		// A write of the attempt the fence refused - its BeginSlot, or a
+		// write after it - is the store saying what the view did not: the
+		// next attempt checks its fence with it, and that answer ends
+		// admission as before (015 R1).
+		if fenceRefused(err) {
+			runner.noteFenceRefused()
+		}
 		// The fence refused the attempt at its first write, so nothing of the
 		// Slot was written: this is the round's ownership rejection, counted
 		// and retried as one rather than as an execution that failed. It is

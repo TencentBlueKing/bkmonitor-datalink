@@ -128,7 +128,7 @@ func reconcileActiveSource(ctx context.Context, cfg config.Config, source config
 		return err
 	}
 	var recent *recentalert.Store
-	if cfg.Storage.Repository == config.RepositoryTypeElasticsearch {
+	if cfg.Storage.Repository == config.RepositoryTypeElasticsearch && cfg.Storage.Elasticsearch != nil {
 		recent, err = recentalert.NewStore(client, recentalert.Config{KeyPrefix: lifecycleConfig.WithDefaults().Mailbox.KeyPrefix + ":recent-alert", RefreshInterval: cfg.Storage.Elasticsearch.ActiveAlertRefreshInterval()}, nil)
 		if err != nil {
 			return err

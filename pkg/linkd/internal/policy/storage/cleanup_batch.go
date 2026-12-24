@@ -16,16 +16,9 @@ import (
 	"linkd/internal/suppressioncleanup"
 )
 
-// ReadCleanupBatch 实时批读清理记录；筛选关闭只使用 ES，其他后端保留原单项语义。
+// ReadCleanupBatch 实时批读清理记录。
 func (s *Store) ReadCleanupBatch(ctx context.Context, ids []string) []suppressioncleanup.Document {
 	results := make([]suppressioncleanup.Document, len(ids))
-	if s.db != nil {
-		for i, id := range ids {
-			b, v, e := s.Get(ctx, "suppression_cleanups", id)
-			results[i] = suppressioncleanup.Document{ID: id, Payload: b, Version: v, Err: e}
-		}
-		return results
-	}
 	for start := 0; start < len(ids); start += store.MaxCloseBatchSize {
 		end := min(start+store.MaxCloseBatchSize, len(ids))
 		docs := []any{}
@@ -75,15 +68,6 @@ func (s *Store) WriteCleanupBatch(ctx context.Context, docs []suppressioncleanup
 	started := time.Now()
 	defer func() { store.ObserveBatchPhase(ctx, "storage.suppression_cleanups", time.Since(started)) }()
 	results := append([]suppressioncleanup.Document(nil), docs...)
-	if s.db != nil {
-		for i, d := range docs {
-			results[i].Err = s.Put(ctx, "suppression_cleanups", d.ID, d.Version, d.Payload)
-			if results[i].Err == nil {
-				results[i].Payload, results[i].Version, results[i].Err = s.Get(ctx, "suppression_cleanups", d.ID)
-			}
-		}
-		return results
-	}
 	var raw bytes.Buffer
 	positions := []int{}
 	flush := func() {

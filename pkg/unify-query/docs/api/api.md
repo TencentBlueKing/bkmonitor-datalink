@@ -33,6 +33,13 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `Bk-Query-Source`       | string | 否   | 查询来源，格式：`username:goodman`         |
 | `X-Bk-Scope-Space-Uid`  | string | 是   | 空间 UID，用于多租户隔离（大部分接口必填） |
 | `X-Bk-Scope-Skip-Space` | string | 否   | 是否跳过空间验证                           |
+| `X-Bk-Query-Username` | string | 否 | 资源租户内已解析的 BKBase 查询执行账号 |
+
+BKBase 用户鉴权查询优先使用调用方在 `X-Bk-Query-Username` 中提供的资源租户执行账号。UQ 用同一账号构造两个鉴权头和请求体，跳过 BKUser 查询。省略该字段或值为空时，UQ 沿用原有账号选择逻辑。Token 鉴权和独立存储沿用各自的鉴权方式。
+
+`Bk-Query-Source` 记录查询来源，例如 `strategy:1,2`。调用方负责为该组策略选择执行账号。入口仍按现有 JWT 配置校验应用和空间权限，执行账号只适用于原请求的租户及空间范围。
+
+成功为 BKBase 网关选定一次 user 鉴权账号时，计数器 `unify_query_bkbase_query_user_auth_total` 对应来源的值增加一次，同一查询 trace 的 `bkbase-query-user-source` 记录该来源。`source="caller"` 表示采用调用方账号，`source="legacy"` 表示采用既有账号选择逻辑。一次上层查询可能产生多次下游鉴权。Token 鉴权、独立存储及账号选择失败均不计数。
 
 ### 1.3 通用响应格式
 
@@ -85,7 +92,8 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 - `400 Bad Request`: 请求参数错误
 - `404 Not Found`: 资源不存在
 - `500 Internal Server Error`: 服务器内部错误
-- `504 Gateway Timeout`: 查询超时
+- `502 Bad Gateway`: 查询的存储后端失败，与请求内容无关，可以重试
+- `504 Gateway Timeout`: 查询超时，包括存储后端只有部分分片超时
 
 ---
 
@@ -160,7 +168,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `reference`         | bool   | 否   | 查询开始时间是否需要对齐                                                                                                                                                                                                              |
 | `not_time_align`    | bool   | 否   | 查询开始时间和聚合是否需要对齐                                                                                                                                                                                                        |
 | `from`              | int    | 否   | 翻页起始位置；Doris `is_search_after` 在缺少稳定游标字段时会自动使用该值进行 offset 分页                                                                                                                                                 |
-| `tsdb_map`          | object | 否   | 查询路由匹配中的 tsDB 列表，key 为 `reference_name`，用于直接指定存储信息（高级用法）                                                                                                                                                 |
+| `tsdb_map`          | object | 否   | 已不再支持，携带时返回错误                                                                                                                                                                                                            |
 | `order_by`          | array  | 否   | 排序字段列表，按顺序排序，负数代表倒序，如 `["_time", "-_value"]`                                                                                                                                                                     |
 | `result_columns`    | array  | 否   | 指定保留返回字段值（内部使用）                                                                                                                                                                                                        |
 | `scroll`            | string | 否   | 滚动查询窗口超时时间，如 `3m`（用于 Elasticsearch 滚动查询）                                                                                                                                                                          |
@@ -230,6 +238,20 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `trace_id` | string | 链路追踪 ID |
 | `is_partial` | bool | 是否为部分成功 |
 | `result_table_id` | string[] | 本次请求实际检索的结果表 ID 列表；成功响应默认返回，无可检索结果表时为空数组 |
+| `truncated_dimensions` | string[] | 分组没有全部返回的维度，没有截断时不返回该字段，见下 |
+
+`truncated_dimensions` 说明 ES 查询里哪些维度的分组超出了单次查询上限（配置项 `elasticsearch.max_size`），排在上限之后的分组没有返回：
+
+```json
+"truncated_dimensions": ["host"]
+```
+
+- 列的是请求里写的维度名，和返回的 `group_keys` 写法一致，不是别名对应的 ES 字段名。
+- 截断不是查询失败，不改变 `status` 和 `is_partial`。结果只含返回的分组：在它们之上再聚合（如 `sum(a)`、不分组的合计）会偏小。
+- 一个查询读多个存储时，每个存储各自截断：返回的分组可能缺了某个存储里的那部分数据，数值也不完整。
+- 分组远多于上限时，ES 各分片先各自取前几组再合并，返回的分组的数值是近似值。
+- 请求自己指定了小于上限的返回条数时，只返回前几组是请求的结果，不返回该字段。
+- `named_outputs/v1` 响应在 `outputs[]` 的各输出里返回，顶层不返回。
 
 #### `named_outputs/v1` 命名多输出
 
@@ -497,7 +519,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **接口**: `POST /query/ts/cluster_metrics`
 
-**描述**: 查询集群指标数据。
+**描述**: 查询集群指标数据。请求体中的 `tsdb_map` 会被忽略。
 
 **请求头**: 同结构体查询（需要 `X-Bk-Scope-Space-Uid`）
 
@@ -555,7 +577,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 | `metric_name` | string | 否   | 指标名称（支持正则）         |
 | `is_regexp`   | bool   | 否   | 是否使用正则                 |
 | `conditions`  | object | 否   | 过滤条件                     |
-| `tsdb_map`    | object | 否   | 直接指定存储信息（高级用法） |
+| `tsdb_map`    | object | 否   | 本接口收到此字段时返回 400，包括空对象和 `null` |
 | `limit`       | int    | 否   | 结果数量限制                 |
 | `slimit`      | int    | 否   | Series 数量限制              |
 | `timezone`    | string | 否   | 时区，如 `Asia/Shanghai`     |
@@ -657,7 +679,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **接口**: `POST /query/ts/info/time_series`
 
-**描述**: 查询时间序列信息。
+**描述**: 查询时间序列信息。请求体中的 `tsdb_map` 会被忽略。
 
 **请求头**: 同字段列表查询（需要 `X-Bk-Scope-Space-Uid`）
 
@@ -691,7 +713,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **请求头**: 同字段列表查询（需要 `X-Bk-Scope-Space-Uid`）
 
-**请求体**: 同字段列表查询（需要指定 `data_source` 和 `table_id`）
+**请求体**: 通常按 `data_source` 和 `table_id` 查询。迁移期间，日志平台新建索引集时可以用 `tsdb_map` 指定 ES 索引。当前存储条目及其 `storage_cluster_records` 中出现 `physical_tables` 时返回 400，包括值为 `null` 的情况。
 
 **响应示例**:
 
@@ -754,7 +776,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **接口**: `POST /query/ts/struct_to_promql`
 
-**描述**: 将查询结构体转换为 PromQL 语句。
+**描述**: 将查询结构体转换为 PromQL 语句。请求体中的 `tsdb_map` 会被忽略。
 
 **请求头**: 同结构体查询（需要 `X-Bk-Scope-Space-Uid`）
 
@@ -1286,6 +1308,36 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 
 **响应**: Prometheus 格式的指标数据
 
+### 7.11 能力查询
+
+**接口**: `GET /capabilities`
+
+**描述**: 报告本实例支持的、会改变查询结果的能力，不鉴权。开启某项写入侧能力的一方（例如给某张表开盐）先逐个实例读它：没有这个接口（404）表示版本过旧。
+
+**参数**:
+
+| 参数 | 说明 |
+|------|------|
+| `table_id` | 可选。给出时响应多一个 `salt_table` |
+| `bk_tenant_id` | 可选。多租户部署下 `table_id` 所属的租户 |
+
+`table_id` 只接受字母、数字和 `_.:-`，长度 1-256；`bk_tenant_id` 只接受字母、数字和 `_-`，长度不超过 128。其余返回 400。
+
+**响应示例**:
+
+```json
+{
+  "capabilities": {"bk_salt_system_label": "per_table"},
+  "instance": "unify-query-0",
+  "version": "3.9.x",
+  "commit_id": "abcdef0",
+  "salt_table": [1765000000, 1766000000]
+}
+```
+
+- `bk_salt_system_label`：`per_table` 表示按表判断是否处理 `bk_salt` 系统标签（开关开）；`disabled` 表示开关关，任何请求都不处理。更早的版本报 `enabled`，表示对所有请求都去除 `bk_salt`。
+- `salt_table`：本实例经查询路径（路由本地存储和内存缓存，与查询使用的是同一次查找）解析到的这张表全部盐值切换区间的 `from`（Unix 秒）。没有切换区间或本实例不路由这张表时为空列表。开盐一侧在写入切换区间并推送路由后逐实例读取，每个实例都列出这次的 `from` 才继续。
+
 ---
 
 ## 8. 数据格式说明
@@ -1411,6 +1463,7 @@ TimeGraph 新旧关系接口选择、完整参数、双格式与失败合同见 
 - `nreq`: 非正则匹配
 - `contains`: 包含（多值匹配，转换为正则表达式 `^(value1|value2|...)$`）
 - `ncontains`: 不包含（多值匹配，转换为非正则表达式）
+- `in`、`notin`: 在 VictoriaMetrics、InfluxDB 和 PromQL 上分别等同 `contains`、`ncontains`
 - `existed`: 存在（字段存在）
 - `nexisted`: 不存在（字段不存在）
 - `exact`: 精确匹配（等同于 `eq`）

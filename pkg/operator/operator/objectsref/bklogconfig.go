@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -42,6 +43,14 @@ type bkLogConfigEntity struct {
 	Obj *loggingv1alpha1.BkLogConfig
 }
 
+// logBkEnvs 返回允许的 bk_env 标签值，未配置列表时只允许 LogBkEnv
+func logBkEnvs() []string {
+	if envs := configs.G().LogBkEnvs; len(envs) > 0 {
+		return envs
+	}
+	return []string{configs.G().LogBkEnv}
+}
+
 func newBkLogConfigEntity(obj *loggingv1alpha1.BkLogConfig) *bkLogConfigEntity {
 	entity := &bkLogConfigEntity{
 		Obj: obj,
@@ -49,8 +58,8 @@ func newBkLogConfigEntity(obj *loggingv1alpha1.BkLogConfig) *bkLogConfigEntity {
 
 	// 需要过滤 logbkenv 归属
 	env := feature.BkEnv(obj.Labels)
-	if env != configs.G().LogBkEnv {
-		logger.Warnf("want bkenv '%s', but got '%s', object (%s)", configs.G().LogBkEnv, env, entity.UUID())
+	if envs := logBkEnvs(); !slices.Contains(envs, env) {
+		logger.Warnf("want bkenv in %q, but got '%s', object (%s)", envs, env, entity.UUID())
 		return nil
 	}
 	return entity
@@ -302,9 +311,12 @@ func newBklogConfigObjects(ctx context.Context, client bkversioned.Interface, re
 			}
 
 			entity := newBkLogConfigEntity(cur)
-			if entity != nil {
-				objsMap.Set(entity)
+			if entity == nil {
+				// 标签可能由匹配变为不匹配，需要移除旧对象
+				objsMap.Del(&bkLogConfigEntity{Obj: cur})
+				return
 			}
+			objsMap.Set(entity)
 		},
 		DeleteFunc: func(obj any) {
 			bklogconfig, ok := obj.(*loggingv1alpha1.BkLogConfig)
@@ -313,10 +325,7 @@ func newBklogConfigObjects(ctx context.Context, client bkversioned.Interface, re
 				return
 			}
 
-			entity := newBkLogConfigEntity(bklogconfig)
-			if entity != nil {
-				objsMap.Del(entity)
-			}
+			objsMap.Del(&bkLogConfigEntity{Obj: bklogconfig})
 		},
 	})
 	if err != nil {

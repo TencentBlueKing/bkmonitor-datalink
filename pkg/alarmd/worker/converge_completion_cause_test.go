@@ -167,6 +167,10 @@ func (*convergeObservingPorts) CheckActivation(context.Context, execution.SideEf
 	return execution.SideEffectAdmissionResult{Admitted: true}, nil
 }
 
+func (*convergeObservingPorts) CheckOwnerFence(context.Context, execution.FrozenExecutionContractRef, execution.OwnerFence) error {
+	return nil
+}
+
 func (*convergeObservingPorts) LoadGapsInto(context.Context, execution.GapLoadRequest, func(execution.GapGuardSnapshot) error) error {
 	return nil
 }
@@ -205,6 +209,13 @@ func (*convergeObservingPorts) BeginSlot(context.Context, execution.ProgressBegi
 
 func (*convergeObservingPorts) CommitProgress(context.Context, execution.ProgressCommitRequest) (execution.ProgressCommitResult, error) {
 	return execution.ProgressCommitResult{Status: execution.ProgressCommitted}, nil
+}
+
+// ReleaseSlotWitnesses keeps no witnesses to let go of.
+func (*convergeObservingPorts) ReleaseSlotWitnesses(execution.SlotIdentity) {}
+
+// ReleaseRuntimeWitnesses holds nothing to let go of: a test double, in no production wiring.
+func (*convergeObservingPorts) ReleaseRuntimeWitnesses(execution.SlotIdentity, []execution.StateKeyIdentity) {
 }
 
 func (*convergeObservingPorts) RenewFrozenRuntime(

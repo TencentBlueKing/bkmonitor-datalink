@@ -64,10 +64,12 @@ func (d *Directory) Model(ctx context.Context, tenant, model string) (onemodel.M
 		return onemodel.ModelDefinition{}, false, rows.Err()
 	}
 	var result onemodel.ModelDefinition
+	var cmdbObjID sql.NullString
 	var raw []byte
-	if err := rows.Scan(&result.TenantID, &result.ModelID, &result.DataSource, &result.CMDBObjectID, &raw); err != nil {
+	if err := rows.Scan(&result.TenantID, &result.ModelID, &result.DataSource, &cmdbObjID, &raw); err != nil {
 		return onemodel.ModelDefinition{}, false, err
 	}
+	result.CMDBObjectID = cmdbObjID.String
 	if rows.Next() || result.TenantID != tenant || result.ModelID != model {
 		return onemodel.ModelDefinition{}, false, onemodel.ErrInvalidDataSourceResponse
 	}
@@ -172,10 +174,12 @@ func (d *Directory) DynamicGroup(ctx context.Context, tenant, id string) (onemod
 	}
 	var result onemodel.DynamicGroupDefinition
 	var saved int64
+	var spaceCode sql.NullString
 	var raw []byte
-	if err := rows.Scan(&result.TenantID, &saved, &result.ModelID, &result.SpaceCode, &raw); err != nil {
+	if err := rows.Scan(&result.TenantID, &saved, &result.ModelID, &spaceCode, &raw); err != nil {
 		return onemodel.DynamicGroupDefinition{}, false, err
 	}
+	result.SpaceCode = spaceCode.String
 	if rows.Next() || result.TenantID != tenant || saved != number || result.ModelID == "" {
 		return onemodel.DynamicGroupDefinition{}, false, onemodel.ErrInvalidDataSourceResponse
 	}

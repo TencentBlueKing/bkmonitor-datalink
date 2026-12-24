@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/sourcepush"
 	metadataTask "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/task"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/testutil/routefixture"
 )
@@ -30,7 +31,7 @@ func TestRouteRefreshAPIIntegration(t *testing.T) {
 	fixture.ResetOutput(t)
 	patch := gomonkey.ApplyGlobalVar(&cfg.EnableMultiTenantMode, true)
 	defer patch.Reset()
-	router := NewHTTPService()
+	router := NewHTTPService(&sourcepush.Receiver{})
 	post := func(path, body string, status int) {
 		t.Helper()
 		response := httptest.NewRecorder()

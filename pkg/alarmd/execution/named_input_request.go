@@ -465,11 +465,14 @@ func ValidateNamedInputCompletion(binding NamedInputBinding, completion Physical
 	return nil
 }
 
+// readinessBudgetInvalidBinding is a consumer not read this round, Plan-local, beside the completion of the query it
+// would have read: its readiness budget invalid, or its Plan skipped for a table's salt switchover (016 section 5.7).
 func readinessBudgetInvalidBinding(binding NamedInputBinding) bool {
 	return binding.Dataset == nil && binding.View == nil && binding.PartialEvidence == nil &&
 		binding.Completeness == CompletenessUnavailable && binding.DataState == DataStateUnknown &&
 		binding.Disposition == AccessUnavailable &&
-		binding.ReasonCode == ReasonCode(contract.ReasonReadinessBudgetInvalid) &&
+		(binding.ReasonCode == ReasonCode(contract.ReasonReadinessBudgetInvalid) ||
+			binding.ReasonCode == ReasonCode(contract.ReasonSaltSwitchover)) &&
 		binding.ImpactScope == ImpactPlan
 }
 

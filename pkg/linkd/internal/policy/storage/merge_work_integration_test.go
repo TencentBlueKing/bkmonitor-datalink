@@ -10,21 +10,13 @@ import (
 	"testing"
 )
 
-// 两个后端都使用现有隔离测试资源，构造缺 work 的旧行并在回填中途重开。
+// 使用现有隔离测试资源，构造缺 work 的旧文档并在回填中途重开。
 func TestElasticsearchLegacyMergeWorkMigration(t *testing.T) {
 	WithElasticsearchTestStore(t, runLegacyMergeWorkMigration)
 }
 
-func TestMySQLLegacyMergeWorkMigration(t *testing.T) {
-	WithMySQLTestStore(t, runLegacyMergeWorkMigration)
-}
-
 func TestElasticsearchMergeSnapshotBatchContract(t *testing.T) {
 	WithElasticsearchTestStore(t, runMergeSnapshotBatchContract)
-}
-
-func TestMySQLMergeSnapshotBatchContract(t *testing.T) {
-	WithMySQLTestStore(t, runMergeSnapshotBatchContract)
 }
 
 func runMergeSnapshotBatchContract(t *testing.T, s *Store, reopen func() *Store) {
@@ -63,12 +55,6 @@ func runMergeBatchKindContract(t *testing.T, s *Store, reopen func() *Store, kin
 func runLegacyMergeWorkMigration(t *testing.T, s *Store, reopen func() *Store) {
 	t.Helper()
 	kind := "merge_relations"
-	if s.db != nil {
-		// 本次独立数据库的新表还没有业务行，移除新字段以构造真实旧 schema。
-		if _, err := s.db.ExecContext(t.Context(), "ALTER TABLE "+s.table(kind)+" DROP INDEX idx_shield_request_work, DROP COLUMN work"); err != nil {
-			t.Fatal(err)
-		}
-	}
 	active := json.RawMessage(`{"state":"ready","payload_marker":"unchanged"}`)
 	for i := range 65 {
 		id := fmt.Sprintf("history-%03d", i)
@@ -77,17 +63,10 @@ func runLegacyMergeWorkMigration(t *testing.T, s *Store, reopen func() *Store) {
 			id = "zz-active"
 			raw = active
 		}
-		if s.db != nil {
-			//nolint:gosec // G202: 表名固定为本轮隔离库的 merge_relations，数据使用绑定参数。
-			if _, err := s.db.ExecContext(t.Context(), "INSERT INTO "+s.table(kind)+"(namespace,id,version,payload) VALUES(?,?,1,?)", s.namespace, id, []byte(raw)); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			doc, _ := json.Marshal(map[string]any{"id": id, "payload": raw})
-			status, _, err := s.request(t.Context(), http.MethodPut, "/"+s.table(kind)+"/_doc/"+id+"?refresh=false", doc)
-			if err != nil || status != 201 {
-				t.Fatal("create isolated legacy fixture", status, err)
-			}
+		doc, _ := json.Marshal(map[string]any{"id": id, "payload": raw})
+		status, _, err := s.request(t.Context(), http.MethodPut, "/"+s.table(kind)+"/_doc/"+id+"?refresh=false", doc)
+		if err != nil || status != 201 {
+			t.Fatal("create isolated legacy fixture", status, err)
 		}
 	}
 	refreshMergeFixture(t, s, kind)
@@ -119,33 +98,26 @@ func runLegacyMergeWorkMigration(t *testing.T, s *Store, reopen func() *Store) {
 	if !resumed.mergeWorkReady[kind] {
 		t.Fatal("legacy migration never completed")
 	}
-	if s.db != nil {
-		var count int
-		if err := s.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+s.table(kind)+" WHERE namespace=?", s.namespace).Scan(&count); err != nil || count != 65 {
-			t.Fatal("migration discarded history", count, err)
+	refreshMergeFixture(t, s, kind)
+	count := 0
+	after := ""
+	for {
+		rows, err := resumed.List(t.Context(), kind, "", after, 16)
+		if err != nil {
+			t.Fatal(err)
 		}
-	} else {
-		refreshMergeFixture(t, s, kind)
-		count := 0
-		after := ""
-		for {
-			rows, err := resumed.List(t.Context(), kind, "", after, 16)
-			if err != nil {
-				t.Fatal(err)
-			}
-			count += len(rows)
-			if len(rows) < 16 {
-				break
-			}
-			// 身份在写入顺序中固定；65 行跨过至少两轮后台回填。
-			if count < 65 {
-				after = fmt.Sprintf("history-%03d", count-1)
-			} else {
-				after = "zz-active"
-			}
+		count += len(rows)
+		if len(rows) < 16 {
+			break
 		}
-		if count != 65 {
-			t.Fatal("migration discarded history", count)
+		// 身份在写入顺序中固定；65 行跨过至少两轮后台回填。
+		if count < 65 {
+			after = fmt.Sprintf("history-%03d", count-1)
+		} else {
+			after = "zz-active"
 		}
+	}
+	if count != 65 {
+		t.Fatal("migration discarded history", count)
 	}
 }

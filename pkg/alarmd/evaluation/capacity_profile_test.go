@@ -30,6 +30,86 @@ func (b *capacityBackend) MGet(_ context.Context, keys []string) ([][]byte, erro
 }
 func (*capacityBackend) SetMany(context.Context, []state.BackendWrite) error { return nil }
 
+// The rest is what the execution store asks of every backend as it opens
+// (state.MissingBackendCapabilities): the profile only loads the one record
+// MGet serves, so each reads nothing and writes nothing.
+
+func (*capacityBackend) CompareAndSet(context.Context, string, []byte, bool, []byte, time.Duration) (bool, error) {
+	return false, nil
+}
+
+func (*capacityBackend) RenewIfBelow(context.Context, string, time.Duration, time.Duration) (state.RenewalOutcome, error) {
+	return state.RenewalFresh, nil
+}
+
+func (*capacityBackend) RenewManyIfBelow(_ context.Context, keys []string, _, _ time.Duration) ([]state.RenewalOutcome, error) {
+	outcomes := make([]state.RenewalOutcome, len(keys))
+	for index := range outcomes {
+		outcomes[index] = state.RenewalFresh
+	}
+	return outcomes, nil
+}
+
+func (*capacityBackend) ReadHash(context.Context, string) (map[string][]byte, error) { return nil, nil }
+
+func (*capacityBackend) ReadHashField(context.Context, string, string) ([]byte, error) {
+	return nil, nil
+}
+
+func (*capacityBackend) ScanHashPage(context.Context, string, uint64, int64) ([]state.HashField, uint64, error) {
+	return nil, 0, nil
+}
+
+func (*capacityBackend) RemoveStagedFields(context.Context, string, string, []byte, []string) (state.HashDeltaOutcome, error) {
+	return state.HashDeltaOutcome{Status: state.HashDeltaApplied}, nil
+}
+
+func (*capacityBackend) SealStagedInPlace(context.Context, state.HashStageSeal) (state.HashDeltaOutcome, error) {
+	return state.HashDeltaOutcome{Status: state.HashDeltaApplied}, nil
+}
+
+func (*capacityBackend) RemoveHashFields(context.Context, string, []string) error { return nil }
+
+func (*capacityBackend) HashLength(context.Context, string) (int64, error) { return 0, nil }
+
+func (*capacityBackend) RankAdd(context.Context, string, []state.RankedMember, time.Duration) error {
+	return nil
+}
+
+func (*capacityBackend) RankRange(context.Context, string, int64, int64) ([]string, error) {
+	return nil, nil
+}
+
+func (*capacityBackend) RankTrim(context.Context, string, int64) (int64, error) { return 0, nil }
+
+func (*capacityBackend) RemoveKeys(context.Context, []string) error { return nil }
+
+func (*capacityBackend) ReadHashFields(_ context.Context, _ string, fields []string) ([][]byte, error) {
+	return make([][]byte, len(fields)), nil
+}
+
+func (*capacityBackend) ApplyHashDelta(context.Context, state.HashDeltaWrite) (state.HashDeltaOutcome, error) {
+	return state.HashDeltaOutcome{}, nil
+}
+
+func (*capacityBackend) StageHashSegment(context.Context, state.HashStageSegment) (state.HashDeltaOutcome, error) {
+	return state.HashDeltaOutcome{}, nil
+}
+
+func (*capacityBackend) SwapStagedHash(context.Context, state.HashStageSwap) (state.HashDeltaOutcome, error) {
+	return state.HashDeltaOutcome{}, nil
+}
+
+func (*capacityBackend) DiscardStagedHash(context.Context, string, string, []byte) error { return nil }
+
+func (*capacityBackend) ScanHash(context.Context, string, int64) (map[string][]byte, error) {
+	return nil, nil
+}
+
+func (*capacityBackend) WriteHashFields(context.Context, string, map[string][]byte, []string, time.Duration) error {
+	return nil
+}
+
 func TestCapacityProfileLegalSeries(t *testing.T) {
 	if os.Getenv("ALARMD_CAPACITY_PROFILE") != "1" {
 		t.Skip("opt-in capacity measurement")
@@ -130,7 +210,7 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 					point.Levels = append(point.Levels, execution.StateLevelFact{LevelID: level.Definition().LevelID, DetectFingerprint: level.Fingerprints().Detect, Result: execution.LevelFactAnomalous})
 				}
 				candidate := append(history, point)
-				encoded, e := json.Marshal(map[string]any{"schema": "alarmd-runtime-state-v2", "identity": req.State.Items[0].Identity, "blob_revision": 1, "apply_version": version, "mutation_digest": "capacity", "last_event_time": point.SourceTime, "levels": levelMutations, "history": candidate})
+				encoded, e := capacityRuntimeRecord(req.State.Items[0].Identity, version, levelMutations, candidate)
 				if e != nil {
 					t.Fatal(e)
 				}
@@ -144,13 +224,21 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 			for i := range history {
 				history[i].SourceTime = int64(1000020 - (len(history)-i)*60)
 			}
-			raw, err = json.Marshal(map[string]any{"schema": "alarmd-runtime-state-v2", "identity": req.State.Items[0].Identity, "blob_revision": 1, "apply_version": version, "mutation_digest": "capacity", "last_event_time": history[len(history)-1].SourceTime, "levels": levelMutations, "history": history})
+			raw, err = capacityRuntimeRecord(req.State.Items[0].Identity, version, levelMutations, history)
 			if err != nil || len(raw) > cfg.Limits.Codec.MaxEncodedBytes {
 				t.Fatalf("invalid final input: %v bytes=%d", err, len(raw))
 			}
 			backend := &capacityBackend{raw: raw}
-			router, _ := state.NewFixedRouter("capacity", backend)
-			store, _ := state.NewExecutionStore(state.ExecutionStoreOptions{Prefix: "capacity", Router: router, MaxValueBytes: cfg.Limits.Codec.MaxEncodedBytes, MaxItemsPerCall: cfg.Limits.Store.MaxKeysPerBatch, MinTTL: time.Minute, MaxTTL: time.Hour, RestartMargin: time.Minute})
+			router, err := state.NewFixedRouter("capacity", backend)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Its refusal said, not passed over: a store that did not open is
+			// no store to load from.
+			store, err := state.NewExecutionStore(state.ExecutionStoreOptions{Prefix: "capacity", Router: router, MaxValueBytes: cfg.Limits.Codec.MaxEncodedBytes, MaxItemsPerCall: cfg.Limits.Store.MaxKeysPerBatch, MinTTL: cfg.Redis.MinTTL.Duration(), MaxTTL: cfg.Redis.MaxTTL.Duration(), RestartMargin: cfg.Redis.RestartMargin.Duration()})
+			if err != nil {
+				t.Fatal(err)
+			}
 			loaded, err := store.LoadRuntime(context.Background(), execution.StatePreflightRequest{Contract: req.Header.Contract, Items: []execution.StatePreflightItem{{Identity: req.State.Items[0].Identity, ApplyVersion: version}}})
 			if err != nil || len(loaded.Items) != 1 || loaded.Items[0].Status != execution.StateFoundReady {
 				t.Fatalf("legal state: %v %+v", err, loaded)
@@ -163,10 +251,6 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 			// shared in the fixture; output mutations remain owned separately.
 			requests := make([]execution.EvaluationRequest, 100)
 			backend.values = make(map[string][]byte, 100)
-			var envelope map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &envelope); err != nil {
-				t.Fatal(err)
-			}
 			for n := range requests {
 				one := req
 				host, _ := json.Marshal(fmt.Sprintf("%03d", n) + strings.Repeat("h", dimensionBytes-3))
@@ -202,11 +286,7 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 				}
 				one.State.Items = append([]execution.RuntimeStateView(nil), req.State.Items...)
 				one.State.Items[0].Identity.SeriesIdentityDigest = series
-				envelope["identity"], err = json.Marshal(one.State.Items[0].Identity)
-				if err != nil {
-					t.Fatal(err)
-				}
-				wire, err := json.Marshal(envelope)
+				wire, err := capacityRuntimeRecord(one.State.Items[0].Identity, version, levelMutations, history)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -318,4 +398,21 @@ func capacityCompiled(t *testing.T, windowSize uint32, levelCount int) *strategy
 		t.Fatalf("compile terminal=%+v", r.PlanTerminal())
 	}
 	return plan
+}
+
+// capacityRuntimeRecord is the runtime record the profile's store holds for
+// identity: its levels processed through the last point of history, framed as
+// the execution store frames a record it writes (state.EncodeRuntimeRecordForTest),
+// at blob revision 1 - the bytes LoadRuntime reads back.
+func capacityRuntimeRecord(identity execution.StateKeyIdentity, version execution.ApplyVersion,
+	levels []execution.RuntimeLevelStateMutation, history []execution.StateHistoryPoint) ([]byte, error) {
+	processed := make([]execution.RuntimeLevelStateMutation, len(levels))
+	copy(processed, levels)
+	if len(history) > 0 {
+		for i := range processed {
+			processed[i].LastProcessedEventTime = history[len(history)-1].SourceTime
+		}
+	}
+	return state.EncodeRuntimeRecordForTest(execution.StateMutation{Identity: identity, ApplyVersion: version,
+		MutationDigest: "capacity", Levels: processed, Points: history}, 1)
 }

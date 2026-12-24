@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -61,6 +62,46 @@ func (eligibilities allEligible) Eligible(queryGroup execution.QueryGroupIdentit
 		}
 	}
 	return true
+}
+
+// CapabilityExplainer is a WorkerEligibility that says which capability a worker lacks for a Query Group, empty when
+// it lacks none it decides by: what a Query Group no ready worker takes is held for (016 B9 section 11, 3e).
+type CapabilityExplainer interface {
+	Missing(execution.QueryGroupIdentity, ownership.WorkerRegistration) string
+}
+
+// Missing is the first capability one of eligibilities that says so finds the worker lacks.
+func (eligibilities allEligible) Missing(queryGroup execution.QueryGroupIdentity, worker ownership.WorkerRegistration) string {
+	for _, eligibility := range eligibilities {
+		if explainer, says := eligibility.(CapabilityExplainer); says {
+			if missing := explainer.Missing(queryGroup, worker); missing != "" {
+				return missing
+			}
+		}
+	}
+	return ""
+}
+
+// heldFor is the capabilities a Query Group no ready worker takes is held for, in order: what each of workers lacks,
+// when every one lacks one. None when a worker lacks none - the Query Group is unplaceable for something else - when
+// no worker is ready, or when the eligibility says nothing of capabilities.
+func (router *Router) heldFor(queryGroup execution.QueryGroupIdentity, workers []ownership.WorkerRegistration) []string {
+	explainer, says := router.additionalEligibility.(CapabilityExplainer)
+	if !says || len(workers) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, worker := range workers {
+		lacks := explainer.Missing(queryGroup, worker)
+		if lacks == "" {
+			return nil
+		}
+		if !slices.Contains(missing, lacks) {
+			missing = append(missing, lacks)
+		}
+	}
+	sort.Strings(missing)
+	return missing
 }
 
 type staticWorkerEligibility struct {
@@ -161,8 +202,9 @@ func (router *Router) ranked(
 // selectFitting is Select under the round's byte projection: the highest
 // rendezvous score the Query Group fits (byteProjection.fits). When it fits
 // none, a placement still has to be made - an unknown fit is not a reason
-// to leave a Query Group unplaced - and Select's own choice is returned,
-// reported unfit, for the byte constraint to correct on a later round.
+// to leave a Query Group unplaced - and the Worker it puts least over the
+// line is returned (byteProjection.leastOver), reported unfit, for the byte
+// constraint to correct on a later round.
 func (router *Router) selectFitting(
 	queryGroup execution.QueryGroupIdentity,
 	workers []ownership.WorkerRegistration,
@@ -178,7 +220,7 @@ func (router *Router) selectFitting(
 			return worker, false, nil
 		}
 	}
-	return ranked[0], true, nil
+	return projection.leastOver(queryGroup, ranked), true, nil
 }
 
 // incumbentEligible reports whether the Worker named by workerID is in the
@@ -564,10 +606,25 @@ type RoundSettlement struct {
 	// few, how many workers declined it and the stage each hung in.
 	DeclinedEverywhere       int
 	DeclinedEverywhereSample []DeclinedEverywhere
+	// CapabilityHeld counts the Query Groups no ready worker takes because each lacks a capability they need - a
+	// realtime one on workers that do not read realtime input, a piece on workers that do not take its series alone -
+	// apart from Unplaceable: a roll on its way, not a Query Group nothing can run; the first few with the
+	// capabilities they wait for (016 B9 section 11, 3e). Each keeps the record it had, as an unplaceable one does.
+	CapabilityHeld       int
+	CapabilityHeldSample []CapabilityHeld
 }
 
 // MaxDeclinedEverywhereSamples bounds the Query Groups a round names.
 const MaxDeclinedEverywhereSamples = 8
+
+// MaxCapabilityHeldSamples bounds the capability-held Query Groups a round names.
+const MaxCapabilityHeldSamples = 8
+
+// CapabilityHeld is one Query Group no ready worker takes, and the capabilities the ready workers lack for it.
+type CapabilityHeld struct {
+	QueryGroup string   `json:"query_group"`
+	Missing    []string `json:"missing"`
+}
 
 // DeclinedEverywhere is one Query Group every eligible worker declines.
 type DeclinedEverywhere struct {
@@ -695,6 +752,15 @@ func (reconciler *Reconciler) ReconcileRoundSettlingWithBytes(
 			}
 		case settleDeferred:
 			settlement.Deferred++
+		case settleCapabilityHeld:
+			settlement.CapabilityHeld++
+			if len(settlement.CapabilityHeldSample) < MaxCapabilityHeldSamples {
+				settlement.CapabilityHeldSample = append(settlement.CapabilityHeldSample, CapabilityHeld{QueryGroup: string(queryGroup),
+					Missing: reconciler.router.heldFor(queryGroup, index.ordered)})
+			}
+			if !hasCurrent {
+				continue
+			}
 		case settleUnplaceable, settleDeclinedEverywhere:
 			settlement.Unplaceable++
 			if outcome == settleDeclinedEverywhere {
@@ -744,6 +810,9 @@ const (
 	// settleDeclinedEverywhere: unplaceable because every worker that could
 	// take it declines it.
 	settleDeclinedEverywhere
+	// settleCapabilityHeld: no ready worker takes it because each lacks a
+	// capability it needs; kept as it was.
+	settleCapabilityHeld
 )
 
 // settle is the placement decision itself, over a record the caller has
@@ -789,7 +858,11 @@ func (reconciler *Reconciler) settle(
 	}
 	if errors.Is(err, ErrNoEligibleWorker) {
 		// Nobody can take it this round; one Query Group's answer is its
-		// own (design 016 §4.1), and the rest of the round goes on.
+		// own (design 016 §4.1), and the rest of the round goes on. Held
+		// for a capability every ready worker lacks, it says so apart.
+		if len(reconciler.router.heldFor(queryGroup, workers.ordered)) > 0 {
+			return current, settleCapabilityHeld, "", nil
+		}
 		return current, settleUnplaceable, "", nil
 	}
 	if err != nil {

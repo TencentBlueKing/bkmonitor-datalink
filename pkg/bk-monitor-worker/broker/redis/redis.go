@@ -138,35 +138,53 @@ func (r *RDB) runScriptWithErrorCode(ctx context.Context, op errors.Op, script *
 	return n, nil
 }
 
-// enqueueCmd enqueues a given task message.
+// Execution timeout starts after dequeue. Pending, active and retry messages
+// live until Done or Archive, independently of the optional uniqueness lock.
 //
-// Input:
-// KEYS[1] -> bmw:{<qname>}:t:<task_id>
-// KEYS[2] -> bmw:{<qname>}:pending
-// --
-// ARGV[1] -> task message data
-// ARGV[2] -> task ID
-// ARGV[3] -> current unix time in nsec
-//
-// Output:
-// Returns 1 if successfully enqueued
-// Returns 0 if task ID already exists
+// KEYS: task, pending, active, lease, retry, scheduled, [unique lock]
+// ARGV: task message, task ID, pending time in nsec, [lock TTL in seconds]
+// Returns 1 on success, 0 on ID conflict, -1 on duplicate.
 var enqueueCmd = redis.NewScript(`
+local id = ARGV[2]
+if KEYS[7] and redis.call("EXISTS", KEYS[7]) == 1 then
+	return -1
+end
 if redis.call("EXISTS", KEYS[1]) == 1 then
+	if redis.call("HEXISTS", KEYS[1], "msg") == 1 then
+		return 0
+	end
+	-- Older workers could recreate a state-only hash after the message expired.
+	-- Remove its queue entries before reusing the ID.
+	redis.call("LREM", KEYS[2], 0, id)
+	redis.call("LREM", KEYS[3], 0, id)
+	redis.call("ZREM", KEYS[4], id)
+	redis.call("ZREM", KEYS[5], id)
+	redis.call("ZREM", KEYS[6], id)
+	redis.call("DEL", KEYS[1])
+elseif redis.call("ZSCORE", KEYS[4], id) then
+	-- A legacy message may have expired while its worker is still running.
 	return 0
 end
-redis.call("HSET", KEYS[1],
-           "msg", ARGV[1],
-           "state", "pending",
-           "pending_since", ARGV[3])
-redis.call("EXPIRE", KEYS[1], ARGV[4])
-redis.call("LPUSH", KEYS[2], ARGV[2])
+if KEYS[7] then
+	redis.call("SET", KEYS[7], id, "EX", ARGV[4])
+	redis.call("HSET", KEYS[1], "unique_key", KEYS[7])
+end
+redis.call("HSET", KEYS[1], "msg", ARGV[1], "state", "pending", "pending_since", ARGV[3])
+redis.call("LPUSH", KEYS[2], id)
 return 1
 `)
 
 // Enqueue adds the given task to the pending list of the queue.
 func (r *RDB) Enqueue(ctx context.Context, msg *task.TaskMessage) error {
-	var op errors.Op = "rdb.Enqueue"
+	return r.enqueue(ctx, "rdb.Enqueue", msg, 0)
+}
+
+// EnqueueUnique inserts the task if its uniqueness lock can be acquired.
+func (r *RDB) EnqueueUnique(ctx context.Context, msg *task.TaskMessage, ttl time.Duration) error {
+	return r.enqueue(ctx, "rdb.EnqueueUnique", msg, ttl)
+}
+
+func (r *RDB) enqueue(ctx context.Context, op errors.Op, msg *task.TaskMessage, ttl time.Duration) error {
 	encoded, err := task.EncodeMessage(msg)
 	if err != nil {
 		return errors.E(op, errors.Unknown, fmt.Sprintf("cannot encode message: %v", err))
@@ -177,80 +195,17 @@ func (r *RDB) Enqueue(ctx context.Context, msg *task.TaskMessage) error {
 	keys := []string{
 		common.TaskKey(msg.Queue, msg.ID),
 		common.PendingKey(msg.Queue),
+		common.ActiveKey(msg.Queue),
+		common.LeaseKey(msg.Queue),
+		common.RetryKey(msg.Queue),
+		common.ScheduledKey(msg.Queue),
 	}
-	argv := []any{
-		encoded,
-		msg.ID,
-		r.clock.Now().UnixNano(),
-		msg.Timeout,
+	argv := []any{encoded, msg.ID, r.clock.Now().UnixNano()}
+	if ttl > 0 {
+		keys = append(keys, msg.UniqueKey)
+		argv = append(argv, int(ttl.Seconds()))
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, enqueueCmd, keys, argv...)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return errors.E(op, errors.AlreadyExists, errors.ErrTaskIdConflict)
-	}
-	return nil
-}
-
-// enqueueUniqueCmd enqueues the task message if the task is unique.
-//
-// KEYS[1] -> unique key
-// KEYS[2] -> bmw:{<qname>}:t:<taskid>
-// KEYS[3] -> bmw:{<qname>}:pending
-// --
-// ARGV[1] -> task ID
-// ARGV[2] -> uniqueness lock TTL
-// ARGV[3] -> task message data
-// ARGV[4] -> current unix time in nsec
-//
-// Output:
-// Returns 1 if successfully enqueued
-// Returns 0 if task ID conflicts with another task
-// Returns -1 if task unique key already exists
-var enqueueUniqueCmd = redis.NewScript(`
-local ok = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2])
-if not ok then
-  return -1
-end
-if redis.call("EXISTS", KEYS[2]) == 1 then
-  return 0
-end
-redis.call("HSET", KEYS[2],
-           "msg", ARGV[3],
-           "state", "pending",
-           "pending_since", ARGV[4],
-           "unique_key", KEYS[1])
-redis.call("EXPIRE", KEYS[2], ARGV[5])
-redis.call("LPUSH", KEYS[3], ARGV[1])
-return 1
-`)
-
-// EnqueueUnique inserts the given task if the task's uniqueness lock can be acquired.
-// It returns ErrDuplicateTask if the lock cannot be acquired.
-func (r *RDB) EnqueueUnique(ctx context.Context, msg *task.TaskMessage, ttl time.Duration) error {
-	var op errors.Op = "rdb.EnqueueUnique"
-	encoded, err := task.EncodeMessage(msg)
-	if err != nil {
-		return errors.E(op, errors.Internal, "cannot encode task message: %v", err)
-	}
-	if err := r.client.SAdd(ctx, common.AllQueues, msg.Queue).Err(); err != nil {
-		return errors.E(op, errors.Unknown, &errors.RedisCommandError{Command: "sadd", Err: err})
-	}
-	keys := []string{
-		msg.UniqueKey,
-		common.TaskKey(msg.Queue, msg.ID),
-		common.PendingKey(msg.Queue),
-	}
-	argv := []any{
-		msg.ID,
-		int(ttl.Seconds()),
-		encoded,
-		r.clock.Now().UnixNano(),
-		msg.Timeout,
-	}
-	n, err := r.runScriptWithErrorCode(ctx, op, enqueueUniqueCmd, keys, argv...)
 	if err != nil {
 		return err
 	}
@@ -258,7 +213,10 @@ func (r *RDB) EnqueueUnique(ctx context.Context, msg *task.TaskMessage, ttl time
 		return errors.E(op, errors.AlreadyExists, errors.ErrDuplicateTask, msg.UniqueKey)
 	}
 	if n == 0 {
-		return errors.E(op, errors.AlreadyExists, errors.ErrTaskIdConflict, msg.UniqueKey)
+		if ttl > 0 {
+			return errors.E(op, errors.AlreadyExists, errors.ErrTaskIdConflict, msg.UniqueKey)
+		}
+		return errors.E(op, errors.AlreadyExists, errors.ErrTaskIdConflict)
 	}
 	return nil
 }
@@ -276,17 +234,28 @@ func (r *RDB) EnqueueUnique(ctx context.Context, msg *task.TaskMessage, ttl time
 // Returns nil if no processable task is found in the given queue.
 // Returns an encoded TaskMessage.
 //
-// Note: dequeueCmd checks whether a queue is paused first, before
-// calling RPOPLPUSH to pop a task from the queue.
+// Skip stale IDs in bounded batches, preserving the order of live tasks.
 var dequeueCmd = redis.NewScript(`
-if redis.call("EXISTS", KEYS[2]) == 0 then
-	local id = redis.call("RPOPLPUSH", KEYS[1], KEYS[3])
-	if id then
-		local key = ARGV[2] .. id
+if redis.call("EXISTS", KEYS[2]) == 1 then
+	return nil
+end
+for i = 1, 100 do
+	local id = redis.call("RPOP", KEYS[1])
+	if not id then
+		return nil
+	end
+	local key = ARGV[2] .. id
+	local msg = redis.call("HGET", key, "msg")
+	if not msg then
+		redis.call("DEL", key)
+	elseif redis.call("HGET", key, "state") == "pending" then
+		-- Drop any timeout set by a pre-upgrade scheduler.
+		redis.call("PERSIST", key)
+		redis.call("LPUSH", KEYS[3], id)
 		redis.call("HSET", key, "state", "active")
 		redis.call("HDEL", key, "pending_since")
 		redis.call("ZADD", KEYS[4], ARGV[1], id)
-		return redis.call("HGET", key, "msg")
+		return msg
 	end
 end
 return nil`)
@@ -341,7 +310,9 @@ func (r *RDB) Dequeue(qnames ...string) (msg *task.TaskMessage, leaseExpirationT
 // ARGV[2] -> stats expiration timestamp
 // ARGV[3] -> max int64 value
 var doneCmd = redis.NewScript(`
-redis.call("LREM", KEYS[1], 0, ARGV[1])
+if redis.call("LREM", KEYS[1], 0, ARGV[1]) == 0 then
+  return redis.error_reply("NOT FOUND")
+end
 redis.call("ZREM", KEYS[2], ARGV[1])
 if redis.call("DEL", KEYS[3]) == 0 then
   return redis.error_reply("NOT FOUND")
@@ -370,7 +341,9 @@ return redis.status_reply("OK")
 // ARGV[2] -> stats expiration timestamp
 // ARGV[3] -> max int64 value
 var doneUniqueCmd = redis.NewScript(`
-redis.call("LREM", KEYS[1], 0, ARGV[1])
+if redis.call("LREM", KEYS[1], 0, ARGV[1]) == 0 then
+  return redis.error_reply("NOT FOUND")
+end
 redis.call("ZREM", KEYS[2], ARGV[1])
 if redis.call("DEL", KEYS[3]) == 0 then
   return redis.error_reply("NOT FOUND")
@@ -540,6 +513,10 @@ end
 if redis.call("ZREM", KEYS[2], ARGV[1]) == 0 then
   return redis.error_reply("NOT FOUND")
 end
+if redis.call("HEXISTS", KEYS[4], "msg") == 0 then
+  redis.call("DEL", KEYS[4])
+  return redis.error_reply("NOT FOUND")
+end
 redis.call("RPUSH", KEYS[3], ARGV[1])
 redis.call("HSET", KEYS[4], "state", "pending")
 return redis.status_reply("OK")`)
@@ -563,19 +540,15 @@ local ids = redis.call("ZRANGEBYSCORE", KEYS[2], "-inf", ARGV[1], "LIMIT", 0, 10
 local recovered = 0
 for _, id in ipairs(ids) do
   local taskKey = ARGV[2] .. id
-  if redis.call("HGET", taskKey, "state") == "active" then
-    if redis.call("LREM", KEYS[1], 0, id) > 0 then
-      redis.call("ZREM", KEYS[2], id)
-      redis.call("RPUSH", KEYS[3], id)
-      redis.call("HSET", taskKey, "state", "pending", "pending_since", ARGV[3])
-      recovered = recovered + 1
-    else
-      -- Drop orphaned leases so they cannot fill every bounded scan.
-      redis.call("ZREM", KEYS[2], id)
-    end
-  else
-    -- Completed or missing tasks must not hide later expired active tasks.
-    redis.call("ZREM", KEYS[2], id)
+  redis.call("ZREM", KEYS[2], id)
+  if redis.call("HEXISTS", taskKey, "msg") == 0 then
+    redis.call("LREM", KEYS[1], 0, id)
+    redis.call("DEL", taskKey)
+  elseif redis.call("HGET", taskKey, "state") == "active" and redis.call("LREM", KEYS[1], 0, id) > 0 then
+    redis.call("PERSIST", taskKey)
+    redis.call("RPUSH", KEYS[3], id)
+    redis.call("HSET", taskKey, "state", "pending", "pending_since", ARGV[3])
+    recovered = recovered + 1
   end
 end
 return recovered`)
@@ -819,7 +792,9 @@ const (
 // ARGV[6] -> stats expiration timestamp
 // ARGV[7] -> max int64 value
 var archiveCmd = redis.NewScript(`
-redis.call("LREM", KEYS[2], 0, ARGV[1])
+if redis.call("LREM", KEYS[2], 0, ARGV[1]) == 0 then
+  return redis.error_reply("NOT FOUND")
+end
 redis.call("ZREM", KEYS[3], ARGV[1])
 redis.call("ZADD", KEYS[4], ARGV[3], ARGV[1])
 redis.call("ZREMRANGEBYSCORE", KEYS[4], "-inf", ARGV[4])
@@ -880,11 +855,14 @@ func (r *RDB) Archive(ctx context.Context, msg *task.TaskMessage, errMsg string)
 }
 
 // ForwardIfReady checks scheduled and retry sets of the given queues
-// and move any tasks that are ready to be processed to the pending set.
+// and moves ready tasks to pending. It also releases IDs after result retention.
 func (r *RDB) ForwardIfReady(qnames ...string) error {
 	var op errors.Op = "rdb.ForwardIfReady"
 	for _, qname := range qnames {
 		if err := r.forwardAll(qname); err != nil {
+			return errors.E(op, errors.CanonicalCode(err), err)
+		}
+		if err := r.DeleteExpiredCompletedTasks(qname); err != nil {
 			return errors.E(op, errors.CanonicalCode(err), err)
 		}
 	}
@@ -896,28 +874,28 @@ func (r *RDB) ForwardIfReady(qnames ...string) error {
 // ARGV[1] -> current unix time in seconds
 // ARGV[2] -> task key prefix
 // ARGV[3] -> current unix time in nsec
+// ARGV[4] -> expected source state (scheduled or retry)
 // Note: Script moves tasks up to 100 at a time to keep the runtime of script short.
 var forwardCmd = redis.NewScript(`
 local ids = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, 100)
 for _, id in ipairs(ids) do
 	local taskKey = ARGV[2] .. id
-	redis.call("LPUSH", KEYS[2], id)
 	redis.call("ZREM", KEYS[1], id)
-	redis.call("HSET", taskKey,
-				"state", "pending",
-				"pending_since", ARGV[3])
+	if redis.call("HEXISTS", taskKey, "msg") == 0 then
+		redis.call("DEL", taskKey)
+	elseif redis.call("HGET", taskKey, "state") == ARGV[4] then
+		redis.call("PERSIST", taskKey)
+		redis.call("LPUSH", KEYS[2], id)
+		redis.call("HSET", taskKey, "state", "pending", "pending_since", ARGV[3])
+	end
 end
 return table.getn(ids)`)
 
 // forward moves tasks with a score less than the current unix time from the delayed (i.e. scheduled | retry) zset
-func (r *RDB) forward(delayedKey, pendingKey, taskKeyPrefix string) (int, error) {
+func (r *RDB) forward(qname, delayedKey string, state task.TaskState) (int, error) {
 	now := r.clock.Now()
-	keys := []string{delayedKey, pendingKey}
-	argv := []any{
-		now.Unix(),
-		taskKeyPrefix,
-		now.UnixNano(),
-	}
+	keys := []string{delayedKey, common.PendingKey(qname)}
+	argv := []any{now.Unix(), common.TaskKeyPrefix(qname), now.UnixNano(), state.String()}
 	res, err := forwardCmd.Run(context.Background(), r.client, keys, argv...).Result()
 	if err != nil {
 		return 0, errors.E(errors.Internal, fmt.Sprintf("redis eval error: %v", err))
@@ -931,13 +909,16 @@ func (r *RDB) forward(delayedKey, pendingKey, taskKeyPrefix string) (int, error)
 
 // forwardAll checks for tasks in scheduled/retry state that are ready to be run, and updates
 func (r *RDB) forwardAll(qname string) (err error) {
-	delayedKeys := []string{common.ScheduledKey(qname), common.RetryKey(qname)}
-	pendingKey := common.PendingKey(qname)
-	taskKeyPrefix := common.TaskKeyPrefix(qname)
-	for _, delayedKey := range delayedKeys {
+	for _, source := range []struct {
+		key   string
+		state task.TaskState
+	}{
+		{common.ScheduledKey(qname), task.TaskStateScheduled},
+		{common.RetryKey(qname), task.TaskStateRetry},
+	} {
 		n := 1
 		for n != 0 {
-			n, err = r.forward(delayedKey, pendingKey, taskKeyPrefix)
+			n, err = r.forward(qname, source.key, source.state)
 			if err != nil {
 				return err
 			}
@@ -955,7 +936,10 @@ func (r *RDB) forwardAll(qname string) (err error) {
 var deleteExpiredCompletedTasksCmd = redis.NewScript(`
 local ids = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, tonumber(ARGV[3]))
 for _, id in ipairs(ids) do
-	redis.call("DEL", ARGV[2] .. id)
+	local taskKey = ARGV[2] .. id
+	if redis.call("HGET", taskKey, "state") == "completed" then
+		redis.call("DEL", taskKey)
+	end
 	redis.call("ZREM", KEYS[1], id)
 end
 return table.getn(ids)`)
@@ -1036,7 +1020,7 @@ func (r *RDB) ListLeaseExpired(cutoff time.Time, qnames ...string) ([]*task.Task
 	return msgs, nil
 }
 
-// ExtendLease extends the lease for the given tasks by LeaseDuration (30s).
+// ExtendLease extends the lease for the given tasks by LeaseDuration.
 // It returns a new expiration time if the operation was successful.
 func (r *RDB) ExtendLease(qname string, ids ...string) (expirationTime time.Time, err error) {
 	expireAt := r.clock.Now().Add(LeaseDuration)

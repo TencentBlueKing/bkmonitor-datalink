@@ -79,10 +79,52 @@ func TestFailureStatus(t *testing.T) {
 		"one route refused, another passed its i/o deadline": {err: ErrorWithCauses("query error: a query error: b",
 			fmt.Errorf("a: %w", refused()), fmt.Errorf("b: %w", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded})),
 			want: http.StatusGatewayTimeout},
+
+		// A failure a backend states in a 200 body answers with the status its code was recognized as.
+		"a failed backend stated in the body": {err: fmt.Errorf("查询异常: %w", &BackendBodyError{Code: "1", Status: http.StatusBadGateway}), want: http.StatusBadGateway},
+		"a timeout stated in the body":        {err: fmt.Errorf("查询异常: %w", &BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}), want: http.StatusGatewayTimeout},
+		"a code that was not recognized":      {err: fmt.Errorf("查询异常: %w", &BackendBodyError{Code: "1"}), want: http.StatusBadRequest},
+		"no code at all":                      {err: &BackendBodyError{Message: "error parsing query"}, want: http.StatusBadRequest},
+		"one route refused in the body, another failed in the body": {err: ErrorWithCauses("a b",
+			&BackendBodyError{Code: "1"}, &BackendBodyError{Code: "2", Status: http.StatusBadGateway}), want: http.StatusBadGateway},
+		"one route failed in the body, another timed out in the body": {err: ErrorWithCauses("a b",
+			&BackendBodyError{Code: "1", Status: http.StatusBadGateway}, &BackendBodyError{Code: "2", Status: http.StatusGatewayTimeout}),
+			want: http.StatusGatewayTimeout},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, c.want, FailureStatus(c.err))
 		})
 	}
+}
+
+// FailureClass reads only the types in the error chain, and a backend sample limit names the failure even when
+// other routes were canceled or timed out after it.
+func TestFailureClass(t *testing.T) {
+	limit := &BackendSampleLimitError{Message: "cannot select more than -search.maxSamplesPerQuery=1000000000 samples"}
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"sample limit", limit, FailureClassVMMaxSamples},
+		{"wrapped sample limit", fmt.Errorf("query failed: %w", limit), FailureClassVMMaxSamples},
+		{"sample limit beside a canceled route", ErrorWithCauses("a; b", context.Canceled, limit), FailureClassVMMaxSamples},
+		{"sample limit beside a timed out route", ErrorWithCauses("a; b", context.DeadlineExceeded, limit), FailureClassVMMaxSamples},
+		{"deadline", fmt.Errorf("vm: %w", context.DeadlineExceeded), FailureClassTimeout},
+		{"engine timeout", promPromql.ErrQueryTimeout("query timed out"), FailureClassTimeout},
+		{"a timeout stated in the body", fmt.Errorf("vm: %w", &BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}), FailureClassTimeout},
+		{"sample limit beside a timeout stated in the body", ErrorWithCauses("a; b", &BackendBodyError{Code: "1", Status: http.StatusGatewayTimeout}, limit), FailureClassVMMaxSamples},
+		{"canceled", fmt.Errorf("vm: %w", context.Canceled), FailureClassCanceled},
+		{"backend text alone", errors.New("cannot select more than -search.maxSamplesPerQuery=1000000000 samples"), FailureClassOther},
+		{"other", errors.New("bad request"), FailureClassOther},
+		{"nil", nil, FailureClassOther},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, FailureClass(test.err))
+		})
+	}
+	// The sample limit keeps the backend's text and the status it had before it was typed.
+	require.Equal(t, limit.Message, limit.Error())
+	require.Equal(t, http.StatusBadRequest, FailureStatus(fmt.Errorf("query failed: %w", limit)))
 }

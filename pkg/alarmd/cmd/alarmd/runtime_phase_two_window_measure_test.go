@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -1082,15 +1083,31 @@ func windowMeasureSliceDigest(body []byte) string {
 }
 
 // windowMeasureShapesLine is a Slot's shape outcomes, every one, as
-// observability.InputSliceShapeOutcomes names them.
+// observability.InputSliceShapeOutcomes names them, each read off the
+// completion row's field of its name - input_slice_shape_<outcome>, and
+// sized_split's input_slice_start_discarded, as the metric counts them - so
+// an outcome added to the list is said here without this being changed; one
+// with no such field is said "?".
 func windowMeasureShapesLine(usage observability.SlotBudgetUsageFacts) string {
-	counts := []uint64{usage.InputSliceShapeStarted, usage.InputSliceShapeKept, usage.InputSliceShapeMerged,
-		usage.InputSliceShapeVoidedRevision, usage.InputSliceShapeVoidedDimensions, usage.InputSliceShapeVoidedMaxLeaves,
-		usage.InputSliceShapeRefusedNotALeaf, usage.InputSliceShapeRefusedNotAPartition, usage.InputSliceShapeRefusedMaxLeaves,
-		usage.InputSliceShapeEvictedIdle}
-	parts := make([]string, 0, len(counts))
-	for index, outcome := range observability.InputSliceShapeOutcomes {
-		parts = append(parts, fmt.Sprintf("%s:%d", outcome, counts[index]))
+	value := reflect.ValueOf(usage)
+	byTag := map[string]uint64{}
+	for _, field := range reflect.VisibleFields(value.Type()) {
+		tag, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if kind := field.Type.Kind(); kind >= reflect.Uint && kind <= reflect.Uint64 {
+			byTag[tag] = value.FieldByIndex(field.Index).Uint()
+		}
+	}
+	parts := make([]string, 0, len(observability.InputSliceShapeOutcomes))
+	for _, outcome := range observability.InputSliceShapeOutcomes {
+		tag := "input_slice_shape_" + outcome
+		if outcome == observability.InputSliceShapeSizedSplit {
+			tag = "input_slice_start_discarded"
+		}
+		if count, ok := byTag[tag]; ok {
+			parts = append(parts, fmt.Sprintf("%s:%d", outcome, count))
+		} else {
+			parts = append(parts, outcome+":?")
+		}
 	}
 	return strings.Join(parts, ",")
 }
@@ -1410,6 +1427,25 @@ func windowMeasureFirstSliceAlone(requests []windowMeasureRequest, span time.Dur
 	return other.Sub(first.sent)
 }
 
+// windowMeasureSegmentSkip is whether the Slots may leave their Plans'
+// unchanged series unwritten (phase_two.control.segment_skip): on or off as
+// ALARMD_MEASURE_SEGMENT_SKIP says, the configuration's default without it -
+// off measures every round writing all its series, as the measurements
+// before the skip did. The line says which.
+func windowMeasureSegmentSkip(t *testing.T, configured bool) bool {
+	switch raw := strings.TrimSpace(os.Getenv("ALARMD_MEASURE_SEGMENT_SKIP")); raw {
+	case "":
+		return configured
+	case "on":
+		return true
+	case "off":
+		return false
+	default:
+		t.Fatalf("ALARMD_MEASURE_SEGMENT_SKIP=%q is neither on nor off", raw)
+		return configured
+	}
+}
+
 // windowMeasureProcs is the cores the measurement runs on: GOMAXPROCS, from
 // ALARMD_MEASURE_PROCS, 4 (a 4c replica) without it. The host pins the
 // process to as many CPUs (taskset); the line says both.
@@ -1650,6 +1686,9 @@ func windowMeasureCapacity(t *testing.T, cfg config.Config) config.Config {
 
 // windowMeasureResult is what one shape's measured Slot came to.
 type windowMeasureResult struct {
+	// segmentSkip is whether the Slots measured could leave unchanged series
+	// unwritten (windowMeasureSegmentSkip).
+	segmentSkip                     bool
 	completed                       bool
 	result, reason, cause           string
 	usage                           observability.SlotBudgetUsageFacts
@@ -1677,10 +1716,14 @@ type windowMeasureResult struct {
 	noDataMemoryRefused int
 	// stagesAhead, stageAheadDiffers and groupsStagedAhead are how the
 	// shape's no-data first writes staged as their windows landed ended, over
-	// every Slot of the shape: a cold shape's first write is staged.
-	stagesAhead                [4]uint64
-	stageAheadDiffers          [3]uint64
-	groupsStagedAhead          uint64
+	// every Slot of the shape: a cold shape's first write is staged where
+	// its Slot is cut into windows.
+	stagesAhead       [4]uint64
+	stageAheadDiffers [3]uint64
+	groupsStagedAhead uint64
+	// noDataHashKeysAfter is the no-data memory's keys after the measured
+	// Slot of a cold shape: its first write landed where there are any.
+	noDataHashKeysAfter        int
 	batches, events            int64
 	keptRuns, outside          uint64
 	witnessItems, witnessBytes float64
@@ -1831,11 +1874,26 @@ func TestMeasureWindowedSlotsOnAGridReplica(t *testing.T) {
 			t.Logf("shape=%s no_data_stage_ahead carried=%d differs=%d discarded=%d stopped=%d differs_by=%v groups_staged=%d",
 				shape, measured.stagesAhead[0], measured.stagesAhead[1], measured.stagesAhead[2], measured.stagesAhead[3],
 				measured.stageAheadDiffers, measured.groupsStagedAhead)
-			if shape.cold && (measured.stagesAhead[0] == 0 || measured.stagesAhead[1] != 0) {
-				// The production bundle's first write of a cold shape is
-				// staged as its windows land and carried by its statement.
-				t.Errorf("shape %s: the first write staged ahead ended %v (differs %v), want it carried and none written whole",
-					shape, measured.stagesAhead, measured.stageAheadDiffers)
+			switch {
+			case !shape.cold:
+			case measured.usage.Windows > 0:
+				// A cold shape's Slot cut into windows stages its first
+				// write as the windows land, carried by its statement.
+				if measured.stagesAhead[0] == 0 || measured.stagesAhead[1] != 0 {
+					t.Errorf("shape %s: cut into %d windows, the first write staged ahead ended %v (differs %v), want it carried and none written whole",
+						shape, measured.usage.Windows, measured.stagesAhead, measured.stageAheadDiffers)
+				}
+			default:
+				// A Slot not cut into windows stages nothing ahead: its
+				// first write goes whole with its statement, and lands.
+				if measured.stagesAhead != [4]uint64{} {
+					t.Errorf("shape %s: not cut into windows, the first write staged ahead ended %v, want nothing staged ahead",
+						shape, measured.stagesAhead)
+				}
+				if measured.noDataMemoryRefused != 0 || measured.noDataHashKeysAfter == 0 {
+					t.Errorf("shape %s: not cut into windows, the first write had %d no-data memories refused and left %d no-data memory keys, want none refused and some written",
+						shape, measured.noDataMemoryRefused, measured.noDataHashKeysAfter)
+				}
 			}
 			if measured.completed && measured.result != string(observability.ResultSuccess) {
 				t.Errorf("shape %s: the measured Slot ended %s/%s", shape, measured.result, measured.reason)
@@ -1865,8 +1923,8 @@ func (measured windowMeasureResult) line(shape windowMeasureShape) string {
 		"windows=%d ceiling_windows=%d raised_windows=%d usage_series=%d state_mutations=%d events=%d "+
 		"write_batches=%d events_written=%d record_ids_kept_runs=%d record_ids_outside_window=%d "+
 		"witness_items=%.0f witness_bytes=%.0f redis=[%s] "+
-		"apply_ms=%d record_ids_ms=%d cut_ms=%d merge_ms=%d series_ms=%d no_data_read_ms=%d no_data_write_ms=%d "+
-		"unattributed_ms=%d input_slices=%d input_slices_discarded=%d input_slice_cut_on=%s input_slices_deferred=%d first_seen_unseen_slices=%d first_seen_unseen_series=%d "+
+		"apply_ms=%d apply_wait_ms=%d land_ms=%d apply_overlap_ms=%d record_ids_ms=%d cut_ms=%d merge_ms=%d series_ms=%d no_data_read_ms=%d no_data_write_ms=%d "+
+		"unattributed_ms=%d input_slices=%d input_slices_discarded=%d input_slice_cut_on=%s input_slices_deferred=%d first_seen_judged=%d first_seen_sliced_read=%d "+
 		"redis_wall_by_caller=[%s] memory_at_held_peak=[%s] memory_after=[%s] gc_cycles=%d uq_answer_bytes=%d "+
 		"redis_bytes_sent=%.0f redis_bytes_received=%.0f redis_used_memory_before=%d redis_used_memory_after=%d "+
 		"redis_keys_before=%d redis_keys_after=%d fake_uq_cpu=%.2fs read_ahead_replayed=%d read_ahead_other_leaf=%d "+
@@ -1883,15 +1941,23 @@ func (measured windowMeasureResult) line(shape windowMeasureShape) string {
 		usage.Series, usage.StateMutations, usage.Events, measured.batches, measured.events,
 		measured.keptRuns, measured.outside, measured.witnessItems, measured.witnessBytes,
 		windowMeasureCommandLine(measured.commands),
-		measured.timing.Apply, measured.timing.RecordIDs, measured.timing.Cut, measured.timing.Merge, measured.timing.Series,
+		measured.timing.Apply, measured.timing.ApplyWait, measured.timing.Land, measured.timing.ApplyOverlap,
+		measured.timing.RecordIDs, measured.timing.Cut, measured.timing.Merge, measured.timing.Series,
 		measured.timing.NoDataRead, measured.timing.NoDataWrite, measured.timing.Unattributed,
-		usage.InputSlices, usage.InputSlicesDiscarded, usage.InputSliceCutOn, usage.InputSlicesDeferred, usage.FirstSeenUnseenSlices, usage.FirstSeenUnseenSeries,
+		usage.InputSlices, usage.InputSlicesDiscarded, usage.InputSliceCutOn, usage.InputSlicesDeferred, usage.FirstSeenJudged, usage.FirstSeenSlicedRead,
 		windowMeasureSecondsLine(measured.redisCallers),
 		measured.classesAtPeak, measured.classesAfter, measured.gcCycles, measured.uqBytes,
 		measured.redisSent, measured.redisReceived, measured.redisUsedBefore, measured.redisUsedAfter,
 		measured.redisKeysBefore, measured.redisKeysAfter, measured.fakeUQCPU, usage.InputSlicesReadAhead,
 		usage.InputSlicesReadAheadOtherLeaf, usage.InputSlicesReadAheadYielded, usage.InputSlicesReadAheadFailed,
-		usage.InputSliceTimeouts, windowMeasureShapesLine(usage), windowMeasureRequestsLine(measured.requests, measured.started, measured.took)) + fmt.Sprintf(" rss_idle=%d %s ", measured.idleRSS, measured.neighbors) + measured.host
+		usage.InputSliceTimeouts, windowMeasureShapesLine(usage), windowMeasureRequestsLine(measured.requests, measured.started, measured.took)) +
+		// The seams of the measured Slot's reads - each read's tail and the
+		// change into the next - and its shared-schema answers' frame waits.
+		fmt.Sprintf(" segment_skip=%t slice_tail_ms=%d slice_tail_ms_max=%d slice_change_ms=%d slice_change_ms_max=%d "+
+			"shared_frame_wait_consumer_ms=%d shared_frame_wait_reader_ms=%d",
+			measured.segmentSkip, usage.InputSliceTailMillis, usage.InputSliceTailMillisMax, usage.InputSliceChangeMillis, usage.InputSliceChangeMillisMax,
+			usage.SharedFrameWaitConsumerMillis, usage.SharedFrameWaitReaderMillis) +
+		fmt.Sprintf(" rss_idle=%d %s ", measured.idleRSS, measured.neighbors) + measured.host
 }
 
 // measureWindowedShape runs one shape: its own Redis, bundle and answers.
@@ -1929,6 +1995,7 @@ func measureWindowedShape(t *testing.T, shape windowMeasureShape) windowMeasureR
 	cfg.PhaseTwo.Ownership.ControlLeaderTTL = config.Duration(2 * time.Hour)
 	cfg.PhaseTwo.Ownership.LeaseTTL = config.Duration(2 * time.Hour)
 	cfg = windowMeasureCapacity(t, cfg)
+	cfg.PhaseTwo.Control.SegmentSkip = windowMeasureSegmentSkip(t, cfg.PhaseTwo.Control.SegmentSkip)
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("configuration rejected: %v", err)
 	}
@@ -1937,7 +2004,7 @@ func measureWindowedShape(t *testing.T, shape windowMeasureShape) windowMeasureR
 	answers := &countingWindowTransport{next: http.DefaultTransport}
 	var measuring atomic.Bool
 	var mu sync.Mutex
-	measured := windowMeasureResult{refusals: map[string]int{}}
+	measured := windowMeasureResult{refusals: map[string]int{}, segmentSkip: cfg.PhaseTwo.Control.SegmentSkip}
 	observer := observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
 		if observation.Stage == observability.StageNoDataMemoryRefused {
 			mu.Lock()
@@ -2024,7 +2091,9 @@ func measureWindowedShape(t *testing.T, shape windowMeasureShape) windowMeasureR
 		t.Fatal(err)
 	}
 	defer func() { _ = bundle.Shutdown(ctx) }()
-	settleExecutableView(ctx, bundle, 10*time.Second)
+	if err := settleExecutableView(t, ctx, bundle, settleBound); err != nil {
+		t.Fatal(err)
+	}
 	idleRSS := windowMeasureIdleRSS()
 	mu.Lock()
 	measured.idleRSS = idleRSS
@@ -2197,6 +2266,9 @@ func measureWindowedShape(t *testing.T, shape windowMeasureShape) windowMeasureR
 	measured.commands, redisCPUAfter = windowMeasureRedisCommands(ctx, redisClient)
 	measured.redisCPU = redisCPUAfter - redisCPUBefore
 	measured.redisUsedAfter, measured.redisKeysAfter = windowMeasureRedisMemory(ctx, redisClient)
+	if shape.cold {
+		measured.noDataHashKeysAfter = countNoDataMemory(ctx, t, redisClient)
+	}
 	measured.redisSent = windowMeasureMetricSum(recorder, "alarmd_redis_bytes_total",
 		map[string]string{"direction": "sent"}) - sentBefore
 	measured.redisReceived = windowMeasureMetricSum(recorder, "alarmd_redis_bytes_total",
@@ -2313,6 +2385,23 @@ func TestMeasureDimensionRepetitionForInterning(t *testing.T) {
 		t.Logf("shape=%s series=%d value_bytes=%d interned_saves=%d (%d a series) name_saves=%d (%d a series)",
 			shape.name, shape.series, total, saved, saved/uint64(shape.series), names, names/uint64(shape.series))
 	}
+}
+
+// countNoDataMemory is the no-data memory's keys, its hashes and their
+// shards: what a first write leaves where it landed.
+func countNoDataMemory(ctx context.Context, t *testing.T, client *redis.Client) int {
+	t.Helper()
+	count := 0
+	for _, pattern := range []string{"*:nodata-hash:*", "*:nodata-hash-shard:*"} {
+		iter := client.Scan(ctx, 0, pattern, 1000).Iterator()
+		for iter.Next(ctx) {
+			count++
+		}
+		if err := iter.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return count
 }
 
 // forgetNoDataMemory deletes every no-data memory the warm-up Slots wrote,

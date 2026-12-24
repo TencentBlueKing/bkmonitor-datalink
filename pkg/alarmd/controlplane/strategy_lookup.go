@@ -385,6 +385,7 @@ func (reconciler *SourceReconciler) ForgetTerm() {
 	reconciler.reusable = nil
 	reconciler.memory.Store(nil)
 	reconciler.lastGood = nil
+	reconciler.realtimeRoutes = nil
 	reconciler.candidates.forget()
 	// The two caches the control rounds share with the Worker path hold
 	// what the term filled for every Query Group, beyond the Worker's own.

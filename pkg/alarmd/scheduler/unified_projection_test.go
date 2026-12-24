@@ -80,19 +80,36 @@ func TestAPlacementGoesToTheHighestScoreItFitsOn(t *testing.T) {
 }
 
 // A Query Group that fits no Worker is still placed - an unknown fit is no
-// reason to leave it unplaced - on the rendezvous choice, reported unfit.
-func TestAPlacementThatFitsNowhereGoesToTheRendezvousChoiceReportedUnfit(t *testing.T) {
+// reason to leave it unplaced - reported unfit, on the Worker it puts least
+// over the line, the rendezvous choice between equals: a round placing many
+// that fit nowhere spreads them rather than stacking them where rendezvous
+// sends each. A Worker whose share the Query Group is past refuses it
+// whatever is free, and is taken only where every Worker would.
+func TestAPlacementThatFitsNowhereGoesWhereItIsLeastOverReportedUnfit(t *testing.T) {
 	router := NewRouter(nil)
 	workers := projectionWorkers("w-1", "w-2")
 	top, other := preferred(t, router, "qg-x", workers)
-	owners := map[execution.QueryGroupIdentity]string{"qg-top": top, "qg-other": other}
-	readings := projectionReadings(map[execution.QueryGroupIdentity]uint64{"qg-top": 700, "qg-other": 700}, "w-1", "w-2")
-	selected, unfit, err := router.selectFitting("qg-x", workers, rolloutNow, newByteProjection(owners, readings))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if selected.WorkerID != top || !unfit {
-		t.Fatalf("placed on %s (unfit %v), want %s reported unfit", selected.WorkerID, unfit, top)
+	for _, held := range []struct {
+		top, other uint64
+		otherShare uint64
+		want       string
+	}{
+		{top: 700, other: 700, want: top},
+		{top: 750, other: 700, want: other},
+		{top: 750, other: 700, otherShare: 500, want: top},
+	} {
+		owners := map[execution.QueryGroupIdentity]string{"qg-top": top, "qg-other": other}
+		readings := projectionReadings(map[execution.QueryGroupIdentity]uint64{"qg-top": held.top, "qg-other": held.other}, "w-1", "w-2")
+		if held.otherShare > 0 {
+			readings.Share = map[string]uint64{other: held.otherShare}
+		}
+		selected, unfit, err := router.selectFitting("qg-x", workers, rolloutNow, newByteProjection(owners, readings))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if selected.WorkerID != held.want || !unfit {
+			t.Fatalf("with %+v placed on %s (unfit %v), want %s reported unfit", held, selected.WorkerID, unfit, held.want)
+		}
 	}
 }
 

@@ -24,6 +24,7 @@ var (
 	CollectESTask = "async:collect_es_task"
 
 	asyncTaskDefine = map[string]Task{
+		task.PushUpdatedMetricRoutesTask: {Handler: task.PushUpdatedMetricRoutes},
 		exampleTask: {
 			Handler: example.HandleExampleTask,
 		},

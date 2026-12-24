@@ -171,10 +171,10 @@ func (p *rootProcess) featureFlags(refresh bool) string {
 	return string(data)
 }
 
-// stop sends SIGTERM and returns the log lines written by the process.
+// stop ends the process with SIGINT, which does not drain traffic first, and returns the log lines it wrote.
 func (p *rootProcess) stop() []string {
 	p.t.Helper()
-	if err := p.process.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := p.process.Process.Signal(syscall.SIGINT); err != nil {
 		p.t.Fatal(err)
 	}
 	select {
@@ -184,7 +184,7 @@ func (p *rootProcess) stop() []string {
 			p.t.Errorf("root command did not stop cleanly: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		p.t.Fatal("root command did not stop after SIGTERM")
+		p.t.Fatal("root command did not stop after SIGINT")
 	}
 	data, err := os.ReadFile(p.logPath)
 	if err != nil {

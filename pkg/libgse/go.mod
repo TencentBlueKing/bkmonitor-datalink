@@ -3,7 +3,7 @@ module github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse
 go 1.23.0
 
 require (
-	github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.3.0
+	github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.4.0-rc.1
 	github.com/cenkalti/backoff v2.2.1+incompatible
 	github.com/containerd/cgroups v1.0.1
 	github.com/elastic/beats v7.1.1+incompatible
@@ -26,7 +26,7 @@ require (
 require (
 	github.com/boltdb/bolt v1.3.1
 	github.com/containerd/cgroups/v3 v3.0.5
-	github.com/spf13/cast v1.3.0
+	github.com/spf13/cast v1.10.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.16.0
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.16.0
 	golang.org/x/time v0.3.0
@@ -106,4 +106,7 @@ require (
 	howett.net/plist v0.0.0-20181124034731-591f970eefbb // indirect
 )
 
-replace github.com/elastic/beats v7.1.1+incompatible => github.com/TencentBlueKing/beats v7.1.61-bk+incompatible
+replace (
+	github.com/elastic/beats v7.1.1+incompatible => github.com/TencentBlueKing/beats v7.1.62-bk+incompatible
+	golang.org/x/exp => golang.org/x/exp v0.0.0-20230307190834-24139beb5833
+)

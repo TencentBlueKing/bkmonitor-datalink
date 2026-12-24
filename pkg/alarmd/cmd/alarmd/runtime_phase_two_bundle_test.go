@@ -85,3 +85,18 @@ func TestControlTimelineCacheDefaultMatchesReferenceContainer(t *testing.T) {
 // unusedCatalogRedis satisfies the constructor without a server: the budget is
 // installed before any command is issued.
 type unusedCatalogRedis struct{ redis.Cmdable }
+
+// The view stream judges silence by the real clock while the bundle's Now is a test's clock that jumps: a jump longer
+// than the stream's idle timeout is not a Leader that went quiet. A clock given for the stream is the one it uses.
+func TestTheViewStreamClockIsTheRealOneWhateverNowIs(t *testing.T) {
+	jumping := func() time.Time { return time.Unix(1700000000, 0) }
+	before := time.Now()
+	got := phaseTwoProductionExternalDependencies{Now: jumping}.streamClock()()
+	if got.Before(before) || got.After(time.Now()) {
+		t.Fatalf("the stream clock read %v with Now at %v, want the real clock (%v)", got, jumping(), before)
+	}
+	given := func() time.Time { return time.Unix(1700000100, 0) }
+	if got := (phaseTwoProductionExternalDependencies{Now: jumping, StreamClock: given}).streamClock()(); !got.Equal(given()) {
+		t.Fatalf("the stream clock read %v with StreamClock given, want %v", got, given())
+	}
+}

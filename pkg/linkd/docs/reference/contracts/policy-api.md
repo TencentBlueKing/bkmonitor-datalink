@@ -121,8 +121,7 @@ CMDB/OneModel 目标解析保留策略空间范围，动态分组与拓扑查询
 配置中的无意义 JSON 空白和键顺序不改变请求身份；数组顺序仍有语义。
 删除发布 tombstone，保留历史版本，不清除被窗口引用的配置。
 
-持久存储使用 Linkd Repository 选择的 ES/MySQL，按部署隔离。MySQL 使用 `linkd_policy_records`、
-`linkd_policy_releases`、`linkd_policy_operations`；ES 使用带部署摘要的三个专用索引。
+持久存储使用 Linkd Repository 选择的 Elasticsearch，按部署摘要隔离三个专用索引。
 `linkd storage migrate` 和控制面启动均初始化这些集合，不导入或删除历史策略。
 
 ## 预算和错误

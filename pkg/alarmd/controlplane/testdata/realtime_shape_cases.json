@@ -1,0 +1,1101 @@
+{
+ "contract": "bkmonitor-datalink docs/alarmd/development-designs/016-alarmd-realtime-input/b12-realtime-shape-contract.md section 3",
+ "strategy": {
+  "id": 32,
+  "bk_tenant_id": "system"
+ },
+ "cases": [
+  {
+   "name": "0 baseline: probe shape",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "1+ eq/neq/include/exclude/reg/nreg are read",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "shard",
+        "method": "eq",
+        "value": [
+         "00"
+        ]
+       },
+       {
+        "key": "pod",
+        "method": "neq",
+        "value": "x",
+        "condition": "and"
+       },
+       {
+        "key": "pod",
+        "method": "include",
+        "value": [
+         "probe"
+        ],
+        "condition": "and"
+       },
+       {
+        "key": "pod",
+        "method": "exclude",
+        "value": [
+         "x"
+        ],
+        "condition": "and"
+       },
+       {
+        "key": "pod",
+        "method": "reg",
+        "value": [
+         "probe-.*"
+        ],
+        "condition": "and"
+       },
+       {
+        "key": "pod",
+        "method": "nreg",
+        "value": [
+         "^z"
+        ],
+        "condition": "and"
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "1- gt is not read",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "shard",
+        "method": "eq",
+        "value": [
+         "00"
+        ]
+       },
+       {
+        "key": "v",
+        "method": "gt",
+        "value": [
+         1
+        ],
+        "condition": "and"
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_UNSUPPORTED",
+    "condition 1's method \"gt\""
+   ]
+  },
+  {
+   "name": "1 a condition with an empty value list is skipped with its connector, its index still counts",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "shard",
+        "method": "gt",
+        "value": []
+       },
+       {
+        "key": "v",
+        "method": "lte",
+        "value": [
+         1
+        ],
+        "condition": "and"
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_UNSUPPORTED",
+    "condition 1's method \"lte\""
+   ]
+  },
+  {
+   "name": "1 a scalar value is one value, null reads as None",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "pod",
+        "method": "eq",
+        "value": null
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "2- a lookahead does not compile on RE2",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "pod",
+        "method": "reg",
+        "value": [
+         "a(?=b)"
+        ]
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_INVALID",
+    "contract: realtime condition on \"pod\" is not a regular expression: error parsing regexp: invalid or unsupported Perl syntax: `(?=`"
+   ]
+  },
+  {
+   "name": "2- a back reference does not compile on RE2",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "pod",
+        "method": "include",
+        "value": [
+         "(a)\\1"
+        ]
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_INVALID",
+    "contract: realtime condition on \"pod\" is not a regular expression: error parsing regexp: invalid escape sequence: `\\1`"
+   ]
+  },
+  {
+   "name": "3- two query configs",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     },
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "b",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "2 query configs"
+   ]
+  },
+  {
+   "name": "1 before 3: the first config's condition is judged before the count",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [
+       {
+        "key": "v",
+        "method": "gt",
+        "value": [
+         1
+        ]
+       }
+      ],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     },
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "b",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_UNSUPPORTED",
+    "condition 0's method \"gt\""
+   ]
+  },
+  {
+   "name": "4- item functions",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [
+     {
+      "id": "abs"
+     }
+    ],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "functions"
+   ]
+  },
+  {
+   "name": "4- query functions",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [
+       {
+        "id": "rate"
+       }
+      ],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "functions"
+   ]
+  },
+  {
+   "name": "5+ the expression is the alias, any case",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": " A ",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "5+ an empty alias reads as a",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "5- an expression other than the alias",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a * 100",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "expression \"a * 100\""
+   ]
+  },
+  {
+   "name": "6- four aggregation dimensions",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [
+       "bcs_cluster_id",
+       "namespace",
+       "pod_name",
+       "container_name"
+      ],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "agg_dimension bcs_cluster_id,namespace,pod_name,container_name"
+   ]
+  },
+  {
+   "name": "6+ G6: exactly model_id and model_inst_id, as a set",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [
+       "model_inst_id",
+       "model_id"
+      ],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "6- G6: model_id alone",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [
+       "model_id"
+      ],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "agg_dimension model_id"
+   ]
+  },
+  {
+   "name": "6- G6: the pair and disk_name",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [
+       "model_id",
+       "model_inst_id",
+       "disk_name"
+      ],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "agg_dimension model_id,model_inst_id,disk_name"
+   ]
+  },
+  {
+   "name": "6- an empty string is not empty",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [
+       ""
+      ],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_SHAPE_UNSUPPORTED",
+    "agg_dimension "
+   ]
+  },
+  {
+   "name": "7- a 300 s period",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 300,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_INTERVAL_UNSUPPORTED",
+    "agg_interval 300"
+   ]
+  },
+  {
+   "name": "7+ no period and 0 read as 60",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": null,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "7+ 0 reads as 60",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 0,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "8+ a 60 s step",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ],
+    "detect_interval": 60
+   },
+   "expect": null
+  },
+  {
+   "name": "8- a 30 s step on bk_monitor time series",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ],
+    "detect_interval": 30
+   },
+   "expect": [
+    "REALTIME_INTERVAL_UNSUPPORTED",
+    "detect_interval 30"
+   ]
+  },
+  {
+   "name": "8- a step under 10 reads as 10",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ],
+    "detect_interval": 5
+   },
+   "expect": [
+    "REALTIME_INTERVAL_UNSUPPORTED",
+    "detect_interval 10"
+   ]
+  },
+  {
+   "name": "8+ a 30 s step on a source alarmd runs on the period",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_log_search",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ],
+    "detect_interval": 30
+   },
+   "expect": null
+  },
+  {
+   "name": "8- a step that is not a positive integer reads as 0",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ],
+    "detect_interval": "x"
+   },
+   "expect": [
+    "REALTIME_INTERVAL_UNSUPPORTED",
+    "detect_interval 0"
+   ]
+  },
+  {
+   "name": "9- a ring ratio",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     },
+     {
+      "type": "SimpleRingRatio"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_ALGORITHM_UNSUPPORTED",
+    "algorithm SimpleRingRatio"
+   ]
+  },
+  {
+   "name": "10- no metric",
+   "item": {
+    "id": 11,
+    "query_md5": "m11",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_INVALID",
+    "contract: a realtime item names its metric"
+   ]
+  },
+  {
+   "name": "10- no query md5",
+   "item": {
+    "id": 11,
+    "query_md5": "",
+    "expression": "a",
+    "functions": [],
+    "algorithms": [
+     {
+      "type": "Threshold"
+     }
+    ],
+    "query_configs": [
+     {
+      "data_source_label": "bk_monitor",
+      "data_type_label": "time_series",
+      "agg_method": "REAL_TIME",
+      "agg_interval": 60,
+      "agg_dimension": [],
+      "agg_condition": [],
+      "functions": [],
+      "alias": "a",
+      "metric_field": "probe_a",
+      "result_table_id": "2_demo_time_series.__default__"
+     }
+    ]
+   },
+   "expect": [
+    "REALTIME_CONDITION_INVALID",
+    "contract: a realtime item names its strategy, its item and its query digest"
+   ]
+  }
+ ]
+}

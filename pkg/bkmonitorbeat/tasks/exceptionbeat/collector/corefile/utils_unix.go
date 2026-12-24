@@ -442,7 +442,7 @@ func (c *CoreFileCollector) getDimensionReg(greedy bool) *regexp.Regexp {
 			safeDelimiter := value[1]
 			for _, v := range []string{"*", "+", "?", "$", "^", ".", "|", `\`, "(", ")", "{", "}", "[", "]"} {
 				if v == safeDelimiter {
-					safeDelimiter = strings.ReplaceAll(safeDelimiter, v, fmt.Sprintf(`\`+v))
+					safeDelimiter = strings.ReplaceAll(safeDelimiter, v, `\`+v)
 					break
 				}
 			}

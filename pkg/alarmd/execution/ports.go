@@ -11,6 +11,7 @@ package execution
 
 import (
 	"context"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -26,6 +27,26 @@ type QueryProvider interface {
 // never receives evaluation or side-effect ports.
 type QueryExecutionSource interface {
 	Execute(context.Context, QueryExecutionRequest, QueryExecutionConsumer) (QueryExecutionCompletion, error)
+}
+
+// DimensionValuesSource is a QueryExecutionSource that can also list the
+// values the dimensions of a frozen execution's Query Group hold, as its
+// provider lists them, at most limit of each, keyed by dimension: what a
+// Query Group whose read whole the provider timed out, no value of it ever
+// delivered, is cut by at its cold start (015 C2 section 4.9, (d)). The
+// values are a shape, never a completeness: a list may be cut short without
+// saying so, or name values no series holds now.
+//
+// budget bounds the listing on the clock its queries are timed on, so a
+// listing and the reads after it share one clock.
+type DimensionValuesSource interface {
+	DimensionValues(ctx context.Context, request QueryExecutionRequest, dimensions []string, limit int, budget time.Duration) (map[string][]string, error)
+}
+
+// DimensionValuesProvider is a QueryProvider that can list the values the
+// dimensions of a physical query's series hold (DimensionValuesSource).
+type DimensionValuesProvider interface {
+	DimensionValues(ctx context.Context, spec PhysicalQuerySpec, dimensions []string, limit int, budget time.Duration) (map[string][]string, error)
 }
 
 type SequencingScope struct {
@@ -52,6 +73,12 @@ type SideEffectAdmitter interface {
 	// its own script -- the Progress commit -- so the fence is read once, at
 	// the write, rather than once before it and again inside it.
 	CheckActivation(context.Context, SideEffectAdmissionRequest) (SideEffectAdmissionResult, error)
+	// CheckOwnerFence is Check without the activation: the owner fence
+	// alone. It is for a write whose own script does not run the fence - a
+	// gap statement, an event, the no-data memory and its ends - checked
+	// just before it, the activation having been read where the step was
+	// admitted (CheckActivation).
+	CheckOwnerFence(context.Context, FrozenExecutionContractRef, OwnerFence) error
 }
 
 type GapGuardStore interface {
@@ -155,6 +182,19 @@ type StateStore interface {
 	// production would not, and the only symptom would be the state loss this
 	// exists to stop, arriving months later and looking like a warming series.
 	RenewFrozenRuntime(context.Context, FrozenStateRenewalRequest) (FrozenStateRenewalResult, error)
+	// ReleaseSlotWitnesses lets go of what the Slot's preflights kept for its
+	// writes once its attempt is done applying: the witnesses of the series it
+	// left unwritten are taken by no write. Required for the same reason
+	// RenewFrozenRuntime is: a store that lacked it would hold a round's worth
+	// between rounds, and nothing would say so.
+	ReleaseSlotWitnesses(SlotIdentity)
+	// ReleaseRuntimeWitnesses lets go of what the Slot's preflights kept of
+	// the keys a window read, once the window has landed: its writes took
+	// theirs, and nothing of the attempt takes the rest. Required for the
+	// same reason: a store that lacked it would hold every key the Slot
+	// leaves unwritten to the attempt's end, beside the share the Slot is
+	// cut by (014 next9, the skip-on cell of ④ §7 item 4).
+	ReleaseRuntimeWitnesses(SlotIdentity, []StateKeyIdentity)
 }
 
 type ProgressStore interface {

@@ -85,6 +85,12 @@ func startWorker(cmd *cobra.Command, args []string) {
 	if err := daemon.EnsureActiveProfilingTask(ctx, config.WorkerQueues); err != nil {
 		logger.Fatalf("enqueue Active Profiling daemon task: %s", err)
 	}
+	if err := daemon.EnsureFTACleanTasks(ctx, config.WorkerQueues); err != nil {
+		logger.Fatalf("register FTA cleaning tasks: %s", err)
+	}
+	if err := daemon.EnsureAlertSourcePullTask(ctx, config.WorkerQueues); err != nil {
+		logger.Fatalf("register alert source pull task: %s", err)
+	}
 	go workerService.Run()
 
 	// 2. 启动常驻任务维护器

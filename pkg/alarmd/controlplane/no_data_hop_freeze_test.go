@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"encoding/json"
+	"errors"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -176,5 +177,66 @@ func TestPublishingReportsTheNoDataPlansTheBytesCarry(t *testing.T) {
 				t.Fatalf("published = %d, want %d", published, test.want)
 			}
 		})
+	}
+}
+
+// Only a freeze of a Slot's contract counts the no-data hops, all three at
+// once: the worker's other reads of a Segment's object - maintenance asking
+// for its current Plans (CurrentPlans), and a frozen Plan resolved again for
+// a query by its Segment (LoadSegmentQueryGroup) - count none at any hop.
+// assembled_bytes was counted on every read of the object, so it ran ahead
+// of assembled on every maintenance pass and every query, and the two no
+// longer told a section lost in decoding from one never there.
+func TestOnlyAFreezeOfASlotCountsTheNoDataHops(t *testing.T) {
+	ctx := context.Background()
+	fixture := newNoDataHopFixture(t, "no-data-hops-reads", noDataSourceCatalog(t))
+	reported := map[string]int{}
+	fixture.repository.ConfigureObserver(observability.ObserverFunc(
+		func(_ context.Context, observation observability.Observation) {
+			if facts := observation.NoDataCensus; facts != nil {
+				reported[facts.Hop] += facts.Plans
+			}
+		}))
+	schedule, err := fixture.runtime.ReadFrozenSchedule(ctx, fixture.group, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.runtime.CurrentPlans(ctx, fixture.group, 60); err != nil {
+		t.Fatalf("maintenance's read of the current Plans: %v", err)
+	}
+	if _, byContent, err := fixture.repository.LoadSegmentQueryGroupContent(ctx, schedule.Segment, 60,
+		func(context.Context) (controlplane.QueryGroup, error) {
+			return controlplane.QueryGroup{}, errors.New("fixture: the Segment's content is stored")
+		}); err != nil || !byContent {
+		t.Fatalf("the Segment's object read again: by content %v, %v", byContent, err)
+	}
+	if len(reported) != 0 {
+		t.Fatalf("reads that froze nothing counted %v at the no-data hops, want none", reported)
+	}
+	if _, err := fixture.runtime.FreezeSlotContract(ctx, execution.FreezeSlotContractRequest{
+		QueryGroup: schedule.Segment.QueryGroup, ScheduleRevision: schedule.Segment.ScheduleRevision,
+		ScheduleSegmentStart: schedule.Segment.Start, EvaluationTime: 60, DuePlans: schedule.DuePlanRefs(60),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, hop := range []string{observability.NoDataHopAssembledBytes, observability.NoDataHopAssembled, observability.NoDataHopFrozen} {
+		if reported[hop] != 1 {
+			t.Fatalf("one freeze counted %v, want the one no-data Plan at every hop", reported)
+		}
+	}
+	// A supplement's freeze reads the Segment's own content
+	// (FreezeObservedSlotContract, scheduler/supplement.go) and counts as
+	// every freeze does.
+	clear(reported)
+	if _, err := fixture.runtime.FreezeObservedSlotContract(ctx, execution.FreezeSlotContractRequest{
+		QueryGroup: schedule.Segment.QueryGroup, ScheduleRevision: schedule.Segment.ScheduleRevision,
+		ScheduleSegmentStart: schedule.Segment.Start, EvaluationTime: 60, DuePlans: schedule.DuePlanRefs(60),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, hop := range []string{observability.NoDataHopAssembledBytes, observability.NoDataHopAssembled, observability.NoDataHopFrozen} {
+		if reported[hop] != 1 {
+			t.Fatalf("a supplement's freeze counted %v, want the one no-data Plan at every hop", reported)
+		}
 	}
 }

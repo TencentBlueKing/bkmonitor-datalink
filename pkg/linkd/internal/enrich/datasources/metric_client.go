@@ -45,8 +45,8 @@ type metricMetadataRow struct {
 	TableID          string `gorm:"column:result_table_id"`
 	DataLabel        string
 	PhysicalField    string
-	ValueMapping     json.RawMessage
-	Dimensions       json.RawMessage
+	ValueMapping     []byte
+	Dimensions       []byte
 	RefMetricsetCode string
 }
 

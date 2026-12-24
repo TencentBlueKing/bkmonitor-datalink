@@ -19,12 +19,14 @@ import (
 	"github.com/jinzhu/gorm"
 	ants "github.com/panjf2000/ants/v2"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/recordrule"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/resulttable"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/space"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/service"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/redis"
 	t "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/slicex"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
@@ -33,6 +35,8 @@ import (
 const (
 	// recordRuleV4DeletedRetentionDays 保留已删除 V4 预计算表的路由窗口，避免删除后一段时间内历史查询提前 404。
 	recordRuleV4DeletedRetentionDays = 180
+	// maxSpaceRouteCASRetries 空间路由写入遇到并发 CAS 冲突时的最大重建重试次数。
+	maxSpaceRouteCASRetries = 3
 )
 
 var ErrSpaceNotFound = errors.New("space not found")
@@ -47,12 +51,30 @@ func RefreshSpaceRoute(tenantID, spaceType, spaceID string) error {
 		}
 		return err
 	}
-	values, err := preFetchSpaceTableIds(db, []space.Space{sp}, &sp)
-	if err != nil {
-		return err
-	}
+	redisClient := redis.GetStorageRedisInstance()
+	redisField := service.SpaceToResultTableRedisKey(tenantID, spaceType, spaceID)
 	key := service.SpaceRouteKeyWithTenant(tenantID, spaceType, spaceID)
-	return service.NewSpacePusher().PushSpaceTableIds(tenantID, spaceType, spaceID, values[key])
+
+	for attempt := 1; attempt <= maxSpaceRouteCASRetries; attempt++ {
+		// 摘要必须在所有依赖查库（含 preFetchSpaceTableIds）之前获取，确保能捕获整个组装窗口内的并发写入。
+		digests, err := redisClient.HGetSHA1Hex(cfg.SpaceToResultTableKey, redisField)
+		if err != nil {
+			return err
+		}
+		values, err := preFetchSpaceTableIds(db, []space.Space{sp}, &sp)
+		if err != nil {
+			return err
+		}
+		err = service.NewSpacePusher().PushSpaceTableIdsWithDigest(tenantID, spaceType, spaceID, values[key], digests[redisField])
+		if !errors.Is(err, redis.ErrHashFieldVersionConflict) {
+			return err
+		}
+		logger.Warnf(
+			"RefreshSpaceRoute: space_to_result_table CAS conflict, retry [%d/%d], space [%s__%s], tenant [%s]",
+			attempt, maxSpaceRouteCASRetries, spaceType, spaceID, tenantID,
+		)
+	}
+	return redis.ErrHashFieldVersionConflict
 }
 
 // preFetchSpaceTableIds 提前获取部分空间路由信息，减少后续的查询次数
@@ -230,6 +252,7 @@ func preFetchGlobalTableIdValues(db *gorm.DB, pusher *service.SpacePusher, space
 				resulttable.ResultTableDBSchema.BkTenantId,
 				resulttable.ResultTableDBSchema.TableId,
 				resulttable.ResultTableDBSchema.BkBizId,
+				resulttable.ResultTableDBSchema.DefaultStorage,
 				resulttable.ResultTableDBSchema.IsDeleted,
 				resulttable.ResultTableDBSchema.IsEnable,
 			).
@@ -307,6 +330,17 @@ func PushAndPublishSpaceRouterInfo(ctx context.Context, t *t.Task) error {
 		}
 	}
 
+	// 在任何路由预取之前批量快照 Redis 中各空间当前内容摘要，用于提交阶段原子 CAS 校验，防止旧快照覆盖新路由。
+	redisFields := make([]string, 0, len(spaceList))
+	for _, sp := range spaceList {
+		redisFields = append(redisFields, service.SpaceToResultTableRedisKey(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId))
+	}
+	expectedDigests, err := redis.GetStorageRedisInstance().HGetSHA1Hex(cfg.SpaceToResultTableKey, redisFields...)
+	if err != nil {
+		logger.Errorf("PushAndPublishSpaceRouterInfo snapshot space route digests failed, err: %s", err)
+		return err
+	}
+
 	// 预获取空间路由信息
 	prefetchedValuesBySpace, preFetchErr := preFetchSpaceTableIds(db, spaceList, nil)
 	if preFetchErr != nil {
@@ -338,7 +372,8 @@ func PushAndPublishSpaceRouterInfo(ctx context.Context, t *t.Task) error {
 		logger.Infof("%s success, cost: %s", name, time.Since(t1))
 	})
 
-	// 循环每个空间处理 space_to_result_table 空间路由数据
+	// 循环每个空间处理 space_to_result_table 空间路由数据；
+	// 写回阶段若命中 CAS 冲突，丢弃旧快照并以单空间刷新从数据库重建。
 	for _, sp := range spaceList {
 		wg.Add(1)
 		sp := sp
@@ -349,7 +384,13 @@ func PushAndPublishSpaceRouterInfo(ctx context.Context, t *t.Task) error {
 			// 所有预取路由（预计算、短链路、APM、全局结果表）统一按 (tenant, spaceType, spaceId) 入桶，
 			// 此处直接按当前空间的租户键一次取出即可，不再做 plain key 兼容合并。
 			prefetchedValues := prefetchedValuesBySpace[service.SpaceRouteKeyWithTenant(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)]
-			if pushErr := pusher.PushSpaceTableIds(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, prefetchedValues); pushErr != nil {
+			redisField := service.SpaceToResultTableRedisKey(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
+			pushErr := pusher.PushSpaceTableIdsWithDigest(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, prefetchedValues, expectedDigests[redisField])
+			if errors.Is(pushErr, redis.ErrHashFieldVersionConflict) {
+				logger.Warnf("%s CAS conflict detected, discard stale snapshot and rebuild space from DB", name)
+				pushErr = RefreshSpaceRoute(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
+			}
+			if pushErr != nil {
 				logger.Errorf("%s error %s", name, pushErr)
 				return
 			}

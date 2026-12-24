@@ -49,8 +49,10 @@ func newAllInOneCommand(options *commandOptions) *cobra.Command {
 					return fmt.Errorf("initialize lifecycle: %w", err)
 				}
 			}
-			if err := controlplaneprocess.PrepareDataPlane(cmd.Context(), cfg); err != nil {
-				return err
+			if options.prepareDataPlane != nil {
+				if err := options.prepareDataPlane(cmd.Context(), cfg); err != nil {
+					return err
+				}
 			}
 
 			return runWithTelemetry(

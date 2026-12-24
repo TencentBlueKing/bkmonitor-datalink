@@ -44,7 +44,8 @@ func TestModel_Resources(t *testing.T) {
 	resources, err := testModel.resources(ctx)
 
 	assert.Nil(t, err)
-	assert.Equal(t, []cmdb.Resource{"apm_service", "apm_service_instance", "app_version", "biz", "bklogconfig", "business", "container", "daemonset", "datasource", "deployment", "domain", "git_commit", "host", "ingress", "job", "k8s_address", "module", "node", "p4_changelist", "pod", "replicaset", "service", "set", "statefulset", "svn_revision", "system"}, resources)
+	// bcs_cluster 是内置资源，列表里有它；它只是不参与推断，v1beta1 的图里也没有它的关系。
+	assert.Equal(t, []cmdb.Resource{"apm_service", "apm_service_instance", "app_version", "bcs_cluster", "biz", "bklogconfig", "business", "container", "daemonset", "datasource", "deployment", "domain", "git_commit", "host", "ingress", "job", "k8s_address", "module", "node", "p4_changelist", "pod", "pod_owner", "replicaset", "service", "set", "statefulset", "svn_revision", "system"}, resources)
 }
 
 func TestModel_GetResources(t *testing.T) {
@@ -685,7 +686,7 @@ func TestModel_GetResourceMatcherRange(t *testing.T) {
 
 	mock.Vm.Set(map[string]any{
 		// host info
-		"query_range:1693973987169397440760count by (bk_host_id, version, env_name, env_type, service_version, service_type) (count_over_time(a[1m]))": victoriaMetrics.Data{
+		"query_range:1693973987169397440760count by (bk_host_id, version, env_name, env_type, service_version, service_type, bk_host_name, rack_id, rack_name, idc_unit_id, idc_unit_name, idc_id, sub_zone_id, sub_zone_name, idc_city_id, idc_city_name, clb_vip) (count_over_time(a[1m]))": victoriaMetrics.Data{
 			ResultType: victoriaMetrics.MatrixType,
 			Result: []victoriaMetrics.Series{
 				{

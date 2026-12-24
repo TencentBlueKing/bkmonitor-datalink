@@ -50,6 +50,29 @@ const (
 	codeEvaluationResultInvalid           = "EVALUATION_RESULT_INVALID"
 )
 
+// contractCodes are the codes above: a query refused by one of them takes it
+// for its line's reason (observability.QueryContractReasons, the catalogue's
+// copy, kept in step by a test). Any other code a contract error carries - an
+// inner error's - is on the line's facts, its reason internal_unknown.
+var contractCodes = []string{
+	codeCompletionBeforeBegin, codeCompletionInvalid, codeCompletionBindingMismatch, codeCompletionBindingPhysicalMismatch,
+	codeDuplicateCompletionBinding, codeStreamedBindingMismatch, codeStreamedBindingFullMismatch, codeStreamedBindingPartialMismatch,
+	codeInvalidCompleteness, codeDuePlanResultMissing, codeNoSeriesPlanResultInvalid, codeCompletionOnlyRequirementMissing,
+	codeCompletionOnlyExactSetInvalid, codeNamedInputExactSetInvalid, codePhysicalCompletionMissing, codePhysicalCompletenessInvalid,
+	codeRequirementQueryAmbiguous, codeRequirementQueryMissing, codeSeriesBeforeBegin, codeSeriesBatchInvalid,
+	codeSeriesBatchNotSingleSeries, codeSeriesBindingOutsideRequirements, codeSeriesBindingDuplicate, codeSeriesBindingMismatch,
+	codeSeriesRecordOutsideWindow, codeStreamedNamedInputDuplicate, codeStreamedNamedInputFoldInvalid, codeEvaluationFailed,
+	codeEvaluationResultInvalid,
+}
+
+var contractCodeSet = func() map[string]bool {
+	set := make(map[string]bool, len(contractCodes))
+	for _, code := range contractCodes {
+		set[code] = true
+	}
+	return set
+}()
+
 // queryContractError is a typed worker failure. It keeps the historical error
 // text (and the wrapped cause when there is one) and exposes the bounded
 // category/code pair that is safe to log.
@@ -157,6 +180,14 @@ func (coordinator *SlotExecutionCoordinator) observeQueryFailure(ctx context.Con
 		if facts.Category == observability.QueryFailureCategorySeriesIdentity {
 			reason = observability.ReasonCode(facts.Code)
 		}
+		// One of alarmd's own contracts refused the query - a named input,
+		// the completion's, an evaluation's - by a code of its own: two raw
+		// series of one key are STREAMED_NAMED_INPUT_DUPLICATE, not an
+		// internal error without a name. Only the codes this package names
+		// are taken, each one the catalogue keeps.
+		if contractCategory(facts.Category) && contractCodeSet[facts.Code] {
+			reason = observability.ReasonCode(facts.Code)
+		}
 	}
 	// How far the answer got before the query failed.
 	var sized interface {
@@ -181,7 +212,7 @@ func (coordinator *SlotExecutionCoordinator) observeQueryFailure(ctx context.Con
 	}
 	var timedOut *sliceTimeoutError
 	if errors.As(err, &timedOut) {
-		facts.SliceTimeout = timedOut.outcome
+		facts.SliceTimeout, facts.SliceTimeoutCause = timedOut.outcome, timedOut.cause
 	}
 	var planned interface {
 		QueryFailurePlanned() *execution.PlannedQueryFacts
@@ -259,7 +290,8 @@ func (coordinator *SlotExecutionCoordinator) observeQueryCompleted(
 		ReasonCode: reason, Duration: time.Since(started), DurationKnown: true,
 		QueryFailure: facts, QueryStatus: providerStatusFacts(completion), QueryCodec: providerCodecFacts(completion),
 		QueryUnavailable: providerUnavailableFacts(completion), QueryTruncation: providerTruncationFacts(completion),
-		QueryRanges:      providerRangeFacts(completion),
+		QueryRanges: providerRangeFacts(completion), QueryPointsDropped: pointsDroppedFacts(completion),
+		RequestTargets:   providerRequestTargets(completion),
 		EvaluationResult: evaluationResult, EvaluationReason: evaluationReason,
 		CarriedReason: execution.CarriedReasonFacts(evaluated.ReasonCarried && evaluationReason != observability.ReasonNone,
 			evaluated.ReasonOrigin),
@@ -421,6 +453,16 @@ func providerTruncationFacts(completion execution.QueryExecutionCompletion) []ob
 // entry each with its digest: a Query Group's primaries can differ, by an
 // expression's clauses or by Plans of different windows, and each asks its
 // own range.
+// pointsDroppedFacts is the points every physical query of the completion
+// let go in its normalization, by reason; nil when none.
+func pointsDroppedFacts(completion execution.QueryExecutionCompletion) *observability.PointDrops {
+	var dropped observability.PointDrops
+	for _, item := range completion.PhysicalQueries {
+		dropped = dropped.Add(item.Stats.PointsDropped)
+	}
+	return dropped.Facts()
+}
+
 func providerRangeFacts(completion execution.QueryExecutionCompletion) []observability.QueryRangeFacts {
 	var facts []observability.QueryRangeFacts
 	for _, item := range completion.PhysicalQueries {
@@ -457,6 +499,18 @@ func providerUnavailableFacts(completion execution.QueryExecutionCompletion) []o
 		facts = append(facts, observability.QueryUnavailableFacts{Attribution: string(attribution), HTTPClass: observability.QueryHTTPClassOf(status)})
 	}
 	return facts
+}
+
+// providerRequestTargets is what the first UNAVAILABLE physical query had
+// asked for, the query providerFailureFacts reports; nil when every query
+// answered, so a line whose queries all came back carries none.
+func providerRequestTargets(completion execution.QueryExecutionCompletion) *observability.RequestTargetsFacts {
+	for _, item := range completion.PhysicalQueries {
+		if item.Completeness == execution.CompletenessUnavailable {
+			return item.RouteFacts.RequestTargets
+		}
+	}
+	return nil
 }
 
 // providerFailureFacts projects the first UNAVAILABLE physical completion onto
@@ -650,4 +704,10 @@ func unexplainedOutcomeFacts(
 		Code:     "UNEXPLAINED_OUTCOME",
 		Detail:   detail,
 	}
+}
+
+// contractCategory is a query failure category of alarmd's own contracts, whose codes name the contract broken.
+func contractCategory(category string) bool {
+	return category == observability.QueryFailureCategoryNamedInput || category == observability.QueryFailureCategoryCompletionContract ||
+		category == observability.QueryFailureCategoryEvaluation
 }

@@ -415,11 +415,11 @@ func encodeTopologyItem(ctx context.Context, format string, header cmdb.SharedTo
 		}
 		encoded.parts, encoded.bytes, encoded.err = marshalTopologyItem(ctx, cmdb.CompactTopologyResponseData{
 			Code: encoded.code, StartTime: header.StartTime, EndTime: header.EndTime, Step: header.Step,
-			PointCount: header.PointCount, ResponseFormat: cmdb.CompactTopologyFormat, Compact: header.Compact,
+			PointCount: header.PointCount, ResponseFormat: cmdb.CompactTopologyFormat, NodeInfoStatus: header.NodeInfoStatus, Compact: header.Compact,
 		})
 		return encoded
 	}
-	item := cmdb.SharedTopologyResponseData{Code: encoded.code, StartTime: header.StartTime, EndTime: header.EndTime, Step: header.Step, PointCount: header.PointCount}
+	item := cmdb.SharedTopologyResponseData{Code: encoded.code, StartTime: header.StartTime, EndTime: header.EndTime, Step: header.Step, PointCount: header.PointCount, NodeInfoStatus: header.NodeInfoStatus}
 	source := topologySnapshotSlice(header.Snapshots)
 	count := len(header.Snapshots)
 	if frames != nil {

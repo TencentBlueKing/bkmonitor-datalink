@@ -22,7 +22,6 @@ import (
 	"linkd/internal/redisclient"
 	"linkd/internal/runtimeconfig"
 	storeassembly "linkd/internal/store/assembly"
-	mysqlstore "linkd/internal/store/mysql"
 	"linkd/internal/suppressioncleanup"
 	"linkd/internal/telemetry"
 )
@@ -66,7 +65,6 @@ type AlertProcessorResources struct {
 	mu         sync.Mutex
 	hooks      map[controlHookKey]*controlHooks
 	latest     map[string]controlHookKey
-	closeBatch func()
 	cleanup    suppressioncleanup.Recorder
 }
 
@@ -89,13 +87,6 @@ func OpenAlertProcessorResources(ctx context.Context, cfg config.Config) (*Alert
 		return nil, errors.Join(err, r.Close())
 	}
 	resources := &AlertProcessorResources{repository: r, client: client, hooks: map[controlHookKey]*controlHooks{}, latest: map[string]controlHookKey{}}
-	if repo, ok := r.Repository.(*mysqlstore.Repository); ok {
-		batched, closeBatch, err := repo.EnableWriteBatch(cfg.MergeControlSettings().Concurrency, 4<<20, 10*time.Second)
-		if err != nil {
-			return nil, errors.Join(err, resources.Close())
-		}
-		r.Repository, resources.closeBatch = batched, closeBatch
-	}
 	return resources, nil
 }
 
@@ -160,10 +151,6 @@ func (r *AlertProcessorResources) observePoolWait(ctx context.Context, metrics *
 		s := r.client.PoolStats()
 		metrics.ObserveMergePoolWait(ctx, "redis", int64(s.WaitCount), time.Duration(s.WaitDurationNs))
 	}
-	if repo, ok := r.repository.Repository.(*mysqlstore.Repository); ok {
-		s := repo.PoolStats()
-		metrics.ObserveMergePoolWait(ctx, "mysql", s.WaitCount, s.WaitDuration)
-	}
 }
 
 // Close 在任务排空后关闭共用 Hook 和连接。
@@ -181,9 +168,6 @@ func (r *AlertProcessorResources) Close() error {
 	var err error
 	for _, closeHook := range retired {
 		err = errors.Join(err, closeHook())
-	}
-	if r.closeBatch != nil {
-		r.closeBatch()
 	}
 	return errors.Join(err, r.client.Close(), r.repository.Close())
 }

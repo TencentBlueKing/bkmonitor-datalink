@@ -289,6 +289,38 @@ func (*unreadableBackend) ScanHashPage(context.Context, string, uint64, int64) (
 	return nil, 0, errors.New("state: the store did not answer")
 }
 
+func (*unreadableBackend) RemoveStagedFields(context.Context, string, string, []byte, []string) (HashDeltaOutcome, error) {
+	return HashDeltaOutcome{}, errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) SealStagedInPlace(context.Context, HashStageSeal) (HashDeltaOutcome, error) {
+	return HashDeltaOutcome{}, errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) RemoveHashFields(context.Context, string, []string) error {
+	return errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) HashLength(context.Context, string) (int64, error) {
+	return 0, errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) RankAdd(context.Context, string, []RankedMember, time.Duration) error {
+	return errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) RankRange(context.Context, string, int64, int64) ([]string, error) {
+	return nil, errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) RankTrim(context.Context, string, int64) (int64, error) {
+	return 0, errors.New("state: the store did not answer")
+}
+
+func (*unreadableBackend) RemoveKeys(context.Context, []string) error {
+	return errors.New("state: the store did not answer")
+}
+
 func (*unreadableBackend) ReadHashFields(context.Context, string, []string) ([][]byte, error) {
 	return nil, errors.New("state: the store did not answer")
 }

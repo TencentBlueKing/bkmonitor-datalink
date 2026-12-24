@@ -4,7 +4,7 @@
 
 ## 配置事实与发布
 
-ES/MySQL 只新增 `EventSourceRecord`、`EventSourceRelease` 两类来源集合，后端跟随 `storage.repository`。
+Elasticsearch 只新增 `EventSourceRecord`、`EventSourceRelease` 两类来源集合，后端跟随 `storage.repository`。
 Record 保存编辑版本、配置、已发布版本、待发布内容与删除标记；Release 保存单来源不可变快照、发布版本和操作信息。
 
 写入步骤：校验 expected revision → CAS 预留 Record 版本和 pending 快照 → 幂等创建 Release → CAS 更新发布指针。

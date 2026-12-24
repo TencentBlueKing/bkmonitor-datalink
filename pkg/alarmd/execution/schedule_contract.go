@@ -539,6 +539,11 @@ type FrozenSlotContractFact struct {
 	Contract     FrozenExecutionContractRef
 	DuePlans     []DuePlan
 	Requirements []DataRequirement
+	// Sourced is the Plans of the activation the Slot was frozen with whose
+	// activation names sources, due or not (016 B9 6.1); nil from a freeze
+	// that says nothing of them. Not in the due Plan digest: it names no
+	// input of the Slot.
+	Sourced *PlansSourced
 }
 
 func (fact FrozenSlotContractFact) DeriveDuePlanSetDigest() (DuePlanSetDigest, error) {

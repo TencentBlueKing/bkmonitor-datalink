@@ -131,3 +131,41 @@ func TestCatalogCompositionReportsGlobalStrategiesByOutcomeAndRefusal(t *testing
 		t.Fatalf("outcomes without global strategies = %v, want %v", got, zero)
 	}
 }
+
+// A noted object runs: catalog_noted_objects counts it by reason, every
+// always-published reason present, and catalog_withheld_objects - what did not
+// run - has no CONFIG_NOTED series, while a rejected object is in it as before.
+func TestNotedObjectsAreCountedApartFromTheWithheld(t *testing.T) {
+	r := NewRecorder(BuildInfo{})
+	composition := controlplane.ComposeCatalog(controlplane.Catalog{Dispositions: []controlplane.ObjectDisposition{
+		{SourceID: "11", Scope: "PLAN", Disposition: controlplane.DispositionConfigNoted, Reason: controlplane.ReasonRealtimeChannelAbsent},
+		{SourceID: "11", Scope: "PLAN", Disposition: controlplane.DispositionAccepted},
+		{SourceID: "12", Scope: "PLAN", Disposition: controlplane.DispositionConfigRejected, Reason: "LEVEL_INVALID"},
+	}})
+	r.SetCatalogCompositionSource(func() *controlplane.CatalogComposition { return &composition })
+	noted := compositionSeries(t, r, "alarmd_catalog_noted_objects", "reason")
+	if noted[controlplane.ReasonRealtimeChannelAbsent] != 1 {
+		t.Fatalf("noted %v, want the noted object once", noted)
+	}
+	for _, reason := range controlplane.AlwaysReportedNoted {
+		if _, published := noted[reason]; !published {
+			t.Fatalf("noted %s has no series; its zero is a claim", reason)
+		}
+	}
+	rejected := 0.0
+	for _, m := range gatherFamily(t, r, "alarmd_catalog_withheld_objects") {
+		labels := map[string]string{}
+		for _, l := range m.Label {
+			labels[l.GetName()] = l.GetValue()
+		}
+		if labels["disposition"] == string(controlplane.DispositionConfigNoted) {
+			t.Fatalf("withheld has a CONFIG_NOTED series %v: a noted object runs", labels)
+		}
+		if labels["disposition"] == string(controlplane.DispositionConfigRejected) && labels["reason"] == "LEVEL_INVALID" {
+			rejected = m.GetGauge().GetValue()
+		}
+	}
+	if rejected != 1 {
+		t.Fatalf("withheld CONFIG_REJECTED/LEVEL_INVALID = %v, want 1", rejected)
+	}
+}

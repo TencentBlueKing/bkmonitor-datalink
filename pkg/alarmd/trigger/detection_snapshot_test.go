@@ -69,6 +69,11 @@ func TestAnAbnormalEventCarriesItsDetectionSnapshot(t *testing.T) {
 	if plain.TriggerEvent.DetectionSnapshot != nil {
 		t.Fatalf("an event of a Plan without named outputs carries %s", plain.TriggerEvent.DetectionSnapshot)
 	}
+	// One query's events, with named outputs or without, observed the record
+	// as one: their values are not input by input.
+	if plain.TriggerEvent.ObservedByInput || named.TriggerEvent.ObservedByInput {
+		t.Fatal("an event of one query says it observed input by input")
+	}
 	want := `{"version":1,"ref_values":{"A":{"value":1,"state":"SUCCESS"},"B":{"state":"MISSING"},"C":{"value":50.1,"state":"SUCCESS"},"D":{"state":"ERROR"}},` +
 		`"levels":[{"level":5,"algorithms":[{"type":"Threshold","facts":{"value":50.100000,"group":0,"method":"gte","threshold":50.000000}}],` +
 		`"window":{"required":1,"observed":1,"size":1},"anomaly_begin_time":300,"unit":"%"}]}`

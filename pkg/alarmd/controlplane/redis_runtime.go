@@ -2363,17 +2363,27 @@ func (runtime *RedisCatalogRuntime) FreezeSlotContract(
 	ctx context.Context,
 	request execution.FreezeSlotContractRequest,
 ) (execution.FrozenSlotContractFact, error) {
-	return runtime.freezeSlotContract(ctx, request, false)
+	return runtime.freezeSlotContract(ctx, request, false, false)
+}
+
+// PeekSlotContractFact seals the contract FreezeSlotContract would, its checks and its sealing the same, and observes
+// nothing: no content freshness, no assembled bytes or no-data hops, no state generation skew. It is a Slot asked about
+// ahead of its Runner - a realtime group held by its next Slot, an early point judged by its own (016 B5, B6) - not a
+// Slot frozen, and counting it as one would put every realtime group's checks into what each Slot's freeze reports.
+func (runtime *RedisCatalogRuntime) PeekSlotContractFact(ctx context.Context, request execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
+	return runtime.freezeSlotContract(ctx, request, false, true)
 }
 
 // FreezeObservedSlotContract preserves the production contract checks while
 // requiring the Segment's retained content. Diagnostics must not build a fleet
 // catalog index as a fallback for one missing historical object.
 func (runtime *RedisCatalogRuntime) FreezeObservedSlotContract(ctx context.Context, request execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
-	return runtime.freezeSlotContract(ctx, request, true)
+	return runtime.freezeSlotContract(ctx, request, true, false)
 }
 
-func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, request execution.FreezeSlotContractRequest, observed bool) (execution.FrozenSlotContractFact, error) {
+// freezeSlotContract seals the Slot's contract: from the Segment's retained content alone when observed (a
+// supplement's), and reporting what each freeze reports unless quiet (a peek ahead of the Runner, PeekSlotContractFact).
+func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, request execution.FreezeSlotContractRequest, observed, quiet bool) (execution.FrozenSlotContractFact, error) {
 	if err := request.Validate(); err != nil {
 		return execution.FrozenSlotContractFact{}, freezeSlotContractError(FreezeSlotFailureContractValidation, err)
 	}
@@ -2397,11 +2407,14 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 	// Whether the group came from the content the Segment names, which is
 	// what lets a Plan's compile be keyed by that content.
 	var byContent bool
+	// How many times the stored bytes name the no-data section, when the
+	// group came from them: this freeze's assembled_bytes hop.
+	var assembledBytes int
 	if observed {
-		group, err = runtime.repository.LoadObservedSegmentQueryGroup(ctx, schedule.Segment, request.EvaluationTime)
+		group, assembledBytes, err = runtime.repository.loadObservedSegmentQueryGroup(ctx, schedule.Segment, request.EvaluationTime)
 		byContent = err == nil
 	} else {
-		group, byContent, err = runtime.repository.LoadSegmentQueryGroupContent(ctx, schedule.Segment, request.EvaluationTime, func(ctx context.Context) (QueryGroup, error) {
+		group, byContent, assembledBytes, err = runtime.repository.loadSegmentQueryGroupContent(ctx, schedule.Segment, request.EvaluationTime, func(ctx context.Context) (QueryGroup, error) {
 			return runtime.repository.loadPublishedQueryGroup(ctx, publication, request.QueryGroup)
 		})
 	}
@@ -2455,7 +2468,7 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 				errors.New("alarmd controlplane: frozen Plan cannot be compiled for G1 FULL execution"))
 		}
 		compiledGeneration := execution.StateGeneration(compiled.StateCompatibilityHash())
-		formulaSkew, err := runtime.checkFrozenPlanGeneration(ctx, request, plan, record, segment, compiledGeneration)
+		formulaSkew, err := runtime.checkFrozenPlanGeneration(ctx, request, plan, record, segment, compiledGeneration, quiet)
 		if err != nil {
 			return execution.FrozenSlotContractFact{}, freezeSlotContractError(FreezeSlotFailurePlanMaterialize, err)
 		}
@@ -2463,10 +2476,7 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 		if err != nil {
 			return execution.FrozenSlotContractFact{}, freezeSlotContractError(FreezeSlotFailureContractValidation, err)
 		}
-		capabilities := make([]execution.LevelPartialCapability, 0, compiled.Levels().Len())
-		for _, level := range compiled.Levels().All() {
-			capabilities = append(capabilities, execution.LevelPartialCapability{LevelID: level.Definition().LevelID, Policy: execution.PartialRequiresFull})
-		}
+		capabilities := levelPartialCapabilities(plan, compiled)
 		if compiled.NoData() != nil {
 			frozen++
 		}
@@ -2474,8 +2484,9 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 			StateGeneration: record.Fact.Selected.StateGeneration, StateApplyEpoch: record.Fact.Selected.StateApplyEpoch,
 			StateCarry:       record.Fact.Selected.Carry,
 			NoDataCarry:      record.Fact.Selected.NoDataCarry,
+			ShardSources:     record.Fact.Selected.ShardSources,
 			ScheduleRevision: plan.ScheduleRevision, ScheduleSpec: plan.ScheduleSpec,
-			CompletionDeadlineUnixMilli: deadline, PartialCapabilities: capabilities,
+			CompletionDeadlineUnixMilli: deadline, PartialCapabilities: capabilities, RealtimeItem: realtimeItemOf(plan),
 			LevelContractRefs:          append([]execution.RuntimeLevelContractRef(nil), plan.LevelContractRefs...),
 			NoDataLevelContractRefs:    append([]execution.RuntimeLevelContractRef(nil), plan.NoDataLevelContractRefs...),
 			StateGenerationFormulaSkew: formulaSkew})
@@ -2483,16 +2494,22 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 	// Whether this Segment still names what the control plane publishes. Not
 	// part of the no-data hops: it is the same question one level up, asked of
 	// the whole execution content rather than one field of it.
-	if !observed {
+	if !observed && !quiet {
 		runtime.repository.observeSegmentContentFreshness(ctx, schedule.Segment)
 	}
-	// Both hops, reported on every Slot whether either is any or none. The
-	// leader's published count and these two are read in order: the first that
-	// reads zero while the one before it does not is where the section is lost.
-	for hop, plans := range map[string]int{
-		observability.NoDataHopAssembled: assembled,
-		observability.NoDataHopFrozen:    frozen,
-	} {
+	// The bytes' count, for a group read from them, and both hops after it,
+	// reported here and nowhere else: the hops count the same freezes, so
+	// the first that reads zero while the one before it does not is where
+	// the section is lost (the leader's published count before them).
+	if byContent && !quiet {
+		runtime.repository.observeAssembledBytes(ctx, contentSegment, assembledBytes)
+	}
+	// Both hops, reported on every Slot whether either is any or none; a peek is no Slot frozen, and reports neither.
+	hops := map[string]int{observability.NoDataHopAssembled: assembled, observability.NoDataHopFrozen: frozen}
+	if quiet {
+		hops = nil
+	}
+	for hop, plans := range hops {
 		runtime.repository.observe(ctx, observability.Observation{
 			Component: observability.ComponentControlPlane, Stage: observability.StageFrozenPlanGeneration,
 			Result: observability.ResultSuccess,
@@ -2513,7 +2530,7 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 		SnapshotRevision: schedule.Segment.Publication.SnapshotRevision, QueryRevision: schedule.Segment.QueryRevision,
 		ScheduleRevision: request.ScheduleRevision, ScheduleSegmentStart: request.ScheduleSegmentStart,
 		ReadHoldMillis: request.ReadHoldMillis,
-	}, DuePlans: duePlans, Requirements: requirements}, request)
+	}, DuePlans: duePlans, Requirements: requirements, Sourced: sourcedPlansOf(segment.Plans)}, request)
 	if err != nil {
 		return execution.FrozenSlotContractFact{}, freezeSlotContractError(FreezeSlotFailureContractValidation, err)
 	}
@@ -2571,15 +2588,20 @@ func (runtime *RedisCatalogRuntime) checkFrozenPlanGeneration(
 	record PlanActivationRecord,
 	segment persistedScheduleSegment,
 	compiled execution.StateGeneration,
+	quiet bool,
 ) (formulaSkew bool, err error) {
 	recorded := record.Fact.Selected.StateGeneration
 	if plan.StateGeneration != "" {
 		if plan.StateGeneration != recorded {
-			runtime.observeStateGenerationSkew(ctx, request, segment, plan, "record")
+			if !quiet {
+				runtime.observeStateGenerationSkew(ctx, request, segment, plan, "record")
+			}
 			return false, errors.New("alarmd controlplane: Plan activation state generation differs from the frozen Plan")
 		}
 		if compiled != plan.StateGeneration {
-			runtime.observeStateGenerationSkew(ctx, request, segment, plan, "formula")
+			if !quiet {
+				runtime.observeStateGenerationSkew(ctx, request, segment, plan, "formula")
+			}
 			return true, nil
 		}
 		return false, nil

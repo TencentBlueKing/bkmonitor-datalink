@@ -228,7 +228,7 @@ func (q *TimeGraph) topologyAttributeReads(relations []cmdb.Relation, visible ma
 		}
 		sourcePrefix, targetPrefix := q.relationEndpointPrefixes(relation, relation.V[0], relation.V[1])
 		dynamic := relation.Category == string(RelationCategoryDynamic)
-		fields, _ := q.relationQueryFields(nil, relation.V[0], relation.V[1], sourcePrefix, targetPrefix, dynamic)
+		fields, _, _ := q.relationQueryFields(nil, relation.V[0], relation.V[1], sourcePrefix, targetPrefix, dynamic)
 		projected := make(map[string]bool, len(fields))
 		for _, field := range fields {
 			projected[field] = true

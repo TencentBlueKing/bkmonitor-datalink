@@ -215,7 +215,9 @@ func clausePosition(rule, current string) string {
 }
 
 // checkSupportedSyntax rejects the first construct the visitor does not model, naming it and its clause.
-func checkSupportedSyntax(tree antlr.Tree) error {
+// rejectSubquery also rejects expression subqueries, which keep the user's table name; FROM subqueries stay allowed
+// because the authorized tables are injected into them.
+func checkSupportedSyntax(tree antlr.Tree, rejectSubquery bool) error {
 	var walk func(n antlr.Tree, pos string) error
 	walk = func(n antlr.Tree, pos string) error {
 		if term, ok := n.(antlr.TerminalNode); ok {
@@ -232,7 +234,7 @@ func checkSupportedSyntax(tree antlr.Tree) error {
 		if rule == "AliasedQuery" || rule == "SubqueryExpression" {
 			checkPos = pos
 		}
-		if allowed, ok := supportedRules[checkPos]; !ok || !allowed.Existed(rule) {
+		if allowed, ok := supportedRules[checkPos]; !ok || !allowed.Existed(rule) || (rejectSubquery && rule == "SubqueryExpression") {
 			return unsupported(n, rule, checkPos)
 		}
 		for i := 0; i < n.GetChildCount(); i++ {

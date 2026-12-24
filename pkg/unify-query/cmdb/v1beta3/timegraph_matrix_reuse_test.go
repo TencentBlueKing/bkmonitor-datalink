@@ -304,24 +304,36 @@ func TestMatrixReuseExceptionalTopologyParity(t *testing.T) {
 	}
 }
 
-// 复用的 Matrix 在新的子查询里写回同一个不完整原因，与重新读取时相同。VM 实例只单独记录
-// 覆盖原因、不置 partial 位，原因要在复用槽快照前并入状态。
+// 复用的 Matrix 在新的子查询里写回同样的不完整原因，与重新读取时相同。VM 实例只单独记录
+// 覆盖原因、不置 partial 位，原因要在复用槽快照前并入状态；后端自己也报告不完整时两个原因都保留。
 func TestMatrixReusePreservesStorageCoverageMetadata(t *testing.T) {
-	base := withTimeGraphQueryStage(initTimeGraphQueryTestEnvironment(), "relation-edge")
-	loader := &timeGraphMatrixLoader{topology: true}
-	calls := 0
-	for i := 0; i < 2; i++ {
-		ctx := newTimeGraphSubqueryContext(base)
-		params := metadata.GetQueryParams(ctx).SetStorageType(metadata.VictoriaMetricsStorageType)
-		fetch := func() (pl.Matrix, bool, error) {
-			calls++
-			metadata.AddStorageCoverageReason(ctx, "vm_storage_coverage_mismatch:monitor-op")
-			return nil, false, nil
-		}
-		_, partial, err := loader.loadPrepared(ctx, &structured.QueryTs{}, "a", params, fetch)
-		require.NoError(t, err)
-		require.True(t, partial)
-		require.Equal(t, "vm_storage_coverage_mismatch:monitor-op", metadata.GetStatus(ctx).Message, "read %d", i)
+	const coverage = "vm_storage_coverage_mismatch:monitor-op"
+	for _, tt := range []struct {
+		name           string
+		backendPartial bool
+		want           string
+	}{
+		{name: "coverage only", want: coverage},
+		{name: "backend partial too", backendPartial: true, want: "backend_partial;" + coverage},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := withTimeGraphQueryStage(initTimeGraphQueryTestEnvironment(), "relation-edge")
+			loader := &timeGraphMatrixLoader{topology: true}
+			calls := 0
+			for i := 0; i < 2; i++ {
+				ctx := newTimeGraphSubqueryContext(base)
+				params := metadata.GetQueryParams(ctx).SetStorageType(metadata.VictoriaMetricsStorageType)
+				fetch := func() (pl.Matrix, bool, error) {
+					calls++
+					metadata.AddStorageCoverageReason(ctx, coverage)
+					return nil, tt.backendPartial, nil
+				}
+				_, partial, err := loader.loadPrepared(ctx, &structured.QueryTs{}, "a", params, fetch)
+				require.NoError(t, err)
+				require.True(t, partial)
+				require.Equal(t, tt.want, metadata.GetStatus(ctx).Message, "read %d", i)
+			}
+			require.Equal(t, 1, calls)
+		})
 	}
-	require.Equal(t, 1, calls)
 }

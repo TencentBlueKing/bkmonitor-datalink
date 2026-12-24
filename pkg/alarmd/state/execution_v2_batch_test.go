@@ -515,7 +515,7 @@ func TestApplyRuntimeRepeatedKeyFallsBackToSequentialPath(t *testing.T) {
 		t.Fatalf("repeated key must use the sequential path: pipelines=%d cas=%d", backend.pipelines, backend.casCalls)
 	}
 	key, _ := RuntimeStateKeyV3("alarmd", first.Identity)
-	view := decodeRuntime(backend.values[key], first.Identity, frozenRef(), second.ApplyVersion)
+	view, _ := decodeRuntimeCovered(backend.values[key], first.Identity, frozenRef(), second.ApplyVersion, nil)
 	if view.BlobRevision != 2 || view.PersistedMutationDigest != second.MutationDigest {
 		t.Fatalf("later duplicate did not observe the earlier write: %+v", view)
 	}
@@ -644,6 +644,39 @@ func TestRuntimeWitnessCacheScopesBySlotAndEvictsOldGroups(t *testing.T) {
 	newest := execution.SlotIdentity{QueryGroup: execution.QueryGroupIdentity(fmt.Sprintf("group-%d", runtimeWitnessMaxGroups+4)), EvaluationTime: 60}
 	if _, ok := cache.take(newest, identity); !ok {
 		t.Fatal("newest group was evicted")
+	}
+}
+
+// A Slot's witnesses are let go once its attempt is done - one never taken,
+// as a member left unwritten leaves its own, among them - and the counts with
+// them; a later Slot's of the same Query Group, and another Query Group's,
+// stay.
+func TestRuntimeWitnessCacheReleasesTheSlotsWitnessesOnly(t *testing.T) {
+	cache := newRuntimeWitnessCache()
+	done := execution.SlotIdentity{QueryGroup: "q", EvaluationTime: 60}
+	later := execution.SlotIdentity{QueryGroup: "q", EvaluationTime: 120}
+	other := execution.SlotIdentity{QueryGroup: "other", EvaluationTime: 60}
+	cache.remember(done, seriesIdentity(0), runtimeWitness{missing: true})
+	cache.remember(done, seriesIdentity(1), runtimeWitness{framedDigest: "framed", digest: "framed"})
+	cache.remember(other, seriesIdentity(0), runtimeWitness{missing: true})
+	if _, ok := cache.take(done, seriesIdentity(0)); !ok {
+		t.Fatal("the written series found no witness")
+	}
+	cache.release(done)
+	if stats := cache.stats(); stats.Items != 1 || stats.Bytes != runtimeWitnessBytes(seriesIdentity(0), runtimeWitness{missing: true}) {
+		t.Fatalf("after the Slot's release: %+v, want the other Query Group's one witness alone", stats)
+	}
+	if _, ok := cache.take(done, seriesIdentity(1)); ok {
+		t.Fatal("the unwritten series' witness outlived its Slot")
+	}
+
+	cache.remember(later, seriesIdentity(1), runtimeWitness{missing: true})
+	cache.release(done)
+	if _, ok := cache.take(later, seriesIdentity(1)); !ok {
+		t.Fatal("an earlier Slot's release took a later Slot's witness")
+	}
+	if _, ok := cache.take(other, seriesIdentity(0)); !ok {
+		t.Fatal("a Slot's release took another Query Group's witness")
 	}
 }
 
@@ -825,7 +858,7 @@ func TestApplyRuntimeRepeatedKeyWithTheSameStatementIsNamedRepeatedKey(t *testin
 		t.Fatalf("later copy = %+v, want ALREADY_APPLIED kind repeated_key at stored revision 1: the request itself wrote this key, no client re-sent it", later)
 	}
 	key, _ := RuntimeStateKeyV3("alarmd", first.Identity)
-	view := decodeRuntime(backend.values[key], first.Identity, frozenRef(), first.ApplyVersion)
+	view, _ := decodeRuntimeCovered(backend.values[key], first.Identity, frozenRef(), first.ApplyVersion, nil)
 	if view.BlobRevision != 1 {
 		t.Fatalf("the later copy rewrote the key: revision %d, want 1", view.BlobRevision)
 	}

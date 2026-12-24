@@ -22,9 +22,9 @@ import (
 func migrationTestConfig() config.Config {
 	cfg := config.Default()
 	storage := (config.StorageConfig{
-		Repository: config.RepositoryTypeMySQL,
-		MySQL:      &config.MySQLConfig{Address: "127.0.0.1:3306", Database: "linkd", Username: "test"},
-		Redis:      &config.RedisConfig{Address: "127.0.0.1:6379"},
+		Repository:    config.RepositoryTypeElasticsearch,
+		Elasticsearch: &config.ElasticsearchConfig{Addresses: []string{"http://127.0.0.1:9200"}},
+		Redis:         &config.RedisConfig{Address: "127.0.0.1:6379"},
 	}).WithDefaults()
 	cfg.Storage = &storage
 	cfg.Dispatch.JWT.SecretKey = "test-jwt-key"
@@ -106,6 +106,7 @@ func TestMigrationChecksConfigurationBeforeIO(t *testing.T) {
 		{"missing Redis", func(c *config.Config) { c.Storage.Redis = nil }},
 		{"missing storage", func(c *config.Config) { c.Storage = nil }},
 		{"invalid repository", func(c *config.Config) { c.Storage.Repository = "invalid" }},
+		{"removed mysql repository", func(c *config.Config) { c.Storage.Repository = "mysql" }},
 		{"invalid worker config", func(c *config.Config) { c.Worker.MaxConcurrency = -1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

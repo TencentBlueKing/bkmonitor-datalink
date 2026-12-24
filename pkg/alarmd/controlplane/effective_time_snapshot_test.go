@@ -155,8 +155,8 @@ func TestAMalformedTimeRangeIsAcceptedAndNamed(t *testing.T) {
 		t.Fatal("a range that parses was named as widened")
 	}
 	found := false
-	for _, key := range controlplane.AlwaysReportedWithheld {
-		found = found || (key.Disposition == controlplane.DispositionConfigNoted && key.Reason == controlplane.ReasonEffectiveTimeRangeInvalid)
+	for _, reason := range controlplane.AlwaysReportedNoted {
+		found = found || reason == controlplane.ReasonEffectiveTimeRangeInvalid
 	}
 	if !found {
 		t.Fatal("the pair is not always reported, so its zero is not a reading")

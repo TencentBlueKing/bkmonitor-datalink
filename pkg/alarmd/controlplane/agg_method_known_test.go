@@ -102,7 +102,7 @@ func TestAnAggMethodFallbackCompilesAsThePlatformsAndIsCounted(t *testing.T) {
 		composition := controlplane.ComposeCatalog(catalog)
 		out := map[string]int{}
 		for _, reason := range reasons {
-			out[reason] = composition.Withheld[controlplane.WithheldKey{Disposition: controlplane.DispositionConfigNoted, Reason: reason}]
+			out[reason] = composition.Noted[reason]
 		}
 		return out
 	}

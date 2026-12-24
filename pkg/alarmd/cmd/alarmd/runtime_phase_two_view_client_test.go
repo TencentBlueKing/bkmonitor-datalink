@@ -242,6 +242,9 @@ type trackedListener struct {
 }
 
 func listenTracked(address string) (*trackedListener, error) {
+	if held, ok := heldListeners.LoadAndDelete(address); ok {
+		return &trackedListener{Listener: held.(net.Listener)}, nil
+	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, err
@@ -271,12 +274,16 @@ func (listener *trackedListener) closeAll() {
 
 func reserveAddressForBundle(t *testing.T) string {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	address, err := holdAddress()
 	if err != nil {
 		t.Fatal(err)
 	}
-	address := listener.Addr().String()
-	_ = listener.Close()
+	// A case that never serves its stream lets go of the port with it.
+	t.Cleanup(func() {
+		if held, ok := heldListeners.LoadAndDelete(address); ok {
+			_ = held.(net.Listener).Close()
+		}
+	})
 	return address
 }
 

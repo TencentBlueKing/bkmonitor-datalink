@@ -73,3 +73,65 @@ func TestQueryStorageUUIDIncludesRouteEndSemantics(t *testing.T) {
 
 	assert.NotEqual(t, halfOpen.StorageUUID(), inclusive.StorageUUID())
 }
+
+func TestQueryTableUUID(t *testing.T) {
+	t.Run("ordinary bk_sql keeps legacy base key", func(t *testing.T) {
+		q := Query{
+			TableID:     "demo.log_table",
+			StorageID:   "16",
+			StorageType: BkSqlStorageType,
+			Measurement: DorisStorageType,
+			DB:          "1001_demo_v1",
+		}
+		assert.Equal(t, "demo.log_table|16", q.BaseTableUUID())
+		assert.Equal(t, "demo.log_table|16", q.TableUUID())
+	})
+
+	t.Run("isolated bk_sql uses PaginationDB for search_after and scroll", func(t *testing.T) {
+		v1 := Query{
+			TableID:      "demo.log_table",
+			StorageID:    "16",
+			StorageType:  BkSqlStorageType,
+			Measurement:  DorisStorageType,
+			DB:           "1001_demo_v1",
+			PaginationDB: "1001_demo_v1",
+		}
+		v2 := v1
+		v2.DB = "1001_demo_v2"
+		v2.PaginationDB = "1001_demo_v2"
+
+		assert.Equal(t, "demo.log_table|16", v1.BaseTableUUID())
+		assert.Equal(t, v1.BaseTableUUID(), v2.BaseTableUUID())
+		assert.Equal(t, "demo.log_table|16|bk_sql|1001_demo_v1", v1.TableUUID())
+		assert.Equal(t, "demo.log_table|16|bk_sql|1001_demo_v2", v2.TableUUID())
+		assert.NotEqual(t, v1.TableUUID(), v2.TableUUID())
+
+		v1Slice := v1
+		v1Slice.SliceID = "0"
+		v2Slice := v2
+		v2Slice.SliceID = "0"
+		assert.Equal(t, "demo.log_table|16|0|bk_sql|1001_demo_v1", v1Slice.TableUUID())
+		assert.Equal(t, "demo.log_table|16|0|bk_sql|1001_demo_v2", v2Slice.TableUUID())
+	})
+
+	t.Run("doris direct and elasticsearch paths remain unchanged", func(t *testing.T) {
+		dorisQ := Query{
+			TableID:      "demo.log_table",
+			StorageID:    "16",
+			StorageType:  BkSqlStorageType,
+			QueryBackend: DorisStorageType,
+			DB:           "1001_demo_v1",
+			PaginationDB: "1001_demo_v1",
+			DirectTables: []PhysicalTable{{Database: "logs", Table: "demo_v1"}},
+		}
+		assert.Equal(t, "demo.log_table|16|doris|`logs`.`demo_v1`", dorisQ.TableUUID())
+
+		esQ := Query{
+			TableID:     "demo.es_table",
+			StorageID:   "3",
+			StorageType: ElasticsearchStorageType,
+			DB:          "1001_es_index",
+		}
+		assert.Equal(t, "demo.es_table|3", esQ.TableUUID())
+	})
+}

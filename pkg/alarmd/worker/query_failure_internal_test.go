@@ -114,15 +114,7 @@ func TestQueryContractErrorsKeepTextAndChainWhileExposingCodes(t *testing.T) {
 	if category, code := diagnostic.QueryFailure(); category != "completion_contract" || code != codeCompletionInvalid {
 		t.Fatalf("diagnostic=(%s,%s)", category, code)
 	}
-	for _, code := range []string{
-		codeCompletionBeforeBegin, codeCompletionInvalid, codeCompletionBindingMismatch, codeCompletionBindingPhysicalMismatch,
-		codeDuplicateCompletionBinding, codeStreamedBindingMismatch, codeStreamedBindingFullMismatch, codeStreamedBindingPartialMismatch,
-		codeInvalidCompleteness, codeDuePlanResultMissing, codeNoSeriesPlanResultInvalid, codeCompletionOnlyRequirementMissing,
-		codeCompletionOnlyExactSetInvalid, codeNamedInputExactSetInvalid, codePhysicalCompletionMissing, codePhysicalCompletenessInvalid,
-		codeRequirementQueryAmbiguous, codeRequirementQueryMissing, codeSeriesBeforeBegin, codeSeriesBatchInvalid,
-		codeSeriesBatchNotSingleSeries, codeSeriesBindingOutsideRequirements, codeSeriesBindingDuplicate, codeSeriesBindingMismatch,
-		codeSeriesRecordOutsideWindow, codeStreamedNamedInputDuplicate,
-	} {
+	for _, code := range contractCodes {
 		if !observability.ValidQueryFailureCode(code) {
 			t.Fatalf("worker failure code %q violates the log code grammar", code)
 		}

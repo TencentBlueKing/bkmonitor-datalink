@@ -273,7 +273,6 @@ func BatchApiRequest(pageSize int, getTotalFunc func(any) (int, error), getReqFu
 			_, err := req.SetResult(&r).Request()
 			if err != nil {
 				errs[page] = errors.Wrap(err, fmt.Sprintf("failed to send the request for page %d", page))
-				errs = append(errs, errors.Wrap(err, fmt.Sprintf("failed to send the request for page %d", page)))
 				return
 			}
 			results[page] = r

@@ -224,6 +224,44 @@ func TestTheGatedCatalogPassesASupplementsFreezeThroughTheGate(t *testing.T) {
 	}
 }
 
+// sealingCatalog offers the seal a peek asks for, recording the hint the gate put on the read.
+type sealingCatalog struct {
+	productionPhaseTwoSlotCatalog
+	sealed, plain int
+	hints         []uint64
+}
+
+func (catalog *sealingCatalog) FreezeSlotContract(context.Context, execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
+	catalog.plain++
+	return execution.FrozenSlotContractFact{}, nil
+}
+
+func (catalog *sealingCatalog) PeekSlotContractFact(ctx context.Context, _ execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
+	catalog.sealed++
+	catalog.hints = append(catalog.hints, controlplane.TimelineRevisionHint(ctx))
+	return execution.FrozenSlotContractFact{}, nil
+}
+
+// A peek's seal goes through the gate a Slot's freeze does and reaches the seal of a catalog that offers it; one that
+// does not has none, never its freeze in its place (016 B5, B6).
+func TestTheGatedCatalogPassesAPeeksSealThroughTheGate(t *testing.T) {
+	gate := newViewExecutionGate()
+	gate.attach(mapView{"qg-1": viewstream.Entry{QueryGroup: "qg-1", Content: &viewstream.Content{ObjectDigest: "obj-a"},
+		Assignment: viewstream.Assignment{DesiredWorkerID: "w1", Revision: 3, ContentScope: "obj-a", TimelineRecordRevision: 12}}})
+	session := openViewGateTestSession(t, newViewGateTestStore(t), "qg-1", 12, "obj-a")
+	sealing := &sealingCatalog{}
+	catalog := &viewGatedCatalog{next: sealing, gate: gate, queryGroup: "qg-1", session: session}
+	if _, err := catalog.PeekSlotContractFact(context.Background(), execution.FreezeSlotContractRequest{}); err != nil ||
+		sealing.sealed != 1 || sealing.plain != 0 || len(sealing.hints) != 1 || sealing.hints[0] != 12 {
+		t.Fatalf("error %v sealed %d plain %d hints %v, want the seal through the gate", err, sealing.sealed, sealing.plain, sealing.hints)
+	}
+	plain := &plainCatalog{}
+	catalog = &viewGatedCatalog{next: plain, gate: gate, queryGroup: "qg-1", session: session}
+	if _, err := catalog.PeekSlotContractFact(context.Background(), execution.FreezeSlotContractRequest{}); err == nil || plain.plain != 0 {
+		t.Fatalf("error %v plain %d, want no seal and no freeze in its place", err, plain.plain)
+	}
+}
+
 // freezingSource is a production Slot source that freezes completed Slots.
 type freezingSource struct {
 	frozen []execution.EvaluationTime

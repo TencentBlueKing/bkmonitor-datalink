@@ -11,7 +11,10 @@ package redis
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -31,11 +34,53 @@ import (
 var (
 	StoragePeriodicTaskKey        = fmt.Sprintf("%s:periodicTask", config.StorageRedisKeyPrefix)
 	StoragePeriodicTaskChannelKey = fmt.Sprintf("%s:channel:periodicTask", config.StorageRedisKeyPrefix)
+	// ErrHashFieldVersionConflict 表示目标 Hash 字段在快照读取后已被其他写入方更新。
+	ErrHashFieldVersionConflict = errors.New("redis hash field modified concurrently")
 )
+
+// 单批 Lua 摘要计算上限；大空间单条路由 JSON 可达数百 KB，控制批大小以降低单线程 Redis 延迟毛刺与 slowlog 风险。
+const hgetSHA1HexBatchSize = 50
+
+// hgetSHA1HexScript 在 Redis 服务端按字段计算当前值的 SHA1 十六进制摘要，避免批量传输大路由体。
+// 字段不存在时返回空字符串，与空快照约定一致。
+var hgetSHA1HexScript = goRedis.NewScript(`
+local res = {}
+for i = 1, #ARGV do
+	local val = redis.call('HGET', KEYS[1], ARGV[i])
+	if val then
+		res[i] = redis.sha1hex(val)
+	else
+		res[i] = ''
+	end
+end
+return res
+`)
+
+// hsetWithDigestCASScript 在单键上原子校验当前值摘要与预期快照是否一致，一致且内容变化时写入新值。
+// 返回值：0=摘要不匹配（并发冲突），1=已写入新值，2=当前值与新值字节一致（无需写入）。
+var hsetWithDigestCASScript = goRedis.NewScript(`
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+local curDigest = ''
+if cur then
+	curDigest = redis.sha1hex(cur)
+end
+if curDigest ~= ARGV[2] then
+	return 0
+end
+if cur == ARGV[3] then
+	return 2
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+return 1
+`)
 
 type Instance struct {
 	ctx    context.Context
 	Client goRedis.UniversalClient
+}
+
+func (r *Instance) WithContext(ctx context.Context) *Instance {
+	return &Instance{ctx: ctx, Client: r.Client}
 }
 
 var (
@@ -214,6 +259,107 @@ func (r *Instance) HSetWithCompareAndPublish(key, field, value, channelName, cha
 	}
 
 	logger.Infof("[redis_diff] HashSet key [%s] field [%s] channelName [%s] channelKey [%s] update and publish success", key, field, channelName, channelKey)
+	return true, nil
+}
+
+func sha1Hex(val string) string {
+	sum := sha1.Sum([]byte(val))
+	return hex.EncodeToString(sum[:])
+}
+
+// HGetSHA1Hex 批量读取 Hash 字段当前值的 SHA1 十六进制摘要，字段不存在时对应空字符串。
+// 仅访问单键 KEYS[1]，兼容 Redis Cluster，适合在读取数据库前轻量快照当前路由状态。
+func (r *Instance) HGetSHA1Hex(key string, fields ...string) (map[string]string, error) {
+	if key == "" {
+		return nil, fmt.Errorf("HGetSHA1Hex: key is empty")
+	}
+	digests := make(map[string]string, len(fields))
+	if len(fields) == 0 {
+		return digests, nil
+	}
+
+	for start := 0; start < len(fields); start += hgetSHA1HexBatchSize {
+		end := start + hgetSHA1HexBatchSize
+		if end > len(fields) {
+			end = len(fields)
+		}
+		batch := fields[start:end]
+		args := make([]any, len(batch))
+		for i, field := range batch {
+			if field == "" {
+				return nil, fmt.Errorf("HGetSHA1Hex: field is empty")
+			}
+			args[i] = field
+		}
+		values, err := hgetSHA1HexScript.Run(r.ctx, r.Client, []string{key}, args...).StringSlice()
+		if err != nil {
+			return nil, fmt.Errorf("HGetSHA1Hex: eval key %q failed: %w", key, err)
+		}
+		if len(values) != len(batch) {
+			return nil, fmt.Errorf("HGetSHA1Hex: key %q returned %d digests for %d fields", key, len(values), len(batch))
+		}
+		for i, field := range batch {
+			digests[field] = values[i]
+		}
+	}
+	return digests, nil
+}
+
+// HSetWithCASAndPublish 基于读取前快照摘要执行单键原子 CAS 写入，成功后发布通知。
+// 若字段在快照后已被其他写入方修改，返回 ErrHashFieldVersionConflict 而不覆盖新值。
+func (r *Instance) HSetWithCASAndPublish(key, field, expectedDigest, value, channelName, channelKey string) (bool, error) {
+	if key == "" || field == "" || value == "" || channelName == "" || channelKey == "" {
+		logger.Errorf("HSetWithCASAndPublish: key or field or value or channelName or channelKey is empty")
+		return false, fmt.Errorf("key or field or value or channelName or channelKey is empty")
+	}
+
+	newDigest := sha1Hex(value)
+	if newDigest == expectedDigest {
+		digests, err := r.HGetSHA1Hex(key, field)
+		if err != nil {
+			return false, err
+		}
+		if digests[field] != expectedDigest {
+			return false, ErrHashFieldVersionConflict
+		}
+		return false, nil
+	}
+
+	curVal, err := r.Client.HGet(r.ctx, key, field).Result()
+	if err != nil && !errors.Is(err, goRedis.Nil) {
+		return false, fmt.Errorf("HSetWithCASAndPublish: hget key %q field %q failed: %w", key, field, err)
+	}
+	if errors.Is(err, goRedis.Nil) {
+		if expectedDigest != "" {
+			return false, ErrHashFieldVersionConflict
+		}
+	} else {
+		if sha1Hex(curVal) != expectedDigest {
+			return false, ErrHashFieldVersionConflict
+		}
+		if equal, _ := jsonx.CompareJson(curVal, value); equal {
+			return false, nil
+		}
+	}
+
+	status, err := hsetWithDigestCASScript.Run(r.ctx, r.Client, []string{key}, field, expectedDigest, value).Int()
+	if err != nil {
+		logger.Errorf("HSetWithCASAndPublish: cas hset error, key: %s, field: %s, err: %v", key, field, err)
+		return false, err
+	}
+	switch status {
+	case 0:
+		return false, ErrHashFieldVersionConflict
+	case 2:
+		return false, nil
+	}
+
+	metrics.RedisCount(key, "HSet")
+	if err := r.Publish(channelName, channelKey); err != nil {
+		logger.Errorf("HSetWithCASAndPublish: publish redis failed, channel: %s, key: %s, %s", channelName, channelKey, err)
+		return false, err
+	}
+	logger.Infof("[redis_diff] HashSet CAS key [%s] field [%s] channelName [%s] channelKey [%s] update and publish success", key, field, channelName, channelKey)
 	return true, nil
 }
 

@@ -143,7 +143,7 @@ func (e *RawBatchTransportError) Error() string {
 type RawBatchChildError struct {
 	Status int
 	Type   string
-	// cause 只给失败分类用，是子请求的 ES 状态码，不进 Error() 的文本。
+	// cause 只给失败分类用，是子请求的 ES 状态码，或应答体里的超时、分片失败，不进 Error() 的文本。
 	cause error
 }
 
@@ -576,7 +576,7 @@ func (i *Instance) executeRawBatchMember(
 	acceptPartial := partialCount != nil && canAcceptPartialShardResult(child)
 	childErr := rawBatchChildError(child)
 	if childErr == nil && partialCount != nil && child.TimedOut {
-		childErr = &RawBatchChildError{Type: "timeout"}
+		childErr = &RawBatchChildError{Type: "timeout", cause: searchBodyFailure(child)}
 	}
 	if childErr != nil && !acceptPartial {
 		result.Err = childErr
@@ -670,6 +670,7 @@ func rawBatchChildError(result *elastic.SearchResult) error {
 		return &RawBatchChildError{
 			Status: result.Status,
 			Type:   "shard_failure",
+			cause:  searchBodyFailure(result),
 		}
 	}
 	return nil

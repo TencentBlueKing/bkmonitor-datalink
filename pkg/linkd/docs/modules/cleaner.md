@@ -80,7 +80,7 @@ type MailboxWriter interface {
 ```
 
 两个端口都要求输入输出位置一一对应。Event 创建区分请求级失败与逐项创建、幂等、冲突和暂时失败；
-Mailbox 逐项追加 Event ID，允许少量重复引用。Cleaner Runtime 不依赖 MySQL、Elasticsearch 或 Redis
+Mailbox 逐项追加 Event ID，允许少量重复引用。Cleaner Runtime 不依赖 Elasticsearch 或 Redis
 客户端类型。
 
 ### 2.4 Runtime 与 Session
@@ -190,8 +190,7 @@ Cleaner 不扫描 unprocessed Event 补发 Mailbox。确认后 Redis 整体丢�
 
 ## 8. 当前实现范围
 
-- 已实现 `standard`、Kafka FlowFactory、MySQL/Elasticsearch Event batch、Redis Mailbox 和单元/race 测试；
-- MySQL batch 当前逐项幂等写入，没有多行 SQL 优化；
+- 已实现 `standard`、Kafka FlowFactory、Elasticsearch Event batch、Redis Mailbox 和单元/race 测试；
 - Elasticsearch 使用 `_bulk?refresh=false` 的逐项 create；成功表示主分片已确认写入，不保证 `_search`
   立即可见，重复身份通过 realtime GET 核对；
 - RabbitMQ 和 Redis Streams 有通用 Session，但尚未进入 EventSource Cleaner 装配；

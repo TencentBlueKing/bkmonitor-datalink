@@ -730,10 +730,17 @@ var codeChecks = map[string]verdict{
 	// word rather than the pruned one, because a reader asking where the
 	// rounds went is owed the active set and not retention.
 	"PLAN_NOT_ACTIVE": isNormal,
+	// Under no line either: a round not read because it reads across a table's salt switchover, which the rollout of
+	// salt asks for by design and which ends by itself once the reads are past it (016 section 5.7).
+	"SALT_SWITCHOVER": isNormal,
 
 	// This deployment's own stores and infrastructure did not answer. Retrying
 	// may help, and nobody outside can help.
 	"REDIS_UNAVAILABLE": storeDown(),
+	// A piece's Plan put off for the group it was re-cut from to land its
+	// Slot in flight: waiting on something outside the Slot, which lets it go
+	// by itself at that Slot's deadline, as VIEW_NOT_EXECUTABLE does (016 B9).
+	"PIECE_SOURCE_UNSETTLED": otherDown(),
 	// Not DEPENDENCY_DOWN: this deployment asked for more than it left time to
 	// receive, and the fix is the size of the read rather than the health of
 	// the store. Landing it with the dependencies is what made 163 of these in
@@ -745,6 +752,7 @@ var codeChecks = map[string]verdict{
 	"QG_BUDGET_SHARE_EXCEEDED":       lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_UNSUPPORTED":        lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_VALUE_CONCENTRATED": lands(CheckPlanUnevaluable),
+	"INPUT_SLICE_LEAVES_EXHAUSTED":   lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_QUERY_TOO_LONG":     lands(CheckPlanUnevaluable),
 	// A supplement whose kept read did not hold the Slot's planned query.
 	// Supplements never reach the tracker, so this records the decision:
@@ -758,6 +766,8 @@ var codeChecks = map[string]verdict{
 	"RESOURCE_SHARE_EXCEEDED": lands(CheckPlanUnevaluable),
 	"KAFKA_UNAVAILABLE":       otherDown(),
 	"STATE_WRITE_RETRYABLE":   storeDown(),
+	"SEGMENT_WRITE_FAILED":    storeDown(),
+	"SEGMENT_READ_FAILED":     storeDown(),
 	"OUTPUT_ACK_UNKNOWN":      otherDown(),
 	// This deployment's own Snapshot store not answering until the Slot's
 	// recovery bound. The word is shared with a corrupt Snapshot and an
@@ -811,6 +821,9 @@ var codeChecks = map[string]verdict{
 	// invariant is on the line as a field; that it failed at all is this
 	// deployment's.
 	"TRIGGER_INVARIANT": lands(CheckDefect),
+	// A release past zero of the process's reservations: this build's own
+	// fault, the count stopped at zero rather than wrapped.
+	"RESOURCE_POOL_OVER_RELEASE": lands(CheckDefect),
 	// The store this deployment routed to cannot do what the write needs. It is
 	// wiring rather than weather: retrying reaches the same backend and gets the
 	// same answer. It used to arrive as REDIS_UNAVAILABLE, which sent the reader
@@ -956,6 +969,13 @@ var codeChecks = map[string]verdict{
 	// The backend was asked and did not answer usefully.
 	"QUERY_TIMEOUT":     lands(CheckBackendNotAnswering),
 	"QUERY_UNAVAILABLE": lands(CheckBackendNotAnswering),
+	// A slice read ahead whose read ended with its context ended and was
+	// answered as if whole: in practice the runner stopped the Slot - a
+	// rollout, a handover - and the provider said it had finished. Its
+	// answer is not one to take, as a backend's that did not answer usefully;
+	// filed as this deployment's defect it would count a provider's word
+	// after its cancellation as ours, every rollout. The retry reads again.
+	"READ_AHEAD_CONTEXT_ENDED": lands(CheckBackendNotAnswering),
 	// The backend answered and refused the query as written: the strategy's
 	// query is what to look at, not whether the backend is up.
 	"QUERY_REJECTED": lands(CheckQueryRefused),
@@ -984,6 +1004,10 @@ var codeChecks = map[string]verdict{
 	// Coarse readings for a window reason without counts.
 	"HISTORY_GAPPED":  lands(CheckSeriesDataMissing),
 	"HISTORY_WARMING": lands(CheckWindowUndecided),
+	// An input of an item detected over several with no point of the
+	// series: the series' data is missing from that input, and the round is
+	// undecided for it.
+	"MULTI_DETECT_INPUT_MISSING": lands(CheckSeriesDataMissing),
 
 	// The strategy's own configuration, or a change to it. Outside its own
 	// effective time is the configuration doing what it was written to do.

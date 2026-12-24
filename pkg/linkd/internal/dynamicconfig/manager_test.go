@@ -333,3 +333,41 @@ func TestWatcherFailureAndPanicReconnectWithoutStoppingSync(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceIdentitySupportsDatabaseAndDameng(t *testing.T) {
+	binding := config.DynamicBinding{Source: "levels"}
+	legacyMySQL := SourceIdentity(config.DynamicSourceConfig{
+		Type:  config.DynamicSourceAlarmLevel,
+		MySQL: &config.MySQLConfig{Address: "db:3306", Database: "kingeye", Username: "r1", Password: "p1"},
+	}, binding)
+	newMySQL := SourceIdentity(config.DynamicSourceConfig{
+		Type:     config.DynamicSourceAlarmLevel,
+		Database: &config.DatabaseConfig{Driver: config.DatabaseDriverMySQL, Address: "db:3306", Database: "kingeye", Username: "r2", Password: "p2"},
+	}, binding)
+	if legacyMySQL != newMySQL {
+		t.Fatalf("legacy mysql identity %q != database(mysql) identity %q", legacyMySQL, newMySQL)
+	}
+	dmIdentity := SourceIdentity(config.DynamicSourceConfig{
+		Type:     config.DynamicSourceAlarmLevel,
+		Database: &config.DatabaseConfig{Driver: config.DatabaseDriverDM, Address: "db:3306", Database: "kingeye", Username: "r1", Password: "p1"},
+	}, binding)
+	if dmIdentity == legacyMySQL {
+		t.Fatal("dm identity should differ from mysql identity")
+	}
+}
+
+func TestAlarmLevelQuery(t *testing.T) {
+	t.Parallel()
+	if got, want := alarmLevelQuery(config.DatabaseDriverMySQL, "alarm_alarmlevel"),
+		"SELECT name, priority FROM `alarm_alarmlevel` WHERE bk_tenant_id = CAST(? AS BINARY) ORDER BY priority, name LIMIT 257"; got != want {
+		t.Fatalf("mysql query =\n  %s\nwant:\n  %s", got, want)
+	}
+	if got, want := alarmLevelQuery(config.DatabaseDriverDM, "alarm_alarmlevel"),
+		`SELECT name, priority FROM "ALARM_ALARMLEVEL" WHERE BINARY bk_tenant_id = ? ORDER BY priority, name LIMIT 257`; got != want {
+		t.Fatalf("dm default query =\n  %s\nwant:\n  %s", got, want)
+	}
+	if got, want := alarmLevelQuery(config.DatabaseDriverDM, `"AlarmLevels"`),
+		`SELECT name, priority FROM "AlarmLevels" WHERE BINARY bk_tenant_id = ? ORDER BY priority, name LIMIT 257`; got != want {
+		t.Fatalf("dm explicit quoted query =\n  %s\nwant:\n  %s", got, want)
+	}
+}

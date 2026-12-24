@@ -70,7 +70,7 @@
 
 | 数据 | 当前读取路径 | 边界 |
 | --- | --- | --- |
-| 模型定义、业务空间、动态组定义 | `resources.mysql` → Metadata 目录表 | 定义查询不是实例成员通知 |
+| 模型定义、业务空间、动态组定义 | `resources.database`（兼容 `resources.mysql`）→ Metadata 目录表 | 定义查询不是实例成员通知 |
 | 通用实例、动态组条件展开、投影关系边 | Go OneModel → 配置的 ES / Doris 统一存储 | 动态组按定义条件查询，不以旧成员镜像代替 |
 | CMDB 主线拓扑及节点成员 | Go OneModel 的专用 ES node / membership 投影 | 实例后端选 Doris 时也不改用 Doris 通用关系推算主线拓扑 |
 | CMDB 服务实例、部分拓扑目标 | `LiveTargetReader` → CMDB API | 显式服务实例和服务实例拓扑直读 CMDB；主机拓扑投影空/失败时也存在实时回源 |

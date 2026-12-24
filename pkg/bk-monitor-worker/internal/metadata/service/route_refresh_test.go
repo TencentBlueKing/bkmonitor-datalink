@@ -29,6 +29,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/space"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/storage"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/testutil/routefixture"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/memcache"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/optionx"
 )
@@ -83,6 +84,24 @@ func TestRouteRefresh(t *testing.T) {
 			}
 		})
 	}
+	run("labels/unchanged_full_refresh_batches_reads", func(t *testing.T) {
+		mappings := make(map[string][]string)
+		for i := 0; i < 501; i++ {
+			label := fmt.Sprintf("label_%d", i)
+			mappings[label] = []string{"cpu.used"}
+			f.Server.HSet(cfg.DataLabelToResultTableKey, label, `["cpu.used"]`)
+		}
+		before := f.Server.CommandCount()
+		require.NoError(t, NewSpacePusher().pushDataLabelMappings(mappings, true))
+		require.Equal(t, 2, f.Server.CommandCount()-before)
+	})
+	run("details/fields_across_cursor_pages", func(t *testing.T) {
+		patch := gomonkey.ApplyGlobalVar(&cfg.QueryDbBatchSize, 1)
+		defer patch.Reset()
+		got, err := NewSpacePusher().composeTableIdFields("system", []string{"cpu.used", "vm.metric"})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]string{"cpu.used": {"usage"}, "vm.metric": {"requests"}}, got)
+	})
 	run("labels/direct_label_lookup_and_removed_label", func(t *testing.T) {
 		got, err := NewSpacePusher().getDataLabelTableIdMap("system", []string{"alpha", "removed", "legacy"})
 		require.NoError(t, err)
@@ -128,6 +147,7 @@ func TestRouteRefresh(t *testing.T) {
 		require.NoError(t, p.PushTableIdDetail("system", []string{"cpu.used", "vm.metric"}, false))
 		require.JSONEq(t, single, f.Redis.HGet(cfg.ResultTableDetailKey, "cpu.used"))
 		require.Equal(t, []any{"requests"}, routeDetail(t, f, "vm.metric")["fields"])
+		require.Equal(t, map[string]any{"metric_rollup_query": []any{map[string]any{"target_table_id": "rollup.minute", "metrics": []any{"requests"}}}}, routeDetail(t, f, "vm.metric")["options"])
 	})
 	run("details/whitelist_current_fields_lost", func(t *testing.T) {
 		got, err := NewSpacePusher().composeTableIdFields("system", []string{"null.metric"})
@@ -244,10 +264,28 @@ func TestRouteRefresh(t *testing.T) {
 	})
 	for _, tc := range []struct{ kind, id string }{{"bkcc", "1"}, {"bkci", "project"}, {"bksaas", "app"}} {
 		tc := tc
-		run("space/write_"+tc.kind, func(t *testing.T) {
-			require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", tc.kind, tc.id, nil))
-			require.NotEmpty(t, f.Redis.HGet(cfg.SpaceToResultTableKey, tc.kind+"__"+tc.id))
-		})
+		for _, multiTenant := range []bool{false, true} {
+			run(fmt.Sprintf("space/write_%s/multi_tenant_%t", tc.kind, multiTenant), func(t *testing.T) {
+				patch := gomonkey.ApplyGlobalVar(&cfg.EnableMultiTenantMode, multiTenant)
+				defer patch.Reset()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				sub := f.Redis.Client.Subscribe(ctx, cfg.SpaceToResultTableChannel)
+				defer sub.Close()
+				_, err := sub.Receive(ctx)
+				require.NoError(t, err)
+
+				require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", tc.kind, tc.id, nil))
+				msg, err := sub.ReceiveMessage(ctx)
+				require.NoError(t, err)
+				field := tc.kind + "__" + tc.id
+				if multiTenant {
+					field += "|system"
+				}
+				require.Equal(t, field, msg.Payload)
+				require.NotEmpty(t, f.Redis.HGet(cfg.SpaceToResultTableKey, msg.Payload))
+			})
+		}
 	}
 	run("prefetch/record_rules_old_and_v4_group_by_tenant", func(t *testing.T) {
 		var old []recordrule.RecordRule
@@ -610,4 +648,344 @@ func routeDetail(t *testing.T, f *routefixture.Fixture, field string) map[string
 	var got map[string]any
 	require.NoError(t, json.Unmarshal([]byte(raw), &got))
 	return got
+}
+
+func TestFullSpaceRouterQueryScope(t *testing.T) {
+	f := routefixture.New(t)
+	f.ResetOutput(t)
+	patch := gomonkey.ApplyGlobalVar(&cfg.SpecialRtRouterAliasResultTableList, []string{"platform.metric"})
+	defer patch.Reset()
+	require.NoError(t, f.DB.Exec("UPDATE metadata_datasource SET space_type_id='bkci' WHERE bk_data_id=104").Error)
+	require.NoError(t, f.DB.Exec("UPDATE metadata_resulttable SET bk_biz_id_alias='project_alias' WHERE table_id='platform.metric'").Error)
+	require.NoError(t, f.DB.Exec(`INSERT INTO metadata_resulttable (bk_tenant_id,bk_biz_id,table_id,default_storage,is_enable,is_deleted) VALUES
+		('system',-4,'own.logs','doris',1,0),('system',-4,'deleted.logs','doris',1,1),
+		('system',-4,'devx_system.cross','',0,1),('other',-4,'perforce_system.other','',0,1)`).Error)
+	require.NoError(t, f.DB.Exec("INSERT INTO metadata_space(id,space_type_id,space_id,bk_tenant_id) VALUES (99,'bkci','project','other')").Error)
+	var spaces []space.Space
+	require.NoError(t, f.DB.Order("id DESC").Find(&spaces).Error)
+	queries := f.ObserveQueries(t)
+	partial := NewSpacePusher()
+	got, err := partial.ComposeDorisTableIds("bkci", "project")
+	require.NoError(t, err)
+	require.Contains(t, got, "own.logs")
+	require.NotContains(t, got, "deleted.logs")
+	require.Len(t, queries.ForTable("metadata_space"), 1)
+	targeted := queries.ForTable("metadata_resulttable")
+	require.Len(t, targeted, 1)
+	require.Contains(t, targeted[0].SQL, "bk_biz_id =")
+	require.Contains(t, targeted[0].SQL, "default_storage =")
+
+	read := func(p *SpacePusher) []SpaceTableIdValues {
+		var results []SpaceTableIdValues
+		for _, sp := range spaces {
+			logs, err := p.ComposeEsTableIds(sp.SpaceTypeId, sp.SpaceId)
+			require.NoError(t, err)
+			doris, err := p.ComposeDorisTableIds(sp.SpaceTypeId, sp.SpaceId)
+			require.NoError(t, err)
+			results = append(results, logs, doris)
+			if sp.SpaceTypeId != models.SpaceTypeBKCI {
+				continue
+			}
+			level, err := p.composeBkciLevelTableIds(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
+			require.NoError(t, err)
+			cross, err := p.composeBkciCrossTableIds(sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId)
+			require.NoError(t, err)
+			if sp.BkTenantId == "system" {
+				require.Equal(t, []map[string]any{{"project_alias": sp.SpaceId}}, level["platform.metric"]["filters"])
+				require.Equal(t, []map[string]any{{"projectId": sp.SpaceId}}, cross["devx_system.cross"]["filters"])
+				require.NotContains(t, cross, "perforce_system.other")
+			} else {
+				require.Empty(t, level)
+				require.Equal(t, []map[string]any{{"devops_id": sp.SpaceId}}, cross["perforce_system.other"]["filters"])
+			}
+			results = append(results, level, cross)
+		}
+		return results
+	}
+	queries.Entries = nil
+	want := read(partial)
+	perSpaceQueries := len(queries.Entries)
+	queries.Entries = nil
+	full := NewSpacePusher()
+	require.NoError(t, full.PreloadSpaceDependencies(spaces))
+	preloadQueries := len(queries.Entries)
+	require.Less(t, preloadQueries, perSpaceQueries)
+	queries.Entries = nil
+	require.Equal(t, want, read(full))
+	require.Empty(t, queries.Entries)
+	t.Logf("%d spaces, ES/Doris and BKCI common routes: targeted=%d SQL, full preload=%d SQL, subsequent assembly=0 SQL", len(spaces), perSpaceQueries, preloadQueries)
+
+	related, err := full.ComposeRelatedBkciTableIds("bkcc", "1")
+	require.NoError(t, err)
+	require.Contains(t, related, "own.logs")
+	require.Empty(t, queries.ForTable("metadata_resulttable"))
+	require.Empty(t, queries.ForTable("metadata_space"))
+
+	// A cached business ID can outlive a space recreation. Keep using its routes.
+	cache, err := memcache.GetMemCache()
+	require.NoError(t, err)
+	require.True(t, cache.Put(CachedSpaceBizIdKey, map[string]int{"bkci__project": -1234}, 0))
+	cache.Wait()
+	require.NoError(t, f.DB.Exec("INSERT INTO metadata_resulttable(bk_biz_id,table_id,default_storage,is_enable,is_deleted) VALUES (-1234,'previous.logs','doris',1,0)").Error)
+	queries.Entries = nil
+	previous, err := full.ComposeDorisTableIds("bkci", "project")
+	require.NoError(t, err)
+	require.Contains(t, previous, "previous.logs")
+	require.NotContains(t, previous, "own.logs")
+	require.Len(t, queries.ForTable("metadata_resulttable"), 1)
+	cache.Delete(CachedSpaceBizIdKey)
+	cache.Wait()
+
+	// MySQL may match different spellings of the same space ID across tenants.
+	require.NoError(t, f.DB.Exec("INSERT INTO metadata_space(id,space_type_id,space_id,bk_tenant_id) VALUES (100,'bkci','PROJECT','other')").Error)
+	require.NoError(t, f.DB.Order("id DESC").Find(&spaces).Error)
+	full.preloadSpaceLogTables(spaces)
+	first, err := partial.GetBizIdBySpace("bkci", "PROJECT")
+	require.NoError(t, err)
+	fromPreload, err := full.GetBizIdBySpace("bkci", "PROJECT")
+	require.NoError(t, err)
+	require.Equal(t, first, fromPreload)
+
+	// Fail the batch read only. Subsequent targeted reads must still succeed.
+	const hook = "test:fail_space_log_preload"
+	f.DB.Callback().Query().Before("gorm:query").Register(hook, func(scope *gorm.Scope) {
+		if scope.TableName() == "metadata_resulttable" {
+			scope.Err(errors.New("test prefetch failure"))
+		}
+	})
+	fallback := NewSpacePusher()
+	fallback.preloadSpaceLogTables(spaces)
+	f.DB.Callback().Query().Remove(hook)
+	require.Empty(t, fallback.logTables)
+	queries.Entries = nil
+	afterFailure, err := fallback.ComposeDorisTableIds("bkci", "project")
+	require.NoError(t, err)
+	require.Equal(t, got, afterFailure)
+	require.Len(t, queries.ForTable("metadata_resulttable"), 1)
+}
+
+func TestFullBKCISharedSource(t *testing.T) {
+	f := routefixture.New(t)
+	f.ResetOutput(t)
+	setMultiTenantModeForTest(t, true)
+	exec := func(query string) {
+		t.Helper()
+		require.NoError(t, f.DB.Exec(query).Error)
+	}
+
+	// 同一数据源跨越分批边界，自有和授权空间交替。另一个租户有同名项目和相同 DataID。
+	var projects, sources []string
+	for i := 0; i <= cfg.DefaultDBFilterSize; i++ {
+		projects = append(projects, fmt.Sprintf("(%d,'bkci','project%d','system')", i+100, i))
+		sources = append(sources, fmt.Sprintf("('bkci','project%d',1001,%d)", i, i%2))
+	}
+	projects = append(projects, "(10001,'bkci','project0','other')", "(10002,'bkci','project1','other')")
+	exec("INSERT INTO metadata_space(id,space_type_id,space_id,bk_tenant_id) VALUES " + strings.Join(projects, ","))
+	exec("INSERT INTO metadata_spacedatasource(space_type_id,space_id,bk_data_id,from_authorization) VALUES " + strings.Join(sources, ","))
+	exec(`INSERT INTO metadata_datasourceresulttable(bk_tenant_id,bk_data_id,table_id) VALUES
+		('system',1001,'vm.metric'),('system',1001,'logs'),('system',1001,'unbound.metric'),
+		('system',1001,'system.bkci_fixture'),('system',1001,'dbm_system.bkci_fixture'),('other',1001,'cpu.used'),
+		('system',1001,'devx_system.bkci_fixture'),('system',1001,'perforce_system.bkci_fixture')`)
+	exec(`INSERT INTO metadata_accessvmrecord(bk_tenant_id,result_table_id,vm_cluster_id,vm_result_table_id) VALUES
+		('system','system.bkci_fixture',20,'vm1'),('system','dbm_system.bkci_fixture',20,'vm2'),
+		('system','devx_system.bkci_fixture',20,'vm3'),('system','perforce_system.bkci_fixture',20,'vm4')`)
+	exec(`INSERT INTO metadata_resulttable(bk_tenant_id,table_id,bk_biz_id) VALUES
+		('system','devx_system.bkci_fixture',1),('system','perforce_system.bkci_fixture',1)`)
+
+	var spaces []space.Space
+	require.NoError(t, f.DB.Where("id >= 100").Order("id").Find(&spaces).Error)
+	require.Len(t, spaces, cfg.DefaultDBFilterSize+3)
+	queries := f.ObserveQueries(t)
+	p := NewSpacePusher()
+	require.NoError(t, p.PreloadSpaceDependencies(spaces))
+	require.Len(t, queries.ForTable("metadata_datasourceresulttable"), 2)
+	require.Len(t, queries.ForTable("metadata_accessvmrecord"), 2)
+	require.Len(t, queries.ForTable("metadata_esstorage"), 2)
+	preload := len(queries.Entries)
+	queries.Entries = nil
+	for _, sp := range spaces {
+		require.NoError(t, p.PushSpaceTableIdsWithDigest(sp.BkTenantId, "bkci", sp.SpaceId, nil, ""))
+	}
+	require.Empty(t, queries.Entries)
+	t.Logf("%d BKCI projects, %d preload queries, no per-project SQL", len(spaces), preload)
+	full := f.Redis.HGetAll(cfg.SpaceToResultTableKey)
+	require.Len(t, full, len(spaces))
+	f.Server.FlushAll()
+	for _, i := range []int{0, 1, cfg.DefaultDBFilterSize, len(spaces) - 1} {
+		sp := spaces[i]
+		field := SpaceToResultTableRedisKey(sp.BkTenantId, "bkci", sp.SpaceId)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds(sp.BkTenantId, "bkci", sp.SpaceId, nil))
+		require.JSONEq(t, f.Redis.HGet(cfg.SpaceToResultTableKey, field), full[field])
+		if sp.BkTenantId == "other" {
+			require.Contains(t, full[field], "cpu.used")
+			require.NotContains(t, full[field], "vm.metric")
+			continue
+		}
+		var tables SpaceTableIdValues
+		require.NoError(t, json.Unmarshal([]byte(full[field]), &tables))
+		require.Contains(t, tables, "vm.metric")
+		require.Contains(t, tables, "logs.__default__")
+		for _, id := range []string{"unbound.metric", "system.bkci_fixture", "dbm_system.bkci_fixture", "cpu.used"} {
+			require.NotContains(t, tables, id)
+		}
+		routeJSON(t, fmt.Sprintf(`{"filters":[{"projectId":%q}]}`, sp.SpaceId), tables["devx_system.bkci_fixture"])
+		routeJSON(t, fmt.Sprintf(`{"filters":[{"devops_id":%q}]}`, sp.SpaceId), tables["perforce_system.bkci_fixture"])
+	}
+
+	// 全量预取后授权切换到另一数据源，定向刷新已写入的路由不能被旧快照覆盖。
+	field := SpaceToResultTableRedisKey("system", "bkci", "project1")
+	digests, err := f.Redis.HGetSHA1Hex(cfg.SpaceToResultTableKey, field)
+	require.NoError(t, err)
+	require.NoError(t, p.PreloadSpaceDependencies(spaces))
+	exec(`UPDATE metadata_spacedatasource SET bk_data_id=103
+		WHERE space_type_id='bkci' AND space_id='project1' AND from_authorization=1`)
+	require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkci", "project1", nil))
+	err = p.PushSpaceTableIdsWithDigest("system", "bkci", "project1", nil, digests[field])
+	require.ErrorIs(t, err, redis.ErrHashFieldVersionConflict)
+	current := f.Redis.HGet(cfg.SpaceToResultTableKey, field)
+	require.Contains(t, current, "dual.metric")
+	require.NotContains(t, current, "vm.metric")
+}
+
+func TestFullBKCIProjectFallback(t *testing.T) {
+	f := routefixture.New(t)
+	f.ResetOutput(t)
+	require.NoError(t, f.DB.Exec(`INSERT INTO metadata_space(id,space_type_id,space_id,bk_tenant_id) VALUES
+		(81,'bkci','first','system'),(82,'bkci','second','system'),(83,'bkci','cluster','system'),
+		(84,'bkci','biz','system'),(85,'bkci','standalone','system'),(86,'bkci','bcs-only','system'),
+		(87,'bkci','unbound-a','system'),(88,'bkci','unbound-b','system')`).Error)
+	require.NoError(t, f.DB.Exec(`INSERT INTO metadata_spacedatasource(space_type_id,space_id,bk_data_id,from_authorization) VALUES
+		('bkci','first',102,0),('bkci','second',102,1),('bkci','cluster',201,1),('bkci','standalone',103,0),
+		('bkci','unbound-a',19000,0),('bkci','unbound-b',19000,1)`).Error)
+	require.NoError(t, f.DB.Exec(`INSERT INTO metadata_spaceresource(space_type_id,space_id,resource_type,resource_id,dimension_values) VALUES
+		('bkci','biz','bkcc','1','[]'),
+		('bkci','bcs-only','bcs','bcs-only','[{"cluster_id":"BCS-single","cluster_type":"single","namespace":null}]')`).Error)
+	var spaces []space.Space
+	require.NoError(t, f.DB.Where("space_type_id = 'bkci' AND bk_tenant_id = 'system'").Find(&spaces).Error)
+	push := func(p *SpacePusher) map[string]string {
+		t.Helper()
+		f.Server.FlushAll()
+		for _, sp := range spaces {
+			require.NoError(t, p.PushSpaceTableIds("system", "bkci", sp.SpaceId, nil))
+		}
+		return f.Redis.HGetAll(cfg.SpaceToResultTableKey)
+	}
+	want := push(NewSpacePusher())
+	require.Contains(t, want["bkci__second"], "vm.metric")
+	require.NotContains(t, want["bkci__cluster"], "cluster.metric")
+	require.Contains(t, want["bkci__bcs-only"], "cluster.metric")
+	require.Contains(t, want["bkci__migration"], "migration.metric")
+	for _, failTable := range []string{"", "metadata_space AS sp", "metadata_accessvmrecord"} {
+		p := NewSpacePusher()
+		const hook = "test:fail_bkci_preload"
+		if failTable != "" {
+			f.DB.Callback().Query().Before("gorm:query").Register(hook, func(scope *gorm.Scope) {
+				if scope.TableName() == failTable {
+					scope.Err(errors.New("preload failed"))
+				}
+			})
+		}
+		err := p.PreloadSpaceDependencies(spaces)
+		if failTable != "" {
+			f.DB.Callback().Query().Remove(hook)
+		}
+		require.NoError(t, err)
+		if failTable != "" {
+			require.NotContains(t, p.bkciProjectTables, "bkci__second|system", failTable)
+		} else {
+			require.ElementsMatch(t, []string{
+				"bkci__first|system", "bkci__second|system", "bkci__cluster|system",
+				"bkci__empty|system", "bkci__unbound-a|system", "bkci__unbound-b|system",
+			}, routeKeys(p.bkciProjectTables))
+		}
+		got := push(p)
+		require.Len(t, got, len(want))
+		for field, value := range want {
+			require.JSONEq(t, value, got[field], "%s %s", field, failTable)
+		}
+	}
+}
+
+func TestPushSpaceTableIdsCASRetryPolicy(t *testing.T) {
+	// 验证 PushSpaceTableIds 的冲突重试边界：
+	// 1) 调用方携带外部预取值或已预加载依赖时，不得重取最新摘要并静默重试，防止用旧快照覆盖并发写入；
+	// 2) 无外部预取与预加载状态时，冲突后可安全重取摘要并重新查库组装。
+	injectConcurrentRedisUpdate := func(t *testing.T, f *routefixture.Fixture, extraTableID string, alsoInsertDB bool) *bool {
+		const hook = "test:push_space_table_ids_cas_conflict"
+		triggered := false
+		f.DB.Callback().Query().Before("gorm:query").Register(hook, func(scope *gorm.Scope) {
+			if scope.TableName() != "metadata_spacedatasource" || triggered {
+				return
+			}
+			triggered = true
+			f.DB.Callback().Query().Remove(hook)
+			if alsoInsertDB {
+				require.NoError(t, f.DB.Exec(
+					`INSERT INTO metadata_resulttable(table_id,bk_tenant_id,default_storage,is_enable,is_deleted,bk_biz_id)
+					 VALUES (?,'system','elasticsearch',1,0,1)`,
+					extraTableID,
+				).Error)
+			}
+			current := f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")
+			routes := make(map[string]any)
+			require.NoError(t, json.Unmarshal([]byte(current), &routes))
+			routes[extraTableID+".__default__"] = map[string]any{"filters": []any{}}
+			payload, err := json.Marshal(routes)
+			require.NoError(t, err)
+			require.NoError(t, f.Redis.HSet(cfg.SpaceToResultTableKey, "bkcc__1", string(payload)))
+		})
+		t.Cleanup(func() { f.DB.Callback().Query().Remove(hook) })
+		return &triggered
+	}
+
+	t.Run("prefetched_values_fail_fast_without_retry", func(t *testing.T) {
+		f := routefixture.New(t)
+		f.ResetOutput(t)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+
+		triggered := injectConcurrentRedisUpdate(t, f, "concurrent_prefetch_guard", false)
+		stalePrefetch := SpaceTableIdValues{"stale.prefetched": {"filters": []map[string]any{}}}
+		err := NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", stalePrefetch)
+		require.ErrorIs(t, err, redis.ErrHashFieldVersionConflict)
+		require.True(t, *triggered)
+
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &got))
+		require.Contains(t, got, "concurrent_prefetch_guard.__default__")
+		require.NotContains(t, got, "stale.prefetched")
+	})
+
+	t.Run("preloaded_pusher_fails_fast_without_retry", func(t *testing.T) {
+		f := routefixture.New(t)
+		f.ResetOutput(t)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+
+		var spaces []space.Space
+		require.NoError(t, f.DB.Find(&spaces).Error)
+		p := NewSpacePusher()
+		require.NoError(t, p.PreloadSpaceDependencies(spaces))
+
+		triggered := injectConcurrentRedisUpdate(t, f, "concurrent_preload_guard", true)
+		err := p.PushSpaceTableIds("system", "bkcc", "1", nil)
+		require.ErrorIs(t, err, redis.ErrHashFieldVersionConflict)
+		require.True(t, *triggered)
+
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &got))
+		require.Contains(t, got, "concurrent_preload_guard.__default__")
+	})
+
+	t.Run("clean_pusher_without_prefetch_retries_on_conflict", func(t *testing.T) {
+		f := routefixture.New(t)
+		f.ResetOutput(t)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+
+		triggered := injectConcurrentRedisUpdate(t, f, "concurrent_clean_retry", true)
+		require.NoError(t, NewSpacePusher().PushSpaceTableIds("system", "bkcc", "1", nil))
+		require.True(t, *triggered)
+
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(f.Redis.HGet(cfg.SpaceToResultTableKey, "bkcc__1")), &got))
+		require.Contains(t, got, "concurrent_clean_retry.__default__")
+	})
 }

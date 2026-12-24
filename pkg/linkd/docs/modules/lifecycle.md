@@ -30,10 +30,9 @@ Bulk update，只修改 `related_alert_ids` 和 `processing`。公共 Event 查�
 内存批次池允许同组多个批次在本进程并行执行，成功成员直接回报，失败项留在内存待办；每批只读取本批成员与固定关系摘要。
 组协调在内存汇总直接返回的批次结果，不以最早失败成员阻塞其他批次。
 组级进度只局部提交变化字段，成员批次不争用同一个 Relation/Decision CAS；解除完成后直接收尾。
-MySQL 单项快照 CAS 使用直接条件 UPDATE；控制面多项使用短 SQL 事务批读版本与 UPDATE JOIN，日志多行 INSERT；已形成的多行日志批直接提交，不重新进入单项自动收集器。MySQL 未启用 Recent Alert Cache，完成阶段不为空缓存动作等待执行名额。
 MergeChange/PolicyChange 确认保留版本条件，只清除相应字段，不重写业务版本、时间或完整载荷。
 批次诊断使用 `linkd.merge.batch.phase_duration`：`batch.*` 是每批墙钟，`member.*` 是并行成员的独立样本，不能相加；
-`http.*` 拆分客户端请求，`es.bulk_took` 记录 ES 返回值，`sql.*` 拆分短事务。
+`http.*` 拆分客户端请求，`es.bulk_took` 记录 ES 返回值。
 `linkd.merge.pool.waits` / `wait_duration` 是共享连接池累计值的 gauge，跨采样取差值，不重复相加。
 启用 debug 日志可获得每个实际成员批的起止及阶段耗时；容量测试保存这些记录，计算真实执行区间、峰值和有效批次并发，避免一秒状态轮询造成误判。
 详细故障边界与容量验收见[策略扩展方案第 12 节](../design/policy-runtime-scaling.md#12-cas-与底层批处理改造2026-10-16)。
@@ -112,7 +111,7 @@ Alert 事实源，也不会保存全部 active Alert。
 首次裁决先查 current 缓存；命中 active 时直接使用，命中 terminal 时视为“当前无 active”。
 重投读取当前策略和真实 Alert 状态重新判断，不再恢复 processing.plan。
 只有 current 缓存明确不存在时才查询 Elasticsearch；缓存错误、损坏或身份不一致均保留队首、释放 lease，并沿用 Signal 退避。
-ended 条目仍由缓存接口维护，但不是当前 Processor 的恢复入口。MySQL 后端不启用该缓存。
+ended 条目仍由缓存接口维护，但不是当前 Processor 的恢复入口。
 
 ## 2. 关键抽象
 
@@ -141,7 +140,7 @@ type Locker interface {
 
 Handler 只负责编排 Mailbox、lease 和 Processor，不包含 Alert 状态机。Handler 从 Repository 读取并校验
 Mailbox 队首 Event 后把同一 `StoredEvent` 快照交给 Processor；Processor 仅在并发冲突重裁决时重新读取，
-避免正常路径重复 realtime GET。Elasticsearch 与 MySQL 快照更新首次读取完整 Event，
+避免正常路径重复 realtime GET。Elasticsearch 快照更新首次读取完整 Event，
 丰富提交和最终结果提交复用写入返回的新快照；EventPlan 只保留在当前调用内，不持久化。
 快照不存入全局缓存，处理结束后由 Go GC 回收无引用对象。
 
@@ -203,7 +202,7 @@ rely_policy、时间及实际关系匹配；主恢复/关闭通过提示和定�
 warning 升级为 critical 若被屏蔽，保留 warning 的放行记录，解除后下一条 critical 仍能获得处置资格。
 来源恢复/关闭照常进入终态并清空屏蔽。
 
-控制面 `shield-check` 独立扫描 ES/MySQL 工作标记，每页 16 条、最多 4 路、单项 10 秒，循环间隔 5 秒。
+控制面 `shield-check` 独立扫描 Elasticsearch 工作标记，每页 16 条、最多 4 路、单项 10 秒，循环间隔 5 秒。
 它复用来源 Hook、租户检查及 fingerprint lease；检查失败保留关系/待输出意图，不能把读取失败当作条件不匹配。
 解除或换绑先 CAS 保存状态及 `policy_change`，再尝试状态输出、写稳定流水，最后仅清除意图。无新 Event 时不会设置 admission 或进入合并。
 
@@ -218,7 +217,7 @@ action Hook，下一条触发 Event 再判断。多父共享成员时保留其�
 建立、解除和恢复均保存稳定的 merge_change 意图，纯元数据清理不再次推进 UpdateAt。Worker 已装配合并
 入窗与确认；独立控制面的 merge-judge/merge-decisions/merge-relations 分别负责窗口、持久化步骤与终态，
 merge-batches 在内存拆批，按空闲名额启动 goroutine，收齐直接返回的结果即推进关系和父准入。
-不跨进程分发，也不在 Redis/ES/MySQL 保存批次待办或逐批进度；重启从持久关系重建，允许幂等重放。
+不跨进程分发，也不在 Redis/ES 保存批次待办或逐批进度；重启从持久关系重建，允许幂等重放。
 反向引用使用固定身份幂等批写，无写后读回；成员 Alert 与组级关系保持原 CAS，冻结快照保留首次值。
 合并主只经过内置来源自己的 Lifecycle，不再入窗；关系未就绪时仍阻止处置。
 

@@ -28,6 +28,7 @@ const (
 
 // Params
 type Params struct {
+	// TsDBMap 仅供 field_map 在迁移期指定存储，当前及历史路由均禁止提供 physical_tables。time_series 忽略此字段，其他元数据查询接口收到此字段时返回 400。
 	TsDBMap    map[string]structured.TsDBs `json:"tsdb_map,omitempty"`
 	DataSource string                      `json:"data_source"`
 	TableID    structured.TableID          `json:"table_id"`

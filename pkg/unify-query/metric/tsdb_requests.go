@@ -18,7 +18,25 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 )
+
+var bkbaseQueryUserAuth = promauto.NewCounterVec(prometheus.CounterOpts{
+	Namespace: "unify_query",
+	Name:      "bkbase_query_user_auth_total",
+	Help:      "Successful BKBase user authentication constructions by account source.",
+}, []string{"source"})
+
+// BKBaseQueryUserSelected records a successful account selection once per user
+// authentication construction. Its label never receives a username or tenant.
+func BKBaseQueryUserSelected(ctx context.Context, caller bool) {
+	source := "legacy"
+	if caller {
+		source = "caller"
+	}
+	counterAdd(ctx, bkbaseQueryUserAuth.WithLabelValues(source), 1)
+	trace.SpanFromContext(ctx).Set("bkbase-query-user-source", source)
+}
 
 // 存储请求的结果，封闭集合，分法与 request_outcomes_total 对齐。
 const (
@@ -27,7 +45,7 @@ const (
 	TsDBOutcomeRejected = "rejected"
 	TsDBOutcomeTimeout  = "timeout"
 	TsDBOutcomeCanceled = "canceled"
-	// TsDBOutcomeBodyError 是后端以 2xx 答复、在应答体里报的失败，业务码还没有分类。
+	// TsDBOutcomeBodyError 是后端以 2xx 答复、在应答体里报的失败，不论业务码是什么含义。
 	TsDBOutcomeBodyError = "body_error"
 )
 
@@ -52,7 +70,7 @@ var tsdbRequestsTotal = promauto.NewCounterVec(
 			"success; error (the backend answered 5xx, 429, 401 or 403, or the transport failed); " +
 			"rejected (any other failure, mostly the backend refusing the query with another 4xx); " +
 			"timeout (the deadline passed); canceled (the request was canceled before the backend answered); " +
-			"body_error (the backend answered 2xx and reported a failure in the response body, its code not yet classified).",
+			"body_error (the backend answered 2xx and reported a failure in the response body, whatever its code).",
 	},
 	[]string{"tsdb_type", "outcome"},
 )

@@ -9,94 +9,26 @@
 
 package gse
 
-import (
-	"log"
-	"net"
-	"time"
-)
-
 const (
-	// defaultGsePath : default gse ipc path
+	// defaultGSEPath : default gse ipc path
 	defaultGSEPath = "127.0.0.1:47000"
-	tcpType        = "tcp"
+	tcpType        = "tcp4"
 )
 
-// GseWindowsConnection : gse socket struct on Linux
+// GseWindowsConnection : gse socket struct on Windows
 type GseWindowsConnection struct {
-	conn         *net.TCPConn
-	host         string
-	netType      string
-	agentInfo    AgentInfo
-	writeTimeout time.Duration
-	readTimeout  time.Duration
+	lockedConnHolder
+	agentInfo AgentInfo
 }
 
 // NewGseConnection : create a gse client
 // host set to default gse ipc path, different from linux and windows
 func NewGseConnection() *GseWindowsConnection {
-	conn := GseWindowsConnection{
-		host:    defaultGSEPath,
-		netType: tcpType,
+	return &GseWindowsConnection{
+		lockedConnHolder: lockedConnHolder{
+			host:        defaultGSEPath,
+			netType:     tcpType,
+			dialTimeout: defaultDialTimeout,
+		},
 	}
-	return &conn
-}
-
-// Dial : connect to gse agent
-func (c *GseWindowsConnection) Dial() error {
-	tcpAddr, err := net.ResolveTCPAddr("tcp4", c.host)
-	if err != nil {
-		log.Println("Err: ResolveTCPAddr error")
-		return err
-	}
-	conn, err := net.DialTCP(c.netType, nil, tcpAddr)
-	if err != nil {
-		log.Println("Err: DialTCP error")
-	} else {
-		c.conn = conn
-	}
-	return err
-}
-
-// Close : release resources
-func (c *GseWindowsConnection) Close() error {
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.Close()
-}
-
-func (c *GseWindowsConnection) SetTimeoutTime(r time.Duration, w time.Duration) {
-	c.readTimeout = r
-	c.writeTimeout = w
-}
-
-func (c *GseWindowsConnection) Write(b []byte) (int, error) {
-	if c.conn == nil {
-		return 0, errNoConnection
-	}
-	if c.writeTimeout > 0 {
-		err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
-		if err != nil {
-			return 0, err
-		}
-	}
-	return c.conn.Write(b)
-}
-
-func (c *GseWindowsConnection) Read(b []byte) (int, error) {
-	if c.conn == nil {
-		return 0, errNoConnection
-	}
-	if c.readTimeout > 0 {
-		err := c.conn.SetReadDeadline(time.Now().Add(c.readTimeout))
-		if err != nil {
-			return 0, err
-		}
-	}
-	return c.conn.Read(b)
-}
-
-// SetHost : set agent host
-func (c *GseWindowsConnection) SetHost(host string) {
-	c.host = host
 }

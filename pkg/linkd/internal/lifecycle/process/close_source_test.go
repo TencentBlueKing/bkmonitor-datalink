@@ -78,7 +78,7 @@ func TestCloseAlertSourceAvailability(t *testing.T) {
 			client := redis.NewClient(&redis.Options{Addr: "unused.invalid:1", ContextTimeoutEnabled: true})
 			t.Cleanup(func() { _ = client.Close() })
 			client.AddHook(&manualRedisHook{})
-			shared := &AlertProcessorResources{repository: &storeassembly.Runtime{Repository: repo, Backend: config.RepositoryTypeMySQL}, client: client, cleanup: closeSourceCleanup{}, hooks: map[controlHookKey]*controlHooks{}, latest: map[string]controlHookKey{}}
+			shared := &AlertProcessorResources{repository: &storeassembly.Runtime{Repository: repo}, client: client, cleanup: closeSourceCleanup{}, hooks: map[controlHookKey]*controlHooks{}, latest: map[string]controlHookKey{}}
 			sources := &closeSourceFixture{record: eventsource.Record{ID: a.EventSourceID, Published: tc.published, Deleted: tc.deleted}, tenant: tc.tenant, missing: tc.missing}
 			cfg := config.Config{Storage: &config.StorageConfig{Redis: &config.RedisConfig{}}, Lifecycle: &config.LifecycleConfig{}}
 			cfg.Blueking.EnableMultiTenantMode = tc.multiTenant

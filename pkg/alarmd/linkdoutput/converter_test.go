@@ -687,8 +687,8 @@ func TestAnEventWritesTheGroupingOfItsOwnSeries(t *testing.T) {
 	}
 }
 
-// A decision over several values has no single observed value; none is
-// written rather than one picked.
+// A decision of one query over several values has no single observed value;
+// none is written rather than one picked.
 func TestSeveralObservedValuesWriteNoValue(t *testing.T) {
 	message := convert(t, decision(func(e *contract.TriggerEventV1) {
 		e.Observed.Values["other"] = json.RawMessage(`1`)
@@ -696,6 +696,55 @@ func TestSeveralObservedValuesWriteNoValue(t *testing.T) {
 	assertAbsent(t, message, "values")
 	if !strings.Contains(string(message["content"]), "other=1%") {
 		t.Fatalf("content = %s, want every value stated", message["content"])
+	}
+}
+
+// An item detected over several inputs writes each input's own value under
+// its reference, as the record carried it, and none under "value" (015 F1
+// section 7): a reader comparing one value with every input's threshold finds
+// none and words the decision from the content. An input whose value is not a
+// finite number, or one referenced as "value", is left out - its value is in
+// the content - and with none left nothing is written. No extra_data.unit:
+// one unit would describe a single value.
+func TestAnItemDetectedOverSeveralInputsWritesEachInputsValueByReference(t *testing.T) {
+	byInput := func(values map[string]string) map[string]json.RawMessage {
+		return convert(t, decision(func(e *contract.TriggerEventV1) {
+			e.ObservedByInput = true
+			e.Observed = contract.TriggerObservedV1{Values: map[string]json.RawMessage{}, Unit: "%"}
+			for ref, value := range values {
+				e.Observed.Values[ref] = json.RawMessage(value)
+			}
+		}))
+	}
+	message := byInput(map[string]string{"cpu": "95.2", "mem": "9007199254740993"})
+	if got, want := string(message["values"]), `{"cpu":95.2,"mem":9007199254740993}`; got != want {
+		t.Fatalf("values = %s, want %s", got, want)
+	}
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(message["extra_data"], &extra); err != nil {
+		t.Fatal(err)
+	}
+	assertAbsent(t, extra, "unit")
+	message = byInput(map[string]string{"cpu": "95.2", "mem": `"86.1"`, "rss": "1e999", "value": "1"})
+	if got, want := string(message["values"]), `{"cpu":95.2}`; got != want {
+		t.Fatalf("values = %s, want %s", got, want)
+	}
+	assertAbsent(t, byInput(map[string]string{"mem": `"86.1"`, "value": "1"}), "values")
+}
+
+// An input whose value is not a finite number is left out of values and the
+// event is still written with the other inputs: NaN and the infinities as a
+// query writes them in text, as bare tokens, and numbers past float64.
+func TestAnInputWhoseValueIsNotFiniteIsLeftOut(t *testing.T) {
+	for _, value := range []string{`"NaN"`, `"+Inf"`, `"-Inf"`, `NaN`, `Infinity`, `-Infinity`, `1e999`, `-1e999`} {
+		message := convert(t, decision(func(e *contract.TriggerEventV1) {
+			e.ObservedByInput = true
+			e.Observed = contract.TriggerObservedV1{Values: map[string]json.RawMessage{
+				"cpu": json.RawMessage(`95.2`), "mem": json.RawMessage(value)}}
+		}))
+		if got, want := string(message["values"]), `{"cpu":95.2}`; got != want {
+			t.Fatalf("mem %s: values = %s, want %s", value, got, want)
+		}
 	}
 }
 

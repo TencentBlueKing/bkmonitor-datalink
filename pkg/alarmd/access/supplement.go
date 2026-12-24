@@ -61,6 +61,34 @@ func KeptReadOf(ctx context.Context) (KeptRead, bool) {
 // series admission of every Plan's target. The admission and series-pulled
 // counters are not fed: they count what the Slots of this process read, and
 // a replay reads nothing.
+// PlannedExecution is the header a Slot frozen as contract is executed
+// under and the physical queries it plans, each with requirements: what the
+// lookback reads a Slot its previous owner handed over again by (014 B4
+// H1) - the queries that Slot's supplement then plans and finds kept, and
+// the Plans whose stable segments say which series it keeps.
+func (source *Source) PlannedExecution(ctx context.Context, contract execution.FrozenExecutionContractRef) (
+	execution.InternalExecutionHeader, []execution.PhysicalQuerySpec, error) {
+	if source == nil {
+		return execution.InternalExecutionHeader{}, nil, errors.New("alarmd access: initialized source is required")
+	}
+	frozen, err := source.plans.ResolveFrozenPlan(ctx, contract)
+	if err != nil {
+		return execution.InternalExecutionHeader{}, nil, fmt.Errorf("alarmd access: resolve frozen plan: %w", err)
+	}
+	frozen.Skips = source.planSkips(ctx, contract, frozen, false)
+	prepared, err := prepare(contract, frozen, source.config.MinReadyDelay, false, source.config.LiveReserve)
+	if err != nil {
+		return execution.InternalExecutionHeader{}, nil, err
+	}
+	var specs []execution.PhysicalQuerySpec
+	for _, query := range prepared.Queries {
+		if len(query.Requirements) != 0 {
+			specs = append(specs, query.Spec)
+		}
+	}
+	return prepared.Header, specs, nil
+}
+
 func (source *Source) executeSupplement(
 	ctx context.Context,
 	request execution.QueryExecutionRequest,
@@ -74,6 +102,10 @@ func (source *Source) executeSupplement(
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, fmt.Errorf("alarmd access: resolve frozen plan: %w", err)
 	}
+	// The Plans the Slot's read skipped for a table's salt switchover are skipped here too: a late series of one is not
+	// evaluated at the Slot's time on a read reaching across the switchover (016 section 5.7). The Slot's attempt
+	// counted the decision; this takes it uncounted.
+	frozen.Skips = source.planSkips(ctx, request.Contract, frozen, false)
 	prepared, err := prepare(request.Contract, frozen, source.config.MinReadyDelay, false, source.config.LiveReserve)
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, err

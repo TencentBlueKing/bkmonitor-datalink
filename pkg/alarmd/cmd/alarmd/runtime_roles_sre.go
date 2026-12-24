@@ -17,6 +17,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/obchannel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/feed"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/node"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/pod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/redact"
@@ -61,9 +62,40 @@ func channelSREOperations(cfg config.Config, binding ChannelBinding, client redi
 	binding.SREAudit = auditWithReceipts(binding.SREAudit, receipts)
 	rollouts, rolloutReason, stopRollouts := channelRollouts(cfg, binding, client)
 	nodes, nodeReason, stopNodes := channelNodes(cfg, binding, client)
+	feeds, feedReason := channelFeed(cfg, binding, client)
+	feedEvents := channelFeedEvents(cfg, feeds)
 	ops := obchannel.SREOperations(obchannel.SREOptions{Nodes: nodes, NodeReason: nodeReason, Pods: pods, Queries: queries, Scrubber: redact.New(secrets...), PodReason: podReason,
-		Rollouts: rollouts, RolloutReason: rolloutReason, Audit: binding.SREAudit, Receipts: receipts, ReceiptsReason: receiptsReason})
+		Rollouts: rollouts, RolloutReason: rolloutReason, Audit: binding.SREAudit, Receipts: receipts, ReceiptsReason: receiptsReason,
+		Feed: feeds, FeedReason: feedReason, FeedEvents: feedEvents})
 	return ops, func() { stopNodes(); stopRollouts(); queries.Close() }, nil
+}
+
+// channelFeed is the feed provider on the cluster the deployment states
+// (sre.feed.kafka), its registry in the runtime store under the channel's
+// prefix. None is stated on a deployment other than a test one: the feed
+// operations then say feed_unconfigured.
+func channelFeed(cfg config.Config, binding ChannelBinding, client redis.UniversalClient) (*feed.Provider, string) {
+	if !cfg.SRE.Feed.Configured() {
+		return nil, ""
+	}
+	if client == nil {
+		return nil, "feed_unavailable: the channel has no runtime store connection for the registry"
+	}
+	provider, err := feed.New(feed.Options{Cluster: realtimeCluster("feed", cfg.SRE.Feed.Kafka), Store: client, KeyPrefix: sreKeyPrefix(cfg, binding)})
+	if err != nil {
+		return nil, "feed_unavailable: " + err.Error()
+	}
+	return provider, ""
+}
+
+// channelFeedEvents is where feed.events reads alarmd's events: the event
+// brokers and the topic the trigger events are written to. Offered only where
+// the feed is.
+func channelFeedEvents(cfg config.Config, feeds *feed.Provider) *feed.EventSource {
+	if feeds == nil || len(cfg.Kafka.Brokers) == 0 {
+		return nil
+	}
+	return &feed.EventSource{Brokers: append([]string(nil), cfg.Kafka.Brokers...), Topic: cfg.Kafka.TriggerEvent.Topic, ClientID: "alarmd-feed-events"}
 }
 
 // sreFingerprintKey is the deployment's fingerprint key: made once, by the
@@ -221,6 +253,9 @@ func sreDeploymentSecrets(cfg config.Config) []string {
 	// timeouts are taken from the runtime Redis.
 	if cache := cfg.Kafka.LegacyAdapter.PodCache; cache != nil {
 		values = append(values, cache.Connection.Password, cache.Connection.SentinelPassword)
+	}
+	if cluster := cfg.SRE.Feed.Kafka; cluster != nil {
+		values = append(values, cluster.Password)
 	}
 	return values
 }

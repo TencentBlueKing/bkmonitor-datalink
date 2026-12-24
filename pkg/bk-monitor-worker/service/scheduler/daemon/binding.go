@@ -33,11 +33,18 @@ type WorkerBinding struct {
 }
 
 type Binding struct {
+	scope       string
 	redisClient redis.UniversalClient
 }
 
+func (b *Binding) taskBindingKey() string { return b.scope + common.DaemonBindingTask() }
+
+func (b *Binding) workerBindingKey(workerID string) string {
+	return b.scope + common.DaemonBindingWorker(workerID)
+}
+
 func (b *Binding) addTask(t task.SerializerTask) {
-	workerId, err := computeWorkerId(t)
+	workerId, err := b.computeWorkerId(t)
 	if err != nil {
 		logger.Errorf("handle add task failed. error: %s", err)
 		return
@@ -58,7 +65,7 @@ func (b *Binding) addTask(t task.SerializerTask) {
 }
 
 func (b *Binding) addTaskWithUniId(taskUniId string, t task.SerializerTask) {
-	workerId, err := computeWorkerId(t)
+	workerId, err := b.computeWorkerId(t)
 	if err != nil {
 		logger.Errorf("handle add task failed. error: %s", err)
 		return
@@ -96,7 +103,7 @@ func (b *Binding) addBinding(taskBinding TaskBinding, workerBinding WorkerBindin
 	if err != nil {
 		return fmt.Errorf(
 			"error obtaining field: %s from hash: %s. error: %s",
-			taskBinding.UniId, common.DaemonBindingTask(), err,
+			taskBinding.UniId, b.taskBindingKey(), err,
 		)
 	}
 	if existsWorkerInfoStr != "" {
@@ -105,13 +112,13 @@ func (b *Binding) addBinding(taskBinding TaskBinding, workerBinding WorkerBindin
 	}
 
 	workerBindingBytes, _ := jsonx.Marshal(workerBinding)
-	if err = b.redisClient.HSet(ctx, common.DaemonBindingTask(), taskBinding.UniId, workerBindingBytes).Err(); err != nil {
+	if err = b.redisClient.HSet(ctx, b.taskBindingKey(), taskBinding.UniId, workerBindingBytes).Err(); err != nil {
 		return fmt.Errorf("failed to add a task binding, error: %s", err)
 	}
 
 	taskBindingBytes, _ := jsonx.Marshal(taskBinding)
 	if err = b.redisClient.HSet(
-		ctx, common.DaemonBindingWorker(workerBinding.WorkerId),
+		ctx, b.workerBindingKey(workerBinding.WorkerId),
 		taskBinding.UniId, taskBindingBytes,
 	).Err(); err != nil {
 		return fmt.Errorf("failed to add a worker binding, error: %s", err)
@@ -145,17 +152,17 @@ func (b *Binding) deleteBinding(taskUniId string) error {
 		)
 	}
 
-	if err = b.redisClient.HDel(ctx, common.DaemonBindingTask(), taskUniId).Err(); err != nil {
+	if err = b.redisClient.HDel(ctx, b.taskBindingKey(), taskUniId).Err(); err != nil {
 		return fmt.Errorf(
 			"failed to delete field: %s from task binding: %s. error: %s",
-			taskUniId, common.DaemonBindingTask(), err,
+			taskUniId, b.taskBindingKey(), err,
 		)
 	}
 
-	if err = b.redisClient.HDel(ctx, common.DaemonBindingWorker(workerBinding.WorkerId), taskUniId).Err(); err != nil {
+	if err = b.redisClient.HDel(ctx, b.workerBindingKey(workerBinding.WorkerId), taskUniId).Err(); err != nil {
 		return fmt.Errorf(
 			"failed to delete worker binding(%s <----> %s) on field: %s, error: %s",
-			taskUniId, workerBinding.WorkerId, common.DaemonBindingWorker(workerBinding.WorkerId), err,
+			taskUniId, workerBinding.WorkerId, b.workerBindingKey(workerBinding.WorkerId), err,
 		)
 	}
 
@@ -163,7 +170,7 @@ func (b *Binding) deleteBinding(taskUniId string) error {
 	return nil
 }
 
-func (b *Binding) deleteWorkerBinding(workerId string) error {
+func (b *Binding) deleteWorkerBinding(workerId string, desired map[string]task.SerializerTask) error {
 	ctx := context.Background()
 	bindingTaskHash, err := b.listTasksByWorker(ctx, workerId)
 	if err != nil {
@@ -181,22 +188,27 @@ func (b *Binding) deleteWorkerBinding(workerId string) error {
 		}
 		bindingTasks = append(bindingTasks, taskBinding)
 
-		err = b.redisClient.HDel(ctx, common.DaemonBindingTask(), taskBinding.UniId).Err()
+		err = b.redisClient.HDel(ctx, b.taskBindingKey(), taskBinding.UniId).Err()
 		if err != nil {
-			logger.Errorf("failed to delete filed: %s of task binding key: %s", taskBinding.UniId, common.DaemonBindingTask())
+			logger.Errorf("failed to delete filed: %s of task binding key: %s", taskBinding.UniId, b.taskBindingKey())
 			continue
 		}
-		logger.Infof("[BINDING DELETE] delete field: %s of hash: %s", taskBinding.UniId, common.DaemonBindingTask())
+		logger.Infof("[BINDING DELETE] delete field: %s of hash: %s", taskBinding.UniId, b.taskBindingKey())
 	}
 
-	err = b.redisClient.Del(ctx, common.DaemonBindingWorker(workerId)).Err()
+	err = b.redisClient.Del(ctx, b.workerBindingKey(workerId)).Err()
 	if err != nil {
-		return fmt.Errorf("failed to delete worker binding key: %s. error: %s", common.DaemonBindingWorker(workerId), err)
+		return fmt.Errorf("failed to delete worker binding key: %s. error: %s", b.workerBindingKey(workerId), err)
 	}
 
-	logger.Infof("[BINDING DELETE] delete worker binding key: %s", common.DaemonBindingWorker(workerId))
+	logger.Infof("[BINDING DELETE] delete worker binding key: %s", b.workerBindingKey(workerId))
 	for _, taskBinding := range bindingTasks {
-		b.addTask(taskBinding.SerializerTask)
+		if desired == nil {
+			b.addTask(taskBinding.SerializerTask)
+		} else if current, ok := desired[taskBinding.UniId]; ok {
+			// Registration can shrink while its former worker is offline.
+			b.addTask(current)
+		}
 	}
 
 	return nil
@@ -220,7 +232,7 @@ func (b *Binding) toTaskBinding(taskStr string) (*TaskBinding, error) {
 }
 
 func (b *Binding) listTasksByWorker(ctx context.Context, workerId string) (map[string]string, error) {
-	tasks, err := b.redisClient.HGetAll(ctx, common.DaemonBindingWorker(workerId)).Result()
+	tasks, err := b.redisClient.HGetAll(ctx, b.workerBindingKey(workerId)).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -228,14 +240,14 @@ func (b *Binding) listTasksByWorker(ctx context.Context, workerId string) (map[s
 }
 
 func (b *Binding) getWorkerByTask(ctx context.Context, taskUniId string) (string, error) {
-	exist, err := b.redisClient.HExists(ctx, common.DaemonBindingTask(), taskUniId).Result()
+	exist, err := b.redisClient.HExists(ctx, b.taskBindingKey(), taskUniId).Result()
 	if err != nil {
-		return "", fmt.Errorf("error obtaining field: %s from %s", taskUniId, common.DaemonBindingTask())
+		return "", fmt.Errorf("error obtaining field: %s from %s", taskUniId, b.taskBindingKey())
 	}
 	if exist {
-		existsWorkerInfoStr, err := b.redisClient.HGet(ctx, common.DaemonBindingTask(), taskUniId).Result()
+		existsWorkerInfoStr, err := b.redisClient.HGet(ctx, b.taskBindingKey(), taskUniId).Result()
 		if err != nil {
-			return "", fmt.Errorf("error obtaining field: %s from %s", taskUniId, common.DaemonBindingTask())
+			return "", fmt.Errorf("error obtaining field: %s from %s", taskUniId, b.taskBindingKey())
 		}
 		return existsWorkerInfoStr, nil
 	}
@@ -270,7 +282,7 @@ func (b *Binding) GetBindingWorkerIdByTaskUniId(taskUniId string) (string, error
 
 // IsWorkerAlive Determine whether worker is alive or not.
 func (b *Binding) IsWorkerAlive(workerId, queue string) (bool, error) {
-	aliveKey := common.WorkerKey(queue, workerId)
+	aliveKey := b.scope + common.WorkerKey(queue, workerId)
 	r, err := b.redisClient.Exists(context.Background(), aliveKey).Result()
 	if err != nil {
 		return false, err
@@ -290,4 +302,18 @@ func GetBinding() *Binding {
 	})
 
 	return bindingInstance
+}
+
+func FTACleanBinding() *Binding {
+	return &Binding{scope: common.FTACleanScope, redisClient: rdb.GetRDB().Client()}
+}
+
+// Reload a registered fixed shard without putting its ID on the legacy controller channel.
+func (b *Binding) Reload(t task.SerializerTask) error {
+	id := ComputeTaskUniId(t)
+	workerID, err := b.GetBindingWorkerIdByTaskUniId(id)
+	if err != nil || workerID == "" {
+		return err
+	} // an unassigned shard starts on the next scheduling pass
+	return b.addReloadExecuteRequest(id, t, workerID)
 }

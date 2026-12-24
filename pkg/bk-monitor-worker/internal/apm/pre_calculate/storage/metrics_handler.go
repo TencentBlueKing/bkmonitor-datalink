@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/prometheus/prompb"
 	"go.uber.org/zap"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/apm/pre_calculate/core"
@@ -41,13 +42,22 @@ type MetricConfigOption func(options *MetricConfigOptions)
 
 type MetricConfigOptions struct {
 	relationMetricMemDuration time.Duration
+	relationMetricInterval    time.Duration
 	flowMetricMemDuration     time.Duration
 	flowMetricBuckets         []float64
 }
 
+// MetricRelationMemDuration how long a relation is kept after it was last observed.
 func MetricRelationMemDuration(m time.Duration) MetricConfigOption {
 	return func(options *MetricConfigOptions) {
 		options.relationMetricMemDuration = m
+	}
+}
+
+// MetricRelationInterval how often the alive relations are written.
+func MetricRelationInterval(m time.Duration) MetricConfigOption {
+	return func(options *MetricConfigOptions) {
+		options.relationMetricInterval = m
 	}
 }
 
@@ -69,23 +79,27 @@ func MetricFlowBuckets(b []float64) MetricConfigOption {
 	}
 }
 
+// metricsWriter writes collected metrics to the remote storage.
+type metricsWriter interface {
+	WriteBatch(ctx context.Context, token string, writeReq prompb.WriteRequest) error
+}
+
 type MetricDimensionsHandler struct {
 	dataId string
 
-	ctx context.Context
-	mu  sync.Mutex
+	ctx       context.Context
+	closeOnce sync.Once
 
 	relationMetricDimensions *relationMetricsCollector
 	flowMetricCollector      *flowMetricsCollector
 
-	promClient *remote.PrometheusWriter
+	promClient metricsWriter
 	logger     monitorLogger.Logger
 }
 
+// Add hands the data to its collector. Collectors guard their own state,
+// so Add never waits for a remote write.
 func (m *MetricDimensionsHandler) Add(data PrometheusStorageData) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	switch data.Kind {
 	case PromRelationMetric:
 		m.relationMetricDimensions.Observe(data.Value)
@@ -96,10 +110,8 @@ func (m *MetricDimensionsHandler) Add(data PrometheusStorageData) {
 	}
 }
 
+// cleanUpAndReport collects c and writes the result. The remote write holds no lock that Add needs.
 func (m *MetricDimensionsHandler) cleanUpAndReport(c MetricCollector) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	writeReq := c.Collect()
 	metrics.RecordApmPreCalcOperateStorageCount(m.dataId, metrics.StoragePrometheus, metrics.OperateSave)
 	metrics.RecordApmPreCalcSaveStorageTotal(m.dataId, metrics.StoragePrometheus, len(writeReq.Timeseries))
@@ -110,8 +122,8 @@ func (m *MetricDimensionsHandler) cleanUpAndReport(c MetricCollector) {
 }
 
 func (m *MetricDimensionsHandler) LoopCollect(c MetricCollector) {
-	ticker := time.NewTicker(c.Ttl())
-	m.logger.Infof("[MetricReport] start loop, listen for metrics, interval: %s", c.Ttl())
+	ticker := time.NewTicker(c.Interval())
+	m.logger.Infof("[MetricReport] start loop, listen for metrics, interval: %s, ttl: %s", c.Interval(), c.Ttl())
 
 	for {
 		select {
@@ -125,9 +137,14 @@ func (m *MetricDimensionsHandler) LoopCollect(c MetricCollector) {
 	}
 }
 
+// Close writes every alive relation and the pending flow metrics once.
+// It may be called by several storage workers; only the first call writes.
 func (m *MetricDimensionsHandler) Close() {
-	m.cleanUpAndReport(m.relationMetricDimensions)
-	m.cleanUpAndReport(m.flowMetricCollector)
+	m.closeOnce.Do(func() {
+		m.cleanUpAndReport(m.relationMetricDimensions)
+		m.cleanUpAndReport(m.flowMetricCollector)
+		m.relationMetricDimensions.reset()
+	})
 }
 
 func NewMetricDimensionHandler(
@@ -137,23 +154,37 @@ func NewMetricDimensionHandler(
 	config remote.PrometheusWriterOptions,
 	metricsConfig MetricConfigOptions,
 ) *MetricDimensionsHandler {
+	h := newMetricDimensionHandler(
+		ctx, dataId, remote.NewPrometheusWriterClient(baseInfo.Token, config.Url, config.Headers), metricsConfig,
+	)
 	monitorLogger.Infof(
 		"[MetricDimension] \ncreate metric handler\n====\n"+
 			"dataId(%s) appKey(%+v) \n"+
-			"flowMetricDuration: %s \nflowMetricBucket: %v \nrelationMetricDuration: %s \n====\n",
+			"flowMetricDuration: %s \nflowMetricBucket: %v \nrelationMetricDuration: %s \nrelationMetricInterval: %s \n====\n",
 		dataId, baseInfo.AppKey(),
-		metricsConfig.flowMetricMemDuration, metricsConfig.flowMetricBuckets, metricsConfig.relationMetricMemDuration,
+		metricsConfig.flowMetricMemDuration, metricsConfig.flowMetricBuckets,
+		h.relationMetricDimensions.Ttl(), h.relationMetricDimensions.Interval(),
 	)
 
-	h := &MetricDimensionsHandler{
-		dataId:                   dataId,
-		promClient:               remote.NewPrometheusWriterClient(baseInfo.Token, config.Url, config.Headers),
-		relationMetricDimensions: newRelationMetricCollector(metricsConfig.relationMetricMemDuration),
-		flowMetricCollector:      newFlowMetricCollector(metricsConfig.flowMetricBuckets, metricsConfig.flowMetricMemDuration),
-		ctx:                      ctx,
-		logger:                   monitorLogger.With(zap.String("name", "metricHandler"), zap.String("dataId", dataId)),
-	}
 	go h.LoopCollect(h.relationMetricDimensions)
 	go h.LoopCollect(h.flowMetricCollector)
 	return h
+}
+
+func newMetricDimensionHandler(
+	ctx context.Context,
+	dataId string,
+	writer metricsWriter,
+	metricsConfig MetricConfigOptions,
+) *MetricDimensionsHandler {
+	return &MetricDimensionsHandler{
+		dataId:     dataId,
+		promClient: writer,
+		relationMetricDimensions: newRelationMetricCollector(
+			dataId, metricsConfig.relationMetricMemDuration, metricsConfig.relationMetricInterval,
+		),
+		flowMetricCollector: newFlowMetricCollector(metricsConfig.flowMetricBuckets, metricsConfig.flowMetricMemDuration),
+		ctx:                 ctx,
+		logger:              monitorLogger.With(zap.String("name", "metricHandler"), zap.String("dataId", dataId)),
+	}
 }

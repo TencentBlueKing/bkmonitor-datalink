@@ -12,6 +12,8 @@ package storage
 import (
 	"errors"
 	"time"
+
+	"github.com/elastic/beats/libbeat/logp"
 )
 
 var (
@@ -73,13 +75,20 @@ func SetFlushInterval(interval time.Duration) {
 	_storage.SetFlushInterval(interval)
 }
 
+// CloseWithError closes the package level storage and returns any flush/close error.
+func CloseWithError() error {
+	if _storage == nil {
+		return nil
+	}
+	return _storage.Close()
+}
+
 // Close closes the package level storage. It is safe to call before Init
 // succeeded, so partial initialization cleanup paths do not panic.
 func Close() {
-	if _storage == nil {
-		return
+	if err := CloseWithError(); err != nil {
+		logp.Err("storage close failed: %v", err)
 	}
-	_storage.Close()
 }
 
 // Destroy remove files

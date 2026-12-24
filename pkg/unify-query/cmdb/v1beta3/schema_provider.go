@@ -39,6 +39,20 @@ type ResourceFieldTypeProvider interface {
 	GetResourceFieldType(namespace string, resourceType ResourceType, field string) string
 }
 
+// ResourceFieldExcludeValuesProvider is an optional SchemaProvider extension: per field of a resource, the values
+// that mean the field is missing (relation.FieldDefinition.ExcludeValues). Relation queries exclude them, so such
+// rows form no node. Providers without it exclude nothing.
+type ResourceFieldExcludeValuesProvider interface {
+	GetResourceFieldExcludeValues(namespace string, resourceType ResourceType) map[string][]string
+}
+
+// ResourceSourceInferenceProvider is an optional SchemaProvider extension: resources that are never inferred from
+// source_info when the source type is omitted (relation.ResourceDefinition.SkipSourceInference); callers name them.
+// Providers without it infer every resource.
+type ResourceSourceInferenceProvider interface {
+	SkipsSourceInference(namespace string, resourceType ResourceType) bool
+}
+
 // SchemaProviderValidator lets adapters surface backend failures that the
 // legacy, slice-only SchemaProvider interface cannot represent.
 type SchemaProviderValidator interface {
@@ -119,6 +133,25 @@ func relationSchemaSnapshot() (metric.RelationSchemaSnapshot, bool) {
 
 var defaultResourceFieldTypes = buildDefaultResourceFieldTypes()
 
+var defaultResourceFieldExcludeValues = buildDefaultResourceFieldExcludeValues()
+
+func buildDefaultResourceFieldExcludeValues() map[ResourceType]map[string][]string {
+	result := make(map[ResourceType]map[string][]string)
+	for _, definition := range relation.DefaultResourceDefinitions() {
+		resourceType := ResourceType(definition.Name)
+		for _, field := range definition.Fields {
+			if len(field.ExcludeValues) == 0 {
+				continue
+			}
+			if result[resourceType] == nil {
+				result[resourceType] = make(map[string][]string)
+			}
+			result[resourceType][field.Name] = append([]string(nil), field.ExcludeValues...)
+		}
+	}
+	return result
+}
+
 func buildDefaultResourceFieldTypes() map[ResourceType]map[string]string {
 	result := make(map[ResourceType]map[string]string)
 	for _, definition := range relation.DefaultResourceDefinitions() {
@@ -177,6 +210,36 @@ func (a *v1beta3SchemaProviderAdapter) GetResourceFieldType(namespace string, re
 		}
 	}
 	return defaultResourceFieldTypes[resourceType][fieldName]
+}
+
+// GetResourceFieldExcludeValues 返回资源各字段表示缺失的取值。定义里该字段为 nil 时沿用内置定义的取值
+// （与字段类型的补齐方式相同），显式的空列表表示不排除。
+func (a *v1beta3SchemaProviderAdapter) GetResourceFieldExcludeValues(namespace string, resourceType ResourceType) map[string][]string {
+	resourceDef := a.getResourceDefinition(namespace, resourceType)
+	if resourceDef == nil {
+		return nil
+	}
+	var result map[string][]string
+	for _, field := range resourceDef.Fields {
+		values := field.ExcludeValues
+		if values == nil {
+			values = defaultResourceFieldExcludeValues[resourceType][field.Name]
+		}
+		if len(values) == 0 {
+			continue
+		}
+		if result == nil {
+			result = make(map[string][]string)
+		}
+		result[field.Name] = append([]string(nil), values...)
+	}
+	return result
+}
+
+// SkipsSourceInference 返回资源是否不参与源类型推断，取法与主键相同：空间没有该资源的定义时回退到 __all__。
+func (a *v1beta3SchemaProviderAdapter) SkipsSourceInference(namespace string, resourceType ResourceType) bool {
+	resourceDef := a.getResourceDefinition(namespace, resourceType)
+	return resourceDef != nil && resourceDef.SkipSourceInference
 }
 
 func (a *v1beta3SchemaProviderAdapter) ListResourceTypes(namespace string) []ResourceType {
@@ -259,6 +322,7 @@ func (a *v1beta3SchemaProviderAdapter) ListRelationSchemas(namespace string) []R
 			IsDirectional: schema.IsDirectional,
 			IsBelongsTo:   schema.IsBelongsTo,
 			MetricName:    schema.MetricName,
+			ExplicitOnly:  schema.ExplicitOnly,
 		}
 	}
 	// 路径和拓扑在输出前都会按资源与关系名重新排序，这里的顺序不决定优先级，
@@ -336,6 +400,7 @@ func (a *v1beta3SchemaProviderAdapter) GetRelationSchema(relationType RelationTy
 		IsDirectional: schema.IsDirectional,
 		IsBelongsTo:   schema.IsBelongsTo,
 		MetricName:    schema.MetricName,
+		ExplicitOnly:  schema.ExplicitOnly,
 	}, nil
 }
 

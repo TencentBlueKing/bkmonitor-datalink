@@ -40,7 +40,7 @@ func TestEveryFilterCarriesTenantSourceAndStrategy(t *testing.T) {
 			return BucketFilter(testScope, Bucket{Version: "4", NoData: true})
 		},
 		"level":       func() (Filter, error) { return LevelFilter(testScope, []string{"3", "4"}, []string{"info"}) },
-		"enumeration": func() (Filter, error) { return enumerationFilter(testScope, "5", []Bucket{{Version: "4"}}) },
+		"enumeration": func() (Filter, error) { return enumerationFilter(testScope, "5", nil, []Bucket{{Version: "4"}}) },
 		"fingerprint": func() (Filter, error) { return FingerprintFilter(testScope, []string{"f"}, fakeDecidedAt) },
 	}
 	for name, build := range builders {

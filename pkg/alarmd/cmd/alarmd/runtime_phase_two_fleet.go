@@ -214,9 +214,15 @@ type fleetPublisher struct {
 	// lateSeries is what the lookback's supplements could not recover, by
 	// kind; nil without a lookback.
 	lateSeries func() (map[string]fleet.LatePastRoundFacts, map[string]fleet.LateSeriesMissedFacts)
+	// seriesPlans is what this worker observed of each realtime Query Group
+	// it holds (realtimeSeriesPlans); nil reports none.
+	seriesPlans func() map[string]fleet.SeriesPlanReading
 	// lookbackLate is the Query Groups the lookback reads directed on its
 	// own evidence, by rung: what the control plane plans from.
 	lookbackLate func() map[string]int
+	// lookbackUncovered is the owned Query Groups the lookback has no fresh
+	// measurement of, by why; nil without a lookback.
+	lookbackUncovered func([]execution.QueryGroupIdentity) []fleet.LookbackUncoveredFacts
 	// applied is the Activation record revision this replica executes by,
 	// published on every snapshot so the page can compare it with what the
 	// control plane published.
@@ -230,6 +236,10 @@ type fleetPublisher struct {
 	// cycle and how the rounds have been finishing. Nil with overdue, and the
 	// snapshot then carries no census and no wake facts on its rows.
 	schedule fleet.ScheduleSource
+	// pooled names the strategies of the pooled rows no round named one of,
+	// from the frozen schedule the pool holds each under; nil leaves them
+	// as the tracker made them.
+	pooled *pooledStrategies
 	// scheduleObjects hears the census's late and overdue counts at each
 	// publish, the series the trends read late objects from; nil hears none.
 	scheduleObjects func(late, overdue int)
@@ -323,6 +333,10 @@ type fleetPublisher struct {
 	// retainedHolders reads what holds this replica's retained pool at the
 	// moment of publishing. Nil on a publisher built by hand.
 	retainedHolders func() *fleet.RetainedHolderFacts
+	// realtimeWorker reads this worker's realtime input once a publish, and
+	// keeps the standings it counts across publishes (realtimeFleetFacts).
+	// Nil on a worker reading no realtime input.
+	realtimeWorker func() *fleet.RealtimeWorkerFacts
 }
 
 // fleetOverdueWakeCeiling bounds how many parked objects one publish carries.
@@ -708,6 +722,7 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 
 	anomalies := publisher.tracker.Anomalies()
 	demoted := publisher.tracker.Demoted()
+	publisher.pooled.apply(ctx, demoted)
 	// Overdue objects are appended to the same list rather than reported beside
 	// it. They are anomalies about the same objects, and a reader looking at
 	// "what is wrong right now" should not have to know that one kind of wrong
@@ -815,6 +830,9 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 	if publisher.retainedHolders != nil {
 		snapshot.RetainedHolders = publisher.retainedHolders()
 	}
+	if publisher.realtimeWorker != nil {
+		snapshot.RealtimeWorker = publisher.realtimeWorker()
+	}
 	// What the tracker keeps to read holes by, and the object keeping the
 	// most: the metrics carry the counts, only the snapshot can name it.
 	roundMemory := publisher.tracker.RoundMemory().Summary()
@@ -889,6 +907,28 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 	}
 	if publisher.lookbackLate != nil {
 		snapshot.LookbackLate = publisher.lookbackLate()
+	}
+	if publisher.seriesPlans != nil {
+		snapshot.SeriesPlans = publisher.seriesPlans()
+	}
+	// And the held objects whose normal Slots read their data with the most
+	// slack past 2 s over the last hour: which of them the slack comes from.
+	held := make([]string, 0, len(owned))
+	for _, queryGroup := range owned {
+		held = append(held, string(queryGroup))
+	}
+	snapshot.ReadinessSlack = publisher.tracker.ReadinessSlack(held, publisher.startedAt, phaseTwoMaxSupportedEvaluationInterval)
+	// And the latest pages this replica's rounds wrote whole because
+	// renewals did not keep them alive: which Plans, after their lines are
+	// gone from the log.
+	snapshot.FallbackWrites, snapshot.FallbackWritesEvicted = publisher.tracker.FallbackWrites()
+	// And each split's watermark as its piece 0 wrote it here: where a split is held, one read of the replica.
+	snapshot.CrossPieceSplits, snapshot.CrossPieceSplitsEvicted = publisher.tracker.CrossPieceSplits()
+	// And the owned objects the lookback has no fresh measurement of, the
+	// largest first, with why: one read of the replica names them.
+	if publisher.lookbackUncovered != nil {
+		snapshot.LookbackUncovered = publisher.tracker.LargestUncovered(publisher.lookbackUncovered(owned),
+			phaseTwoMaxSupportedEvaluationInterval)
 	}
 	// And the problems whose objects recovered within the hour: the evidence
 	// the RECOVERED reading is made of, which nothing on the current lines
@@ -1275,4 +1315,17 @@ func (index *countIndex) counts() []metric.FleetCount {
 		counts = append(counts, *index.byValue[value])
 	}
 	return counts
+}
+
+// realtimeSeriesPlans is the fleet's series plan readings of the realtime
+// Query Groups whose periods were observed: what each observed, beside the
+// bound one Slot of it holds (016 B9 section 11, 3b). A group that handed
+// over no period yet is left out, no reading rather than a zero.
+func realtimeSeriesPlans(observed map[execution.QueryGroupIdentity]uint64,
+	bound func(execution.QueryGroupIdentity) uint64) map[string]fleet.SeriesPlanReading {
+	readings := make(map[string]fleet.SeriesPlanReading, len(observed))
+	for group, most := range observed {
+		readings[string(group)] = fleet.SeriesPlanReading{Observed: most, Bound: bound(group)}
+	}
+	return readings
 }

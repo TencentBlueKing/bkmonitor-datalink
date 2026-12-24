@@ -23,11 +23,11 @@ func TestScriptEvent(t *testing.T) {
 	taskConf := configs.NewScriptTaskConfig()
 	err := globalConf.Clean()
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Error(err)
 	}
 	err = taskConf.Clean()
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Error(err)
 	}
 	st := New(globalConf, taskConf).(*Gather)
 	event := NewEvent(st)

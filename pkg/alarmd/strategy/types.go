@@ -27,6 +27,15 @@ const (
 	DetectorKindSimpleRingRatio = "SimpleRingRatio"
 	DetectorKindOsRestart       = "OsRestart"
 	DetectorKindProcPort        = "ProcPort"
+	// DetectorKindMultiDetectThreshold is the threshold of an input of an
+	// item detected over several: the input's own point at the round's
+	// source time, judged by the input's own threshold - the first input's
+	// read from the PRIMARY, every other's from its own named input.
+	DetectorKindMultiDetectThreshold = "MultiDetectThreshold"
+	// MultiDetectCapability is the worker capability MultiDetectThreshold is
+	// offered under (AlgorithmCapability.Gate): a worker that runs items
+	// detected over several inputs declares it.
+	MultiDetectCapability = "multi-detect.v1"
 
 	SourceAlgorithmFamilyPingUnreachable = "ping_unreachable"
 	SourceMappingPingUnreachableV1       = "ping-unreachable-to-threshold-v1"
@@ -476,6 +485,14 @@ func (s NumericNormalizerSpec) TargetUnit() string {
 	return s.targetUnit
 }
 
+// ValueUnit is the unit a value this normalizes is in, by the platform's
+// unit id (normalizedUnitID): what a reader formats it by. Not TargetUnit,
+// which names the scale compared at - "base" for every scaled measure - and
+// is part of the normalizer's identity.
+func (s NumericNormalizerSpec) ValueUnit() string {
+	return normalizedUnitID(s.sourceUnit)
+}
+
 func (s NumericNormalizerSpec) DecimalPlaces() uint32 {
 	return s.decimalPlaces
 }
@@ -602,6 +619,7 @@ type CompiledPlan struct {
 	datasetDigest    string
 	targetScope      *contract.TargetScopeV2
 	targetPlan       *contract.TargetPlanV1
+	realtime         *contract.RealtimeItemV2
 	noData           *contract.NoDataConfigV1
 	noDataLevel      *CompiledLevel
 	globalBusiness   bool
@@ -728,6 +746,17 @@ func (p *CompiledPlan) TargetScope() *contract.TargetScopeV2 {
 		return nil
 	}
 	return p.targetScope
+}
+
+// Realtime is the Plan's realtime part (contract.EvaluationPlanV2.Realtime):
+// the metric its points are filed under and the condition groups their
+// series are judged by. Nil for a queried Plan. It is a copy: a view cannot
+// mutate the frozen Plan.
+func (p *CompiledPlan) Realtime() *contract.RealtimeItemV2 {
+	if p == nil {
+		return nil
+	}
+	return cloneRealtimeItem(p.realtime)
 }
 
 // TargetPlan is the target's second frozen form, for a Plan compiled from a

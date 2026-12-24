@@ -10,14 +10,21 @@
 package service
 
 import (
+	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	gomonkey "github.com/agiledragon/gomonkey/v2"
+	"github.com/jinzhu/gorm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/metadata/models/customreport"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/store/mysql"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
@@ -29,6 +36,173 @@ const (
 	testTableID  = "test_is_active.__default__"
 	testTenantID = "system"
 )
+
+func mockMetricUpdates(t *testing.T) sqlmock.Sqlmock {
+	t.Helper()
+	sqlDB, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { sqlDB.Close() })
+	db, err := gorm.Open("mysql", sqlDB)
+	require.NoError(t, err)
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFuncReturn(mysql.OpenDBSession, &mysql.DBSession{DB: db}, nil)
+	patches.ApplyGlobalVar(&config.GlobalTimeSeriesMetricExpiredSeconds, 30*24*3600)
+	return mock
+}
+
+func TestMetricLastModifyTime(t *testing.T) {
+	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(int64(1)))
+	require.Equal(t, time.Unix(1, 0), metricLastModifyTime(1.5))
+	for _, value := range []any{nil, int64(0), int64(-1), 0.0, -1.5, 0.9, int64(1_700_000_000_000), 1_700_000_000_000.0} {
+		before := time.Now().Truncate(time.Second)
+		got := metricLastModifyTime(value)
+		assert.WithinRange(t, got, before, time.Now().Truncate(time.Second), "value=%T(%v)", value, value)
+		assert.Zero(t, got.Nanosecond())
+	}
+}
+
+func TestMetricLastModifyTimeUpperBound(t *testing.T) {
+	const maxUTC int64 = 253402300799
+	original := time.Local
+	t.Cleanup(func() { time.Local = original })
+	for _, tc := range []struct {
+		zone *time.Location
+		max  int64
+	}{
+		{time.UTC, maxUTC},
+		{time.FixedZone("UTC+8", 8*3600), maxUTC - 8*3600},
+	} {
+		time.Local = tc.zone
+		for _, value := range []any{tc.max, float64(tc.max)} {
+			assert.Equal(t, time.Unix(tc.max, 0), metricLastModifyTime(value))
+		}
+		for _, value := range []any{tc.max + 1, float64(tc.max + 1), float64(maxUTC) + 0.5} {
+			before := time.Now().Truncate(time.Second)
+			got := metricLastModifyTime(value)
+			assert.WithinRange(t, got, before, time.Now().Truncate(time.Second), "%s %T", tc.zone, value)
+			assert.Zero(t, got.Nanosecond())
+		}
+	}
+}
+
+func TestBulkUpdateMetricsByKeysModifyTime(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	old := time.Unix(1700000000, 0)
+	bkdataTime := old.Add(24 * time.Hour)
+	redisTime := old.Add(30 * 24 * time.Hour)
+	rows := sqlmock.NewRows([]string{"field_id", "field_name", "field_scope", "tag_list", "last_modify_time", "is_active"}).
+		AddRow(11, "requests", "a", `["target"]`, old, true).
+		AddRow(12, "requests", "b", `["target"]`, old, true).
+		AddRow(13, "recent", "default", `["target"]`, old, true).
+		AddRow(14, "disabled", "default", `["target"]`, time.Time{}, true).
+		AddRow(15, "missing", "default", `["target"]`, old, true)
+	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	metrics := map[string]map[string]any{
+		metricKey("requests", "a"): {"last_modify_time": bkdataTime.Unix()},
+		metricKey("requests", "b"): {"last_modify_time": float64(redisTime.Unix()) + 0.5},
+		metricKey("recent", ""):    {"last_modify_time": bkdataTime.Unix() - 1},
+		metricKey("disabled", ""):  {"last_modify_time": int64(0), "is_active": false},
+		metricKey("missing", ""):   {},
+	}
+	// 禁用指标单独更新，显式的 Unix 零点不应被回退值替换。
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `metadata_timeseriesmetric` SET .*is_active.*last_modify_time.*tag_list.*WHERE").
+		WithArgs(false, time.Unix(0, 0).UTC(), `["target"]`, 14).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	// 满 24 小时和 30 天的指标按各自上报时间写入，差一秒满 24 小时的指标跳过。
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id "+
+		"WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? ELSE last_modify_time END WHERE group_id = ? AND field_id IN (?,?,?)")).
+		WithArgs(11, bkdataTime, 12, redisTime, 15, sqlmock.AnyArg(), testGroupID, 11, 12, 15).
+		WillReturnResult(sqlmock.NewResult(0, 3))
+
+	svc := &TimeSeriesMetricSvc{}
+	keys := []string{metricKey("requests", "a"), metricKey("requests", "b"), metricKey("recent", ""),
+		metricKey("disabled", ""), metricKey("missing", "")}
+	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics, keys, testGroupID, true)
+	require.NoError(t, err)
+	require.True(t, updated)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func mockTwoMetricBatches(mock sqlmock.Sqlmock) (map[string]map[string]any, []string) {
+	old := time.Unix(1700000000, 0)
+	rows := sqlmock.NewRows([]string{"field_id", "field_name", "tag_list", "last_modify_time", "is_active"})
+	metrics := make(map[string]map[string]any)
+	var keys []string
+	for i := 0; i <= config.DefaultDBFilterSize; i++ {
+		name := fmt.Sprintf("metric_%d", i)
+		rows.AddRow(i+1, name, `["target"]`, old, true)
+		key := metricKey(name, "")
+		keys = append(keys, key)
+		metrics[key] = map[string]any{"last_modify_time": old.Add(24*time.Hour).Unix() + int64(i)}
+	}
+	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	return metrics, keys
+}
+
+func TestBulkUpdateMetricsByKeysPartialBatchFailure(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	metrics, keys := mockTwoMetricBatches(mock)
+	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
+		WillReturnResult(sqlmock.NewResult(0, int64(config.DefaultDBFilterSize)))
+	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
+		WillReturnError(gorm.ErrInvalidTransaction)
+
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(context.Background(), testTenantID, metrics, keys, testGroupID, true)
+	require.ErrorIs(t, err, gorm.ErrInvalidTransaction)
+	require.True(t, updated, "后续批次失败时仍需推送已提交的变更")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+type cancelAfterMetricBatch struct {
+	driver.Result
+	cancel context.CancelFunc
+}
+
+func (r cancelAfterMetricBatch) RowsAffected() (int64, error) {
+	r.cancel()
+	return r.Result.RowsAffected()
+}
+
+func TestBulkUpdateMetricsByKeysCancelBetweenRows(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rows := sqlmock.NewRows([]string{"field_id", "field_name", "tag_list", "is_active"}).
+		AddRow(1, "a", `["target"]`, false).
+		AddRow(2, "b", `["target"]`, false)
+	mock.ExpectQuery("SELECT .* FROM `metadata_timeseriesmetric`").WithArgs(testGroupID).WillReturnRows(rows)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `metadata_timeseriesmetric` SET .*is_active").
+		WillReturnResult(cancelAfterMetricBatch{sqlmock.NewResult(0, 1), cancel})
+	mock.ExpectCommit()
+
+	keys := []string{metricKey("a", ""), metricKey("b", "")}
+	metrics := map[string]map[string]any{keys[0]: {"is_active": true}, keys[1]: {"is_active": true}}
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(ctx, testTenantID, metrics, keys, testGroupID, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, updated)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBulkUpdateMetricsByKeysCancelBetweenBatches(t *testing.T) {
+	mock := mockMetricUpdates(t)
+	metrics, keys := mockTwoMetricBatches(mock)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mock.ExpectExec("UPDATE metadata_timeseriesmetric SET last_modify_time = CASE field_id").
+		WillReturnResult(cancelAfterMetricBatch{sqlmock.NewResult(0, config.DefaultDBFilterSize), cancel})
+
+	svc := &TimeSeriesMetricSvc{}
+	updated, err := svc.BulkUpdateMetricsByKeys(ctx, testTenantID, metrics, keys, testGroupID, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, updated)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 // setupTestData 设置测试数据，返回清理函数
 func setupTestData(t *testing.T, groupID uint, metrics []customreport.TimeSeriesMetric) func() {
@@ -531,14 +705,12 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 	mocker.InitTestDBConfig("../../../bmw_test.yaml")
 	db := mysql.GetDBSession().DB
 
-	// 执行测试前，需要先注释掉 BeforeCreate，否则无法创建历史时间的TSMetrics
-
 	// 准备已有的数据
 	existingMetrics := []customreport.TimeSeriesMetric{
 		{
 			GroupID:        100376,
 			FieldName:      "active_tasks",
-			TagList:        `["target", "module", "location"]`,
+			TagList:        `["target", "module"]`,
 			LastModifyTime: time.Unix(1722970800, 0), // 2024-08-06 19:00:00 UTC
 			IsActive:       true,
 		},
@@ -568,7 +740,7 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 	metricInfoList := []map[string]any{
 		{
 			"field_name":       "active_tasks",
-			"last_modify_time": 1726728019.0, // 2024-09-19 14:40:19 UTC
+			"last_modify_time": int64(1726728019),
 			"tag_value_list": map[string]any{
 				"location": map[string]any{
 					"last_update_time": 1726728019.0,
@@ -623,8 +795,8 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 	for _, metric := range updatedMetrics {
 		switch metric.FieldName {
 		case "active_tasks":
-			// 比较时间戳是否大于已有的记录
-			assert.True(t, metric.LastModifyTime.After(existingMetrics[0].LastModifyTime))
+			// 标签和时间同时变更。
+			assert.Equal(t, int64(1726728019), metric.LastModifyTime.Unix())
 
 			// 确保 TagList 被正确反序列化为字符串数组
 			var tagList []string
@@ -634,8 +806,8 @@ func TestBulkRefreshTSMetrics_UpdateScenario(t *testing.T) {
 			// 验证 is_active 字段
 			assert.True(t, metric.IsActive, "active_tasks should be active")
 		case "backup_tasks_count":
-			// 比较时间戳是否大于已有的记录
-			assert.True(t, metric.LastModifyTime.After(existingMetrics[1].LastModifyTime))
+			// 仅时间变更。
+			assert.Equal(t, int64(1726728019), metric.LastModifyTime.Unix())
 
 			// 确保 TagList 被正确反序列化为字符串数组
 			var tagList []string

@@ -232,8 +232,9 @@ func seedRouteCoreTables(t *testing.T, db *gorm.DB) {
 	put(&space.SpaceResource{SpaceTypeId: "bkci", SpaceId: "malformed", ResourceType: "bcs", ResourceId: str("malformed"), DimensionValues: `invalid json`})
 	put(&space.SpaceResource{SpaceTypeId: "bksaas", SpaceId: "app", ResourceType: "bksaas", ResourceId: str("app"), DimensionValues: `[{"cluster_id":"BCS-shared","cluster_type":"shared","namespace":["saas-ns"]}]`})
 
+	put(&resulttable.ResultTableOption{TableID: "vm.metric", Name: "metric_rollup_query", OptionBase: models.OptionBase{ValueType: "list", Value: `[{"target_table_id":"rollup.minute","metrics":["requests"]}]`}})
 	put(&resulttable.ResultTableOption{TableID: "null.metric", Name: models.OptionEnableFieldBlackList, OptionBase: models.OptionBase{Value: "false"}})
-	require.NoError(t, db.Exec(`INSERT INTO metadata_resulttablefield(bk_tenant_id,table_id,field_name,tag) VALUES ('system','null.metric','whitelist_metric','metric')`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO metadata_resulttablefield(id,bk_tenant_id,table_id,field_name,tag) VALUES (10,'system','null.metric','whitelist_metric','metric')`).Error)
 	put(&recordrule.RecordRule{SpaceType: "bkcc", SpaceId: "1", TableId: "rule.cpu"})
 	put(&space.BkAppSpaceRecord{BkAppCode: "monitor", SpaceUID: "bkcc__1", IsEnable: true})
 	put(&space.BkAppSpaceRecord{BkAppCode: "monitor", SpaceUID: "bkci__project", IsEnable: true})
@@ -243,7 +244,7 @@ func seedRouteCoreTables(t *testing.T, db *gorm.DB) {
 	put(&storage.ClusterRecord{TableID: "logs", ClusterID: 29, CreateTime: old, EnableTime: &old})
 	put(&storage.ClusterRecord{TableID: "logs", ClusterID: 30, CreateTime: recent, EnableTime: &recent, IsCurrent: true})
 	put(&storage.ClusterRecord{TableID: "logs", ClusterID: 28, CreateTime: old, IsDeleted: true})
-	require.NoError(t, db.Exec(`INSERT INTO metadata_resulttablefield(bk_tenant_id,table_id,field_name,tag) VALUES ('system','cpu.used','usage','metric'),('system','cpu.used','host','dimension'),('system','vm.metric','requests','metric')`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO metadata_resulttablefield(id,bk_tenant_id,table_id,field_name,tag) VALUES (20,'system','cpu.used','usage','metric'),(30,'system','cpu.used','host','dimension'),(40,'system','vm.metric','requests','metric')`).Error)
 	// 不同 measurement_type 共用同一组存储关联，初始化后不再修改。
 	require.NoError(t, db.Model(&resulttable.ResultTable{}).Where("table_id IN (?)", []string{"vm.metric", "cluster.metric", "shared.metric"}).UpdateColumn("schema_type", models.ResultTableSchemaTypeFree).Error)
 	require.NoError(t, db.Model(&resulttable.DataSource{}).Where("bk_data_id = ?", 102).UpdateColumn("etl_config", models.ETLConfigTypeBkStandardV2TimeSeries).Error)

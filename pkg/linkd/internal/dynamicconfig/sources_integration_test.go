@@ -169,7 +169,7 @@ func TestAlarmLevelSourceIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	table := "linkd_test_levels_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	if _, err = db.ExecContext(ctx, "CREATE TABLE "+table+" (bk_tenant_id VARCHAR(256),name VARCHAR(32),priority INT)"); err != nil {
+	if _, err = db.ExecContext(ctx, "CREATE TABLE "+table+" (bk_tenant_id VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,name VARCHAR(32),priority INT)"); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
@@ -178,7 +178,7 @@ func TestAlarmLevelSourceIntegration(t *testing.T) {
 		_, _ = db.ExecContext(cleanup, "DROP TABLE "+table)
 	}()
 	//nolint:gosec // G202: 表名仅由固定前缀与十进制时间生成，值为测试常量。
-	if _, err = db.ExecContext(ctx, "INSERT INTO "+table+" VALUES ('system','warning',1),('other','fatal',0)"); err != nil {
+	if _, err = db.ExecContext(ctx, "INSERT INTO "+table+" VALUES ('system','warning',1),('SYSTEM','leaked_upper',0),('other','fatal',0),('TenantA','tenant_upper_fatal',0),('tenanta','tenant_lower_leaked',1)"); err != nil {
 		t.Fatal(err)
 	}
 	source, err := OpenSource(config.DynamicSourceConfig{Type: config.DynamicSourceAlarmLevel, MySQL: &config.MySQLConfig{Address: c.Addr, Database: c.DBName, Username: c.User, Password: c.Passwd}, Table: table}, config.DynamicBinding{Source: "levels"})
@@ -195,10 +195,26 @@ func TestAlarmLevelSourceIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(levels) != 1 || levels[0].Name != "warning" {
-		t.Fatal("tenant isolation failed")
+		t.Fatalf("tenant isolation failed on _ci column: %+v", levels)
+	}
+	caseSource, err := OpenSource(config.DynamicSourceConfig{Type: config.DynamicSourceAlarmLevel, BKTenantID: "TenantA", MySQL: &config.MySQLConfig{Address: c.Addr, Database: c.DBName, Username: c.User, Password: c.Passwd}, Table: table}, config.DynamicBinding{Source: "levels_case"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = caseSource.Close() }()
+	rawCase, err := caseSource.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var caseLevels []config.SeverityLevel
+	if err = json.Unmarshal(rawCase, &caseLevels); err != nil {
+		t.Fatal(err)
+	}
+	if len(caseLevels) != 1 || caseLevels[0].Name != "tenant_upper_fatal" || caseLevels[0].Priority != 0 {
+		t.Fatalf("case-variant tenant isolation failed on _ci column: %+v", caseLevels)
 	}
 	//nolint:gosec // G202: 表名仅由固定前缀与十进制时间生成，值为测试常量。
-	if _, err = db.ExecContext(ctx, "UPDATE "+table+" SET name='custom',priority=4 WHERE bk_tenant_id='system'"); err != nil {
+	if _, err = db.ExecContext(ctx, "UPDATE "+table+" SET name='custom',priority=4 WHERE bk_tenant_id = CAST('system' AS BINARY)"); err != nil {
 		t.Fatal(err)
 	}
 	raw, err = source.Read(ctx)

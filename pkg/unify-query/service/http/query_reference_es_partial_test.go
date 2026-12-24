@@ -47,18 +47,20 @@ func TestQueryReferenceESPartialShardResults(t *testing.T) {
 		instant     bool
 		empty       bool
 		timedOut    bool
-		wantError   bool
+		wantStatus  int
 		wantPartial bool
 	}{
-		{name: "omitted", shards: rawESPartialShards, wantError: true},
+		{name: "omitted", shards: rawESPartialShards, wantStatus: http.StatusBadGateway},
+		{name: "shard timed out", shards: rawESTimedOutShards, wantStatus: http.StatusGatewayTimeout},
+		{name: "a shard rejects the query", shards: rawESQueryErrorShards, wantStatus: http.StatusBadRequest},
 		{name: "range partial", enabled: true, shards: rawESPartialShards, wantPartial: true},
 		{name: "instant partial", enabled: true, shards: rawESPartialShards, instant: true, wantPartial: true},
 		{name: "range zero buckets", enabled: true, shards: rawESPartialShards, empty: true, wantPartial: true},
 		{name: "instant zero buckets", enabled: true, shards: rawESPartialShards, instant: true, empty: true, wantPartial: true},
 		{name: "healthy", enabled: true, shards: rawESHealthyShards},
-		{name: "timed out without failed shards", enabled: true, shards: rawESHealthyShards, timedOut: true, wantError: true},
-		{name: "timed out with failed shards", enabled: true, shards: rawESPartialShards, timedOut: true, wantError: true},
-		{name: "all shards failed", enabled: true, shards: `{"total":8,"successful":0,"failed":8}`, wantError: true},
+		{name: "timed out without failed shards", enabled: true, shards: rawESHealthyShards, timedOut: true, wantStatus: http.StatusGatewayTimeout},
+		{name: "timed out with failed shards", enabled: true, shards: rawESPartialShards, timedOut: true, wantStatus: http.StatusGatewayTimeout},
+		{name: "all shards failed", enabled: true, shards: `{"total":8,"successful":0,"failed":8}`, wantStatus: http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buckets := `[{"key":1700000000000,"doc_count":7,"_value":{"value":7}}]`
@@ -89,8 +91,8 @@ func TestQueryReferenceESPartialShardResults(t *testing.T) {
 			require.NoError(t, err)
 			request := httptest.NewRequest(http.MethodPost, "/query/ts/reference", bytes.NewReader(body)).WithContext(ctx)
 			recorder := runCheckHandler(t, request, HandlerQueryReference)
-			if tc.wantError {
-				assert.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			if tc.wantStatus != 0 {
+				assert.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
 				return
 			}
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
@@ -189,4 +191,47 @@ func TestQueryReferenceESPartialShardResultsWithTimedOutSibling(t *testing.T) {
 	assert.Equal(t, metadata.QueryTsPartial, response.Status.Code)
 	assert.Contains(t, response.Status.Message, "timed out")
 	assert.NotContains(t, response.Status.Message, "部分分片结果")
+}
+
+// /query/ts 经过 PromQL 引擎，分片失败的原因要一直带到失败响应。
+func TestQueryTsESShardFailureStatus(t *testing.T) {
+	mock.Init()
+	promql.MockEngine()
+	const (
+		esURL     = "http://127.0.0.1:93057"
+		storageID = "query-ts-es-shard-failure"
+		index     = "query_ts_es_shard_failure"
+	)
+	tsdb.SetStorage(storageID, &tsdb.Storage{Type: metadata.ElasticsearchStorageType, Address: esURL})
+	registerRawESBatchMappingResponder(t, esURL, index)
+	httpmock.RegisterResponder(http.MethodGet, esURL+"/", httpmock.NewStringResponder(http.StatusOK, `{"version":{"number":"6.8.23"}}`))
+	for name, tc := range map[string]struct {
+		shards string
+		want   int
+	}{
+		"shard timed out":           {rawESTimedOutShards, http.StatusGatewayTimeout},
+		"shard unavailable":         {rawESPartialShards, http.StatusBadGateway},
+		"a shard rejects the query": {rawESQueryErrorShards, http.StatusBadRequest},
+		"healthy":                   {rawESHealthyShards, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			httpmock.RegisterResponder(http.MethodPost, esURL+"/"+index+"/_search", httpmock.NewStringResponder(http.StatusOK,
+				`{"timed_out":false,"_shards":`+tc.shards+`,"aggregations":{"start_time":{"buckets":[{"key":1700000000000,"doc_count":7,"_value":{"value":7}}]}}}`))
+			query := rawESBatchIntegrationQuery(storageID, "synthetic-trace", rawESBatchIntegrationRoute{
+				referenceName: "a", tableID: "trace.query_ts", index: index,
+			})
+			query.MetricMerge = "a"
+			query.Step = "1s"
+			query.QueryList[0].FieldName = "trace_id"
+			query.QueryList[0].TimeAggregation = structured.TimeAggregation{Function: "count_over_time", Window: "1s"}
+			query.QueryList[0].AggregateMethodList = structured.AggregateMethodList{{Method: "sum"}}
+			ctx := metadata.InitHashID(context.Background())
+			metadata.SetUser(ctx, &metadata.User{SpaceUID: query.SpaceUid})
+			body, err := json.Marshal(query)
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodPost, "/query/ts", bytes.NewReader(body)).WithContext(ctx)
+			recorder := runCheckHandler(t, request, HandlerQueryTs)
+			assert.Equal(t, tc.want, recorder.Code, recorder.Body.String())
+		})
+	}
 }

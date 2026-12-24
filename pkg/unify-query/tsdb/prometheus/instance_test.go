@@ -1435,6 +1435,19 @@ func newRangeAggregateDocumentStorage(t *testing.T, ctx context.Context, address
 	return instance
 }
 
+func TestRoutedRangeAggregateEligibility(t *testing.T) {
+	cardinality := &metadata.Query{StorageType: metadata.ElasticsearchStorageType, Aggregates: metadata.Aggregates{{Name: "cardinality"}}}
+	// 即使没有迁移记录，同一 reference 中的多个独立目标也不能直接相加去重数。
+	queries := QueryList{{qry: cardinality}, {qry: cardinality}}
+	require.True(t, queries.hasRoutedRangeAggregate())
+	require.False(t, queries[:1].hasRoutedRangeAggregate())
+
+	start := time.Unix(1700000000, 0)
+	influx := &metadata.Query{StorageType: metadata.InfluxDBStorageType, Aggregates: metadata.Aggregates{{Name: "sum", Window: time.Minute, Without: true}}}
+	queries = QueryList{{qry: influx, queryStart: start, queryEnd: start.Add(time.Hour)}}
+	require.False(t, queries.hasRoutedRangeAggregate())
+}
+
 func TestSelectRangeAggregate(t *testing.T) {
 	mock.Init()
 	start := time.Unix(1700000000, 0)

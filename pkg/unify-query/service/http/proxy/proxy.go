@@ -32,6 +32,7 @@ const (
 	ContextKeyResponseData            = "responseData"
 	ContextKeyResponseError           = "responseError"
 	ContextConfigUnifyResponseProcess = "unify_response_process"
+	ContextKeyProxiedPath             = "proxied_path"
 
 	SuccessMessage = "success"
 )
@@ -40,16 +41,21 @@ type apiGwResponse struct {
 	c       *gin.Context `json:"-"`
 	Result  bool         `json:"result"`
 	Data    any          `json:"data"`
+	Code    string       `json:"code,omitempty"`
 	Message string       `json:"message"`
 }
 
 func (a *apiGwResponse) failed(msg error) {
 	metadata.RecordRequestFailure(a.c.Request.Context(), msg)
-	WriteJSON(a.c.Request.Context(), a.c, metadata.FailureStatus(msg), &apiGwResponse{
+	respBody := &apiGwResponse{
 		Result:  false,
 		Data:    nil,
 		Message: msg.Error(),
-	})
+	}
+	if limitErr, ok := metadata.IsQueryLimitError(msg); ok {
+		respBody.Code = limitErr.Code
+	}
+	WriteJSON(a.c.Request.Context(), a.c, metadata.FailureStatus(msg), respBody)
 }
 
 func (a *apiGwResponse) success(data any) {
@@ -101,7 +107,8 @@ func HandleProxy(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, query.Data)
+	log.Debugf(ctx, "api gw request path: %s, data: %s", query.Path, log.Truncate(query.Data))
+	c.Set(ContextKeyProxiedPath, query.Path)
 	c.Request.Body = io.NopCloser(bytes.NewReader(query.Data))
 	for _, h := range handlers {
 		h(c)

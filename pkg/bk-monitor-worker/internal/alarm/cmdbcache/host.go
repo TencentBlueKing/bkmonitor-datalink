@@ -66,6 +66,15 @@ var hostFields = []string{
 	"bk_os_version",
 	"bk_cpu_module",
 	"bk_cpu",
+	// 物理位置与负载均衡，写进 host_info_relation 的标签
+	"rack",
+	"idc_unit_id",
+	"idc_id",
+	"sub_zone_id",
+	"sub_zone",
+	"idc_city_id",
+	"idc_city_name",
+	"clb_vip",
 }
 
 // AlarmHostInfo 告警主机信息
@@ -105,6 +114,16 @@ type AlarmHostInfo struct {
 	SvrDeviceClass      string   `json:"svr_device_class"`
 	DockerClientVersion string   `json:"docker_client_version"`
 	DockerServerVersion string   `json:"docker_server_version"`
+
+	// 物理位置与负载均衡，没有值时不进缓存，缓存内容与之前相同
+	Rack        string `json:"rack,omitempty"`
+	IdcUnitId   string `json:"idc_unit_id,omitempty"`
+	IdcId       string `json:"idc_id,omitempty"`
+	SubZoneId   string `json:"sub_zone_id,omitempty"`
+	SubZone     string `json:"sub_zone,omitempty"`
+	IdcCityId   string `json:"idc_city_id,omitempty"`
+	IdcCityName string `json:"idc_city_name,omitempty"`
+	ClbVip      string `json:"clb_vip,omitempty"`
 
 	// 补充字段
 	IP          string `json:"ip"`
@@ -227,6 +246,15 @@ func NewAlarmHostInfoByListBizHostsTopoDataInfo(info *cmdb.ListBizHostsTopoDataI
 		DockerClientVersion: info.Host.DockerClientVersion,
 		DockerServerVersion: info.Host.DockerServerVersion,
 
+		Rack:        physicalValue("rack", info.Host.Rack),
+		IdcUnitId:   physicalValue("idc_unit_id", info.Host.IdcUnitId),
+		IdcId:       physicalValue("idc_id", info.Host.IdcId),
+		SubZoneId:   physicalValue("sub_zone_id", info.Host.SubZoneId),
+		SubZone:     physicalValue("sub_zone", info.Host.SubZone),
+		IdcCityId:   physicalValue("idc_city_id", info.Host.IdcCityId),
+		IdcCityName: physicalValue("idc_city_name", info.Host.IdcCityName),
+		ClbVip:      physicalValue("clb_vip", info.Host.ClbVip),
+
 		IP:          info.Host.BkHostInnerip,
 		BkSetIds:    bkSetIds,
 		BkModuleIds: bkModuleIds,
@@ -308,15 +336,8 @@ func (m *HostAndTopoCacheManager) Type() string {
 
 // RefreshByBiz 按业务刷新缓存
 func (m *HostAndTopoCacheManager) RefreshByBiz(ctx context.Context, bkBizId int) error {
-	// 业务是资源池时，不需要刷新
-	if cfg.EnableMultiTenantMode {
-		if bkBizId == 2 {
-			return nil
-		}
-	} else {
-		if bkBizId == 1 {
-			return nil
-		}
+	if shouldSkipBiz(bkBizId) {
+		return nil
 	}
 
 	logger.Infof("start refresh cmdb cache by biz: %d", bkBizId)
@@ -386,6 +407,10 @@ func (m *HostAndTopoCacheManager) RefreshByBiz(ctx context.Context, bkBizId int)
 // HostToRelationInfos 主机信息转关联缓存信息
 func (m *HostAndTopoCacheManager) HostToRelationInfos(hosts []*AlarmHostInfo) []*relation.Info {
 	infos := make([]*relation.Info, 0, len(hosts))
+	conflicts := newPhysicalConflictChecker()
+	if len(hosts) > 0 {
+		defer conflicts.report(hosts[0].BkBizId)
+	}
 	for _, h := range hosts {
 		if h.BkHostId == 0 {
 			continue
@@ -422,6 +447,16 @@ func (m *HostAndTopoCacheManager) HostToRelationInfos(hosts []*AlarmHostInfo) []
 		}
 		if hostInfo.Expands[relation.Host] != nil {
 			hostInfo.Expands[relation.Host][relation.HostName] = h.BkHostName
+		}
+
+		// 物理位置与负载均衡标签单独存放，由指标构建合进主机的 host_info_relation（自有扩展、继承扩展都合入），
+		// 不放进 Expands：否则原本继承集群、模块扩展的主机会变成自有扩展，丢掉上层的版本、环境标签
+		if labels := hostPhysicalLabels(h); labels != nil {
+			conflicts.add(labels)
+			if h.BkHostName != "" {
+				labels[relation.HostName] = h.BkHostName
+			}
+			hostInfo.Attributes = labels
 		}
 
 		for _, tplink := range h.TopoLinks {
@@ -512,6 +547,9 @@ func (m *HostAndTopoCacheManager) CleanGlobal(ctx context.Context) error {
 
 // 刷新拓扑缓存
 func (m *HostAndTopoCacheManager) refreshTopoCache(ctx context.Context, bkBizId int, topo *cmdb.SearchBizInstTopoData) error {
+	if topo == nil {
+		return nil
+	}
 	key := m.GetCacheKey(topoCacheKey)
 
 	topoNodes := make(map[string]string)
@@ -584,9 +622,6 @@ func getHostAndTopoByBiz(ctx context.Context, bkTenantId string, bkBizID int) ([
 		return nil, nil, err
 	}
 
-	// 设置超时时间
-	_ = cmdbApi.AddOperationOptions()
-
 	// 批量拉取业务下的主机信息
 	results, err := api.BatchApiRequest(
 		cmdbApiPageSize,
@@ -601,7 +636,7 @@ func getHostAndTopoByBiz(ctx context.Context, bkTenantId string, bkBizID int) ([
 		func(page int) define.Operation {
 			return cmdbApi.ListBizHostsTopo().SetContext(ctx).SetPathParams(map[string]string{"bk_biz_id": strconv.Itoa(bkBizID)}).SetBody(map[string]any{"page": map[string]int{"start": page * cmdbApiPageSize, "limit": cmdbApiPageSize}, "bk_biz_id": bkBizID, "fields": hostFields})
 		},
-		10,
+		cfg.CmdbPageConcurrent,
 	)
 	if err != nil {
 		return nil, nil, err

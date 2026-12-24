@@ -190,14 +190,14 @@ func (g *DiGraph) FindDirectParentChildParisAndAloneNodes(parentKinds, childKind
 	var hasAncestorCaller func(node Node) bool
 	hasAncestorCallerVisited := make(map[string]bool)
 	hasAncestorCaller = func(node Node) bool {
+		if result, exists := ancestorCache[node.SpanId]; exists {
+			return result
+		}
 		if hasAncestorCallerVisited[node.SpanId] {
 			return false
 		}
 		hasAncestorCallerVisited[node.SpanId] = true
 
-		if result, exists := ancestorCache[node.SpanId]; exists {
-			return result
-		}
 		parentNode, exists := nodeMapping[node.ParentSpanId]
 		if !exists {
 			ancestorCache[node.SpanId] = false
@@ -215,14 +215,14 @@ func (g *DiGraph) FindDirectParentChildParisAndAloneNodes(parentKinds, childKind
 	var hasChildCallee func(node Node) bool
 	hasChildCalleeVisited := make(map[string]bool)
 	hasChildCallee = func(node Node) bool {
+		if result, exists := descendantCache[node.SpanId]; exists {
+			return result
+		}
 		if hasChildCalleeVisited[node.SpanId] {
 			return false
 		}
 		hasChildCalleeVisited[node.SpanId] = true
 
-		if result, exists := descendantCache[node.SpanId]; exists {
-			return result
-		}
 		for _, child := range g.Edges[node.SpanId] {
 			if slices.Contains([]core.SpanKind{core.KindServer, core.KindConsumer}, core.SpanKind(child.Kind)) {
 				descendantCache[node.SpanId] = true

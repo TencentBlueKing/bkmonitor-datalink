@@ -10,10 +10,16 @@
 package receiver
 
 import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/confengine"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/define"
@@ -56,6 +62,67 @@ apm:
 			},
 		},
 	}, subConfig)
+}
+
+func TestResolveScope(t *testing.T) {
+	defer globalAppConfigs.Store(globalAppConfigs.Load())
+	path := filepath.Join(t.TempDir(), "app.yml")
+	conf := confengine.MustLoadConfigContent("apm:\n  patterns: [" + path + "]")
+	r := &Receiver{}
+	reload := func(service string) {
+		content := `type: subconfig
+token: demo
+skywalking_agent: {sn: demo-sn}
+default:
+  sdk_remote_config:
+    rpc:
+      histogram_buckets:
+        - {scope_name: jobs, metric_name: delay, buckets: [0.25, 1, 3]}
+        - {scope_name: default, metric_name: rpc_server_handled_seconds, buckets: [1, 2]}
+        - {scope_name: other, metric_name: delay, buckets: [1]}
+service:
+  - id: worker
+    ` + service
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		r.Reload(conf)
+	}
+	const field = "sdk_remote_config: {rpc: {histogram_buckets: "
+	const rpc = "rpc_server_handled_seconds"
+	reload(field + "[{scope_name: jobs, metric_name: delay, buckets: [2]}]}}")
+	old := Resolve("demo", "worker")
+	custom := []float64{2, math.Inf(1)}
+	defaults := []float64{0.25, 1, 3, math.Inf(1)}
+	assert.Equal(t, custom, old.HistogramBuckets("jobs", "delay"))
+	assert.Equal(t, []float64{1, math.Inf(1)}, old.HistogramBuckets("other", "delay"))
+	assert.Nil(t, old.HistogramBuckets("", rpc))
+	assert.Equal(t, []float64{1, 2, math.Inf(1)}, old.HistogramBuckets("default", rpc))
+	assert.Equal(t, defaults, Resolve("demo", "other").HistogramBuckets("jobs", "delay"))
+	assert.Nil(t, Resolve("other", "worker").HistogramBuckets("jobs", "delay"))
+	for _, bad := range []string{
+		"invalid",
+		"[{metric_name: rpc_client_handled_seconds, buckets: [1]}]",
+		"[{monitor_name: jobs, metric_name: delay, buckets: [1]}]",
+		"[{scope_name: jobs, buckets: [1]}]",
+		"[{scope_name: jobs, metric_name: delay, buckets: [3, 2]}]",
+	} {
+		reload(field + bad + "}}")
+		assert.Equal(t, custom, Resolve("demo", "worker").HistogramBuckets("jobs", "delay"))
+	}
+	reload(field + "[]}}")
+	assert.Nil(t, Resolve("demo", "worker").HistogramBuckets("default", rpc))
+	assert.Nil(t, Resolve("demo", "worker").HistogramBuckets("jobs", "delay"))
+	reload("processor: []")
+	assert.Equal(t, defaults, Resolve("demo", "worker").HistogramBuckets("jobs", "delay"))
+	assert.Equal(t, custom, old.HistogramBuckets("jobs", "delay"))
+	assert.Equal(t, "demo-sn", SkywalkingConfigFetcher{}.Fetch("demo").Sn)
+}
+
+func TestInvalidHistogramRules(t *testing.T) {
+	for _, bounds := range [][]float64{nil, {0}, {-1}, {2, 1}, {1, 1}, {math.NaN()}, {math.Inf(1)}} {
+		assert.Nil(t, compileHistogramRules([]histogramRule{{Scope: "jobs", Metric: "delay", Buckets: bounds}}))
+	}
+	rule := histogramRule{Scope: "jobs", Metric: "delay", Buckets: []float64{1}}
+	assert.Nil(t, compileHistogramRules([]histogramRule{rule, rule}))
 }
 
 func TestLoadThrottleConfig(t *testing.T) {
@@ -142,4 +209,68 @@ receiver:
 	assert.Equal(t, []string{"throttle"}, r.config.AdminServer.Middlewares)
 	assert.Equal(t, []string{"throttle", "maxbytes;maxRequestBytes=1024"}, r.config.GrpcServer.Middlewares)
 	assert.NotSame(t, enabledManager, throttle.GlobalManager())
+}
+
+// 同一次 Resolve 得到的两个指标必须来自同一版，删除文件后不保留旧索引。
+func TestSnapshotReload(t *testing.T) {
+	defer globalAppConfigs.Store(globalAppConfigs.Load())
+	dir := t.TempDir()
+	conf := confengine.MustLoadConfigContent("apm:\n  patterns: [" + dir + "/*.yml]")
+	r := &Receiver{}
+	write := func(token string, bound int) {
+		content := fmt.Sprintf(`type: subconfig
+token: %s
+default:
+  sdk_remote_config:
+    rpc:
+      histogram_buckets:
+        - {scope_name: default, metric_name: rpc_server_handled_seconds, buckets: [%d]}
+service:
+  - id: worker
+    sdk_remote_config:
+      rpc:
+        histogram_buckets:
+          - {scope_name: jobs, metric_name: delay, buckets: [%d]}
+`, token, bound, bound)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, token+".yml"), []byte(content), 0o600))
+	}
+	write("alpha", 1)
+	write("beta", 3)
+	r.Reload(conf)
+	var readers sync.WaitGroup
+	done := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					cfg := Resolve("alpha", "worker")
+					a, b := cfg.HistogramBuckets("default", "rpc_server_handled_seconds"), cfg.HistogramBuckets("jobs", "delay")
+					if len(a) != 2 || len(b) != 2 || a[0] != b[0] || (a[0] != 1 && a[0] != 2) {
+						t.Errorf("mixed snapshots: %v, %v", a, b)
+						return
+					}
+				}
+			}
+		}()
+	}
+	for i := 0; i < 12; i++ {
+		write("alpha", 1+i%2)
+		r.Reload(conf)
+	}
+	close(done)
+	readers.Wait()
+	assert.Equal(t, []float64{3, math.Inf(1)}, Resolve("beta", "worker").HistogramBuckets("jobs", "delay"))
+	write("alpha", 0)
+	write("beta", 4)
+	r.Reload(conf)
+	assert.Equal(t, []float64{2, math.Inf(1)}, Resolve("alpha", "worker").HistogramBuckets("jobs", "delay"))
+	assert.Equal(t, []float64{4, math.Inf(1)}, Resolve("beta", "worker").HistogramBuckets("jobs", "delay"))
+	require.NoError(t, os.Remove(filepath.Join(dir, "alpha.yml")))
+	r.Reload(conf)
+	assert.Nil(t, Resolve("alpha", "worker").HistogramBuckets("jobs", "delay"))
 }

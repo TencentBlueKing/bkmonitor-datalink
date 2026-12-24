@@ -1,0 +1,51 @@
+{
+  "bizid": 0,
+  "bk_biz_id": 0,
+  "cloudid": 0,
+  "dataid": 9000001,
+  "gseindex": 2,
+  "hostname": "demo-host-1",
+  "node_id": "0:192.0.2.30",
+  "type": "demo",
+  "time": 1795756987,
+  "timestamp": 1795756987,
+  "ip": "192.0.2.30",
+  "bk_agent_id": "agent-demo-0001",
+  "bk_host_id": 1001,
+  "bk_cloud_id": 0,
+  "data": [
+    {
+      "metrics": {
+        "rt016_req": 12.0
+      },
+      "dimension": {
+        "service": "checkout",
+        "region": "r1"
+      },
+      "timestamp": 1795756987537,
+      "target": "192.0.2.20"
+    },
+    {
+      "metrics": {
+        "rt016_req": 22.0,
+        "rt016_err": 1.0
+      },
+      "dimension": {
+        "region": "r2",
+        "service": "cart"
+      },
+      "timestamp": 1795756987537,
+      "target": "192.0.2.21"
+    },
+    {
+      "metrics": {
+        "rt016_other": 3.0
+      },
+      "dimension": {
+        "service": "checkout"
+      },
+      "timestamp": 1795756987537,
+      "target": "192.0.2.20"
+    }
+  ]
+}

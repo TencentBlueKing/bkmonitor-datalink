@@ -139,6 +139,14 @@ const (
 	// are also the alert-by-alert close's of a strategy with no record.
 	OutcomeAlertsRead      = "alerts_read"
 	OutcomeAlertsTruncated = "alerts_truncated"
+	// OutcomeGroupingDriftCapped is one bucket at the current version whose
+	// alerts raised under a grouping the Plans no longer have
+	// (editclose.NoteGroupingDrift) were more than the strategy's turn may
+	// close that way (maxGroupingDriftClosesPerTurn): none of them closed,
+	// and the walk is not remembered, so the next round finds it again. A
+	// digest that drifted for every alert at once stops here instead of
+	// closing them all.
+	OutcomeGroupingDriftCapped = "grouping_drift_capped"
 	// OutcomeWalkRemembered is a bucket the edit close did not read alert by
 	// alert again: a whole pass of it ended under the same Plans' key with
 	// nothing left it could not close, so every alert still in it decides
@@ -242,7 +250,7 @@ var Outcomes = append([]string{
 	OutcomeExpectDecidedIDs, OutcomeExpectOwnRecord,
 	OutcomeRecordMissing, OutcomeRecordTruncated, OutcomeRecordUnavailable, OutcomeRecordPruned, OutcomeRecordPruneFailed,
 	OutcomeBucketsTruncated, OutcomeDigestMismatch, OutcomeFamilyMismatch, OutcomeSampleUnreadable, OutcomeAlertsRead, OutcomeAlertsTruncated,
-	OutcomeAlertDecidedClose, OutcomeAbsentTruncated, OutcomeWalkRemembered, OutcomeWalkReopened,
+	OutcomeAlertDecidedClose, OutcomeGroupingDriftCapped, OutcomeAbsentTruncated, OutcomeWalkRemembered, OutcomeWalkReopened,
 	OutcomeCloseCapReached, OutcomeRoundSpent, OutcomeLinkQueryFailed, OutcomeLinkErrorUnknown, OutcomeItemNotFound, OutcomeItemInvalidCommand, OutcomeItemTenantMismatch, OutcomeJobAgain,
 }, editWords()...)
 

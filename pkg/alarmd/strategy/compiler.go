@@ -197,6 +197,7 @@ func (c *PlanCompiler) compileUncached(ctx context.Context, request CompileReque
 		datasetDigest:       datasetDigest,
 		targetScope:         request.Plan.TargetScope,
 		targetPlan:          request.Plan.TargetPlan,
+		realtime:            cloneRealtimeItem(request.Plan.Realtime),
 		noData:              request.Plan.NoData,
 		globalBusiness:      request.Plan.GlobalBusiness,
 	}
@@ -350,10 +351,44 @@ func (c *PlanCompiler) compileUncached(ctx context.Context, request CompileReque
 	return CompileResult{plan: compiled, levelTerminals: terminals}, nil
 }
 
+// cloneRealtimeItem is the Plan's realtime part as the compiled Plan's own:
+// its condition groups copied down to their values, so the frozen Plan it
+// was compiled from changing after does not change what the compiled one
+// files and judges points by.
+func cloneRealtimeItem(item *contract.RealtimeItemV2) *contract.RealtimeItemV2 {
+	if item == nil {
+		return nil
+	}
+	cloned := *item
+	if item.Conditions != nil {
+		cloned.Conditions = make([][]contract.RealtimeConditionV2, len(item.Conditions))
+		for index, group := range item.Conditions {
+			if group == nil {
+				continue
+			}
+			cloned.Conditions[index] = make([]contract.RealtimeConditionV2, len(group))
+			for at, condition := range group {
+				if condition.Values != nil {
+					condition.Values = append(make([]string, 0, len(condition.Values)), condition.Values...)
+				}
+				cloned.Conditions[index][at] = condition
+			}
+		}
+	}
+	return &cloned
+}
+
 func (c *PlanCompiler) validatePlan(request CompileRequest) *Terminal {
 	plan := request.Plan
 	if err := plan.LegacyOutput.Validate(); err != nil {
 		return &Terminal{ReasonCode: contract.ReasonPlanInvalid, FieldPath: "legacy_output", Detail: err.Error()}
+	}
+	// A realtime part is judged on every point it is read with: one that
+	// does not hold is refused where the Plan is read, not run.
+	if plan.Realtime != nil {
+		if err := plan.Realtime.Validate(); err != nil {
+			return &Terminal{ReasonCode: contract.ReasonPlanInvalid, FieldPath: "realtime", Detail: err.Error()}
+		}
 	}
 	// The conversion context belongs to the Plans that publish that protocol
 	// and to no others: carrying it elsewhere means a Plan that could be
@@ -441,11 +476,16 @@ func (c *PlanCompiler) deriveStateCompatibilityHash(request CompileRequest, leve
 		levelClosure[levelIndex].TriggerFingerprint = level.fingerprints.Trigger
 		levelClosure[levelIndex].StateRequirement = level.stateRequirement.StateIdentityView()
 	}
+	// The labels a dataset of dynamic dimensions excludes are part of how a series is identified: a Plan that names
+	// some is identified otherwise than one that names none, and only such a Plan's generation is moved by them -
+	// empty, the field is left out and every other Plan's closure reads as it did.
 	identityAndAlgorithmDigest, err := contract.DeriveCanonicalDigestV2("strategy-state-input-closure-v2", struct {
-		IdentitySchemaDigest  string   `json:"identity_schema_digest"`
-		DatasetIdentityFields []string `json:"dataset_identity_fields"`
-		LevelClosure          any      `json:"level_closure"`
-	}{semantics.IdentitySchemaDigest, request.DatasetContract.IdentityFields, levelClosure})
+		IdentitySchemaDigest            string   `json:"identity_schema_digest"`
+		DatasetIdentityFields           []string `json:"dataset_identity_fields"`
+		DatasetDynamicDimensionsExclude []string `json:"dataset_dynamic_dimensions_exclude,omitempty"`
+		LevelClosure                    any      `json:"level_closure"`
+	}{semantics.IdentitySchemaDigest, request.DatasetContract.IdentityFields, request.DatasetContract.DynamicDimensionsExclude,
+		levelClosure})
 	if err != nil {
 		return "", err
 	}
@@ -475,9 +515,25 @@ func (c *PlanCompiler) compileLevel(
 	refused := func(reason, field string, err error) (CompiledLevel, []NumericNormalizerSpec, *Terminal, error) {
 		return CompiledLevel{}, nil, &Terminal{LevelID: levelID, ReasonCode: reason, FieldPath: field, Detail: err.Error()}, nil
 	}
-	if levelID == 0 || raw.Definition.Priority == 0 || (raw.Connector != contract.LevelConnectorAND && raw.Connector != contract.LevelConnectorOR) ||
-		len(raw.DetectPlan.Algorithms) == 0 {
+	if levelID == 0 || raw.Definition.Priority == 0 || (raw.Connector != contract.LevelConnectorAND && raw.Connector != contract.LevelConnectorOR &&
+		raw.Connector != contract.LevelConnectorStrictAND) || len(raw.DetectPlan.Algorithms) == 0 {
 		return terminal(contract.ReasonLevelInvalid, "level")
+	}
+	// The strict join is the join of the inputs of an item detected over
+	// several, and only that: a level of one reads every input, the first
+	// too, through a MultiDetectThreshold of its own, and holds nothing
+	// else. Any other algorithm beside them reads the PRIMARY's record, and
+	// on a round another input anchors that record is the other input's.
+	multiDetect, others := 0, 0
+	for _, algorithm := range raw.DetectPlan.Algorithms {
+		if algorithm.Type == DetectorKindMultiDetectThreshold {
+			multiDetect++
+		} else {
+			others++
+		}
+	}
+	if (multiDetect > 0) != (raw.Connector == contract.LevelConnectorStrictAND) || multiDetect > 0 && others > 0 {
+		return terminal(contract.ReasonLevelInvalid, "level.connector")
 	}
 	if len(raw.DetectPlan.Algorithms) > c.limits.MaxAlgorithmsPerLevel {
 		return terminal(contract.ReasonLevelBudgetExceeded, "level.detect_plan.algorithms")
@@ -749,7 +805,7 @@ func compiledConfigMatchesKind(config compiledAlgorithmConfig, kind string) bool
 	count := 0
 	for _, configured := range []bool{
 		config.Threshold != nil, config.SimpleRingRatio != nil, config.OsRestart != nil,
-		config.ProcPort != nil, config.TraditionalComparison != nil,
+		config.ProcPort != nil, config.TraditionalComparison != nil, config.MultiDetectThreshold != nil,
 	} {
 		if configured {
 			count++
@@ -770,6 +826,8 @@ func compiledConfigMatchesKind(config compiledAlgorithmConfig, kind string) bool
 		return config.OsRestart != nil
 	case DetectorKindProcPort:
 		return config.ProcPort != nil
+	case DetectorKindMultiDetectThreshold:
+		return config.MultiDetectThreshold != nil
 	default:
 		return false
 	}

@@ -57,20 +57,16 @@ func TestAllInOneEnabledPoliciesE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarness(t, root, binary, backend)
-			h.checkClip()
-			h.checkAggregation()
-			h.checkTimeShield()
-			h.checkMerge()
-			h.checkMergeRecoveryAndFailure()
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarness(t, root, binary)
+	h.checkClip()
+	h.checkAggregation()
+	h.checkTimeShield()
+	h.checkMerge()
+	h.checkMergeRecoveryAndFailure()
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 // TestAllInOneSuppressionReconcileE2E 单独验证计数/主登记的受控检查，缩短抑制边界回归反馈。
@@ -81,17 +77,13 @@ func TestAllInOneSuppressionReconcileE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarness(t, root, binary, backend)
-			h.checkClip()
-			h.checkAggregation()
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarness(t, root, binary)
+	h.checkClip()
+	h.checkAggregation()
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 type policyHarness struct {
@@ -100,7 +92,6 @@ type policyHarness struct {
 	names         resourceNames
 	process       *linkdProcess
 	es            *elasticsearchClient
-	db            *sql.DB
 	metadata      *sql.DB
 	configPath    string
 	resources     config.ResourcesConfig
@@ -112,11 +103,11 @@ type policyHarness struct {
 	failRelations atomic.Bool
 }
 
-func startPolicyHarness(t *testing.T, root, binary, backend string) *policyHarness {
-	return startPolicyHarnessWithTimeout(t, root, binary, backend, 8*time.Minute)
+func startPolicyHarness(t *testing.T, root, binary string) *policyHarness {
+	return startPolicyHarnessWithTimeout(t, root, binary, 8*time.Minute)
 }
 
-func startPolicyHarnessWithTimeout(t *testing.T, root, binary, backend string, timeout time.Duration, configure ...func(string)) *policyHarness {
+func startPolicyHarnessWithTimeout(t *testing.T, root, binary string, timeout time.Duration, configure ...func(string)) *policyHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(cancel)
@@ -130,11 +121,6 @@ func startPolicyHarnessWithTimeout(t *testing.T, root, binary, backend string, t
 	t.Cleanup(func() { cleanupMySQLDatabase(t, admin, metadata, metadataName) })
 	t.Logf("metadata MySQL=%s", version)
 	seedPolicyMetadata(t, ctx, metadata)
-	if backend == "mysql" {
-		a, db, _ := createMySQLDatabase(ctx, t, environment, names.MySQLDatabase)
-		h.db = db
-		t.Cleanup(func() { cleanupMySQLDatabase(t, a, db, names.MySQLDatabase) })
-	}
 	proxy := policyOneModelProxy(t, ctx, h.es, names, &h.failRelations)
 	rc := redis.NewClient(&redis.Options{Addr: environment.RedisAddress, Password: environment.RedisPassword, DB: environment.RedisDatabase})
 	if err := rc.Ping(ctx).Err(); err != nil {
@@ -146,10 +132,7 @@ func startPolicyHarnessWithTimeout(t *testing.T, root, binary, backend string, t
 	createTopics(ctx, t, h.kafka, topics...)
 	t.Cleanup(func() { cleanupKafkaTopics(t, h.kafka, topics...); h.kafka.Close() })
 	dir := t.TempDir()
-	path := writeConfig(t, root, dir, "config."+backend+".template.yaml", environment, names, "policy-a", map[string]string{
-		"{{MYSQL_ADDRESS}}": environment.MySQLAddress, "{{MYSQL_DATABASE}}": names.MySQLDatabase,
-		"{{MYSQL_USERNAME}}": environment.MySQLUsername, "{{MYSQL_PASSWORD}}": environment.MySQLPassword,
-	})
+	path := writeConfig(t, root, dir, "config.elasticsearch.template.yaml", environment, names, "policy-a", nil)
 	configurePolicyHarness(t, path, environment, metadataName, proxy.URL, names)
 	for _, change := range configure {
 		change(path)
@@ -178,11 +161,7 @@ func startPolicyHarnessWithTimeout(t *testing.T, root, binary, backend string, t
 	importSources(ctx, t, h.process, path)
 	ready := names
 	ready.SignalStream = mailbox.SourceStream(names.SignalStream, names.Token, "policy-a")
-	if h.db == nil {
-		waitUntilReady(ctx, t, h.process, h.es, rc, ready)
-	} else {
-		waitUntilMySQLReady(ctx, t, h.process, h.db, rc, ready)
-	}
+	waitUntilReady(ctx, t, h.process, h.es, rc, ready)
 	for _, source := range []string{"policy-a", "policy-b"} {
 		waitTaskCounts(ctx, t, h.client, source, 1, 1)
 	}
@@ -367,16 +346,10 @@ func (h *policyHarness) untilWithin(description string, timeout time.Duration, r
 }
 
 func (h *policyHarness) events() []storedEventView {
-	if h.db != nil {
-		return loadMySQLEvents(h.ctx, h.t, h.db)
-	}
 	return loadEvents(h.ctx, h.t, h.es, h.names.EventIndex)
 }
 
 func (h *policyHarness) alerts() []domain.Alert {
-	if h.db != nil {
-		return loadMySQLAlerts(h.ctx, h.t, h.db)
-	}
 	return loadAlerts(h.ctx, h.t, h.es, h.names.AlertIndex)
 }
 
@@ -1062,16 +1035,12 @@ func TestAllInOneMergeRequestsE2E(t *testing.T) {
 	root := repositoryRoot(t)
 	binary := filepath.Join(t.TempDir(), "linkd")
 	buildLinkd(t, t.Context(), root, binary)
-	for _, backend := range []string{"elasticsearch", "mysql"} {
-		t.Run(backend, func(t *testing.T) {
-			h := startPolicyHarness(t, root, binary, backend)
-			h.checkMerge()
-			if err := h.process.stop(); err != nil {
-				t.Fatal(err)
-			}
-			h.checkActionMessages()
-		})
+	h := startPolicyHarness(t, root, binary)
+	h.checkMerge()
+	if err := h.process.stop(); err != nil {
+		t.Fatal(err)
 	}
+	h.checkActionMessages()
 }
 
 func (h *policyHarness) mergeControlPoint(tenant, kind, id string) mergeflow.ControlPoint {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -360,9 +361,22 @@ func (compiler *LegacyPrimaryQueryCompiler) compilePrimaryQueryConfigs(source Pr
 	if err != nil {
 		return execution.QueryPlanFacts{}, err
 	}
+	perLabelSet := len(configs) == 1 && configs[0].AggMethod == "REAL_TIME" && metricQuerySource(configs[0].DataSourceLabel, configs[0].DataTypeLabel) &&
+		source.IdentityFields == nil && (len(identityFields) == 0 || realTimeTargetIdentityOnly(identityFields))
+	if perLabelSet {
+		// Grouped by the target identity alone, it is a series per label set too: its agg_dimension names the target,
+		// not the series, and a target's raw series - a disk each - are its series (016 B11).
+		identityFields = []string{}
+	}
 	normalization, err := buildLegacyUQNormalization(identityFields)
 	if err != nil {
 		return execution.QueryPlanFacts{}, queryConfigRejected("QUERY_NORMALIZATION_INVALID", err)
+	}
+	if perLabelSet {
+		// A REAL_TIME item of no agg_dimension is a series per label set, as the platform's realtime access reads it
+		// and as its realtime input is projected: every label is a dimension, but those it leaves out.
+		normalization.DatasetContract.DynamicDimensions = true
+		normalization.DatasetContract.DynamicDimensionsExclude = append([]string(nil), realTimeDimensionsExcluded...)
 	}
 	delayUnit := stepSeconds
 	sliding := source.DetectStepSeconds > 0
@@ -779,11 +793,51 @@ func compileAggregation(rawMethod string, interval int64, dimensions []string) (
 type conditionDialect struct {
 	operators map[string]string
 	logSource bool
+	// strict refuses a method with no operator here: the stores this
+	// dialect's queries reach read an operator they do not know as equality
+	// (UQ query/structured/condition_field.go ToPromOperator), so a method
+	// passed through would select the wrong series with nothing said. UQ's
+	// own operator names that renderer reads (eq, ne, req, nreq, contains,
+	// ncontains) go through as written, as the platform sends them: strategies
+	// in service write req.
+	strict bool
+	// comparisons are the operators that take exactly one value.
+	comparisons map[string]bool
+}
+
+// MetricConditionOperator is the UQ operator the metric dialect compiles a
+// condition's method to, and whether it has one: the table a reader outside
+// the compiler takes the queried path's operators from rather than a copy of
+// it (the realtime conditions' comparison, 016 section 5.2).
+func MetricConditionOperator(method string) (operator string, known bool) {
+	operator, known = metricConditions.operators[method]
+	return operator, known
+}
+
+// withOperators is base's operators and more's, more's winning.
+func withOperators(base, more map[string]string) map[string]string {
+	operators := make(map[string]string, len(base)+len(more))
+	for method, operator := range base {
+		operators[method] = operator
+	}
+	for method, operator := range more {
+		operators[method] = operator
+	}
+	return operators
 }
 
 var (
-	metricConditions = conditionDialect{operators: map[string]string{
-		"reg": "req", "nreg": "nreq", "include": "req", "exclude": "nreq", "eq": "contains", "neq": "ncontains"}}
+	metricConditions = conditionDialect{strict: true, operators: map[string]string{
+		"reg": "req", "nreg": "nreq", "include": "req", "exclude": "nreq", "eq": "contains", "neq": "ncontains",
+		"ne": "ne", "req": "req", "nreq": "nreq", "contains": "contains", "ncontains": "ncontains"}}
+	// bkdataConditions is the metric dialect for the computing platform's
+	// tables, which BkSql reads: it compares with gt, gte, lt and lte - a
+	// value that reads as a finite decimal number written as a number, any
+	// other as its dialect's string literal (UQ tsdb/bksql/sql_expr/base.go,
+	// comparisonLiteral) - and refuses what it does not know at query time.
+	bkdataConditions = conditionDialect{strict: true, operators: withOperators(metricConditions.operators,
+		map[string]string{"gt": "gt", "gte": "gte", "lt": "lt", "lte": "lte"}),
+		comparisons: map[string]bool{"gt": true, "gte": true, "lt": true, "lte": true}}
 	logConditions = conditionDialect{logSource: true, operators: map[string]string{
 		"reg": "req", "regexp": "req", "is one of": "eq", "is not one of": "ne", "contains match phrase": "contains",
 		"not contains match phrase": "ncontains", "=": "eq", "!=": "ne", "is": "eq", "is not": "ne", ">": "gt", ">=": "gte",
@@ -817,10 +871,26 @@ func compileConditions(source []legacyCondition, dialect conditionDialect) (exec
 			return execution.QueryConditions{}, queryConfigRejected("QUERY_CONDITION_INVALID", errors.New("condition values must be scalar"))
 		}
 		field := execution.QueryConditionField{Field: condition.Key, Operator: condition.Method}
-		if mapped := dialect.operators[condition.Method]; mapped != "" {
+		mapped := dialect.operators[condition.Method]
+		if mapped != "" {
 			field.Operator = mapped
 		}
 		existence := field.Operator == "existed" || field.Operator == "nexisted"
+		// A method with no operator here refuses the strategy - after a
+		// condition with no value is dropped, as UQ drops it whatever its
+		// operator (AnalysisConditions), and as the platform's strategy runs.
+		// An existence check is refused with a value or without: UQ keeps it,
+		// and the metric stores drop it as they render.
+		if mapped == "" && dialect.strict && (existence || len(values) > 0) {
+			return execution.QueryConditions{}, queryConfigRejected("QUERY_CONDITION_METHOD_UNSUPPORTED",
+				fmt.Errorf("condition %d's method %q has no operator its store reads", index, condition.Method))
+		}
+		if dialect.comparisons[field.Operator] && len(values) > 1 {
+			// BkSql compares with one value and refuses more at every query
+			// (UQ tsdb/bksql/sql_expr): refused here, once, by name.
+			return execution.QueryConditions{}, queryConfigRejected("QUERY_CONDITION_INVALID",
+				fmt.Errorf("condition %d compares with %d values; a comparison takes one", index, len(values)))
+		}
 		if dialect.logSource {
 			switch {
 			case existence:
@@ -1077,6 +1147,31 @@ func typedFunctionScalar(raw json.RawMessage, kind execution.QueryScalarKind) (e
 		return execution.QueryScalar{}, errors.New("unsupported function parameter kind")
 	}
 }
+
+// realTimeTargetIdentity is the agg_dimension a host model's metric - a plugin's - is saved with, sorted: the target's
+// model and instance, and nothing of the series. A REAL_TIME item grouped by it alone is a series per label set, as one
+// of no agg_dimension is: grouped by those two, a target's raw series - a disk each - would be two rows of one key,
+// and its polled read fails on them (STREAMED_NAMED_INPUT_DUPLICATE) while its realtime read could not tell them
+// apart (016 B11).
+var realTimeTargetIdentity = []string{"model_id", "model_inst_id"}
+
+// realTimeTargetIdentityOnly is whether fields, sorted and unique, are realTimeTargetIdentity.
+func realTimeTargetIdentityOnly(fields []string) bool {
+	sorted := slices.Clone(fields)
+	slices.Sort(sorted)
+	want := slices.Clone(realTimeTargetIdentity)
+	slices.Sort(want)
+	return slices.Equal(slices.Compact(sorted), want)
+}
+
+// realTimeDimensionsExcluded are the labels a REAL_TIME item of no agg_dimension leaves out of a series' dimensions and
+// identity, sorted: __name__, db and result_table_id, which VictoriaMetrics adds to a series and an unaggregated query
+// returns among its group keys, while the item's realtime input is projected to VictoriaMetrics' labels less them; and
+// bk_cmdb_level and bk_supplier_id, which the platform's realtime access leaves out of a REAL_TIME item's dimensions
+// (bkmonitor alarm_backends/service/access/data/processor.py, AccessRealTimeDataProcess). One list, read by every
+// provider of the item from its dataset contract. The salt label is not named here: every group of dynamic
+// dimensions leaves it out, and naming it would move each such item to another Query Group (execution.SaltLabel).
+var realTimeDimensionsExcluded = []string{"__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
 
 func buildLegacyUQNormalization(identityFields []string) (execution.DatasetNormalizationSpec, error) {
 	schemaFacts := struct {

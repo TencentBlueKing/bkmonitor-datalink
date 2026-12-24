@@ -11,12 +11,16 @@ package http
 
 import (
 	"github.com/gin-gonic/gin"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/sourcepush"
 )
 
 // NewHTTPService new a http service
-func NewHTTPService() *gin.Engine {
+func NewHTTPService(receiver *sourcepush.Receiver) *gin.Engine {
 	svr := NewProfHttpService()
 	addMetricMiddleware(svr)
+	svr.POST("/event/:receiverID", receiver.Receive)
+	svr.POST("/event/:receiverID/", receiver.Receive)
 
 	// 路由配置
 	bmwRouter := svr.Group(RouterPrefix)

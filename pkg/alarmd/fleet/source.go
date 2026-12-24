@@ -43,6 +43,10 @@ type SourceFacts struct {
 	// with its count and a bounded sample of the strategies under it, largest
 	// first. The reason is carried as the control plane wrote it.
 	Withheld []WithheldGroup `json:"withheld"`
+	// Noted is every reason an object runs with a note on its configuration
+	// (CONFIG_NOTED), largest first, with the same samples: what the catalog
+	// said about strategies that are detecting, beside what kept others out.
+	Noted []WithheldGroup `json:"noted"`
 	// ChangeSignalPresent says the source offered its change marker this
 	// round, and ChangeSignalAgeSeconds how long ago the writer moved it.
 	// Absent age with a present marker is a marker this build could not read.
@@ -72,7 +76,57 @@ type SourceFacts struct {
 	// and since when, and how often the set drops strategies and lists them
 	// again, by the hour. Absent on a build before it.
 	Set *SourceSetFacts `json:"set,omitempty"`
+	// PieceSplits is each realtime Query Group's last split into more pieces this Leader process made, the latest
+	// first (RealtimePieceSplitLedger). Absent while it made none, and on a build before it.
+	PieceSplits []RealtimePieceSplitFacts `json:"piece_splits,omitempty"`
+	// SaltModes is how this Leader process's last successful publication split each realtime Query Group of more
+	// than one piece, or held one out of salt mode, by salt or by series hash and why (016 section 4), at most
+	// MaxRealtimeSaltModes in order of group, SaltModesOmitted counting the rest. Absent while it published none, and
+	// on a build before it.
+	SaltModes        []RealtimeSaltModeFacts `json:"salt_modes,omitempty"`
+	SaltModesOmitted int                     `json:"salt_modes_omitted,omitempty"`
+	// SaltSwitchoversOpenLong is each table whose salt switchover this Leader process last read open - its to not
+	// written - for longer than an hour (saltswitch.OpenLongAfter), by table, at most MaxSaltSwitchoverTables,
+	// SaltSwitchoversOpenLongOmitted counting the rest: every polled Plan reading one is skipped each round until its
+	// to is written (016 section 5.7). SaltSwitchoversMalformed is each field of the hash that read refused
+	// (record_malformed), as bounded. Absent while none, and on a build before them.
+	SaltSwitchoversOpenLong         []SaltSwitchoverOpenFacts `json:"salt_switchovers_open_long,omitempty"`
+	SaltSwitchoversOpenLongOmitted  int                       `json:"salt_switchovers_open_long_omitted,omitempty"`
+	SaltSwitchoversMalformed        []string                  `json:"salt_switchovers_malformed,omitempty"`
+	SaltSwitchoversMalformedOmitted int                       `json:"salt_switchovers_malformed_omitted,omitempty"`
+	// SaltSwitchoversReadAt is when the read the two lists come from was, and SaltSwitchoversLastRead what the
+	// Leader's latest read of the hash came to (ok, absent, failed, schema_unsupported): a read failing keeps the lists
+	// as they were, and these say how old they are. Absent before any read, and on a build before them.
+	SaltSwitchoversReadAt   *time.Time `json:"salt_switchovers_read_at,omitempty"`
+	SaltSwitchoversLastRead string     `json:"salt_switchovers_last_read,omitempty"`
 }
+
+// SaltSwitchoverOpenFacts is one table's salt switchover held open: the table, by <tenant>|<table>, its kind and its
+// from, in Unix seconds.
+type SaltSwitchoverOpenFacts struct {
+	Table string `json:"table"`
+	Kind  string `json:"kind"`
+	From  int64  `json:"from"`
+}
+
+// MaxSaltSwitchoverTables bounds the tables SourceFacts.SaltSwitchoversOpenLong and SaltSwitchoversMalformed each list.
+const MaxSaltSwitchoverTables = 256
+
+// RealtimeSaltModeFacts is one realtime Query Group as a publication split it (controlplane.RealtimeSaltMode): its
+// identity unsplit, its table, cluster and topic, the topic's partitions where split by salt - zero by series hash -
+// its pieces, and why it is not split by salt or keeps its pieces split by salt, empty where nothing holds it.
+type RealtimeSaltModeFacts struct {
+	QueryGroup string `json:"query_group"`
+	Table      string `json:"table"`
+	Cluster    string `json:"cluster"`
+	Topic      string `json:"topic"`
+	Partitions int32  `json:"partitions,omitempty"`
+	Pieces     int    `json:"pieces"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// MaxRealtimeSaltModes bounds the groups SourceFacts.SaltModes lists.
+const MaxRealtimeSaltModes = 256
 
 // WithheldGroup is one (disposition, reason) pair the round withheld
 // strategies under.
@@ -147,9 +201,10 @@ type WithheldObject struct {
 
 // NewSourceFacts folds one round's dispositions into facts. objects is the
 // partition by disposition; withheld is every object that was not accepted,
-// one record each.
+// one record each, which are filed under Withheld when they kept the item
+// from running and under Noted when it runs with a note (isWithheld).
 func NewSourceFacts(at time.Time, objects map[string]int, withheld []WithheldObject) *SourceFacts {
-	facts := &SourceFacts{At: at, Objects: map[string]int{}, Withheld: []WithheldGroup{}}
+	facts := &SourceFacts{At: at, Objects: map[string]int{}, Withheld: []WithheldGroup{}, Noted: []WithheldGroup{}}
 	for disposition, count := range objects {
 		if count == 0 {
 			continue
@@ -190,18 +245,29 @@ func NewSourceFacts(at time.Time, objects map[string]int, withheld []WithheldObj
 			sample = sample[:SourceSampleLimit]
 		}
 		group.Samples = sample
-		facts.Withheld = append(facts.Withheld, *group)
+		if isWithheld(group.Disposition) {
+			facts.Withheld = append(facts.Withheld, *group)
+		} else {
+			facts.Noted = append(facts.Noted, *group)
+		}
 	}
-	sort.Slice(facts.Withheld, func(i, j int) bool {
-		if facts.Withheld[i].Count != facts.Withheld[j].Count {
-			return facts.Withheld[i].Count > facts.Withheld[j].Count
-		}
-		if facts.Withheld[i].Disposition != facts.Withheld[j].Disposition {
-			return facts.Withheld[i].Disposition < facts.Withheld[j].Disposition
-		}
-		return facts.Withheld[i].Reason < facts.Withheld[j].Reason
-	})
+	sortWithheldGroups(facts.Withheld)
+	sortWithheldGroups(facts.Noted)
 	return facts
+}
+
+// sortWithheldGroups orders groups largest first, then by disposition and
+// reason, so two rounds with the same groups list them alike.
+func sortWithheldGroups(groups []WithheldGroup) {
+	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].Count != groups[j].Count {
+			return groups[i].Count > groups[j].Count
+		}
+		if groups[i].Disposition != groups[j].Disposition {
+			return groups[i].Disposition < groups[j].Disposition
+		}
+		return groups[i].Reason < groups[j].Reason
+	})
 }
 
 // sortableStrategyID orders identifiers numerically where they are numbers,

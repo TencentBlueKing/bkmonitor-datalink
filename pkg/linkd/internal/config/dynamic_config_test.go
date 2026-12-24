@@ -85,3 +85,74 @@ func TestDynamicConfigValidationAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDynamicConfigDatabaseDamengSupportAndMutualExclusion(t *testing.T) {
+	dmConfig := DynamicConfigConfig{
+		Enabled: true,
+		Sources: map[string]DynamicSourceConfig{
+			"levels": {
+				Type: DynamicSourceAlarmLevel,
+				Database: &DatabaseConfig{
+					Driver:   DatabaseDriverDM,
+					Address:  "127.0.0.1:5236",
+					Database: "KINGEYE",
+					Username: "SYSDBA",
+					Password: "dm-level-secret",
+				},
+			},
+		},
+		Bindings: DynamicBindings{Severity: &DynamicBinding{Source: "levels"}},
+	}
+	if err := dmConfig.Validate(); err != nil {
+		t.Fatalf("Validate(dm): %v", err)
+	}
+	// 显式外层双引号单段表名允许在 CASE_SENSITIVE=1 下指向混合大小写表。
+	quotedTableCfg := dmConfig.Clone()
+	qSrc := quotedTableCfg.Sources["levels"]
+	qSrc.Table = `"AlarmLevels"`
+	quotedTableCfg.Sources["levels"] = qSrc
+	if err := quotedTableCfg.Validate(); err != nil {
+		t.Fatalf("Validate(dm explicit quoted table): %v", err)
+	}
+	for _, invalidTable := range []string{`"AlarmLevels`, `AlarmLevels"`, `""`, `"Alarm.Levels"`, `"Alarm""Levels"`, `Alarm"Levels`} {
+		badTable := dmConfig.Clone()
+		src := badTable.Sources["levels"]
+		src.Table = invalidTable
+		badTable.Sources["levels"] = src
+		if err := badTable.Validate(); err == nil {
+			t.Fatalf("invalid table %q unexpectedly accepted", invalidTable)
+		}
+	}
+	redacted := dmConfig.Redacted()
+	if redacted.Sources["levels"].Database.Password != redactedSecret {
+		t.Fatalf("dynamic config database password not redacted")
+	}
+	if dmConfig.Sources["levels"].Database.Password != "dm-level-secret" {
+		t.Fatalf("redaction mutated source password")
+	}
+
+	// 同时配置 database 与 mysql 应拒绝。
+	both := dmConfig.Clone()
+	src := both.Sources["levels"]
+	src.MySQL = &MySQLConfig{Address: "127.0.0.1:3306", Database: "kingeye", Username: "reader"}
+	both.Sources["levels"] = src
+	if err := both.Validate(); err == nil || !strings.Contains(err.Error(), "cannot both be configured") {
+		t.Fatalf("both database and mysql accepted: %v", err)
+	}
+
+	// redis 来源不允许附带 database。
+	redisWithDB := DynamicConfigConfig{
+		Enabled: true,
+		Sources: map[string]DynamicSourceConfig{
+			"r": {
+				Type:     DynamicSourceRedis,
+				Redis:    &RedisConfig{Address: "127.0.0.1:6379"},
+				Database: &DatabaseConfig{Driver: DatabaseDriverDM, Address: "127.0.0.1:5236", Database: "KINGEYE", Username: "SYSDBA"},
+			},
+		},
+		Bindings: DynamicBindings{Severity: &DynamicBinding{Source: "r", Key: "severity"}},
+	}
+	if err := redisWithDB.Validate(); err == nil {
+		t.Fatal("redis source with database unexpectedly accepted")
+	}
+}

@@ -24,8 +24,6 @@ import (
 const (
 	redactedSecret = "******"
 
-	// RepositoryTypeMySQL 使用 MySQL 保存 Event、Alert 和 AlertLog。
-	RepositoryTypeMySQL = "mysql"
 	// RepositoryTypeElasticsearch 使用 Elasticsearch 保存 Event、Alert 和 AlertLog。
 	RepositoryTypeElasticsearch = "elasticsearch"
 	// ElasticsearchTranslogDurabilityRequest 在每次写请求返回前同步 translog。
@@ -55,17 +53,69 @@ var elasticsearchIndexPrefixPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,
 // 连接是否实际启用由对应职责命令的进程组装决定；配置存在不表示 cleaner 已建立连接。
 type StorageConfig struct {
 	Repository    string               `yaml:"repository,omitempty"`
-	MySQL         *MySQLConfig         `yaml:"mysql,omitempty"`
 	Elasticsearch *ElasticsearchConfig `yaml:"elasticsearch,omitempty"`
 	Redis         *RedisConfig         `yaml:"redis,omitempty"`
 }
 
-// MySQLConfig 描述 MySQL Repository 的结构化连接参数。
+const (
+	// DatabaseDriverMySQL 使用标准 MySQL 驱动（默认）。
+	DatabaseDriverMySQL = "mysql"
+	// DatabaseDriverDM 使用达梦（DM8）驱动（需使用 -tags dameng 构建启用）。
+	DatabaseDriverDM = "dm"
+)
+
+// MySQLConfig 描述外部只读 MySQL 连接的结构化参数（供动态配置来源、兼容配置和 Doris 复用）。
 type MySQLConfig struct {
 	Address  string `yaml:"address"`
 	Database string `yaml:"database"`
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+}
+
+// DatabaseConfig 描述外部只读关系型数据库连接的结构化参数（支持 mysql 与 dm）。
+type DatabaseConfig struct {
+	Driver   string `yaml:"driver,omitempty" json:"driver,omitempty"`
+	Address  string `yaml:"address" json:"address"`
+	Database string `yaml:"database" json:"database"`
+	Username string `yaml:"username" json:"username"`
+	Password string `yaml:"password" json:"password"`
+}
+
+// EffectiveDriver 返回归一化后的数据库驱动名，空值默认回退为 mysql。
+func (c DatabaseConfig) EffectiveDriver() string {
+	driver := strings.ToLower(strings.TrimSpace(c.Driver))
+	if driver == "" {
+		return DatabaseDriverMySQL
+	}
+	return driver
+}
+
+// Validate 校验外部只读关系型数据库驱动、地址和认证目标。
+func (c DatabaseConfig) Validate() error {
+	driver := c.EffectiveDriver()
+	switch driver {
+	case DatabaseDriverMySQL, DatabaseDriverDM:
+	default:
+		return fmt.Errorf("unsupported database driver %q (expected %q or %q)", c.Driver, DatabaseDriverMySQL, DatabaseDriverDM)
+	}
+	if err := (MySQLConfig{Address: c.Address, Database: c.Database, Username: c.Username, Password: c.Password}).Validate(); err != nil {
+		return err
+	}
+	if driver == DatabaseDriverDM {
+		if strings.ContainsAny(c.Address, "\r\n\x00?@&=") {
+			return fmt.Errorf("address contains unsupported characters for dm driver")
+		}
+		if strings.ContainsAny(c.Database, "\r\n\x00?&=") {
+			return fmt.Errorf("database contains unsupported characters for dm driver")
+		}
+		if strings.ContainsAny(c.Username, "\r\n\x00:@?") {
+			return fmt.Errorf("username contains unsupported characters for dm driver")
+		}
+		if strings.ContainsAny(c.Password, "\r\n\x00") {
+			return fmt.Errorf("password contains unsupported control characters")
+		}
+	}
+	return nil
 }
 
 // ElasticsearchConfig 描述 Elasticsearch HTTP 连接与可选认证。
@@ -229,31 +279,21 @@ func (c ElasticsearchConfig) ActiveAlertRefreshInterval() time.Duration {
 // Validate 校验已经声明的存储连接和可选权威 Repository 选择。
 func (c StorageConfig) Validate() error {
 	c = c.WithDefaults()
-	if c.MySQL == nil && c.Elasticsearch == nil && c.Redis == nil {
+	if c.Elasticsearch == nil && c.Redis == nil {
 		return fmt.Errorf("storage must configure at least one backend")
 	}
 	switch c.Repository {
 	case "":
-	case RepositoryTypeMySQL:
-		if c.MySQL == nil {
-			return fmt.Errorf("storage.mysql is required when storage.repository is %q", c.Repository)
-		}
 	case RepositoryTypeElasticsearch:
 		if c.Elasticsearch == nil {
 			return fmt.Errorf("storage.elasticsearch is required when storage.repository is %q", c.Repository)
 		}
 	default:
 		return fmt.Errorf(
-			"storage.repository must be one of %q, %q: %q",
-			RepositoryTypeMySQL,
+			"storage.repository must be %q: %q",
 			RepositoryTypeElasticsearch,
 			c.Repository,
 		)
-	}
-	if c.MySQL != nil {
-		if err := c.MySQL.Validate(); err != nil {
-			return fmt.Errorf("storage.mysql.%w", err)
-		}
 	}
 	if c.Elasticsearch != nil {
 		if err := c.Elasticsearch.Validate(); err != nil {
@@ -271,11 +311,6 @@ func (c StorageConfig) Validate() error {
 // Redacted 返回隐藏认证信息且不共享 slice 和嵌套认证对象的副本。
 func (c StorageConfig) Redacted() StorageConfig {
 	redacted := c.clone()
-	if redacted.MySQL != nil {
-		if redacted.MySQL.Password != "" {
-			redacted.MySQL.Password = redactedSecret
-		}
-	}
 	if redacted.Elasticsearch != nil {
 		if redacted.Elasticsearch.APIKey != "" {
 			redacted.Elasticsearch.APIKey = redactedSecret
@@ -299,10 +334,6 @@ func (c StorageConfig) Redacted() StorageConfig {
 
 func (c StorageConfig) clone() StorageConfig {
 	cloned := c
-	if c.MySQL != nil {
-		mysql := *c.MySQL
-		cloned.MySQL = &mysql
-	}
 	if c.Elasticsearch != nil {
 		elasticsearch := *c.Elasticsearch
 		elasticsearch.Addresses = append([]string(nil), c.Elasticsearch.Addresses...)

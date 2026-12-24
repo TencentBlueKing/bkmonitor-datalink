@@ -113,8 +113,13 @@ func New(c config.DynamicConfigConfig, deployment string, fallback config.Severi
 func SourceIdentity(s config.DynamicSourceConfig, b config.DynamicBinding) string {
 	s = s.WithDefaults()
 	identity := map[string]any{"type": s.Type, "tenant": s.BKTenantID, "key": b.Key}
-	if s.Type == config.DynamicSourceAlarmLevel && s.MySQL != nil {
-		identity["address"], identity["database"], identity["table"] = s.MySQL.Address, s.MySQL.Database, s.Table
+	if s.Type == config.DynamicSourceAlarmLevel {
+		if db := s.EffectiveDatabase(); db != nil {
+			identity["address"], identity["database"], identity["table"] = db.Address, db.Database, s.Table
+			if db.EffectiveDriver() != config.DatabaseDriverMySQL {
+				identity["driver"] = db.EffectiveDriver()
+			}
+		}
 	}
 	if s.Type == config.DynamicSourceRedis && s.Redis != nil {
 		r := s.Redis.WithDefaults()

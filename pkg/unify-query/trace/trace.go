@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -126,14 +127,41 @@ func isHeaderAttribute(key string) bool {
 	}
 }
 
-// Keep only diagnostic header values in traces. Authorization and session
-// headers can arrive through both inbound and backend request attributes.
-func safeDiagnosticHeader(name string) bool {
+const (
+	// AlarmdStrategyHeader names the strategies an alarmd query evaluates. It is diagnostic only: nothing routes
+	// or authorizes by it.
+	AlarmdStrategyHeader = "X-Alarmd-Strategy"
+	// InvalidHeaderValue replaces a diagnostic header value that does not have its documented shape.
+	InvalidHeaderValue = "[INVALID]"
+
+	redactedHeaderValue = "[REDACTED]"
+	// maxAlarmdStrategyBytes is the length alarmd caps the header at.
+	maxAlarmdStrategyBytes = 256
+)
+
+// alarmdStrategyValue is a comma-separated list of strategy IDs, optionally followed by +N for N more strategies
+// that did not fit, or only +N.
+var alarmdStrategyValue = regexp.MustCompile(`^(\d+(,\d+)*(,\+\d+)?|\+\d+)$`)
+
+// AlarmdStrategy returns value when it is a strategy list of at most 256 bytes, and InvalidHeaderValue otherwise.
+func AlarmdStrategy(value string) string {
+	if len(value) > maxAlarmdStrategyBytes || !alarmdStrategyValue.MatchString(value) {
+		return InvalidHeaderValue
+	}
+	return value
+}
+
+// diagnosticHeader reports whether a header's values may be kept in traces and logs, and returns how one value is
+// shown. Authorization and session headers can arrive through both inbound and backend request attributes, so every
+// header not listed here is redacted.
+func diagnosticHeader(name string) (func(string) string, bool) {
 	switch strings.ToLower(name) {
 	case "accept", "accept-encoding", "content-length", "content-type", "traceparent", "user-agent", "x-bk-scope-space-uid", "bk-query-source":
-		return true
+		return func(value string) string { return value }, true
+	case "x-alarmd-strategy":
+		return AlarmdStrategy, true
 	default:
-		return false
+		return nil, false
 	}
 }
 
@@ -142,11 +170,16 @@ func safeDiagnosticHeader(name string) bool {
 func RedactHeaders(headers http.Header) http.Header {
 	redacted := make(http.Header, len(headers))
 	for name, values := range headers {
-		if safeDiagnosticHeader(name) {
-			redacted[name] = append([]string(nil), values...)
-		} else {
-			redacted[name] = []string{"[REDACTED]"}
+		show, ok := diagnosticHeader(name)
+		if !ok {
+			redacted[name] = []string{redactedHeaderValue}
+			continue
 		}
+		var shown []string
+		for _, value := range values {
+			shown = append(shown, show(value))
+		}
+		redacted[name] = shown
 	}
 	return redacted
 }
@@ -158,10 +191,10 @@ func redactHeaders(value any) any {
 	case map[string]string:
 		redacted := make(map[string]string, len(headers))
 		for name, value := range headers {
-			if safeDiagnosticHeader(name) {
-				redacted[name] = value
+			if show, ok := diagnosticHeader(name); ok {
+				redacted[name] = show(value)
 			} else {
-				redacted[name] = "[REDACTED]"
+				redacted[name] = redactedHeaderValue
 			}
 		}
 		return redacted

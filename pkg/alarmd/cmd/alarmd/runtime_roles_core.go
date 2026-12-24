@@ -20,6 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/state"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
@@ -29,20 +30,30 @@ import (
 // phaseTwoCoreResources assembles the shared control/read contract. Worker
 // execution storage is created only for a process that executes Query Groups.
 type phaseTwoCoreResources struct {
-	Repository      *controlplane.RedisCatalogRepository
-	Catalog         *controlplane.RedisCatalogRuntime
-	Ownership       *ownership.RedisStore
-	Progress        *progress.Store
-	Control         *productionPhaseTwoControl
-	Reconciler      *controlplane.SourceReconciler
-	Activator       *controlplane.ScheduleActivationReconciler
-	TimelineRepairs *controlplane.TimelineRepairRequests
-	TimelineCache   config.DerivedControlTimelineCache
-	RecoveryLimits  scheduler.RecoveryLimits
-	Retention       execution.SlotRetention
-	StorageRouter   *state.FixedRouter
-	ExecutionStore  *state.ExecutionStore
-	StrategySource  controlplane.StrategySource
+	Repository *controlplane.RedisCatalogRepository
+	Catalog    *controlplane.RedisCatalogRuntime
+	Ownership  *ownership.RedisStore
+	// MultiDetect is the release gate of items detected over several inputs,
+	// recorded by the ownership round and read by the source round.
+	ReadyWorkers *readyWorkersGate
+	// RealtimeInput is the source round's realtime input, nil without a
+	// strategy cache to read it from; the control role gives it the fleet
+	// store its series plan readings are read from.
+	RealtimeInput *realtimeInputRound
+	// RealtimePlacement keeps realtime Query Groups off workers that do not read
+	// realtime input, for both roles' routers (realtimePlacement).
+	RealtimePlacement *realtimePlacement
+	Progress          *progress.Store
+	Control           *productionPhaseTwoControl
+	Reconciler        *controlplane.SourceReconciler
+	Activator         *controlplane.ScheduleActivationReconciler
+	TimelineRepairs   *controlplane.TimelineRepairRequests
+	TimelineCache     config.DerivedControlTimelineCache
+	RecoveryLimits    scheduler.RecoveryLimits
+	Retention         execution.SlotRetention
+	StorageRouter     *state.FixedRouter
+	ExecutionStore    *state.ExecutionStore
+	StrategySource    controlplane.StrategySource
 	// NoDataCloses is where the control role records manual closes of no-data
 	// alerts (decision-024): the runtime-state store workers read them from.
 	// Nil for a process without the control role.
@@ -64,6 +75,28 @@ func executionStoreOptions(cfg config.Config, router state.StorageRouter) state.
 		MinTTL:          cfg.Redis.MinTTL.Duration(), MaxTTL: cfg.Redis.MaxTTL.Duration(),
 		RestartMargin:   cfg.Redis.RestartMargin.Duration(),
 		MaxNoDataGroups: cfg.NoDataMaxGroups(),
+	}
+}
+
+// productionProgressStoreOptions is the Progress store as production opens
+// it, its counts bound to the recorder: a hook left unset reads as a family
+// of zeros, as if nothing it counts ever happened.
+func productionProgressStoreOptions(cfg config.Config, control progress.ControlStore, slots progress.ContinuousSlotResolver,
+	now func() time.Time, observer observability.Observer, recorder *metric.Recorder) progress.StoreOptions {
+	return progress.StoreOptions{
+		Prefix: productionPhaseTwoPrefix(cfg.Redis.StatePrefix, "schedule"), Control: control,
+		Slots: slots, Now: now, Observer: observer,
+		// The owner's reads of the record, by caller and by whether the
+		// key or the owner's record answered.
+		Reads: recorder.RecordProgressRead,
+		// Each projection field a later attempt of an unfinished Slot changed.
+		Superseded: recorder.RecordProgressProjectionSuperseded,
+		// Each BeginSlot, commit and range the record refused, by the fact
+		// that refused it.
+		Conflicts: recorder.RecordProgressConflict,
+		// Each query-free completion of a Slot an earlier attempt applied
+		// whole: an attempt that ended between its apply and its commit.
+		AppliedWhole: recorder.RecordProgressQueryFreeApplied,
 	}
 }
 
@@ -169,8 +202,8 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	}); err != nil {
 		return nil, err
 	}
-	observationMemory.Reserve("timeline_cache", repository.TimelineCacheBudget)
-	observationMemory.Reserve("object_cache", repository.ObjectCacheBudget)
+	observationMemory.Reserve(memoryline.BudgetTimelineCache, repository.TimelineCacheBudget)
+	observationMemory.Reserve(memoryline.BudgetObjectCache, repository.ObjectCacheBudget)
 	repository.ConfigureObserver(observer)
 	// The cache counters are what said a decoded-timeline cache was worth
 	// building, and nothing consumed them before. The timeline occupancy joins
@@ -291,6 +324,63 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	if err := wait.await(ctx, "ownership_store", ownershipStore.Ping); err != nil {
 		return nil, err
 	}
+	// Items detected over several inputs enter the Catalog only while every
+	// ready worker declares the capability: the ownership round records the
+	// ready set it reads, the source round reads the gate (readyWorkersGate).
+	readyWorkers := &readyWorkersGate{list: ownershipStore.ListReadyWorkers, now: now,
+		fresh: 2 * cfg.PhaseTwo.Control.ReconcileInterval.Duration(), observeDecodeHolds: recorder.ObserveRealtimeDecodeHolds}
+	if err := reconciler.ConfigureMultiDetectAdmission(readyWorkers.multiDetect); err != nil {
+		return nil, err
+	}
+	// REAL_TIME items are read in process only when their channel has
+	// applied them under an admitted realtime input; the records are read
+	// each round with the strategies (realtimeInputRound).
+	var realtimeInput *realtimeInputRound
+	// What the Leader reads of the tables' salt switchovers, for the fleet to name the ones open past an hour and the
+	// records refused (016 section 5.7): the same reader the salt the groups are split by is read on.
+	var saltSwitchovers func(context.Context, time.Time) saltswitch.Health
+	if controlClient != nil {
+		realtimeInput = newRealtimeInputRound(redisForCaller(controlClient, redisfailure.CallerStrategySource), cfg.PhaseTwo.Control.StrategyCachePrefix,
+			readyWorkers.realtimeInput, recorder.ObserveRealtimeChannelRead)
+		// The split gates on the same ready set (016 B9 section 11, 3c); the
+		// readings come with the control role's fleet store.
+		realtimeInput.pieces = readyWorkers.pieces
+		// And the salt the groups are split by, on the same ready set (016 section 4): the switchovers read on the
+		// strategy cache's connection as a worker's Slots read them, metadata waiting for this Leader's confirmation
+		// where the hash says so and the confirmations' key is configured - only then is a group split by salt - and
+		// the confirmations written each round.
+		switchovers := saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
+			cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, now, nil)
+		saltSwitchovers = switchovers.Health
+		acksKey := cfg.PhaseTwo.Control.SaltModeAcksKey
+		salt := &saltInputs{windows: switchovers.Windows,
+			acks: func(ctx context.Context) bool { return acksKey != "" && switchovers.Acks(ctx) }}
+		acks := &saltAcks{client: redisForCaller(controlClient, redisfailure.CallerStrategySource), key: acksKey,
+			windows: switchovers.Windows, salted: publishedSaltTables(repository), now: now}
+		realtimeInput.acks = func(ctx context.Context) error {
+			err := acks.write(ctx)
+			if acksKey != "" {
+				result := controlplane.RealtimeSaltAcksWriteOK
+				if err != nil {
+					result = controlplane.RealtimeSaltAcksWriteFailed
+				}
+				recorder.ObserveRealtimeSaltAcksWrite(result)
+			}
+			return err
+		}
+		realtimeInput.salt = func(ctx context.Context,
+			channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
+			workers, known := readyWorkers.ready(ctx)
+			if !known {
+				return controlplane.RealtimeSaltInput{}
+			}
+			return salt.input(ctx, workers, channels, now())
+		}
+		realtimeInput.now = now
+		if err := reconciler.ConfigureRealtimeInput(realtimeInput.read); err != nil {
+			return nil, err
+		}
+	}
 	// A cutover stamps each rewritten timeline's revision on the Query
 	// Group's Assignment record in the same script (decision-016 batch 4);
 	// both live on the runtime Redis, and the catalog learns the record
@@ -315,6 +405,10 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 			return nil, err
 		}
 		options := executionStoreOptions(cfg, storageRouter)
+		// The store keeps time by the process's clock, as Progress does: the
+		// State cache's lifetimes, its untouched rule and the lookups' horizons
+		// are read on it.
+		options.Now = now
 		options.ReadHoldBound = recoveryLimits.MaxReplayAge
 		// Runtime State writes verify the owner lease inside Redis; without the
 		// resolver the store would fall back to unfenced batched writes.
@@ -347,7 +441,11 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		// says so: the Slots keep passing and the keys keep being renewed.
 		recorder.SetRenewalGateSource(executionStore.RenewalGateResets)
 		recorder.SetStateCacheSource(executionStore.StateCacheStats)
+		if err := recorder.BindSegmentStore(executionStore.SegmentStats); err != nil {
+			return nil, err
+		}
 		recorder.SetStateWitnessSource(executionStore.RuntimeWitnessStats)
+		recorder.SetStateRedisReadsSource(executionStore.StateReadStats)
 	}
 	// The control role records manual closes in the runtime-state store the
 	// owning worker reads them from. A process that is also a worker reuses
@@ -364,16 +462,15 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 			if err != nil {
 				return nil, err
 			}
-			noDataCloses, err = state.NewExecutionStore(executionStoreOptions(cfg, closeRouter))
+			closeOptions := executionStoreOptions(cfg, closeRouter)
+			closeOptions.Now = now
+			noDataCloses, err = state.NewExecutionStore(closeOptions)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	progressStore, err := progress.NewStore(progress.StoreOptions{
-		Prefix: productionPhaseTwoPrefix(cfg.Redis.StatePrefix, "schedule"), Control: ownershipStore,
-		Slots: catalog, Now: now, Observer: observer,
-	})
+	progressStore, err := progress.NewStore(productionProgressStoreOptions(cfg, ownershipStore, catalog, now, observer, recorder))
 	if err != nil {
 		return nil, err
 	}
@@ -397,26 +494,30 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		Observer: observer,
 		Recorder: recorder,
 		Now:      now, MaxReplayAge: cfg.PhaseTwo.Scheduler.MaxReplayAge.Duration(),
-		Close: closeControl,
+		SaltSwitchovers: saltSwitchovers,
+		Close:           closeControl,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &phaseTwoCoreResources{
-		Repository:      repository,
-		Catalog:         catalog,
-		Ownership:       ownershipStore,
-		Progress:        progressStore,
-		Control:         control,
-		Reconciler:      reconciler,
-		Activator:       activator,
-		TimelineRepairs: timelineRepairs,
-		TimelineCache:   timelineCache,
-		RecoveryLimits:  recoveryLimits,
-		Retention:       retention,
-		StorageRouter:   storageRouter,
-		ExecutionStore:  executionStore,
-		StrategySource:  strategySource,
-		NoDataCloses:    noDataCloses,
+		Repository:        repository,
+		Catalog:           catalog,
+		Ownership:         ownershipStore,
+		ReadyWorkers:      readyWorkers,
+		RealtimeInput:     realtimeInput,
+		RealtimePlacement: &realtimePlacement{},
+		Progress:          progressStore,
+		Control:           control,
+		Reconciler:        reconciler,
+		Activator:         activator,
+		TimelineRepairs:   timelineRepairs,
+		TimelineCache:     timelineCache,
+		RecoveryLimits:    recoveryLimits,
+		Retention:         retention,
+		StorageRouter:     storageRouter,
+		ExecutionStore:    executionStore,
+		StrategySource:    strategySource,
+		NoDataCloses:      noDataCloses,
 	}, nil
 }

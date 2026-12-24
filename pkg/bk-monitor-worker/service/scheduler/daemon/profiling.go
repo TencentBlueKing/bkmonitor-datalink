@@ -15,11 +15,8 @@ import (
 	redis "github.com/go-redis/redis/v8"
 
 	rdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/broker/redis"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/profiling"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -42,15 +39,7 @@ func EnsureActiveProfilingTask(ctx context.Context, queues []string) error {
 }
 
 func enqueueActiveProfilingTask(ctx context.Context, client redis.UniversalClient) error {
-	data, err := jsonx.Marshal(task.SerializerTask{
-		Kind:    ActiveProfilingTaskKind,
-		Payload: []byte("{}"),
-		Options: task.Options{Queue: activeProfilingQueue},
-	})
-	if err != nil {
-		return err
-	}
-	return client.SAdd(ctx, common.DaemonTaskKey(), data).Err()
+	return enqueueQueueDaemon(ctx, client, ActiveProfilingTaskKind, activeProfilingQueue)
 }
 
 type activeProfilingOperator struct {

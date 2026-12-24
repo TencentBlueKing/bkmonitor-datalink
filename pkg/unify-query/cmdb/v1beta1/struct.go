@@ -15,6 +15,11 @@ type ResourceConf struct {
 	Name  cmdb.Resource `json:"name"`
 	Index cmdb.Index    `json:"index"`
 	Info  cmdb.Index    `json:"info"`
+	// Exclude 是主键字段表示缺失的取值（relation.FieldDefinition.ExcludeValues），关系查询排除它们。
+	Exclude map[string][]string `json:"exclude,omitempty"`
+	// SkipSourceInference 的资源不参与按查询条件判断源资源（relation.ResourceDefinition.SkipSourceInference），
+	// 调用方须显式给出。
+	SkipSourceInference bool `json:"skip_source_inference,omitempty"`
 }
 
 type RelationConf struct {

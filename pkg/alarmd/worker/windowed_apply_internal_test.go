@@ -53,6 +53,12 @@ func (ports *windowedPorts) ApplyRuntime(ctx context.Context, request execution.
 	return ports.activationSiblingPorts.ApplyRuntime(ctx, request)
 }
 
+// ReleaseSlotWitnesses keeps no witnesses to let go of.
+func (*windowedPorts) ReleaseSlotWitnesses(execution.SlotIdentity) {}
+
+// ReleaseRuntimeWitnesses holds nothing to let go of: a test double, in no production wiring.
+func (*windowedPorts) ReleaseRuntimeWitnesses(execution.SlotIdentity, []execution.StateKeyIdentity) {}
+
 func (ports *windowedPorts) RenewFrozenRuntime(ctx context.Context, request execution.FrozenStateRenewalRequest) (execution.FrozenStateRenewalResult, error) {
 	for _, item := range request.Items {
 		ports.trace = append(ports.trace, "renew:"+string(item.Identity.SeriesIdentityDigest))
@@ -73,6 +79,11 @@ type windowedFixture struct {
 
 func newWindowedFixture(t *testing.T) *windowedFixture {
 	t.Helper()
+	// These cases drive the Slot's windows step by step and read it between
+	// them: each window lands before the next step (applySerially). The
+	// pipeline's own cases run it as production does.
+	serial := applySerially.Swap(true)
+	t.Cleanup(func() { applySerially.Store(serial) })
 	contractRef := execution.FrozenExecutionContractRef{
 		Slot:             execution.SlotIdentity{QueryGroup: "query-group", EvaluationTime: 1_788_000_000},
 		SnapshotRevision: "snapshot-v1", QueryRevision: "query-v1", ScheduleRevision: "schedule-v1",
@@ -102,12 +113,21 @@ func newWindowedFixture(t *testing.T) *windowedFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream := &streamedExecution{coordinator: coordinator, request: request, header: header, gapItems: gapItems,
-		gaps:       execution.GapLoadResult{Items: []execution.GapGuardSnapshot{{Identity: due.GapIdentity(), Status: execution.GapMissing}}},
+	stream := &streamedExecution{
 		planSeries: map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]struct{}{plan: {}},
-		evaluated: execution.EvaluationResult{Contract: contractRef, Result: observability.ResultSuccess, ReasonCode: observability.ReasonNone,
-			Plans: []execution.PlanEvaluationResult{{Plan: plan, Disposition: execution.PlanDecided}}},
+		slotStream: &slotStream{
+			coordinator: coordinator,
+			request:     request,
+			header:      header,
+			gapItems:    gapItems,
+			gaps:        execution.GapLoadResult{Items: []execution.GapGuardSnapshot{{Identity: due.GapIdentity(), Status: execution.GapMissing}}},
+			evaluated: execution.EvaluationResult{Contract: contractRef, Result: observability.ResultSuccess, ReasonCode: observability.ReasonNone,
+				Plans: []execution.PlanEvaluationResult{{Plan: plan, Disposition: execution.PlanDecided}}},
+		},
 	}
+	// A case that cuts windows without running the Slot to its end leaves its
+	// apply goroutine to be joined here, as every return of Execute joins it.
+	t.Cleanup(func() { stream.joinApply(context.Background()) })
 	return &windowedFixture{stream: stream, ports: ports, due: due, version: version}
 }
 
@@ -121,10 +141,11 @@ func (fixture *windowedFixture) key(series string) execution.StateKeyIdentity {
 func (fixture *windowedFixture) written(series string) {
 	stream, key := fixture.stream, fixture.key(series)
 	fixture.view(execution.RuntimeStateView{Identity: key, VersionComparison: execution.ApplyVersionPersistedOlder})
-	stream.evaluated.Plans[0].StateResults = append(stream.evaluated.Plans[0].StateResults, execution.StateEvaluation{
-		Mutation: execution.StateMutation{Identity: key, ApplyVersion: fixture.version, MutationDigest: execution.MutationDigest("digest-" + series)},
-		Events:   []contract.TriggerEventV1{{EventID: "event-" + series}},
-	})
+	stream.fill.addResults(execution.EvaluationResult{Plans: []execution.PlanEvaluationResult{{Plan: fixture.due.Identity,
+		StateResults: []execution.StateEvaluation{{
+			Mutation: execution.StateMutation{Identity: key, ApplyVersion: fixture.version, MutationDigest: execution.MutationDigest("digest-" + series)},
+			Events:   []contract.TriggerEventV1{{EventID: "event-" + series}},
+		}}}}})
 	stream.planSeries[fixture.due.Identity][key.SeriesIdentityDigest] = struct{}{}
 }
 
@@ -194,7 +215,7 @@ func TestAnIncompleteInputOnlyInTheLastWindowOpensTheMarkerBeforeTheFirstWindows
 		digest  string
 		binding execution.NamedInputBinding
 	}{{"series-1", whole}, {"series-2", whole}, {"series-3", partial}} {
-		fixture.stream.windows.prepared = append(fixture.stream.windows.prepared, preparedSeries{due: &fixture.due,
+		fixture.stream.fill.prepared = append(fixture.stream.fill.prepared, preparedSeries{due: &fixture.due,
 			identity: execution.SeriesIdentityDigest(series.digest),
 			inputs:   []execution.SeriesEvaluationInputRequest{{Inputs: []execution.NamedInputBinding{series.binding}}}})
 	}

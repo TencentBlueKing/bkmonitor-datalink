@@ -1850,6 +1850,13 @@
                     "default": 2,
                     "minimum": 0
                 },
+                "node_info_types": {
+                    "description": "Resource types whose reached nodes also get the Info fields of \u003ctype\u003e_info_relation, read after traversal on the same grid and window and attached only to frames where the node is reachable. Never adds nodes, changes roots, traversal or partial; per field the lexicographically larger value wins. Types must exist in the schema (unknown types are rejected with 400); duplicates are ignored. Empty or omitted reads nothing and the item has no node_info_status.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "relation_groups": {
                     "description": "Relation group allowlist derived from the schema: BELONG_TO (static relations marked is_belongs_to) and SERVICE_CALL (dynamic relations). Empty allows all relations; any other value is rejected with 400. Intersects allowed_categories and allowed_relation_types.",
                     "type": "array",
@@ -1934,6 +1941,29 @@
                 },
                 "timestamp": {
                     "type": "integer"
+                }
+            }
+        },
+        "cmdb.TopologyNodeInfoStatus": {
+            "type": "object",
+            "properties": {
+                "failed_batches": {
+                    "description": "Batches whose Info fields were not (completely) attached because of error or truncated; omitted when zero.",
+                    "type": "integer"
+                },
+                "failed_nodes": {
+                    "description": "Reached nodes in those batches; omitted when zero.",
+                    "type": "integer"
+                },
+                "status": {
+                    "description": "ok: every batch was read (a type without Info fields, without reached nodes, or removed by target_types is ok with no reads). no_route: \u003ctype\u003e_info_relation has no route in this space. error: some or all batches failed or came back incomplete. truncated: a single identity still exceeded the backend response-byte boundary. error wins over truncated when both occur.",
+                    "type": "string",
+                    "enum": [
+                        "ok",
+                        "no_route",
+                        "error",
+                        "truncated"
+                    ]
                 }
             }
         },
@@ -2449,7 +2479,7 @@
                     "example": "Asia/Shanghai"
                 },
                 "tsdb_map": {
-                    "description": "TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name",
+                    "description": "TsDBMap 仅供内部调用指定存储。cluster_metrics 和 struct_to_promql 忽略此字段，其他结构体查询接口收到此字段时返回 400。",
                     "type": "object",
                     "additionalProperties": {
                         "type": "array",
@@ -2853,6 +2883,13 @@
                             "$ref": "#/definitions/metadata.Status"
                         }
                     ]
+                },
+                "truncated_dimensions": {
+                    "description": "TruncatedDimensions 列出本输出里分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -2928,6 +2965,7 @@
                     "example": "Asia/Shanghai"
                 },
                 "tsdb_map": {
+                    "description": "TsDBMap 仅供 field_map 在迁移期指定存储，当前及历史路由均禁止提供 physical_tables。time_series 忽略此字段，其他元数据查询接口收到此字段时返回 400。",
                     "type": "object",
                     "additionalProperties": {
                         "type": "array",
@@ -2962,6 +3000,13 @@
                 },
                 "trace_id": {
                     "type": "string"
+                },
+                "truncated_dimensions": {
+                    "description": "TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；截断不影响 status 和 is_partial。",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -3004,6 +3049,13 @@
                 },
                 "trace_id": {
                     "type": "string"
+                },
+                "truncated_dimensions": {
+                    "description": "TruncatedDimensions 列出分组超出单次查询上限的维度，没有截断时不返回；named_outputs/v1 响应在各输出里返回；截断不影响 status 和 is_partial。",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -3165,6 +3217,13 @@
                 },
                 "message": {
                     "type": "string"
+                },
+                "node_info_status": {
+                    "description": "NodeInfoStatus is present only when node_info_types was requested and the query succeeded, in both formats: one entry per requested resource type. It never changes code or partial.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/cmdb.TopologyNodeInfoStatus"
+                    }
                 },
                 "point_count": {
                     "type": "integer"

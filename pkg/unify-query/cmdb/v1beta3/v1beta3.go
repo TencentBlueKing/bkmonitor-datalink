@@ -278,7 +278,8 @@ func validateSourceExpandInfoFields(req *QueryRequest, provider SchemaProvider) 
 // inferSourceTypeFromInfo 保留 v1beta3 旧契约：允许省略 source type，并根据
 // source_info 中的主键元组推断资源类型。优先选择主键匹配最完整的候选；在常见
 // 情况下结果是确定的，也能兼容同一 namespace 中主键结构不同的旧客户端。主键
-// 字段数相同时按 relation.SourceInferenceLess 取舍，与旧引擎共用同一规则。
+// 字段数相同时按 relation.SourceInferenceLess 取舍，与旧引擎共用同一规则。声明了不参与
+// 推断的资源（ResourceSourceInferenceProvider）不是候选，调用方须显式给出。
 // 与旧引擎一致，source_expand_info 只过滤已确定的源资源，不参与推断。
 func inferSourceTypeFromInfo(req *QueryRequest, provider SchemaProvider) (ResourceType, error) {
 	if req == nil || provider == nil {
@@ -295,8 +296,12 @@ func inferSourceTypeFromInfo(req *QueryRequest, provider SchemaProvider) (Resour
 		known[schema.FromType] = struct{}{}
 		known[schema.ToType] = struct{}{}
 	}
+	skips, _ := provider.(ResourceSourceInferenceProvider)
 	candidates := make([]ResourceType, 0, len(known))
 	for candidate := range known {
+		if skips != nil && skips.SkipsSourceInference(req.SchemaNamespace(), candidate) {
+			continue
+		}
 		candidates = append(candidates, candidate)
 	}
 	sort.Slice(candidates, func(i, j int) bool {

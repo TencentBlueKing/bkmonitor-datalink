@@ -147,7 +147,7 @@ func structured(value any) bool {
 }
 
 func (a *App) print(value any) int {
-	data, err := json.Marshal(value)
+	data, err := json.Marshal(shortenSessionIDs(value))
 	if err != nil {
 		return 1
 	}
@@ -242,7 +242,7 @@ func (a *App) unknownExecution(operation string, params map[string]any, revision
 }
 
 func (a *App) emitResponse(raw map[string]any, secrets []string, httpStatus int) int {
-	result := redact(raw, secrets).(map[string]any)
+	result := shortenSessionIDs(redact(raw, secrets)).(map[string]any)
 	if httpStatus < 200 || httpStatus >= 300 {
 		result["status"] = "error"
 	}
@@ -280,6 +280,32 @@ func (a *App) emitResponse(raw map[string]any, secrets []string, httpStatus int)
 		return 1
 	}
 	return code
+}
+
+// shortenSessionIDs is value with each session_id a JSON object of it carries, at any depth, turned into
+// session_id_prefix, its first sessionPrefixLength characters: what this CLI prints, and the result file it saves, are
+// what a person pastes on, and a session id is the handle of a credential. The whole id stays in the profile store
+// alone, which the server's checks read.
+func shortenSessionIDs(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			if id, isString := item.(string); key == "session_id" && isString {
+				out["session_id_prefix"] = sessionPrefix(id)
+				continue
+			}
+			out[key] = shortenSessionIDs(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = shortenSessionIDs(item)
+		}
+		return out
+	}
+	return value
 }
 
 // saveEvidence writes one redacted record atomically to the private

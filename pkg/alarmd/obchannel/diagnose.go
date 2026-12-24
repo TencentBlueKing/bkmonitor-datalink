@@ -268,7 +268,9 @@ func redisFindings(info any) ([]DeploymentFinding, []RedisMemory) {
 		switch {
 		case !known:
 			findings = append(findings, DeploymentFinding{Code: FindingRedisInfoUnknown, Scope: scope, Detail: "maxmemory_policy not reported"})
-		case policy != "noeviction":
+		case policy != "noeviction" && server.Fields["maxmemory"] != "0":
+			// A policy evicts only once used memory reaches maxmemory: with no ceiling nothing is evicted whatever
+			// it says, and the standing reads "不限". A ceiling not reported is held to noeviction, as one that is.
 			findings = append(findings, DeploymentFinding{Code: FindingRedisEvictionPolicy, Scope: scope, Detail: "maxmemory_policy=" + policy})
 		}
 		if evicted, known := server.Fields["evicted_keys"]; !known {

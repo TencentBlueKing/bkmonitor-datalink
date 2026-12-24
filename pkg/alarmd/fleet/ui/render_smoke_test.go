@@ -34,13 +34,10 @@ import (
 // The fixture is built from the Go types rather than written as JSON, so the
 // shapes cannot drift from what the API sends without this failing to compile.
 func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		// Loudly. A skipped check is no check, and the failure it exists for is
-		// invisible to everything else here.
-		t.Skip("node is not on PATH, so the page's logic is NOT executed by this run -- " +
-			"only the static checks above ran, and a ReferenceError would pass all of them")
-	}
+	// Loudly. A skipped check is no check, and the failure it exists for is
+	// invisible to everything else here; a gate sets ALARMD_REQUIRE_NODE=1.
+	node := pageNode(t, "the page's logic is NOT executed by this run -- "+
+		"only the static checks above ran, and a ReferenceError would pass all of them")
 
 	at := time.Date(2026, 9, 14, 10, 0, 0, 0, time.UTC)
 	anomaly := func(id string, mutate func(*fleet.Anomaly)) fleet.Anomaly {
@@ -1755,8 +1752,8 @@ console.log('EXPECTED HINT empty :: ' + textOf(store['expectedHint']));
 // A source with one refused group and one normalized group: the hint holds
 // the first and says the second runs wider than written.
 ctx.renderSource({listed: 5, accepted: 4, objects: {ACCEPTED: 4, CONFIG_REJECTED: 1, CONFIG_NOTED: 2}, change_signal_present: true,
-  withheld: [{disposition: 'CONFIG_NOTED', reason: 'EFFECTIVE_TIME_RANGE_INVALID', count: 2, samples: []},
-             {disposition: 'CONFIG_REJECTED', reason: 'LEVEL_INVALID', count: 1, samples: []}]}, 4);
+  withheld: [{disposition: 'CONFIG_REJECTED', reason: 'LEVEL_INVALID', count: 1, samples: []}],
+  noted: [{disposition: 'CONFIG_NOTED', reason: 'EFFECTIVE_TIME_RANGE_INVALID', count: 2, samples: []}]}, 4);
 console.log('EXPECTED HINT noted :: ' + textOf(store['expectedHint']));
 ctx.renderSource(data.health.source, 0);
 ctx.openCheck = 'OBSERVATION_GAP';

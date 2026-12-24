@@ -10,9 +10,13 @@
 package cmdbcache
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	gomonkey "github.com/agiledragon/gomonkey/v2"
 	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/stretchr/testify/assert"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 )
@@ -30,4 +34,39 @@ func TestMain(m *testing.M) {
 	testRedisAddr = run.Addr()
 
 	m.Run()
+}
+
+func TestRefreshByBizSkipList(t *testing.T) {
+	// 在获取客户端时停止，确认命中跳过列表的业务不会查询 CMDB。
+	errQuery := errors.New("CMDB query started")
+	patches := gomonkey.ApplyFuncReturn(getCmdbApi, nil, errQuery)
+	defer patches.Reset()
+	oldMode, oldSkip := config.EnableMultiTenantMode, config.CmdbCacheSkipBizIDs
+	t.Cleanup(func() {
+		config.EnableMultiTenantMode, config.CmdbCacheSkipBizIDs = oldMode, oldSkip
+	})
+
+	ctx := context.Background()
+	base := &BaseCacheManager{}
+	for _, manager := range []Manager{
+		&HostAndTopoCacheManager{BaseCacheManager: base},
+		&ModuleCacheManager{BaseCacheManager: base},
+		&SetCacheManager{BaseCacheManager: base},
+	} {
+		t.Run(manager.Type(), func(t *testing.T) {
+			config.EnableMultiTenantMode, config.CmdbCacheSkipBizIDs = false, nil
+			assert.ErrorIs(t, manager.RefreshByBiz(ctx, 1), errQuery)
+			config.CmdbCacheSkipBizIDs = []int{1}
+			assert.NoError(t, manager.RefreshByBiz(ctx, 1))
+			assert.ErrorIs(t, manager.RefreshByBiz(ctx, 2), errQuery)
+
+			config.EnableMultiTenantMode, config.CmdbCacheSkipBizIDs = true, []int{}
+			assert.ErrorIs(t, manager.RefreshByBiz(ctx, 2), errQuery)
+
+			config.CmdbCacheSkipBizIDs = []int{2, 7}
+			assert.NoError(t, manager.RefreshByBiz(ctx, 2))
+			assert.NoError(t, manager.RefreshByBiz(ctx, 7))
+			assert.ErrorIs(t, manager.RefreshByBiz(ctx, 1), errQuery)
+		})
+	}
 }

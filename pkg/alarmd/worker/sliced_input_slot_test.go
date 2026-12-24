@@ -10,6 +10,7 @@
 package worker_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,9 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/worker"
 )
 
+// slicedObservationsMu guards the observations a sliced fixture keeps.
+var slicedObservationsMu sync.Mutex
+
 // The cases here run a Slot whose input does not fit half its share through
 // the coordinator's one Execute path (decision-020 batch 8, 7.3-7.6), against
 // a query source that reads a slice as the store does: a series is delivered
@@ -42,10 +46,18 @@ import (
 // slicer's own counters alone.
 
 // slicedPool is the retained-byte pool of the sliced fixtures: a share of
-// three quarters of it, 768 KiB, and a slice limit of at most half that.
-const slicedPool = 1 << 20
+// three quarters of it, 1.5 MiB, half of it the Slot's side and half its
+// windows in flight (014 next9 4), and a slice limit of at most half the
+// Slot's side, 384 KiB.
+const slicedPool = 2 << 20
 
 const slicedShare = slicedPool / 4 * 3
+
+const slicedLimit = slicedShare / 2 / 2
+
+// slicedMaxSeries is the provisional series a sliced fixture's Slot may hold:
+// 200, and more for a case whose Query Group is wider (set and restored by it).
+var slicedMaxSeries uint64 = 200
 
 // slicedSeries is one series of the sliced fixture: its value on the
 // dimension the Slot is sliced on, and the padding, in a dimension outside
@@ -56,6 +68,9 @@ type slicedSeries struct {
 	host    string
 	padding int
 	cloud   string
+	// zone is a third label, written only when set: a dimension of one value
+	// beside cloud's (sliced_long_prefix_test.go).
+	zone string
 }
 
 // digest is the series' identity, a function of its sliced value alone.
@@ -86,7 +101,11 @@ func sliceableFacts() *execution.QueryPlanFacts {
 
 // slicedCall is what one query of the Slot asked and was answered.
 type slicedCall struct {
-	slice     execution.InputSlice
+	slice execution.InputSlice
+	// ctx is the context the read ran under, and readAhead whether a read
+	// ahead of the Slot's made it (its consumer the read ahead's).
+	ctx       context.Context
+	readAhead bool
 	delivered []string
 	padding   int
 	completed bool
@@ -107,6 +126,19 @@ type slicedCall struct {
 // nothing. partial is filled with the series every read that did not
 // complete delivered.
 type slicedSource struct {
+	// beforeRead, when set, runs as each read is asked, before anything of it;
+	// beforeReadAs too, told the read's context and whether a read ahead of
+	// the Slot's asks it - a read whose context it returns ended fails on it.
+	beforeRead   func()
+	beforeReadAs func(ctx context.Context, readAhead bool)
+	// afterLast is how long each read takes after its last series, before it
+	// completes, and beforeFirst how long each read after the Slot's first
+	// takes before its first series; frameWait is the shared-schema frame
+	// waits each read's answer says, on the consumer side, the reader side
+	// twice it.
+	afterLast   time.Duration
+	beforeFirst time.Duration
+	frameWait   uint64
 	t           *testing.T
 	ports       *recordingPorts
 	series      []slicedSeries
@@ -119,6 +151,10 @@ type slicedSource struct {
 	plans        []execution.DuePlan
 	requirements []execution.DataRequirement
 	completeness func(read, held int) execution.Completeness
+	// completenessOf, when set, answers each read that reaches its completion
+	// by the series it delivered, in place of completeness: a slice's answer
+	// that follows what it holds, not when it was read.
+	completenessOf func(delivered []string) execution.Completeness
 	// targetMissing answers every read as the provider answers a query whose
 	// table routes nowhere in the space: no series, UNAVAILABLE, its one
 	// attempt failed QUERY_TARGET_MISSING, as access/uq's
@@ -134,9 +170,12 @@ type slicedSource struct {
 	// incomplete is set once any read was answered short of FULL.
 	incomplete bool
 	// timeoutWhole times out every read of the whole Query Group, the zero
-	// slice; queryMillis is what every answered read says its query took.
+	// slice; queryMillis is what every answered read says its query took,
+	// and millisOf, when set, what a read of slice that delivered so many
+	// series says instead.
 	timeoutWhole bool
 	queryMillis  uint64
+	millisOf     func(slice execution.InputSlice, delivered int) uint64
 	// timeoutTimes times out that many slices once timeoutAfter reads of
 	// slices were answered, every read of each - read ahead or again on the
 	// Slot's goroutine - as one; answered counts the reads answered.
@@ -151,13 +190,27 @@ type slicedSource struct {
 	// 30 s: zero is every read, a backend slow as a whole.
 	timeoutBySize  bool
 	timeoutHolding int
+	// failSlice, when set, fails each read it returns an error for, before
+	// anything of it streams.
+	failSlice func(slice execution.InputSlice) error
+	// hold, when set, runs as each read is asked, given its context and
+	// slice: a read it holds waits as a provider's does, ending with its
+	// context.
+	hold func(ctx context.Context, slice execution.InputSlice)
+	// afterRead, when set, runs as each read its answer completed without an
+	// error returns, given its slice: the read is back, not yet judged.
+	afterRead func(slice execution.InputSlice)
+	// duplicateBinding, when set, answers each read it is true for with one
+	// of its completion bindings twice, as a provider whose answer breaks the
+	// completion contract: the Slot refuses it as it completes the slice.
+	duplicateBinding func(slice execution.InputSlice) bool
 }
 
 // holding is how many of the source's series the slice holds.
 func (source *slicedSource) holding(slice execution.InputSlice) int {
 	count := 0
 	for _, series := range source.series {
-		if in, err := slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud}); err == nil && in {
+		if in, err := slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud, "zone": series.zone}); err == nil && in {
 			count++
 		}
 	}
@@ -165,9 +218,31 @@ func (source *slicedSource) holding(slice execution.InputSlice) int {
 }
 
 func (source *slicedSource) Execute(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer) (execution.QueryExecutionCompletion, error) {
+	if source.beforeRead != nil {
+		source.beforeRead()
+	}
+	if source.beforeReadAs != nil {
+		if source.beforeReadAs(ctx, fmt.Sprintf("%T", consumer) == "*worker.sliceReadAhead"); ctx.Err() != nil {
+			return execution.QueryExecutionCompletion{}, ctx.Err()
+		}
+	}
+	if source.failSlice != nil {
+		if err := source.failSlice(request.Slice); err != nil {
+			return execution.QueryExecutionCompletion{}, err
+		}
+	}
 	source.started.Add(1)
 	source.ports.record("query")
-	call := slicedCall{slice: request.Slice}
+	call := slicedCall{slice: request.Slice, ctx: ctx, readAhead: fmt.Sprintf("%T", consumer) == "*worker.sliceReadAhead"}
+	if source.hold != nil {
+		if source.hold(ctx, request.Slice); ctx.Err() != nil {
+			call.err = ctx.Err()
+			source.mu.Lock()
+			source.calls = append(source.calls, call)
+			source.mu.Unlock()
+			return execution.QueryExecutionCompletion{}, ctx.Err()
+		}
+	}
 	if source.timeoutWhole && request.Slice.IsZero() || source.timeoutBySize && source.holding(request.Slice) >= source.timeoutHolding {
 		completion, err := source.timedOutRead(ctx, request, consumer, &call)
 		source.mu.Lock()
@@ -201,6 +276,9 @@ func (source *slicedSource) Execute(ctx context.Context, request execution.Query
 		source.answered++
 	}
 	source.mu.Unlock()
+	if err == nil && source.afterRead != nil {
+		source.afterRead(request.Slice)
+	}
 	return completion, err
 }
 
@@ -260,7 +338,7 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 			break
 		}
 		if !source.ignoreSlice {
-			in, err := request.Slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud})
+			in, err := request.Slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud, "zone": series.zone})
 			if err != nil {
 				return execution.QueryExecutionCompletion{}, err
 			}
@@ -268,11 +346,17 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 				continue
 			}
 		}
+		if source.beforeFirst > 0 && reads > 1 && len(call.delivered) == 0 {
+			time.Sleep(source.beforeFirst) // fixed-wait: the read's own time before its first series, the seam the case times
+		}
 		host, _ := json.Marshal(series.host)
 		dimensions := map[string]json.RawMessage{"host": host,
 			"padding": json.RawMessage(`"` + strings.Repeat("p", series.padding) + `"`)}
 		if series.cloud != "" {
 			dimensions["cloud"], _ = json.Marshal(series.cloud)
+		}
+		if series.zone != "" {
+			dimensions["zone"], _ = json.Marshal(series.zone)
 		}
 		dataset := execution.NewDataset([]contract.CanonicalRecordV2{{
 			RecordID: derivedTestRecordID(), SourceTime: 1_788_000_000, BusinessID: "2",
@@ -300,9 +384,14 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 			return execution.QueryExecutionCompletion{}, err
 		}
 	}
+	if source.afterLast > 0 {
+		time.Sleep(source.afterLast) // fixed-wait: the read's own time after its last series, the seam the case times
+	}
 	completeness := execution.CompletenessFull
 	if unavailable {
 		completeness = execution.CompletenessUnavailable
+	} else if source.completenessOf != nil {
+		completeness = source.completenessOf(call.delivered)
 	} else if source.completeness != nil {
 		held := 0
 		if len(call.delivered) != 0 {
@@ -312,7 +401,11 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 	}
 	physical := execution.PhysicalQueryCompletion{Ref: "provider-result-1", PhysicalQuery: "physical-query-1",
 		QueryRevision: queryRevision, Completeness: completeness, DataState: execution.DataStateData, Delivery: delivery,
-		Stats: execution.ProviderStats{QueryMillis: source.queryMillis}}
+		Stats: execution.ProviderStats{QueryMillis: source.queryMillis,
+			SharedFrameWaitConsumerMicros: source.frameWait, SharedFrameWaitReaderMicros: 2 * source.frameWait}}
+	if source.millisOf != nil {
+		physical.Stats.QueryMillis = source.millisOf(call.slice, len(call.delivered))
+	}
 	if len(call.delivered) == 0 {
 		physical.DataState = execution.DataStateEmpty
 	}
@@ -332,7 +425,8 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 		source.mu.Unlock()
 	}
 	if completeness == execution.CompletenessPartial {
-		physical.PartialEvidence = &execution.PartialEvidence{Kind: execution.PartialEvidenceOmissionStable, Version: 1,
+		// A polled slice's evidence: no Level registered to prove from it.
+		physical.PartialEvidence = &execution.PartialEvidence{Kind: execution.PartialEvidenceOmissionStable, Version: unregisteredEvidenceVersion,
 			EvidenceDigest: strings.Repeat("d", 64), OmissionOnly: true, ReturnedRecordsStable: true}
 	}
 	if source.targetMissing {
@@ -347,11 +441,16 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 	completion := execution.QueryExecutionCompletion{AllRequiredCompleted: true,
 		PhysicalQueries: []execution.PhysicalQueryCompletion{physical}}
 	completion.CompletionBindings = accessShapedCompletionBindings(source.t, header, completion.PhysicalQueries)
+	if source.duplicateBinding != nil && source.duplicateBinding(request.Slice) && len(completion.CompletionBindings) != 0 {
+		completion.CompletionBindings = append(completion.CompletionBindings, completion.CompletionBindings[0])
+	}
 	return completion, nil
 }
 
-// landed is the reads that reached their completion, in order: the slices
-// the Slot landed.
+// landed is the reads that reached their completion, in the order they came
+// back: the slices the Slot landed, in the order it landed them only when no
+// two were read at once - reads ahead in flight together come back as they
+// finish.
 func (source *slicedSource) landed() []slicedCall {
 	var landed []slicedCall
 	for _, call := range source.calls {
@@ -370,6 +469,22 @@ type slicedFixture struct {
 	source       *slicedSource
 	coordinator  *worker.SlotExecutionCoordinator
 	observations *[]observability.Observation
+	// listing, when set, is how build's source lists a Query Group's
+	// dimension values (execution.DimensionValuesSource); unset, it lists
+	// none, as a source of a provider that cannot.
+	listing func(ctx context.Context, dimensions []string, limit int, budget time.Duration) (map[string][]string, error)
+	// queryPermits is the process's query permits build gives the
+	// coordinator: none set, two slices read at once (one ahead); two, one.
+	queryPermits int
+	// pool is the retained-byte pool build gives the coordinator, slicedPool
+	// when unset.
+	pool uint64
+	// counts, when set, is told how each Slot began and why one that began
+	// was not committed, as the bundle tells the metric recorder.
+	counts *slotCounts
+	// observe, when set, is told each observation after it is kept, from
+	// whichever stream said it.
+	observe func(observability.Observation)
 }
 
 // newSlicedFixture builds the fixture with a 1 MiB pool; maxStates is the
@@ -395,14 +510,29 @@ func (fixture *slicedFixture) build(t *testing.T, replaced worker.Ports, maxStat
 	if replaced.Evaluator == nil {
 		replaced.Evaluator = ports
 	}
+	var counts worker.SlotCounter
+	if fixture.counts != nil {
+		counts = fixture.counts
+	}
+	var query execution.QueryExecutionSource = fixture.source
+	if fixture.listing != nil {
+		query = listingSlicedSource{slicedSource: fixture.source, list: fixture.listing}
+	}
 	coordinator, err := worker.NewSlotExecutionCoordinator(worker.Ports{OpenAlerts: ports, Finalization: ports,
-		Activation: replaced.Activation, Query: fixture.source, Sequencer: ports, Evaluator: replaced.Evaluator, Admission: ports,
+		Activation: replaced.Activation, Query: query, Sequencer: ports, Evaluator: replaced.Evaluator, Admission: ports,
 		GapGuard: replaced.GapGuard, NoData: worker.SharedNoDataStore, Hosts: worker.SharedHostBusiness,
-		Events: replaced.Events, State: replaced.State, Progress: ports, ExecutionEvidence: newMemoryEvidenceStore(),
+		Events: replaced.Events, State: replaced.State, Progress: ports, ExecutionEvidence: newMemoryEvidenceStore(), SlotCounts: counts,
 		Observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			// Said from every stream of a Slot consumed side by side.
+			slicedObservationsMu.Lock()
 			*observations = append(*observations, observability.NormalizeObservation(observation))
+			slicedObservationsMu.Unlock()
+			if fixture.observe != nil {
+				fixture.observe(observation)
+			}
 		})},
-		worker.ProvisionalBudget{MaxSeries: 200, MaxRetainedBytes: slicedPool, MaxStateMutations: maxStates, MaxEvents: 200, MaxGapMutations: 10})
+		worker.ProvisionalBudget{MaxSeries: slicedMaxSeries, MaxRetainedBytes: cmp.Or(fixture.pool, slicedPool), MaxStateMutations: maxStates, MaxEvents: 200, MaxGapMutations: 10,
+			QueryPermits: fixture.queryPermits})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,8 +596,8 @@ func TestASlotPastHalfItsShareIsReadInSlicesEachSeriesWrittenOnce(t *testing.T) 
 	reads := make([][]string, 0, len(landed))
 	for _, call := range landed {
 		reads = append(reads, call.delivered)
-		if call.padding > slicedShare/2 {
-			t.Fatalf("a landed slice held %d bytes of padding alone, past the slice limit %d", call.padding, slicedShare/2)
+		if call.padding > slicedLimit {
+			t.Fatalf("a landed slice held %d bytes of padding alone, past the slice limit %d", call.padding, slicedLimit)
 		}
 		if call.slice.IsZero() {
 			t.Fatal("a landed read was the whole Query Group, which does not fit")
@@ -524,6 +654,46 @@ func TestASlotPastHalfItsShareIsReadInSlicesEachSeriesWrittenOnce(t *testing.T) 
 	lastQuery := nthStage(t, trace, "query", countStage(trace, "query"))
 	if countStage(trace, "progress_commit") != 1 || nthStage(t, trace, "progress_commit", 1) < lastQuery {
 		t.Fatalf("Progress committed %d times, want once after the last slice's read: %v", countStage(trace, "progress_commit"), trace)
+	}
+}
+
+// A Slot read in slices loads what it holds whole - its gaps, its no-data
+// memory and ends - once for the Slot, after its first slice is read and
+// before any series is evaluated, and finishes once, after its last slice:
+// the Plan without series decided once and the no-data census reported once.
+// Whichever slice completes first or last, these are the Slot's steps, not a
+// slice's (015 C1 appendix A 1).
+func TestASlotReadInSlicesLoadsWhatItHoldsWholeOnceAndFinishesOnce(t *testing.T) {
+	series := slicedHosts(24, 40<<10)
+	fixture := newSlicedFixture(t, series, sliceableFacts(), 200)
+	plans, requirements, request := withCompletionOnlyPlan(t)
+	fixture.source.plans, fixture.source.requirements = plans, requirements
+
+	result, err := fixture.coordinator.Execute(context.Background(), request)
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v err=%v, want the Slot completed in slices", result, err)
+	}
+	if slices := len(fixture.source.landed()); slices < 2 {
+		t.Fatalf("fixture: landed %d reads, want the Slot read in more than one slice", slices)
+	}
+	trace := *fixture.ports.trace
+	if loads := countStage(trace, "gap_load"); loads != 1 {
+		t.Fatalf("the Slot's gaps were loaded %d times, want once for all its slices: %v", loads, trace)
+	}
+	if load := nthStage(t, trace, "gap_load", 1); load < nthStage(t, trace, "query", 1) || load > nthStage(t, trace, "state_load", 1) {
+		t.Fatalf("the gaps were loaded at %d, want after the first slice's read and before any series' State: %v", load, trace)
+	}
+	if censuses := fixture.noDataCensuses(); censuses != 1 {
+		t.Fatalf("no-data census reported %d times, want once for the Slot", censuses)
+	}
+	decided := 0
+	for _, observation := range *fixture.observations {
+		if observation.Stage == observability.StageEvaluationCompleted && observation.Trace.BusinessID == "3" {
+			decided++
+		}
+	}
+	if decided != 1 {
+		t.Fatalf("the Plan without series was decided %d times, want once, after the last slice", decided)
 	}
 }
 
@@ -602,7 +772,7 @@ func TestAnUnsliceableSlotIsReadWholeAndJudgedByItsShare(t *testing.T) {
 			}
 		})
 		t.Run(test.name+"/past_share", func(t *testing.T) {
-			fixture := newSlicedFixture(t, slicedHosts(24, 40<<10), test.facts, 200)
+			fixture := newSlicedFixture(t, slicedHosts(48, 40<<10), test.facts, 200)
 			result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
 			if err == nil || result.Completed {
 				t.Fatalf("Execute() result=%+v err=%v, want the Slot refused by its share", result, err)
@@ -653,7 +823,7 @@ func TestASlotCombiningSeriesAcrossTheSliceIsNotSliced(t *testing.T) {
 		facts *execution.QueryPlanFacts
 	}{{"clause_topk", clauseTopK}, {"merge_topk", merged("topk(1, a)")}} {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newSlicedFixture(t, slicedHosts(24, 40<<10), test.facts, 200)
+			fixture := newSlicedFixture(t, slicedHosts(48, 40<<10), test.facts, 200)
 			result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
 			why, _ := execution.InputSliceUnsupportedOf(err)
 			if err == nil || result.Completed || why != execution.InputSliceReasonCrossSeries || len(fixture.source.calls) != 1 {
@@ -704,11 +874,11 @@ func TestASlotBetweenHalfItsShareAndItsShareIsStillReadInSlices(t *testing.T) {
 	landed := fixture.source.landed()
 	if len(landed) < 2 {
 		t.Fatalf("landed %d reads of %d bytes of padding, want more than one slice past half the share %d",
-			len(landed), 14*(40<<10), slicedShare/2)
+			len(landed), 14*(40<<10), slicedLimit)
 	}
 	for _, call := range landed {
-		if call.padding > slicedShare/2 {
-			t.Fatalf("a landed slice held %d bytes of padding alone, past the slice limit %d", call.padding, slicedShare/2)
+		if call.padding > slicedLimit {
+			t.Fatalf("a landed slice held %d bytes of padding alone, past the slice limit %d", call.padding, slicedLimit)
 		}
 	}
 	if len(fixture.state.saved) != len(series) {
@@ -719,9 +889,12 @@ func TestASlotBetweenHalfItsShareAndItsShareIsStillReadInSlices(t *testing.T) {
 // One series larger than the slice limit cannot be helped by a split: the
 // Slot is refused by its share where the slice passes its limit, not split
 // until K_max and named for its values. A sliceable Slot of small series
-// beside it is not (the positive case above).
+// beside it is not (the positive case above). Larger than the limit a Slot
+// with no window in flight has, half of what the whole share leaves: a series
+// past only the Slot's side's half is taken in once the windows in flight
+// have landed (014 next9 4).
 func TestASeriesLargerThanTheSliceLimitIsRefusedByTheShare(t *testing.T) {
-	series := append(slicedHosts(4, 8<<10), slicedSeries{host: "host-huge", padding: 500 << 10})
+	series := append(slicedHosts(4, 8<<10), slicedSeries{host: "host-huge", padding: 800 << 10})
 	fixture := newSlicedFixture(t, series, sliceableFacts(), 200)
 	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
 	if err == nil || result.Completed {
@@ -1077,6 +1250,9 @@ type slicedFirstSeen struct {
 	prior  map[execution.SeriesIdentityDigest]bool
 	older  execution.ApplyVersion
 	levels []execution.RuntimeLevelStateView
+	// aheadReads is the State reads that witness nothing: the first-seen
+	// pre-pass's, ahead of the Slot's own preflight (firstSeenPrepass).
+	aheadReads atomic.Int64
 }
 
 func (ports *slicedFirstSeen) LoadActivations(ctx context.Context, request execution.PlanActivationRequest) (execution.PlanActivationResult, error) {
@@ -1088,6 +1264,9 @@ func (ports *slicedFirstSeen) LoadActivations(ctx context.Context, request execu
 }
 
 func (ports *slicedFirstSeen) LoadRuntime(ctx context.Context, request execution.StatePreflightRequest) (execution.StatePreflightResult, error) {
+	if request.Unwitnessed {
+		ports.aheadReads.Add(1)
+	}
 	result, err := ports.persistedRetryState.LoadRuntime(ctx, request)
 	if err != nil {
 		return result, err
@@ -1149,99 +1328,6 @@ func satisfiedMarkers(mutations []execution.PlanGapMutation) int {
 	return count
 }
 
-// First-seen is judged slice by slice and only ever moves toward seen
-// (7.5): a Plan new to its activation, without a marker, finds nothing from
-// before in its first two slices and writes them as first-seen, without a
-// warm-up; its third slice finds one series that ran before, and from there
-// the Plan warms up - nothing more of it is written, and the tail writes no
-// satisfied marker - while the completion row names the two slices and
-// their series that went out as first-seen. Which series a slice holds is
-// learned from a first run of the same input with nothing from before.
-func TestFirstSeenIsJudgedPerSliceAndAPlanFoundSeenWarmsUpFromThatSlice(t *testing.T) {
-	firstSeenPerSlice(t, 200)
-}
-
-// The same, every window three State mutations at most: every slice of six
-// series and more is cut into windows halfway through, and the windows it
-// wrote let go of their series before the slice ends (dropWindowInputs).
-// The slices written as first-seen and their series are counted whole all
-// the same: a slice's series are counted as they are prepared, not by what
-// is left of them at its end (what is left depended on whether a
-// window was cut, which the reads ahead decided now and then).
-func TestFirstSeenCountsTheSeriesOfASliceCutIntoWindows(t *testing.T) {
-	firstSeenPerSlice(t, 3)
-}
-
-func firstSeenPerSlice(t *testing.T, maxStates uint64) {
-	t.Helper()
-	series := slicedHosts(24, 40<<10)
-	learn, _ := newSlicedFirstSeenFixtureOf(t, series, nil, maxStates)
-	if result, err := learn.coordinator.Execute(context.Background(), windowedRequest()); err != nil || !result.Completed {
-		t.Fatalf("learning run result=%+v err=%v", result, err)
-	}
-	// The slices that hold series, in the order they are read: a slice may
-	// hold none, and writes nothing as first-seen or otherwise.
-	var slices []slicedCall
-	seenAt := 0
-	for index, slice := range learn.source.landed() {
-		if len(slice.delivered) != 0 {
-			slices = append(slices, slice)
-			if len(slices) == 3 {
-				seenAt = index
-			}
-		}
-	}
-	if len(slices) < 3 {
-		t.Fatalf("the input lands in %d slices that hold series, want at least three", len(slices))
-	}
-	if satisfiedMarkers(learn.ports.gapMutations) != 1 || learn.ports.eventCount != len(series) {
-		t.Fatalf("a Plan never seen sent %d satisfied markers and %d events, want one and every series'", satisfiedMarkers(learn.ports.gapMutations), learn.ports.eventCount)
-	}
-
-	// The Plan found to have run is warmed up as any forced Plan is: it
-	// writes nothing more this attempt, its WARMING marker is written by the
-	// protection path, and the attempt is retried to converge.
-	fixture, _ := newSlicedFirstSeenFixtureOf(t, series, []string{slices[2].delivered[0]}, maxStates)
-	request := windowedRequest()
-	first, err := fixture.coordinator.Execute(context.Background(), request)
-	if err != nil || first.Completed || first.ReasonCode != execution.ReasonCode(contract.ReasonPlanReactivated) {
-		t.Fatalf("Execute() result=%+v err=%v, want the Plan warmed up under %s", first, err, contract.ReasonPlanReactivated)
-	}
-	written := fixture.stateWrites()
-	for index, slice := range fixture.source.landed() {
-		for _, digest := range slice.delivered {
-			if index < seenAt && written[digest] != 1 || index >= seenAt && written[digest] != 0 {
-				t.Fatalf("slice %d series written %d times, want the slices before the one found seen written once and none after", index+1, written[digest])
-			}
-		}
-	}
-	if markers := satisfiedMarkers(fixture.ports.gapMutations); markers != 0 {
-		t.Fatalf("a Plan found to have run sent %d satisfied markers", markers)
-	}
-
-	fixture.source.calls = nil
-	mutations := len(fixture.ports.gapMutations)
-	result, err := fixture.coordinator.Execute(context.Background(), request)
-	if err != nil {
-		t.Fatalf("retry result=%+v err=%v", result, err)
-	}
-	if markers := satisfiedMarkers(fixture.ports.gapMutations[mutations:]); markers != 0 {
-		t.Fatal("the retry judged the Plan unseen again and sent its satisfied marker")
-	}
-	for index, slice := range fixture.source.landed() {
-		for _, digest := range slice.delivered {
-			if index >= seenAt && fixture.stateWrites()[digest] != 0 {
-				t.Fatal("the retry wrote a series of the Plan it had found seen")
-			}
-		}
-	}
-	unseenSeries := uint64(len(slices[0].delivered) + len(slices[1].delivered))
-	if first.Usage.FirstSeenUnseenSlices != 2 || first.Usage.FirstSeenUnseenSeries != unseenSeries {
-		t.Fatalf("completion row counts %d slices and %d series written as first-seen, want 2 and %d",
-			first.Usage.FirstSeenUnseenSlices, first.Usage.FirstSeenUnseenSeries, unseenSeries)
-	}
-}
-
 // K_0 (7.4): a replica that read a Query Group's last Slot in slices starts
 // its next one already sliced, from that reading, rather than reading the
 // whole group first and letting it go: the next Slot's first read is a
@@ -1286,7 +1372,7 @@ func TestTheNextSlotOfAQueryGroupStartsWithTheSlicesItsLastReadNeeded(t *testing
 	for _, one := range series {
 		padding += one.padding
 	}
-	least := (padding + slicedShare/2 - 1) / (slicedShare / 2)
+	least := (padding + slicedLimit - 1) / slicedLimit
 	if calls[0].slice.IsZero() || result.Usage.InputSlicesDiscarded != 1 || result.Usage.InputSliceStartDiscarded != 1 ||
 		len(calls) != len(fixture.source.landed())+1 {
 		t.Fatalf("next Slot read %d times, %d discarded, first read whole=%v: want it sliced from its first read, the rest let go",
@@ -1643,30 +1729,36 @@ func shapedFixture(t *testing.T) (*slicedFixture, execution.SlotExecutionRequest
 	return fixture, request
 }
 
-// A shape whose last kept split's leaves were each read whole under half a
-// slice's target three rounds in a row (sliceDecayRounds) has that split
-// taken back on the third: with no kept split left, the Query Group is read
-// in slices counted anew the round after. Two quick rounds keep it.
-func TestAShapeIsMergedBackAfterItsLeavesAreQuick(t *testing.T) {
+// A shape cut by prefix whose split for a slice the provider timed out read
+// quick and empty - the Slot that split it read its children in its place,
+// and every round after them under twice its fastest read - is taken back on
+// the third round its children were read: folded into their rest
+// (inputslice.Tree.Next), the slices it reads fewer from the round after.
+// Two rounds keep it.
+func TestAShapeIsTakenBackAfterItsLeavesAreQuick(t *testing.T) {
 	fixture, request := shapedFixture(t)
-	const decayRounds = 3 // sliceDecayRounds
-	for round := 1; round <= decayRounds; round++ {
-		result, err := fixture.coordinator.Execute(context.Background(), request)
-		if err != nil || !result.Completed || result.Usage.InputSliceShapeStarted != 1 {
-			t.Fatalf("quick round %d: result=%+v err=%v, want it read in the shape", round, result, err)
-		}
-		if merged := result.Usage.InputSliceShapeMerged == 1; merged != (round == decayRounds) {
-			t.Fatalf("quick round %d merged %t, want it merged on round %d only", round, merged, decayRounds)
-		}
-	}
 	// The backend answers the slice again, as it would once it is no longer
 	// too large to.
 	fixture.source.mu.Lock()
 	fixture.source.timedOut = nil
 	fixture.source.mu.Unlock()
-	result, err := fixture.coordinator.Execute(context.Background(), request)
-	if err != nil || !result.Completed || result.Usage.InputSliceShapeStarted != 0 {
-		t.Fatalf("after the merge: result=%+v err=%v, want it read in slices counted anew", result, err)
+	var read []uint64
+	for round := 1; round <= 3; round++ {
+		result, err := fixture.coordinator.Execute(context.Background(), request)
+		if err != nil || !result.Completed || result.Usage.InputSliceShapeStarted != 1 {
+			t.Fatalf("quick round %d: result=%+v err=%v, want it read in the shape", round, result, err)
+		}
+		takenBack := result.Usage.InputSliceShapeFolded+result.Usage.InputSliceShapeMerged > 0
+		// Its children were read first by the Slot that split it: the
+		// third read of them is this one's second.
+		if takenBack != (round == 2) {
+			t.Fatalf("quick round %d: folded %d merged %d, want the shape taken back on round 2 only (its children's third read)",
+				round, result.Usage.InputSliceShapeFolded, result.Usage.InputSliceShapeMerged)
+		}
+		read = append(read, result.Usage.InputSlices)
+	}
+	if read[2] >= read[0] {
+		t.Fatalf("slices read by round %v, want fewer once the shape was taken back", read)
 	}
 }
 
@@ -1711,9 +1803,12 @@ func TestUnderTheCooldownASliceTheProviderTimesOutIsAskedAgainAsItWas(t *testing
 }
 
 // A slice that has to be split twice to answer - split for its time, and a
-// child of it out of time too - fails its first Slot and is read a level
-// deeper by each Slot after, until one completes: that Slot splits the
-// last for its time, the one after reads every slice answered.
+// child of it out of time too - fails its first Slot, the child split into
+// its shape, and each Slot after fails out of time until one splits the last
+// slice out of time in place - past the leaves three levels of a tree cut by
+// prefix come to, by folding what it read empty (inputslice.Tree.MakeRoom) -
+// and completes. None is refused, and the one after reads every slice
+// answered.
 func TestASliceThatNeedsTwoLevelsIsReadDeeperRoundByRound(t *testing.T) {
 	fixture := newSlicedFixture(t, slicedHosts(8, 1<<10), sliceableFacts(), 200)
 	fixture.source.timeoutWhole = true
@@ -1728,18 +1823,31 @@ func TestASliceThatNeedsTwoLevelsIsReadDeeperRoundByRound(t *testing.T) {
 	if _, err := fixture.coordinator.Execute(context.Background(), request); err == nil {
 		t.Fatal("round 1, the slice and its child out of time, completed")
 	}
-	result, err := fixture.coordinator.Execute(context.Background(), request)
-	if err != nil || !result.Completed || result.Usage.InputSliceTimeouts != 1 || result.Usage.InputSliceShapeKept != 1 {
-		t.Fatalf("round 2: result=%+v err=%v, want it completed a level deeper, the last split for its time and kept", result, err)
+	completed := false
+	for round := 2; round <= 4 && !completed; round++ {
+		result, err := fixture.coordinator.Execute(context.Background(), request)
+		if reason, refused := worker.InputSliceRefusal(err); refused {
+			t.Fatalf("round %d refused %s, want it failed out of time or completed", round, reason)
+		}
+		if err != nil {
+			continue
+		}
+		if !result.Completed || result.Usage.InputSliceTimeouts != 1 || result.Usage.InputSliceShapeKept != 1 {
+			t.Fatalf("round %d: result=%+v, want it completed a level deeper, the last split for its time and kept", round, result)
+		}
+		completed = true
+	}
+	if !completed {
+		t.Fatal("no round completed by round 4")
 	}
 	first := len(fixture.source.calls)
-	result, err = fixture.coordinator.Execute(context.Background(), request)
+	result, err := fixture.coordinator.Execute(context.Background(), request)
 	if err != nil || !result.Completed || result.Usage.InputSliceTimeouts != 0 || result.Usage.InputSliceShapeStarted != 1 {
-		t.Fatalf("round 3: result=%+v err=%v, want it completed in the shape, nothing out of time", result, err)
+		t.Fatalf("the round after: result=%+v err=%v, want it completed in the shape, nothing out of time", result, err)
 	}
 	for _, call := range fixture.source.calls[first:] {
 		if call.err != nil || call.timedOut {
-			t.Fatalf("round 3 slice %s: %v, want every slice answered", call.slice.Digest(), call.err)
+			t.Fatalf("the round after, slice %s: %v, want every slice answered", call.slice.Digest(), call.err)
 		}
 	}
 }
@@ -1805,10 +1913,11 @@ func TestTheFirstSliceOfAShapeOutOfTimeUnderTheCooldownDeepensNothing(t *testing
 }
 
 // Before the query cooldown holds, a backend slow as a whole has a shape
-// split by each Slot that fails so - twice at most, three Slots in a row
-// before the scheduler holds the cooldown (unavailableThreshold): 24 leaves
-// more at most - and by none once it holds. The leaves are read as a Slot
-// that completes after lands them.
+// split by each Slot that fails so - three Slots in a row before the
+// scheduler holds the cooldown (unavailableThreshold), each split by prefix
+// of up to 41 leaves, as far as the leaves a Slot starts in (MaxLeaves-3) -
+// and by none once it holds. The leaves are read as a Slot that completes
+// after lands them.
 func TestAShapeGrowsOnlyUntilTheCooldownHolds(t *testing.T) {
 	const beforeCooldown = 3 // scheduler unavailableThreshold
 	// landedAfter is the slices a Slot completing after rounds failing so
@@ -1826,10 +1935,11 @@ func TestAShapeGrowsOnlyUntilTheCooldownHolds(t *testing.T) {
 		slowBackend(fixture)
 		for round := 0; round < beforeCooldown+held; round++ {
 			request.QueryCooldownHeld = round >= beforeCooldown
-			// Before the cooldown each fails, its shape split; under it each
+			// Before the cooldown each fails, its shape split, or, at the
+			// leaves a Slot starts in, completes degraded; under it each
 			// completes degraded, nothing put on a slice's size.
 			result, err := fixture.coordinator.Execute(context.Background(), request)
-			if request.QueryCooldownHeld != (err == nil && result.Completed) {
+			if request.QueryCooldownHeld && !(err == nil && result.Completed) || round == 0 && err == nil {
 				t.Fatalf("round %d with every slice out of time, cooldown %t: result=%+v err=%v", round, request.QueryCooldownHeld, result, err)
 			}
 		}
@@ -1845,8 +1955,8 @@ func TestAShapeGrowsOnlyUntilTheCooldownHolds(t *testing.T) {
 	}
 	before, grown := landedAfter(t, 0)
 	_, held := landedAfter(t, 2)
-	if grown <= before || grown-before > 24 {
-		t.Fatalf("the shape went from %d to %d slices before the cooldown, want it grown by 24 at most", before, grown)
+	if grown <= before || grown > inputslice.MaxLeaves-3 {
+		t.Fatalf("the shape went from %d to %d slices before the cooldown, want it grown, to the %d a Slot starts in at most", before, grown, inputslice.MaxLeaves-3)
 	}
 	if held != grown {
 		t.Fatalf("the shape grew to %d slices under the cooldown from %d, want none more", held, grown)
@@ -1954,12 +2064,14 @@ func TestASmallQueryGroupThatRanOutOfTimeIsReadWholeAgain(t *testing.T) {
 // started in, not what its tree landed. 24 numbered hosts of 45 KiB: the
 // first Slot, read whole, lets it go at the ninth over the slice limit (384
 // KiB, half the share) and cuts its root by that sample, last digits 0 to 8
-// - [012], [34], [56] and the rest, 9, 5, 4 and 6 hosts. Every round after
+// - [012], [34], [56] and the rest, 9, 5, 4 and 6 hosts. The round after
 // starts on that cut (three slices asked, 1,080 KiB over half the share),
-// and [012], 405 KiB, is past the limit and split as it streams: every round
-// lands more slices than it was started in, the tree asking the landed count
-// would hold more again. Five rounds in a row, reads answered without being
-// quick (no decay), land the same slices.
+// and [012], 405 KiB, is past the limit and split as it streams, the split
+// kept for its size (SplitSized): the rounds after start in its parts and
+// let nothing go, and are not taken back for their few series - their bytes
+// are over half the limit together (sizedDecay) - to be let go again. Four
+// rounds after it, reads answered without being quick (no decay), land the
+// same slices.
 func TestTheSlicesAQueryGroupIsReadInDoNotGrowRoundByRound(t *testing.T) {
 	fixture := newSlicedFixture(t, slicedHosts(24, 45<<10), sliceableFacts(), 200)
 	fixture.source.queryMillis = 10_000
@@ -1975,8 +2087,11 @@ func TestTheSlicesAQueryGroupIsReadInDoNotGrowRoundByRound(t *testing.T) {
 		if err != nil || !result.Completed {
 			t.Fatalf("round %d: result=%+v err=%v, want it completed", round, result, err)
 		}
-		if result.Usage.InputSlicesDiscarded == 0 {
-			t.Fatalf("round %d split no slice as it streamed, want the digits' slice past the limit: more landed than started", round)
+		if discarded := result.Usage.InputSlicesDiscarded; (round == 2) != (discarded > 0) {
+			t.Fatalf("round %d let %d slices go as they streamed, want the digits' slice let go in round 2 only", round, discarded)
+		}
+		if round == 2 {
+			continue
 		}
 		var slices []string
 		for _, call := range fixture.source.calls[before:] {
@@ -1993,7 +2108,84 @@ func TestTheSlicesAQueryGroupIsReadInDoNotGrowRoundByRound(t *testing.T) {
 			continue
 		}
 		if !reflect.DeepEqual(slices, first) {
-			t.Fatalf("round %d landed %d slices %v, round 2 %d %v: want the same slices every round", round, len(slices), slices, len(first), first)
+			t.Fatalf("round %d landed %d slices %v, round 3 %d %v: want the same slices every round", round, len(slices), slices, len(first), first)
 		}
+	}
+}
+
+// The seams of a Slot's reads are timed on its usage: a read's tail, from
+// its last series reaching the Slot to the read ending - the source taking
+// 30 ms after its last series - and the change into the next read, from that
+// end to the next read's first series - the source taking 40 ms before it.
+// Its answers' frame waits are summed beside them. A Slot read whole has a
+// tail and no change.
+//
+// The Slot's query permits leave one slice read at a time, none ahead:
+// every read is on the Slot's goroutine, which times both ends of each seam
+// around the source's own wait, so each tail is 30 ms or more and each
+// change 40 ms or more however busy the machine is. Read ahead, a change
+// is what the Slot did between the reads plus what it waited for the read
+// ahead, which depends on where its windows were cut and when the read
+// ahead came back, and bounds nothing.
+func TestTheSeamsOfASlotsReadsAreTimedOnItsUsage(t *testing.T) {
+	const tail, before = 30 * time.Millisecond, 40 * time.Millisecond
+	fixture := newSlicedFixture(t, slicedHosts(24, 40<<10), sliceableFacts(), 200)
+	fixture.source.afterLast, fixture.source.beforeFirst, fixture.source.frameWait = tail, before, 2_500_000
+	fixture.queryPermits = 2
+	fixture.coordinator = fixture.build(t, worker.Ports{Activation: fixture.ports, State: fixture.state,
+		GapGuard: fixture.ports, Events: fixture.ports}, 200)
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v err=%v", result, err)
+	}
+	landed := uint64(len(fixture.source.landed()))
+	usage := result.Usage
+	if landed < 2 || usage.InputSlices != landed {
+		t.Fatalf("landed %d reads, usage %d slices: want the Slot read in slices", landed, usage.InputSlices)
+	}
+	if ahead := usage.InputSlicesReadAhead + usage.InputSlicesReadAheadOtherLeaf + usage.InputSlicesReadAheadYielded +
+		usage.InputSlicesReadAheadFailed; ahead != 0 {
+		t.Fatalf("%d slices read ahead, want every read on the Slot's goroutine", ahead)
+	}
+	// Every read on the Slot's goroutine: a tail past the source's 30 ms for
+	// each read that delivered a series, a change past its 40 ms for each of
+	// them but the first. A read of none has neither, and how many there are
+	// depends on how the Slot sized its slices, which a busy machine moves.
+	var delivered uint64
+	for _, call := range fixture.source.landed() {
+		if len(call.delivered) > 0 {
+			delivered++
+		}
+	}
+	if delivered < 2 {
+		t.Fatalf("%d of %d reads delivered series, want two or more", delivered, landed)
+	}
+	if usage.InputSliceTailMillisMax < 30 || usage.InputSliceTailMillis < delivered*30 {
+		t.Errorf("tails %d ms over %d reads with series, the longest %d: want each 30 ms or more", usage.InputSliceTailMillis,
+			delivered, usage.InputSliceTailMillisMax)
+	}
+	if usage.InputSliceChangeMillisMax < 40 || usage.InputSliceChangeMillis < (delivered-1)*40 {
+		t.Errorf("changes %d ms into %d reads with series, the longest %d: want each 40 ms or more", usage.InputSliceChangeMillis,
+			delivered, usage.InputSliceChangeMillisMax)
+	}
+	fixture.source.mu.Lock()
+	reads := uint64(len(fixture.source.calls))
+	fixture.source.mu.Unlock()
+	if usage.SharedFrameWaitConsumerMillis < landed*2500 ||
+		usage.SharedFrameWaitConsumerMillis > reads*2500 || usage.SharedFrameWaitReaderMillis != 2*usage.SharedFrameWaitConsumerMillis {
+		t.Errorf("frame waits %d and %d ms over %d reads landed, want 2500 and 5000 a read", usage.SharedFrameWaitConsumerMillis,
+			usage.SharedFrameWaitReaderMillis, landed)
+	}
+
+	whole := newSlicedFixture(t, slicedHosts(2, 1<<10), sliceableFacts(), 200)
+	whole.source.afterLast = tail
+	result, err = whole.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v err=%v", result, err)
+	}
+	if usage := result.Usage; usage.InputSliceTailMillisMax < 30 || usage.InputSliceTailMillis != usage.InputSliceTailMillisMax ||
+		usage.InputSliceChangeMillis != 0 || usage.InputSliceChangeMillisMax != 0 {
+		t.Errorf("a Slot read whole: tail %d (longest %d), change %d (longest %d): want one tail of 30 ms or more and no change",
+			usage.InputSliceTailMillis, usage.InputSliceTailMillisMax, usage.InputSliceChangeMillis, usage.InputSliceChangeMillisMax)
 	}
 }

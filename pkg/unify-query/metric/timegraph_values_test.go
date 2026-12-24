@@ -54,7 +54,7 @@ func TestTopologyAndMatrixSizeIncludeEveryDimension(t *testing.T) {
 
 func TestTimeGraphLoadCountsEveryReturnedDimension(t *testing.T) {
 	ctx := context.Background()
-	for _, stage := range []string{"source-info", "relation-edge", "target-info"} {
+	for _, stage := range []string{"source-info", "relation-edge", "target-info", "node-info"} {
 		for kind, count := range map[string]int{"series": 2, "points": 3, "label_bytes": 5} {
 			requireCounterIncrease(t, cmdbTimeGraphLoadSize.WithLabelValues(stage, kind), float64(count), func() {
 				requireCounterIncrease(t, cmdbTimeGraphLoadOperations.WithLabelValues(stage, "partial"), 1, func() {

@@ -10,9 +10,11 @@
 package fleet
 
 import (
+	"slices"
 	"strings"
 	"time"
 
+	model "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
@@ -187,6 +189,10 @@ var failureFacets = map[string]facets{
 	// what decided it was the active set - which Plans this deployment was
 	// told to run.
 	"PLAN_NOT_ACTIVE": {StageSchedule, ClassConfig, DependencyNone},
+	// A round not read because an input of it reads across a table's salt
+	// switchover (016 section 5.7): CONFIG, the switchover being the rollout
+	// of the table's configuration, at the query it would have read.
+	"SALT_SWITCHOVER": {StageQuery, ClassConfig, DependencyNone},
 	// The scheduler's span again, lost because the timeline stopped decoding
 	// and was rewritten: CONTRACT, as the unreadable timeline itself is -
 	// this deployment could not read what it had written - and not retention.
@@ -198,6 +204,9 @@ var failureFacets = map[string]facets{
 
 	// The stores and infrastructure this deployment depends on.
 	"REDIS_UNAVAILABLE": {StageCommit, ClassUnavailable, DependencyRedis},
+	// A piece's Plan put off for the group it was re-cut from to land the
+	// Slot it had in flight, a wait bounded by that Slot's deadline (016 B9).
+	"PIECE_SOURCE_UNSETTLED": {StageConfig, ClassUnavailable, ""},
 	// Deliberately not a dependency. The store answered every other caller on
 	// the same connection that second; what ran out was the time this process
 	// gave one of its own reads. Attributing it to Redis is what sent an
@@ -215,14 +224,21 @@ var failureFacets = map[string]facets{
 	"QG_BUDGET_SHARE_EXCEEDED":       {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_UNSUPPORTED":        {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_VALUE_CONCENTRATED": {StageEvaluate, ClassCapacity, DependencyNone},
+	"INPUT_SLICE_LEAVES_EXHAUSTED":   {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_QUERY_TOO_LONG":     {StageEvaluate, ClassCapacity, DependencyNone},
 	// A supplement planned a query its kept read did not hold: the query
 	// stage, as this deployment's own contract between plan and read.
 	"SUPPLEMENT_KEPT_READ_ABSENT": {StageQuery, ClassContract, DependencyNone},
 	// The Slot given up for that refusal (finding.go has the why).
-	"RESOURCE_SHARE_EXCEEDED":       {StageEvaluate, ClassCapacity, DependencyNone},
-	"KAFKA_UNAVAILABLE":             {StageCommit, ClassUnavailable, DependencyKafka},
-	"STATE_WRITE_RETRYABLE":         {StageCommit, ClassUnavailable, ""},
+	"RESOURCE_SHARE_EXCEEDED": {StageEvaluate, ClassCapacity, DependencyNone},
+	"KAFKA_UNAVAILABLE":       {StageCommit, ClassUnavailable, DependencyKafka},
+	"STATE_WRITE_RETRYABLE":   {StageCommit, ClassUnavailable, ""},
+	// A Slot whose stable segments' write did not land after its round left
+	// members unwritten: the State store's, as a State write's.
+	"SEGMENT_WRITE_FAILED": {StageCommit, ClassUnavailable, ""},
+	// Its stable segments not read before the Slot's State: the State
+	// store's, as a State read's.
+	"SEGMENT_READ_FAILED":           {StageEvaluate, ClassUnavailable, ""},
 	"OUTPUT_ACK_UNKNOWN":            {StageCommit, ClassUnavailable, DependencyKafka},
 	"SNAPSHOT_UNAVAILABLE":          {StageConfig, ClassUnavailable, ""},
 	"TARGET_RESOLUTION_INCOMPLETE":  {StageQuery, ClassConfig, DependencyNone},
@@ -266,6 +282,10 @@ var failureFacets = map[string]facets{
 	"GAP_GUARD_CONFLICT":            {StageEvaluate, ClassContract, DependencyNone},
 	"GAP_SCOPE_REASON_CONFLICT":     {StageEvaluate, ClassContract, DependencyNone},
 	"EVALUATION_FAILED":             {StageEvaluate, ClassContract, DependencyNone},
+	// The process's reservations released past what they held: the count is
+	// this deployment's own and is taken at the evaluation, so it is its
+	// contract with itself that broke, not a capacity.
+	"RESOURCE_POOL_OVER_RELEASE": {StageEvaluate, ClassContract, DependencyNone},
 	// The series state moved under the Slot writing it. The step is the
 	// state write -- the apply and its preflight are the commit of the
 	// round's result -- so a reader is sent to what was committing against
@@ -354,6 +374,11 @@ var failureFacets = map[string]facets{
 	// or a partial answer does not say where the time went.
 	"QUERY_TIMEOUT":     {StageQuery, ClassTimeout, ""},
 	"QUERY_UNAVAILABLE": {StageQuery, ClassUnavailable, ""},
+	// A read ahead answered as if whole after its context ended (the runner
+	// stopping the Slot): no usable answer, as QUERY_UNAVAILABLE, its
+	// dependency the evidence's (finding.go's codeChecks says why it is not
+	// this deployment's defect).
+	"READ_AHEAD_CONTEXT_ENDED": {StageQuery, ClassUnavailable, ""},
 	// Answered and refused as written: the provider read the query and will
 	// not run it (a client error other than 408 and 429). The strategy's,
 	// not the storage's.
@@ -378,6 +403,9 @@ var failureFacets = map[string]facets{
 	// The window: the detection ran and could not decide.
 	"HISTORY_GAPPED":  {StageEvaluate, ClassUnlocated, ""},
 	"HISTORY_WARMING": {StageEvaluate, ClassUnlocated, ""},
+	// An input of an item detected over several had no point of the series:
+	// where the data went is not this deployment's to say.
+	"MULTI_DETECT_INPUT_MISSING": {StageEvaluate, ClassUnlocated, ""},
 	// A Level held by a guard an earlier round's gap opened, on a round that
 	// answered whole: where it stops is evaluation, and what holds it is the
 	// guard's warmup, not a dependency.
@@ -456,6 +484,32 @@ var failureFacets = map[string]facets{
 // row in codeChecks, and the test that holds the two tables together knows
 // them by name.
 var failureRefCodes = []string{"EVALUATION_FAILED", "GAP_SCOPE_REASON_CONFLICT", "QUERY_PERMIT_DEADLINE", "QUERY_DELIVERY_TIMEOUT"}
+
+// stepStages reads the stage from the step of Execute a round's error failed
+// in (model.SlotNotCommittedReasons' step words) when nothing else named it.
+// A query-free finalization's own step - its gap markers, its admission,
+// before any commit - is a write of the Slot's.
+var stepStages = map[string]Stage{
+	model.SlotNotCommittedQueryFailed:          StageQuery,
+	model.SlotNotCommittedCompleteFailed:       StageEvaluate,
+	model.SlotNotCommittedApplyFailed:          StageCommit,
+	model.SlotNotCommittedOutputFailed:         StageCommit,
+	model.SlotNotCommittedProgressCommitFailed: StageCommit,
+	model.SlotNotCommittedQueryFreeFailed:      StageCommit,
+}
+
+// refusalFacets reads a Progress commit the store refused: a conflict is the
+// record and this deployment's own view of the Slot in conflict, nothing it
+// depends on failing; a commit the store did not answer is the store's.
+func refusalFacets(refusal string) (facets, bool) {
+	switch {
+	case refusal == string(model.ProgressRetryableIO):
+		return facets{stage: StageCommit, class: ClassUnavailable, dependency: DependencyRedis}, true
+	case slices.Contains(model.ProgressConflicts, refusal):
+		return facets{stage: StageCommit, class: ClassContract, dependency: DependencyNone}, true
+	}
+	return facets{}, false
+}
 
 // categoryStages reads the step from a query failure's category when no
 // code named it: the categories are the pipeline's own words for where the
@@ -577,6 +631,30 @@ func blockedOf(anomaly Anomaly, schedule Schedule) *Blocked {
 			if blocked.Code == "" {
 				blocked.Code = anomaly.Failure.Code
 			}
+		}
+	}
+	// A round that returned an error no code or category read: the step of
+	// Execute it failed in says where, as the worker counts it
+	// (slot_not_committed_total), and a Progress commit the store refused
+	// says what kind. The row used to say UNLOCATED on all three axes under
+	// the executor's catch-all word for an error, for a Slot whose every
+	// commit the record refused.
+	if blocked.Stage == StageUnlocated && failedExecution(anomaly.ReasonCode) {
+		if stage, known := stepStages[anomaly.FailedStep]; known {
+			blocked.Stage, blocked.Code = stage, anomaly.FailedStep
+		}
+	}
+	// A Progress write the record refused names the fact on the row, at
+	// whatever stage the row was read: a refused commit's error carries it, a
+	// refused BeginSlot's retry - no error, so no step, and read by its
+	// reason as the schedule's - carries it on its result.
+	if failedExecution(anomaly.ReasonCode) && anomaly.ProgressRefusal != "" {
+		if reading, refused := refusalFacets(anomaly.ProgressRefusal); refused {
+			if blocked.Stage == StageUnlocated {
+				blocked.Stage = reading.stage
+			}
+			blocked.Class, blocked.Dependency, blocked.DependencyEvidence = reading.class, reading.dependency, dependencyByCode
+			blocked.Code = anomaly.ProgressRefusal
 		}
 	}
 	// A backend that answered and refused named itself by answering: the

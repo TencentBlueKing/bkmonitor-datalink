@@ -32,7 +32,7 @@ func TestActiveIndexRepairReusesLifecycleLock(t *testing.T) {
 	id := uuid.NewString()
 	prefix := "linkd-limit-repair-test:" + id
 	source := config.EventSource{EventSourceID: "source", ActiveAlertLimits: &config.ActiveAlertLimits{Rules: []config.ActiveAlertLimitRule{{Name: "total", MaxActive: 1, KeyPrefix: prefix}}}}
-	cfg := config.Config{Storage: &config.StorageConfig{Repository: config.RepositoryTypeMySQL}, Lifecycle: &config.LifecycleConfig{Lock: config.LifecycleLockConfig{KeyPrefix: prefix + ":lock"}}}
+	cfg := config.Config{Storage: &config.StorageConfig{}, Lifecycle: &config.LifecycleConfig{Lock: config.LifecycleLockConfig{KeyPrefix: prefix + ":lock"}}}
 	repository := memory.New()
 	a := storetest.Alert("tenant", "active", "event", "fp", "warning")
 	a.EventSourceID = source.EventSourceID

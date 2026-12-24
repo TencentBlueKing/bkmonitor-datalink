@@ -30,6 +30,8 @@ type SharedTopologyResponseItemDocumentation struct {
 	Step       string `json:"step"`
 	PointCount int    `json:"point_count"`
 	Message    string `json:"message,omitempty"`
+	// NodeInfoStatus is present only when node_info_types was requested and the query succeeded, in both formats: one entry per requested resource type. It never changes code or partial.
+	NodeInfoStatus map[string]cmdb.TopologyNodeInfoStatus `json:"node_info_status,omitempty"`
 	// Snapshots is present only for the default/snapshots format, including failures.
 	Snapshots []cmdb.SharedTopologySnapshot `json:"snapshots,omitempty"`
 	// ResponseFormat is present only when compact-v1 was requested, including failures.

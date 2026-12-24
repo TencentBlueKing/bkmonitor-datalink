@@ -11,6 +11,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/memoryline"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
@@ -18,7 +19,7 @@ import (
 // Through the production assembly: a Slot's retained bytes reach the census
 // through the bundle's observer, the cost source reads it on the heartbeat,
 // and the observation line's retained budget, as its metric reads it, is
-// that peak and a quarter more once the one owned Query Group has it.
+// that peak and a quarter more once the one owned Query Group has it. It reserves exactly the closed set of budgets.
 func TestTheProductionLineReservesTheRetainedPoolByItsMeasuredPeak(t *testing.T) {
 	address, client := startPhaseTwoRedis(t)
 	ctx := context.Background()
@@ -65,6 +66,33 @@ func TestTheProductionLineReservesTheRetainedPoolByItsMeasuredPeak(t *testing.T)
 		}
 		t.Fatal("no retained budget series")
 		return 0
+	}
+	// The assembly reserves each budget of the closed set once and nothing else: a zero name reserved by mistake
+	// would leave its budget's room unreserved with nothing to read it by.
+	reserved := map[string]int{}
+	families, err := recorder.Gatherer().Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "alarmd_observation_memory_budget_size_bytes" {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			for _, label := range m.GetLabel() {
+				if label.GetName() == "budget" {
+					reserved[label.GetValue()]++
+				}
+			}
+		}
+	}
+	if len(reserved) != len(memoryline.Budgets) {
+		t.Fatalf("the assembly reserved %v, want each of %v once", reserved, memoryline.Budgets)
+	}
+	for _, name := range memoryline.Budgets {
+		if reserved[name.String()] != 1 {
+			t.Fatalf("the assembly reserved %v, want each of %v once", reserved, memoryline.Budgets)
+		}
 	}
 	ceiling := float64(cfg.PhaseTwo.Coordinator.MaxRetainedBytes)
 	if got := retained(); got != ceiling {

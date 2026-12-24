@@ -24,7 +24,8 @@ import (
 	ir "github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/router/influxdb"
 )
 
-func TestQueryTsVMCoverageUsesExecutedReferences(t *testing.T) {
+func setupTwoVMResultTables(t *testing.T) {
+	t.Helper()
 	mock.Init()
 	promql.MockEngine()
 	ctx := metadata.InitHashID(context.Background())
@@ -59,6 +60,10 @@ func TestQueryTsVMCoverageUsesExecutedReferences(t *testing.T) {
 	for _, r := range []struct{ table, rt, storage string }{{"coverage_a.__default__", "rt-a", "storage-a"}, {"coverage_b.__default__", "rt-b", "storage-b"}} {
 		require.NoError(t, router.Add(ctx, ir.ResultTableDetailKey, r.table, &ir.ResultTableDetail{StorageId: 2, StorageName: r.storage, TableId: r.table, VmRt: r.rt, StorageType: metadata.VictoriaMetricsStorageType, Fields: []string{"up"}, MeasurementType: "bk_split_measurement"}))
 	}
+}
+
+func TestQueryTsVMCoverageUsesExecutedReferences(t *testing.T) {
+	setupTwoVMResultTables(t)
 	for _, regexp := range []bool{false, true} {
 		for _, instant := range []bool{true, false} {
 			for _, named := range []bool{false, true} {
@@ -206,4 +211,73 @@ func TestQueryTsVMCoverageUsesExecutedReferences(t *testing.T) {
 		require.False(t, result.Outputs[2].IsPartial)
 		require.Nil(t, metadata.GetExpand(ctx))
 	})
+}
+
+func TestQueryTsVMResultTableErrors(t *testing.T) {
+	setupTwoVMResultTables(t)
+	const failure = "VM storage missing"
+	for _, instant := range []bool{true, false} {
+		end, key := "1700000060", "query_range:1700000000170000006060a or b"
+		points := `"resultType":"matrix","result":[{"metric":{},"values":[[1700000000,"7"]]}]`
+		if instant {
+			end, key = "1700000000", "query:1700000000a or b"
+			points = `"resultType":"vector","result":[{"metric":{},"value":[1700000000,"7"]}]`
+		}
+		for _, tc := range []struct {
+			name, rtErrors, wantMessage                      string
+			legacyPartial, emptyList, allFailed, wantPartial bool
+		}{
+			{name: "legacy"},
+			{name: "legacy-partial", legacyPartial: true, wantPartial: true},
+			{name: "null", rtErrors: "null"},
+			{name: "empty-map", rtErrors: "{}", legacyPartial: true, wantPartial: true},
+			{name: "one-rt-failed", rtErrors: `{"rt-b":"VM storage missing"}`, wantPartial: true, wantMessage: "rt-b: " + failure},
+			{name: "both-signals", rtErrors: `{"rt-b":"B","rt-a":"A"}`, legacyPartial: true, wantPartial: true, wantMessage: "rt-a: A; rt-b: B"},
+			{name: "empty-list", rtErrors: `{"rt-b":"VM storage missing"}`, emptyList: true, wantPartial: true, wantMessage: "rt-b: " + failure},
+			{name: "all-failed", allFailed: true},
+		} {
+			t.Run(fmt.Sprintf("instant=%t/%s", instant, tc.name), func(t *testing.T) {
+				ctx := metadata.InitHashID(context.Background())
+				metadata.SetUser(ctx, &metadata.User{Key: "username:test", SpaceUID: "bkcc__2", SkipSpace: "true"})
+				list := fmt.Sprintf(`[{"status":"success","isPartial":%t,"data":{%s}}]`, tc.legacyPartial, points)
+				if tc.emptyList {
+					list = "[]"
+				}
+				data := map[string]any{"list": json.RawMessage(list), "result_table_ids": []string{"rt-a", "rt-b"}}
+				if tc.rtErrors != "" {
+					data["result_table_error_map"] = json.RawMessage(tc.rtErrors)
+				}
+				raw, err := json.Marshal(map[string]any{"result": true, "code": "00", "data": data})
+				require.NoError(t, err)
+				if tc.allFailed {
+					raw = []byte(`{"result":false,"code":"1532007","data":null,"message":"当前存储不支持查询","errors":{"error":"VM storage missing"}}`)
+				}
+				mock.Vm.Set(map[string]any{key: string(raw)})
+				q := &structured.QueryTs{SpaceUid: "bkcc__2", Start: "1700000000", End: end, Step: "60s", Instant: instant, NotTimeAlign: true, MetricMerge: "a or b", QueryList: []*structured.Query{
+					{TableID: "coverage_a.__default__", FieldName: "up", ReferenceName: "a"},
+					{TableID: "coverage_b.__default__", FieldName: "up", ReferenceName: "b"},
+				}}
+				result, err := queryTsWithPromEngine(ctx, q)
+				if tc.allFailed {
+					require.ErrorContains(t, err, failure)
+					require.Nil(t, result)
+					return
+				}
+				require.NoError(t, err)
+				response := result.(*PromData)
+				require.Equal(t, tc.wantPartial, response.IsPartial)
+				if tc.wantMessage == "" {
+					require.Nil(t, response.Status)
+				} else {
+					require.Equal(t, &metadata.Status{Code: metadata.QueryTsPartial, Message: tc.wantMessage}, response.Status)
+				}
+				if tc.emptyList {
+					require.Empty(t, response.Tables)
+					return
+				}
+				require.Len(t, response.Tables, 1)
+				require.Equal(t, [][]any{{int64(1700000000000), float64(7)}}, response.Tables[0].Values)
+			})
+		}
+	}
 }

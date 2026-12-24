@@ -466,7 +466,7 @@ Namespace、Cluster、模型元数据或动态分组仍失败时继续 `partial`
 | `OneModelReader.FindInstance` | Elasticsearch `kingeye_all_instance` | 已实现并装配 |
 | `ModelReader` | Kingeye MySQL `object_model_v2` | 已实现并装配 |
 | `CollectTopologyReader` | Elasticsearch `kingeye_topo` 与 CMDB 业务拓扑索引 | 已实现并装配 |
-| `APMApplicationReader` | Kingeye MySQL `kapm_namespace` | 已实现并装配 |
+| `APMApplicationReader` | Kingeye Redis KAPM 应用缓存 | 已实现并装配，待目标环境联调 |
 
 所有查询应显式携带 `bk_tenant_id`，区分 found、not found、查询错误和非法响应，并传播 Context。
 
@@ -503,7 +503,7 @@ Namespace、Cluster、模型元数据或动态分组仍失败时继续 `partial`
 | CloudResource | 已装配 | MySQL Reader 已接入 `enrich.Sources.CloudResource`，按接口入参租户和 `cloud_id + type + instanceid` 查询并关联云平台名称；当前 CloudResource 表为空 |
 | CloudPlugin / SysSetting | 已移出当前 Cloud 主链 | 当前 Cloud/VMWARE 契约不依赖 CloudPlugin、SysSetting，不阻塞资源丰富 |
 | K8s Reader | 已装配 | `OneModelK8sReader` 复用 `onemodel.Client` 查询 `kingeye_all_instance`，按租户、模型和 K8s 属性过滤并复核实例身份；不直接读取 `kmc_k8s_*` |
-| APM Application Reader | 已装配 | MySQL Reader 按租户、业务范围和应用名精确查询 `kapm_namespace` 未删除记录，并复核返回身份；全局业务在同租户内要求名称唯一 |
+| APM Application Reader | 已装配 | Redis Reader 按租户、业务范围和原查找名读取 Kingeye 发布的结果并复核身份。全局业务使用命中应用的实际业务，歧义沿用依赖诊断 |
 
 ### 7.3 OneModel 实例协议
 
@@ -616,7 +616,7 @@ BaseTarget 显式规范身份的优先级高于旧实例字段和采集任务：
 | `LOG_KEYWORD` | 75%～85% | 分类、标题、`log` Processor、`log_theme_logtheme` Reader、接口入参租户查询、查询语句、关联信息、空资源、日志标签、命中/无数据裁剪和 KAC 样例字段对照 | 真实数据库记录命中、专用 URL/查询细节和完整 JSON fixture |
 | `VMWARE/Cloud` | 65%～75% | Cloud 类型、期望 Kafka 输入、旧 KAC 表结构与读取字段、策略读取、CloudResource MySQL Reader、复合身份、资源投影、业务标签、响应身份校验、Router 注册和主流程验证；已验证空数据查询 | 真实 CloudResource 记录和完整 fixture | |
 | K8s 横切能力 | 75%～85% | 输出模型、Processor、Router/配置注册、`OneModelK8sReader` 生产装配、`kingeye_all_instance` 实际数据核验、Cluster/Namespace/Service/Workload/Pod/Container/Node 身份映射、Workload-Pod 特殊映射、实例/业务/集群名称和 `cw_labels` 投影、响应身份校验、Context 输出和完整 Processor 链测试 | 真实 Kafka Event 回放、Cluster/Namespace 多业务优先级、PV/PVC 接入和完整 JSON fixture |
-| APM 横切能力 | 75%～85% | 输出模型、APM 表判断、`apm` Processor、真实 `additional_dimensions.app_name` 输入、`kapm_namespace` ApplicationReader、精确匹配、租户/业务校验、别名、application/service/service-instance 身份、Resource 联动、维度、业务/应用标签、请求内缓存、KAC 映射、Reader 错误/重复匹配矩阵和完整链路测试 | 真实数据库命中、重复应用最终产品决策和完整 JSON fixture |
+| APM 横切能力 | 75%～85% | 输出模型、APM 表判断、`apm` Processor、真实 `additional_dimensions.app_name` 输入、Redis `APMApplicationReader`、精确匹配、租户/业务校验、别名、application/service/service-instance 身份、Resource 联动、维度、业务/应用标签、请求内缓存、KAC 映射、Reader 错误/重复匹配矩阵和完整链路测试 | 目标环境缓存命中和完整 JSON fixture |
 
 ### 9.3 Collect
 
@@ -756,12 +756,12 @@ Event.Dimensions.task_id
 
 ### 9.7 Cloud、K8s、APM
 
-三类专用 Processor 已完成第一轮代码接入、Router 注册、类型化输出和派生测试。生产装配现状以第 7 节为准：LogTheme、CloudResource、APM Application 和 K8s 已进入 MySQL/OneModel Sources。
+三类专用 Processor 已完成第一轮代码接入、Router 注册、类型化输出和派生测试。生产装配现状以第 7 节为准：LogTheme、CloudResource、APM Application 和 K8s 分别由 MySQL、Redis 或 OneModel 提供数据。
 
 APM 第一轮纵切已完成：
 
-- 新增 `APMApplicationReader`，按租户、业务范围和应用名称读取候选应用；生产实现从 Kingeye `kapm_namespace` 表按 `namespace` 或 `normalized_name` 精确查询未删除应用，返回名称保留请求拼写，并复用 Enrich MySQL 连接池；
-- APM 应用定位通过 `Scope.IsGlobalBusiness` 读取 `metadata_space.is_global`：普通业务精确限定 `bk_biz_id`；全局业务只放开同租户内的业务限制，最多读取两条以检查名称唯一性。业务不存在、读取失败或同租户应用重名时保留诊断，不任选一条，不跨租户；
+- 使用 `APMApplicationReader` 按租户、业务范围和原查找名读取 Kingeye Redis，返回名称保留请求拼写，通过 Enrich Runtime 复用 Kingeye Redis 连接；
+- APM 应用定位通过 `Scope.IsGlobalBusiness` 读取 `metadata_space.is_global`：普通业务精确限定 `bk_biz_id`；全局业务查同租户内的全局 key，同名是否歧义由 Kingeye 发布端计算。业务不存在、读取失败或同租户应用重名时保留诊断，不任选一条，不跨租户；
 - 命中应用后，APM、Resource 的 `bk_biz_id`、业务名称和 `cw_labels` 使用应用记录的实际业务。原始 Event 的业务标签与策略历史快照保持不变；全局业务未命中应用时，不把管理业务当成资源业务兜底；
 - 精确匹配应用名称后投影应用 ID、别名和业务；
 - 生成 application/service/service-instance 模型身份与 `cw_labels`；

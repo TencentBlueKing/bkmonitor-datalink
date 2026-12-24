@@ -52,11 +52,11 @@ func TestFormatsClassifyBackendResponseSizeLimit(t *testing.T) {
 	mock.Init()
 	formats := map[string]func(context.Context, *VmResponse, *trace.Span) error{
 		"range": func(ctx context.Context, resp *VmResponse, span *trace.Span) error {
-			_, _, err := (&Instance{}).matrixFormat(ctx, resp, span)
+			_, _, err := (&Instance{}).matrixFormat(ctx, resp, span, false, false)
 			return err
 		},
 		"instant": func(ctx context.Context, resp *VmResponse, span *trace.Span) error {
-			_, err := (&Instance{}).vectorFormat(ctx, resp, span)
+			_, err := (&Instance{}).vectorFormat(ctx, resp, span, false, false)
 			return err
 		},
 	}

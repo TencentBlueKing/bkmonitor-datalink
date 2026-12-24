@@ -113,23 +113,58 @@ func EarlyGroupOf(outcome string) string {
 // is longer than the longest of sixteen one time in seventeen.
 const readingsKept = 16
 
-// durations are the last readingsKept of a kind of reading.
+// durations are the last readingsKept of a kind of reading, each with when
+// it was taken.
 type durations struct {
 	values [readingsKept]time.Duration
+	at     [readingsKept]time.Time
 	count  int
 	next   int
 }
 
-func (readings *durations) add(value time.Duration) {
-	readings.values[readings.next] = value
+func (readings *durations) add(at time.Time, value time.Duration) {
+	readings.values[readings.next], readings.at[readings.next] = value, at
 	readings.next = (readings.next + 1) % readingsKept
 	readings.count = min(readings.count+1, readingsKept)
 }
 
-// widenLatest makes the latest reading value when value is longer.
-func (readings *durations) widenLatest(value time.Duration) {
+// dropLatest takes back the latest reading add put in, and its place is the
+// next add's. While the ring is not full it is one reading shorter. Once full
+// the place keeps no reading - no value, no time, which longestSince skips -
+// and the count stays: the ring's places are read by index, all of them once
+// it is full. The reading the take-back's add wrote over is gone either way;
+// the next add writes over no other.
+func (readings *durations) dropLatest() {
+	if readings.count == 0 {
+		return
+	}
 	latest := (readings.next + readingsKept - 1) % readingsKept
-	readings.values[latest] = max(readings.values[latest], value)
+	readings.values[latest], readings.at[latest] = 0, time.Time{}
+	readings.next = latest
+	if readings.count < readingsKept {
+		readings.count--
+	}
+}
+
+// widenLatest makes the latest reading value, taken at at, when value is
+// longer: a reading widened is as recent as its widest part.
+func (readings *durations) widenLatest(at time.Time, value time.Duration) {
+	latest := (readings.next + readingsKept - 1) % readingsKept
+	if value > readings.values[latest] {
+		readings.values[latest], readings.at[latest] = value, at
+	}
+}
+
+// longestSince is the longest of the readings taken at since or later, zero
+// when none is.
+func (readings *durations) longestSince(since time.Time) time.Duration {
+	longest := time.Duration(0)
+	for index := 0; index < readings.count; index++ {
+		if !readings.at[index].Before(since) {
+			longest = max(longest, readings.values[index])
+		}
+	}
+	return longest
 }
 
 func (readings *durations) longest() time.Duration {
@@ -419,7 +454,7 @@ func (engine *Engine) StepEarly(ctx context.Context) {
 			qg = work.trial.query.Contract.Slot.QueryGroup
 		}
 		if !engine.options.Owns(qg) {
-			engine.Forget(qg)
+			engine.Forget(qg, ForgottenNotOwned)
 			continue
 		}
 		release, yield, refused := engine.options.Permit()
@@ -523,7 +558,7 @@ func (engine *Engine) earlyRead(ctx context.Context, slot *directedSlot, release
 	readAt := engine.options.Now()
 	// Every slice the Slot read, each against its own first read, as the
 	// read at the rung does (rereadSlices).
-	queries, sinks, completion, err, refused := engine.rereadSlices(readCtx, slot)
+	queries, sinks, completion, err, refused := engine.rereadSlices(execution.WithLookbackRead(readCtx, execution.LookbackReadDirectedEarly), slot)
 	sink := mergeKeptSinks(sinks)
 	close(back)
 	release()
@@ -634,7 +669,7 @@ func (engine *Engine) noteHoldLocked(state *group, source string, held time.Dura
 	engine.counts.supplementHoldMax[source] = max(engine.counts.supplementHoldMax[source], held)
 	engine.holdMax = max(engine.holdMax, held)
 	if state != nil {
-		state.holds.add(held)
+		state.holds.add(engine.options.Now(), held)
 	}
 }
 
@@ -646,6 +681,7 @@ func addFacts(sum, facts execution.SupplementFacts) execution.SupplementFacts {
 	sum.CrossedT += facts.CrossedT
 	sum.NoDataFact += facts.NoDataFact
 	sum.ConfigDrift += facts.ConfigDrift
+	sum.GenerationMoved += facts.GenerationMoved
 	sum.InputIncomplete += facts.InputIncomplete
 	sum.Withheld += facts.Withheld
 	return sum

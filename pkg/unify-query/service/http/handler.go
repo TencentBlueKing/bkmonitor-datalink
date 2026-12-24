@@ -18,6 +18,7 @@ import (
 
 	influxdbRouter "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/influxdb"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
@@ -105,8 +106,7 @@ func HandlerStructToPromQL(c *gin.Context) {
 	defer span.End(&err)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, ignoreTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgTransformTs,
@@ -163,16 +163,16 @@ func HandlerQueryExemplar(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryExemplar,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -182,12 +182,14 @@ func HandlerQueryExemplar(c *gin.Context) {
 		query.SpaceUid = user.SpaceUID
 	}
 	queryStr, _ := json.Marshal(query)
-	span.Set("query-body", string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
+	span.Set("query-body", queryLogStr)
+	span.Set("query-body-size", len(queryStr))
 
 	metadata.NewMessage(
 		metadata.MsgQueryExemplar,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
 
 	if err = validateQueryTsDataSource(query); err != nil {
@@ -242,14 +244,14 @@ func HandlerQueryRaw(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
 	// 解析请求 body
-	queryTs := &structured.QueryTs{}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.UseNumber()
-	err = decoder.Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -261,7 +263,8 @@ func HandlerQueryRaw(c *gin.Context) {
 	}
 
 	queryStr, _ := json.Marshal(queryTs)
-	span.Set("query-body", string(queryStr))
+	span.Set("query-body", log.Truncate(queryStr))
+	span.Set("query-body-size", len(queryStr))
 
 	listData.TraceID = span.TraceID()
 
@@ -387,13 +390,13 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-tenant-id", user.TenantID)
 	span.Set("query-space-uid", user.SpaceUID)
 
-	queryTs := &structured.QueryTs{}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.UseNumber()
-	err = decoder.Decode(queryTs)
+	queryTs, err := readQueryTs(ctx, c, rejectTsDBMap, decoder)
 	if err != nil {
 		return
 	}
@@ -403,6 +406,10 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	}
 
 	if err = validateQueryTsDataSource(queryTs); err != nil {
+		return
+	}
+	// 选表在滚动会话建好之后才发生（queryRawWithScroll），畸形的表标签条件要在碰 Redis 会话之前报错。
+	if err = queryTs.ValidateTableIDConditions(ctx); err != nil {
 		return
 	}
 	if queryTs.IsSearchAfter {
@@ -432,12 +439,17 @@ func HandlerQueryRawWithScroll(c *gin.Context) {
 	queryByte, _ := json.Marshal(queryTs)
 	queryStr := string(queryByte)
 	queryStrWithUserName := scrollSessionKey(user, queryStr)
+	// 新后端与原会话隔离，默认 false 保持已有会话标识。
+	if metadata.GetQueryFlags(ctx).DorisDirectQuery {
+		queryStrWithUserName += ":doris_direct_query=true"
+	}
 	session, err = redis.GetOrCreateScrollSession(ctx, queryStrWithUserName, ScrollWindowTimeout, ScrollSessionLockTimeout, queryTs.SliceMax, queryTs.Limit)
 	if err != nil {
 		return
 	}
 
-	span.Set("query-body", queryStr)
+	span.Set("query-body", log.Truncate(queryStr))
+	span.Set("query-body-size", len(queryStr))
 
 	if clearCache {
 		span.Set("clear-cache", "true")
@@ -501,16 +513,16 @@ func HandlerQueryTs(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryTs,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -519,14 +531,16 @@ func HandlerQueryTs(c *gin.Context) {
 	if user.SpaceUID != "" {
 		query.SpaceUid = user.SpaceUID
 	}
+	ctx = setQueryIdentity(ctx, span, queryTsIdentity(query))
 	queryStr, _ := json.Marshal(query)
-	span.Set("query-body", string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
+	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 
 	metadata.NewMessage(
 		metadata.MsgQueryTs,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
 
 	settings := getNamedOutputSettings()
@@ -620,6 +634,7 @@ func HandlerQueryPromQL(c *gin.Context) {
 
 	span.Set("headers", c.Request.Header)
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
@@ -633,15 +648,19 @@ func HandlerQueryPromQL(c *gin.Context) {
 		).Error(ctx, err))
 		return
 	}
+	identity := queryPromQLIdentity(queryPromQL)
+	ctx = setQueryIdentity(ctx, span, identity)
 
 	queryStr, _ := json.Marshal(queryPromQL)
-	span.Set("query-body", string(queryStr))
-	span.Set("query-promql", queryPromQL.PromQL)
+	queryLogStr := log.Truncate(queryStr)
+	span.Set("query-body", queryLogStr)
+	span.Set("query-body-size", len(queryStr))
+	span.Set("query-promql", log.Truncate(queryPromQL.PromQL))
 
 	metadata.NewMessage(
 		metadata.MsgParserPromQL,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
 
 	if queryPromQL.PromQL == "" {
@@ -669,6 +688,10 @@ func HandlerQueryPromQL(c *gin.Context) {
 			"PromQL 语法解析异常",
 		).Error(ctx, err))
 		return
+	}
+	if identity != nil {
+		identity.Metrics, identity.Tables = queryTsTargets(query)
+		setQueryTargets(span, identity)
 	}
 
 	res, err := queryTsWithPromEngine(ctx, query)
@@ -709,16 +732,16 @@ func HandlerQueryReference(c *gin.Context) {
 	span.Set("request-header", c.Request.Header)
 
 	span.Set("query-source", user.Key)
+	setQueryStrategy(span, c.Request.Header)
 	span.Set("query-space-uid", user.SpaceUID)
 	span.Set("query-tenant-id", user.TenantID)
 
 	// 解析请求 body
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, rejectTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryReference,
-			"json 格式解析异常",
+			"请求体无效",
 		).Error(ctx, err))
 		return
 	}
@@ -727,15 +750,17 @@ func HandlerQueryReference(c *gin.Context) {
 	if user.SpaceUID != "" {
 		query.SpaceUid = user.SpaceUID
 	}
+	ctx = setQueryIdentity(ctx, span, queryTsIdentity(query))
 
 	queryStr, _ := json.Marshal(query)
-	span.Set("query-body", string(queryStr))
+	queryLogStr := log.Truncate(queryStr)
+	span.Set("query-body", queryLogStr)
 	span.Set("query-body-size", len(queryStr))
 
 	metadata.NewMessage(
 		metadata.MsgQueryReference,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(queryStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), queryLogStr,
 	).Info(ctx)
 
 	if err = validateQueryTsDataSource(query); err != nil {
@@ -784,8 +809,7 @@ func HandlerQueryTsClusterMetrics(c *gin.Context) {
 
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	query := &structured.QueryTs{}
-	err = json.NewDecoder(c.Request.Body).Decode(query)
+	query, err := readQueryTs(ctx, c, ignoreTsDBMap, json.NewDecoder(c.Request.Body))
 	if err != nil {
 		resp.failed(ctx, metadata.NewMessage(
 			metadata.MsgQueryClusterMetrics,

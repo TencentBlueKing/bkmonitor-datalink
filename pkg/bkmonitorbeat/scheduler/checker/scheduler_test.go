@@ -66,7 +66,7 @@ func TestCheckScheduler(t *testing.T) {
 	sch.Add(task)
 	err := sch.Start(context.Background())
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Error(err)
 	}
 	sch.Wait()
 	sch.Stop()

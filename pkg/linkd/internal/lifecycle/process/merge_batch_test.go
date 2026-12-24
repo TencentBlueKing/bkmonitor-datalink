@@ -331,32 +331,6 @@ func TestExplicitMergeCancelWhilePreparingLeaseReleasesEarlierMembers(t *testing
 	}
 }
 
-func TestMySQLMergeCompletionDoesNotQueueDisabledCache(t *testing.T) {
-	op, repo, relation, ids, held := explicitMergeFixture(t)
-	op.resources.repository.Backend = config.RepositoryTypeMySQL
-	repo.afterConfirm = func() {
-		for range cap(op.slots) {
-			op.slots <- struct{}{}
-		}
-	}
-	defer func() {
-		for len(op.slots) > 0 {
-			<-op.slots
-		}
-	}()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	results := op.LinkMergeMembersPrepared(ctx, "tenant", ids, relation)
-	for _, item := range results {
-		if item.Err != nil {
-			t.Fatal("disabled cache waited for I/O permit", item.Err)
-		}
-	}
-	if held.Load() != 0 {
-		t.Fatal("member leases leaked")
-	}
-}
-
 func TestMergeCacheBatchDoesNotQueueBehindMemberSlots(t *testing.T) {
 	op, repo, relation, ids, held := explicitMergeFixture(t)
 	op.resources.repository.Backend = config.RepositoryTypeElasticsearch

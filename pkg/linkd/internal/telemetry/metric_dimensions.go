@@ -50,7 +50,7 @@ func metricDimension(key string) (MetricDimension, bool) {
 		"linkd.replica.kind":        "副本统计口径，matching、target、running 或 shortage",
 		"linkd.metadata.state":      "Kafka 元数据状态，ready、waiting 或 error",
 		"linkd.batch_kind":          "ES 物理批次类型，read 或 write",
-		"linkd.pool":                "合并控制连接池类型：mysql 或 redis",
+		"linkd.pool":                "合并控制连接池类型：redis",
 		"linkd.batch_phase":         "固定批次诊断阶段名称；各阶段口径不同，不可直接相加",
 		"linkd.batch_trigger":       "聚合器提交触发原因",
 		"linkd.metric_schema":       "耗时桶口径版本，当前为 2；查询历史窗口时避免混算",

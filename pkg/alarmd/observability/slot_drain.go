@@ -98,6 +98,12 @@ type DeclinedEverywhereSample struct {
 	Stages     []string `json:"stages,omitempty"`
 }
 
+// CapabilityHeldSample is one Query Group no ready worker takes, and the capabilities the ready workers lack for it.
+type CapabilityHeldSample struct {
+	QueryGroup string   `json:"query_group"`
+	Missing    []string `json:"missing"`
+}
+
 // SlotDrainFacts is one wait for in-flight Slots before a lease or a process
 // let go (design 02 §6.2, §6.6). A Slot that outlives the wait can have had
 // its events acknowledged and its State refused, and the next owner sends

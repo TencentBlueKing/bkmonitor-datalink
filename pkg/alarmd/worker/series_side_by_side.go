@@ -11,6 +11,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
 // seriesEvaluation is one series of a preflight batch prepared for its
@@ -43,6 +45,14 @@ type seriesEvaluation struct {
 	err, invalid error
 	validated    bool
 	took         time.Duration
+	// retained is the series' retained size and observation its evaluation
+	// line, made beside the evaluation from the job alone (014 next9 3,
+	// (ii-a)) when it evaluated - the line only when it validated there too
+	// - and said on the Slot's goroutine in the order the series were
+	// prepared; sized and observed say which were made.
+	retained        uint64
+	sized, observed bool
+	observation     observability.Observation
 }
 
 // mergeResumedSeries merges a series this attempt finds already written at
@@ -54,10 +64,12 @@ func (stream *streamedExecution) mergeResumedSeries(ctx context.Context, entry c
 	if err != nil {
 		return err
 	}
-	// Its key was loaded, and its witness is held as any loaded key's is.
+	// Its key was loaded, and its witness is held as any loaded key's is,
+	// to the landing of the window it is merged into.
 	if err := stream.mergeMeasured(ctx, resumed, stream.measureMerge(resumed, 0, loadedKeyHeldBytes)); err != nil {
 		return err
 	}
+	stream.fill.readBeside = append(stream.fill.readBeside, entry.item.Identity)
 	stream.noteResumed(due.Identity)
 	if gapSuperseded {
 		stream.noteSupersededGap(ctx, due.GapIdentity())
@@ -66,6 +78,44 @@ func (stream *streamedExecution) mergeResumedSeries(ctx context.Context, entry c
 		stream.request.Operation, time.Now(), observability.ResultSuccess,
 		observability.ReasonStateAlreadyAppliedBeforeEvaluation, nil)
 	return nil
+}
+
+// seriesEvaluationHeader is header as a series of stateItems, of kind, is
+// evaluated under at the decision: the effective time facts prepared
+// judged again, by legacy, only if they no longer hold at decision, and
+// bound. prepared is the facts prepared again, nil when they held - given
+// back even when binding them fails, for the caller to keep. It reads and
+// writes no Slot: the Slot and an early judgement of a realtime point
+// decide a series' effective time by the same code (016 B5 4b).
+func seriesEvaluationHeader(ctx context.Context, header execution.InternalExecutionHeader, legacy strategy.EffectiveTimeProvider,
+	effective map[execution.ConsumerRef]strategy.EffectiveTimeFact, decision int64, stateItems []execution.StatePreflightItem,
+	kind execution.SeriesKind) (execution.InternalExecutionHeader, map[execution.ConsumerRef]strategy.EffectiveTimeFact, error) {
+	var prepared map[execution.ConsumerRef]strategy.EffectiveTimeFact
+	if !effectiveFactsHoldAt(effective, decision) {
+		var err error
+		prepared, err = PrepareEffectiveTimeFacts(ctx, header, legacy, decision)
+		if err != nil {
+			return execution.InternalExecutionHeader{}, nil, fmt.Errorf("alarmd worker: prepare EffectiveTime facts at the decision: %w", err)
+		}
+		effective = prepared
+	}
+	evaluationHeader, err := bindAlwaysEffectiveTimeFacts(header, stateItems, effective, kind)
+	if err != nil {
+		return execution.InternalExecutionHeader{}, prepared, fmt.Errorf("alarmd worker: bind series EffectiveTime facts: %w", err)
+	}
+	evaluationHeader.DecisionTime = decision
+	return evaluationHeader, prepared, nil
+}
+
+// seriesRequest is a series' evaluation request: its header, inputs and
+// loaded State, the Slot's loaded markers, its host overlay and its
+// primary query's named outputs. The Slot and an early judgement of a
+// realtime point make it alike (016 B5 4b).
+func seriesRequest(header execution.InternalExecutionHeader, inputs []execution.SeriesEvaluationInputRequest,
+	loaded execution.StatePreflightResult, gaps execution.GapLoadResult, hostOverlay map[string]json.RawMessage,
+	namedOutputs *execution.NamedOutputRecords) execution.EvaluationRequest {
+	return execution.EvaluationRequest{Header: header, Inputs: inputs, State: loaded, Gaps: gaps, HostOverlay: hostOverlay,
+		NamedOutputs: namedOutputs}
 }
 
 // prepareSeriesEvaluation makes one series' request, on the Slot's goroutine
@@ -84,18 +134,17 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	// the Slot began are judged again only if a window boundary has passed
 	// since, which is when they stop holding.
 	decision := stream.coordinator.now().Unix()
-	if !effectiveFactsHoldAt(stream.effective, decision) {
-		effective, err := PrepareEffectiveTimeFacts(ctx, stream.header, stream.coordinator.ports.EffectiveTime, decision)
-		if err != nil {
-			return nil, fmt.Errorf("alarmd worker: prepare EffectiveTime facts at the decision: %w", err)
-		}
-		stream.effective = effective
+	stream.sharedMu.Lock()
+	effective := stream.effective
+	stream.sharedMu.Unlock()
+	evaluationHeader, prepared, err := seriesEvaluationHeader(ctx, stream.header, stream.coordinator.ports.EffectiveTime, effective,
+		decision, job.stateItems, entry.kind())
+	if prepared != nil {
+		stream.addShared(func() { stream.effective = prepared })
 	}
-	evaluationHeader, err := bindAlwaysEffectiveTimeFacts(stream.header, job.stateItems, stream.effective, entry.kind())
 	if err != nil {
-		return nil, fmt.Errorf("alarmd worker: bind series EffectiveTime facts: %w", err)
+		return nil, err
 	}
-	evaluationHeader.DecisionTime = decision
 	// The window that evaluates the series is the one that reads its ids:
 	// derived here, once a point, and gone when the window lands. A cut
 	// needs every series before this one merged, and this one's Plan in
@@ -109,8 +158,8 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	if err := stream.materializeRecordIDs(ctx, entry.position, inputs); err != nil {
 		return nil, err
 	}
-	job.request = execution.EvaluationRequest{Header: evaluationHeader, Inputs: inputs, State: job.loaded, Gaps: stream.gaps,
-		HostOverlay: stream.hostOverlays[due.Identity][series], NamedOutputs: stream.primaryNamedOutputs(inputs)}
+	job.request = seriesRequest(evaluationHeader, inputs, job.loaded, stream.gaps, stream.hostOverlays[due.Identity][series],
+		primaryNamedOutputs(stream.namedOutputs, inputs))
 	// Told before the evaluation, so the strategy is in the copy's next read
 	// even if no record of this round asks about it. The constructor requires
 	// the port; the guard is for tests that build the struct.
@@ -150,11 +199,29 @@ func (stream *streamedExecution) evaluateSideBySide(ctx context.Context, jobs []
 	leave := stream.enter(slotPhaseEvaluate)
 	execution.MarkStage(ctx, execution.SlotStageEvaluate)
 	evaluator := stream.coordinator.ports.Evaluator
+	// The Plans' series counts the evaluation lines carry, read here: the
+	// first read of a Plan's fills the stream's cache, and the lines made
+	// beside the evaluations only read it.
+	for _, job := range jobs {
+		stream.planSeriesMatched(job.entry.due)
+	}
 	evaluate := func(job *seriesEvaluation) {
 		started := time.Now()
 		job.evaluated, job.err = evaluator.Evaluate(ctx, job.request)
+		if job.err == nil {
+			// Its retained size reads its own State alone.
+			if retained, err := evaluationRetainedSize(job.loaded, execution.EvaluationResult{}); err == nil {
+				job.retained, job.sized = retained, true
+			}
+		}
 		if job.err == nil && len(job.incomplete) == 0 {
 			job.invalid, job.validated = job.evaluated.Validate(job.request), true
+			if job.invalid == nil {
+				// Its line reads the job, its Plan and what the stream froze
+				// for the Slot; it is said, or not, in finishSeriesEvaluation.
+				job.observation, job.observed = stream.evaluationObservation(started, job.entry.due, job.entry.series,
+					job.request.Inputs, job.evaluated)
+			}
 		}
 		job.took = time.Since(started)
 	}
@@ -162,7 +229,7 @@ func (stream *streamedExecution) evaluateSideBySide(ctx context.Context, jobs []
 	// (BenchmarkSideBySideFanOut), a series' evaluation about 139 on the
 	// slowest node measured (decision-020 throughput design 3.1), so even a
 	// batch of two gains from a second core.
-	if recovered := sideBySide(len(jobs), runtime.GOMAXPROCS(0), func(index int) { evaluate(jobs[index]) }); recovered != nil {
+	if recovered := stream.evaluatePool().sideBySide(len(jobs), func(index int) { evaluate(jobs[index]) }); recovered != nil {
 		// A panic in an evaluation is raised again on the Slot's goroutine,
 		// as an evaluation's panic always was: the process ends, and the
 		// value prints the evaluation's stack.
@@ -211,10 +278,17 @@ func (stream *streamedExecution) finishSeriesEvaluation(ctx context.Context, job
 		stream.observeEvaluationFailure(ctx, started, due, invalid)
 		return wrapEvaluationError(codeEvaluationResultInvalid, fmt.Errorf("alarmd worker: invalid series evaluation: %w", invalid))
 	}
-	stream.observeEvaluationCompleted(ctx, started, due, series, inputs, evaluated)
-	retained, err := evaluationRetainedSize(job.loaded, execution.EvaluationResult{})
-	if err != nil {
-		return fmt.Errorf("alarmd worker: measure evaluated retention: %w", err)
+	if job.observed {
+		stream.sayEvaluation(ctx, due, job.observation)
+	} else {
+		stream.observeEvaluationCompleted(ctx, started, due, series, inputs, evaluated)
+	}
+	retained := job.retained
+	if !job.sized {
+		var err error
+		if retained, err = evaluationRetainedSize(job.loaded, execution.EvaluationResult{}); err != nil {
+			return fmt.Errorf("alarmd worker: measure evaluated retention: %w", err)
+		}
 	}
 	if stream.supplement != nil {
 		stream.noteSupplementEvaluated(due, series, inputs, &evaluated)
@@ -234,11 +308,59 @@ func (recovered *sideBySidePanic) Error() string {
 	return fmt.Sprintf("%v\n\ngoroutine of the side-by-side evaluation:\n%s", recovered.value, recovered.stack)
 }
 
-// sideBySide runs do for every index below n on up to workers goroutines, or
-// on this one for a single worker, and returns the first panic one raised -
-// a *sideBySidePanic with the stack it was raised on - after which no index
-// is started. It returns once every do has returned.
+// evaluatePool is the goroutines a Slot evaluates its series side by side on
+// (014 next9 4): GOMAXPROCS of them for the whole Slot, started at its first
+// batch and ended with it (releaseProvisional), in place of as many started
+// for each batch. One stream of series uses them as each batch did; the pool
+// is what several streams of one Slot would share.
+type evaluatePool struct {
+	workers int
+	jobs    chan func()
+	ended   sync.Once
+}
+
+// evaluatePool is the Slot's pool, started on first use.
+func (stream *streamedExecution) evaluatePool() *evaluatePool {
+	stream.poolMu.Lock()
+	defer stream.poolMu.Unlock()
+	if stream.evaluating == nil {
+		pool := &evaluatePool{workers: runtime.GOMAXPROCS(0), jobs: make(chan func())}
+		if pool.workers > 1 {
+			for range pool.workers {
+				go func() {
+					for job := range pool.jobs {
+						job()
+					}
+				}()
+			}
+		}
+		stream.evaluating = pool
+	}
+	return stream.evaluating
+}
+
+// end lets the pool's goroutines go once the Slot no longer evaluates.
+func (pool *evaluatePool) end() {
+	if pool != nil {
+		pool.ended.Do(func() { close(pool.jobs) })
+	}
+}
+
+// sideBySide runs do for every index below n on up to the pool's workers, or
+// on this goroutine for a single worker, and returns the first panic one
+// raised - a *sideBySidePanic with the stack it was raised on - after which
+// no index is started. It returns once every do has returned.
+func (pool *evaluatePool) sideBySide(n int, do func(index int)) *any {
+	return sideBySideOn(n, pool.workers, func(run func()) { pool.jobs <- run }, do)
+}
+
+// sideBySide runs do for every index below n on up to workers goroutines of
+// its own, as evaluatePool.sideBySide does on the pool's.
 func sideBySide(n, workers int, do func(index int)) *any {
+	return sideBySideOn(n, workers, func(run func()) { go run() }, do)
+}
+
+func sideBySideOn(n, workers int, start func(func()), do func(index int)) *any {
 	workers = min(workers, n)
 	if workers <= 1 {
 		for index := range n {
@@ -251,7 +373,7 @@ func sideBySide(n, workers int, do func(index int)) *any {
 	var panicked atomic.Pointer[any]
 	for range workers {
 		wait.Add(1)
-		go func() {
+		start(func() {
 			defer wait.Done()
 			defer func() {
 				if recovered := recover(); recovered != nil {
@@ -262,7 +384,7 @@ func sideBySide(n, workers int, do func(index int)) *any {
 			for index := next.Add(1) - 1; index < int64(n) && panicked.Load() == nil; index = next.Add(1) - 1 {
 				do(int(index))
 			}
-		}()
+		})
 	}
 	wait.Wait()
 	return panicked.Load()

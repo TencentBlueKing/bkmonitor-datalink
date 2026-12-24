@@ -174,8 +174,8 @@ func TestALevelWithoutItsOwnTriggerRunsOnTheFirstOne(t *testing.T) {
 		}
 	})
 
-	key := controlplane.WithheldKey{Disposition: controlplane.DispositionConfigNoted, Reason: controlplane.ReasonLevelTriggerBorrowed}
-	if count, reported := controlplane.ComposeCatalog(build(t, `{"level":2,"trigger_config":{"count":1,"check_window":5}}`)).Withheld[key]; !reported || count != 0 {
+	key := controlplane.ReasonLevelTriggerBorrowed
+	if count, reported := controlplane.ComposeCatalog(build(t, `{"level":2,"trigger_config":{"count":1,"check_window":5}}`)).Noted[key]; !reported || count != 0 {
 		t.Fatalf("LEVEL_TRIGGER_BORROWED reported=%v count=%d, want a published zero", reported, count)
 	}
 }

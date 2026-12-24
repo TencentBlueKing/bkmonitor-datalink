@@ -45,6 +45,7 @@ var rootCmd = &cobra.Command{
 			serviceList     []define.Service
 			ctx, cancelFunc = context.WithCancel(context.Background())
 			sc              = make(chan os.Signal, 1)
+			httpService     = &http.Service{}
 		)
 
 		ctx = metadata.InitHashID(ctx)
@@ -62,7 +63,7 @@ var rootCmd = &cobra.Command{
 			&influxdb.Service{},
 			&tsdb.Service{},
 			&promql.Service{},
-			&http.Service{},
+			httpService,
 			&featureFlag.Service{},
 		}
 		log.Infof(ctx, "http service started.")
@@ -75,7 +76,7 @@ var rootCmd = &cobra.Command{
 		log.Infof(ctx, "reload done")
 	LOOP:
 		for {
-			switch <-sc {
+			switch sig := <-sc; sig {
 			case syscall.SIGUSR1:
 				// 触发配置重载动作
 				if err := config.ReloadConfigWithWriter(cmd.ErrOrStderr()); err != nil {
@@ -89,6 +90,9 @@ var rootCmd = &cobra.Command{
 				log.Debugf(ctx, "SIGUSR1 signal got, will reload server")
 			case syscall.SIGTERM, syscall.SIGINT:
 				log.Debugf(ctx, "shutdown signal got, will shutdown server")
+				if sig == syscall.SIGTERM {
+					httpService.Drain(ctx)
+				}
 				cancelFunc()
 				log.Warnf(ctx, "shutdown signal process done")
 				break LOOP

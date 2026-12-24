@@ -218,22 +218,29 @@ func compiledTwoLevelsShaped(t *testing.T, threshold5, threshold6 string, shape 
 // histories complete unless the test says otherwise.
 func requestFixtureTwoLevels(t *testing.T, plan *strategy.CompiledPlan, value json.RawMessage, history []execution.StateHistoryPoint) execution.EvaluationRequest {
 	t.Helper()
-	records := []contract.CanonicalRecordV2{{RecordID: strings.Repeat("b", 64), SourceTime: 100, BusinessID: "2", DimensionIdentity: contract.DimensionIdentityV2{Digest: strings.Repeat("c", 64)}, Values: map[string]json.RawMessage{"value": value}, Dimensions: map[string]json.RawMessage{}, ReceivedTime: 100}}
+	return requestFixtureTwoLevelsAt(t, plan, value, history, 100)
+}
+
+// requestFixtureTwoLevelsAt is requestFixtureTwoLevels with its record and
+// its Slot at at, the minute before it the window read.
+func requestFixtureTwoLevelsAt(t *testing.T, plan *strategy.CompiledPlan, value json.RawMessage, history []execution.StateHistoryPoint, at int64) execution.EvaluationRequest {
+	t.Helper()
+	records := []contract.CanonicalRecordV2{{RecordID: strings.Repeat("b", 64), SourceTime: at, BusinessID: "2", DimensionIdentity: contract.DimensionIdentityV2{Digest: strings.Repeat("c", 64)}, Values: map[string]json.RawMessage{"value": value}, Dimensions: map[string]json.RawMessage{}, ReceivedTime: 100}}
 	id := execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "7"}
-	due := execution.DuePlan{Identity: id, CompiledPlan: plan, StateGeneration: "state-v1", StateApplyEpoch: 1, ScheduleRevision: "plan-schedule", CompletionDeadlineUnixMilli: 200000}
+	due := execution.DuePlan{Identity: id, CompiledPlan: plan, StateGeneration: "state-v1", StateApplyEpoch: 1, ScheduleRevision: "plan-schedule", CompletionDeadlineUnixMilli: (at + 100) * 1000}
 	levels := plan.Levels().Copy()
 	consumers := make([]execution.ConsumerRef, len(levels))
 	requirementConsumers := make([]execution.DataRequirementConsumer, len(levels))
 	for i, level := range levels {
 		consumers[i] = execution.ConsumerRef{Plan: id, LevelID: level.Definition().LevelID, HasLevel: true}
-		requirementConsumers[i] = execution.DataRequirementConsumer{Consumer: consumers[i], ConsumerDeadlineUnixMilli: 200000, DownstreamExecutionReserveMilliSec: 1000}
+		requirementConsumers[i] = execution.DataRequirementConsumer{Consumer: consumers[i], ConsumerDeadlineUnixMilli: (at + 100) * 1000, DownstreamExecutionReserveMilliSec: 1000}
 	}
 	requirement := execution.DataRequirement{RequirementID: "main", DatasetName: "main", Role: execution.InputRolePrimary, LogicalQueryRef: "q", RelativeWindow: execution.RelativeQueryWindow{StartOffsetSeconds: -60, EndOffsetSeconds: 0, HalfOpen: true}, StepMillis: 60000, AlignmentMillis: 60000, ResultWindowPolicy: execution.ResultWindowExactHalfOpen, ReadinessClass: execution.ReadinessEager, RequiredColumns: []string{"value"}, Consumers: requirementConsumers}
 	digest, err := execution.DeriveDuePlanSetDigest([]execution.DuePlan{due}, []execution.DataRequirement{requirement})
 	if err != nil {
 		t.Fatal(err)
 	}
-	contractRef := execution.FrozenExecutionContractRef{Slot: execution.SlotIdentity{QueryGroup: "qg", EvaluationTime: 100}, SnapshotRevision: "snapshot", QueryRevision: "query", ScheduleRevision: "schedule", ScheduleSegmentStart: 100, DuePlanSetDigest: digest}
+	contractRef := execution.FrozenExecutionContractRef{Slot: execution.SlotIdentity{QueryGroup: "qg", EvaluationTime: execution.EvaluationTime(at)}, SnapshotRevision: "snapshot", QueryRevision: "query", ScheduleRevision: "schedule", ScheduleSegmentStart: 100, DuePlanSetDigest: digest}
 	series := execution.SeriesIdentityDigest(records[0].DimensionIdentity.Digest)
 	dataset := execution.NewDataset(records)
 	view, _ := execution.NewDatasetView(dataset, []uint32{0})
@@ -242,7 +249,7 @@ func requestFixtureTwoLevels(t *testing.T, plan *strategy.CompiledPlan, value js
 	}))
 	requests := make([]strategy.EffectiveTimeRequest, len(levels))
 	for i, level := range levels {
-		requests[i] = strategy.EffectiveTimeRequest{TenantID: "tenant", BusinessID: "2", EvaluationTime: 100, Requirement: level.EffectiveTimeRequirement()}
+		requests[i] = strategy.EffectiveTimeRequest{TenantID: "tenant", BusinessID: "2", EvaluationTime: at, Requirement: level.EffectiveTimeRequirement()}
 	}
 	facts, err := provider.Resolve(context.Background(), requests)
 	if err != nil {
@@ -257,7 +264,7 @@ func requestFixtureTwoLevels(t *testing.T, plan *strategy.CompiledPlan, value js
 	levelStates := make([]execution.RuntimeLevelStateView, len(levels))
 	for i, level := range levels {
 		effective[i] = execution.BoundEffectiveTimeFact{Consumer: consumers[i], SeriesIdentity: series, Fact: facts[i]}
-		binding := execution.NamedInputBinding{Consumer: consumers[i], RequirementID: "main", DatasetName: "main", Role: execution.InputRolePrimary, ProviderResult: "provider", QueryWindow: execution.QueryWindow{Start: 40, End: 100}, Dataset: dataset, View: view, Completeness: execution.CompletenessFull, DataState: execution.DataStateData, Disposition: execution.AccessAvailable, ImpactScope: execution.ImpactPlan, Provenance: execution.InputProvenance{PhysicalQuery: "physical", AttemptNo: 1}}
+		binding := execution.NamedInputBinding{Consumer: consumers[i], RequirementID: "main", DatasetName: "main", Role: execution.InputRolePrimary, ProviderResult: "provider", QueryWindow: execution.QueryWindow{Start: at - 60, End: at}, Dataset: dataset, View: view, Completeness: execution.CompletenessFull, DataState: execution.DataStateData, Disposition: execution.AccessAvailable, ImpactScope: execution.ImpactPlan, Provenance: execution.InputProvenance{PhysicalQuery: "physical", AttemptNo: 1}}
 		inputs[i] = execution.SeriesEvaluationInputRequest{Contract: contractRef, Consumer: consumers[i], SeriesIdentity: series, RequirementIDs: []execution.RequirementID{"main"}, Inputs: []execution.NamedInputBinding{binding}}
 		levelStates[i] = execution.RuntimeLevelStateView{LevelID: level.Definition().LevelID, LevelStateCompatibility: refs[i].LevelStateCompatibility, WarmupRequirementRef: refs[i].WarmupRequirementRef, HistoryCompleteness: execution.HistoryFull}
 	}

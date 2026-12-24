@@ -140,6 +140,10 @@ type eventSpanRounds struct {
 	probes int
 	// probeWindows is each probe's [round, start, end], in seconds.
 	probeWindows [][3]int64
+	// base is the minute the run's clock started at, round 0's evaluation
+	// time: what the run's windows are read from, rather than the wall
+	// clock after it.
+	base int64
 	// recorder is the last process's metrics.
 	recorder *metric.Recorder
 	// restored is the second process's row kind before its first round
@@ -255,7 +259,7 @@ func runGroupedEventCount(t *testing.T, run eventSpanCase) eventSpanRounds {
 		mu     sync.Mutex
 		round  int
 		result = eventSpanRounds{sent: map[int][]string{}, quiet: map[int]bool{}, evaluated: map[int]bool{}, outcomes: map[int][]string{},
-			gates: map[int][]observability.OpenAlertGateFact{}, withheld: map[int]uint64{}}
+			gates: map[int][]observability.OpenAlertGateFact{}, withheld: map[int]uint64{}, base: base}
 	)
 	// The query service as Elasticsearch answers a grouped count: a group
 	// with a document in [start, end) comes back with a point for every
@@ -439,7 +443,7 @@ func runGroupedEventCount(t *testing.T, run eventSpanCase) eventSpanRounds {
 		seen := len(observations)
 		mu.Unlock()
 		clock.Store(base + int64(current)*period + 1)
-		if err := runScheduledOnceSettled(ctx, bundle); err != nil {
+		if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 			t.Fatalf("round %d: %v", current, err)
 		}
 		if run.openAlert {
@@ -844,7 +848,9 @@ func TestAnUngroupedEventCountAnsweredWithNothingIsNoDataNotQuiet(t *testing.T) 
 // it owns from the records - and reads the object back from its own API.
 func restoredRowKind(t *testing.T, ctx context.Context, bundle *phaseTwoWorkerBundle) string {
 	t.Helper()
-	settleExecutableView(ctx, bundle, 10*time.Second)
+	if err := settleExecutableView(t, ctx, bundle, settleBound); err != nil {
+		t.Fatal(err)
+	}
 	deadline := testwait.Deadline(t)
 	var owned []execution.QueryGroupIdentity
 	for owned = bundle.ownedQueryGroups(); len(owned) == 0 && time.Now().Before(deadline); owned = bundle.ownedQueryGroups() {

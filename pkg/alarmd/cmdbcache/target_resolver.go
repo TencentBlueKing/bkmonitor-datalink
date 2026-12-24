@@ -73,6 +73,9 @@ func (resolver *TargetResolver) ResolveFor(ctx context.Context, tenant string, p
 	if resolver != nil && resolver.hosts != nil {
 		index, unusable, readErr = resolver.hosts.targetIndex()
 	}
+	if index != nil {
+		resolution.PublishedAt = index.PublishedAt()
+	}
 	for _, key := range plan.StaticKeys {
 		resolution.Static[key] = struct{}{}
 	}

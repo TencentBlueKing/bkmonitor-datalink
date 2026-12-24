@@ -207,7 +207,7 @@ func withAlertProcessor(ctx context.Context, cfg config.Config, sources closeSou
 		return err
 	}
 	cache := lifecycle.RecentAlertCache(lifecycle.NoopRecentAlertCache{})
-	if runtime.Backend == config.RepositoryTypeElasticsearch {
+	if runtime.Backend == config.RepositoryTypeElasticsearch && cfg.Storage.Elasticsearch != nil {
 		cache, err = recentalert.NewStore(client, recentalert.Config{KeyPrefix: cfg.Lifecycle.WithDefaults().Mailbox.KeyPrefix + ":recent-alert", RefreshInterval: cfg.Storage.Elasticsearch.ActiveAlertRefreshInterval()}, metrics.RecentAlertCacheObserver())
 		if err != nil {
 			return err

@@ -2107,7 +2107,7 @@
             <p class="section-lead">
               两种模式共享同一套领域逻辑、存储结构和消息协议，只改变
               Cleaner、Lifecycle 与控制面如何装配和扩缩容。外部
-              Kafka、Redis、MySQL 或 Elasticsearch 不包含在进程内。
+              Kafka、Redis 与 Elasticsearch 不包含在进程内。
             </p>
           </div>
 
@@ -2190,7 +2190,7 @@
           <div class="dependency-rail" aria-label="部署外部依赖">
             <strong>SHARED EXTERNAL DEPENDENCIES</strong>
             <span>Kafka</span><span>Redis</span
-            ><span>MySQL / Elasticsearch</span>
+            ><span>Elasticsearch</span>
           </div>
 
           <div class="callout">
@@ -2280,7 +2280,7 @@
                 <li>Kafka Cleaner Flow、Redis Mailbox 与 Signal</li>
                 <li>Lifecycle 状态矩阵、Enricher、FinalHook</li>
                 <li>values、多级别 evaluations、两种升级策略与持久化裁决计划</li>
-                <li>内存 / MySQL / Elasticsearch Repository</li>
+                <li>内存 / Elasticsearch Repository</li>
                 <li>
                   All-in-one 与 Cleaner / Lifecycle / Control Plane 进程入口
                 </li>

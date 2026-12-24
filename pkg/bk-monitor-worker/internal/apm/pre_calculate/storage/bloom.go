@@ -10,10 +10,8 @@
 package storage
 
 import (
-	"context"
 	"crypto/md5"
 	"math"
-	"sync"
 	"time"
 
 	redisBloom "github.com/RedisBloom/redisbloom-go"
@@ -246,121 +244,6 @@ func OverlapBloomResetDuration(d time.Duration) OverlapBloomOption {
 	}
 }
 
-type BloomChain struct {
-	front boom.Filter
-	after boom.Filter
-}
-
-// OverlapBloom time-overlap bloom, base on boom.Filter
-type OverlapBloom struct {
-	dataId string
-
-	bloomChain BloomChain
-	cap        uint
-	fpRate     float64
-
-	resetDuration time.Duration
-	ctx           context.Context
-	cancel        context.CancelFunc
-	lock          sync.Mutex
-	logger        monitorLogger.Logger
-}
-
-func (m *OverlapBloom) Add(data []byte) boom.Filter {
-	m.bloomChain.front.Add(data)
-	if m.bloomChain.after != nil {
-		m.bloomChain.after.Add(data)
-	}
-	return m
-}
-
-func (m *OverlapBloom) Test(key []byte) bool {
-	return m.bloomChain.front.Test(key)
-}
-
-func (m *OverlapBloom) TestAndAdd(key []byte) bool {
-	r := m.bloomChain.front.TestAndAdd(key)
-	if m.bloomChain.after != nil {
-		m.bloomChain.after.TestAndAdd(key)
-	}
-	return r
-}
-
-func (m *OverlapBloom) AddOverlap() {
-	intervalTicker := time.NewTicker(m.resetDuration / 2)
-	m.logger.Infof("overlap bloom add overlap interval: %s", m.resetDuration/2)
-
-	for {
-		select {
-		case <-intervalTicker.C:
-			m.logger.Debugf("add overlap trigger")
-			for {
-				m.lock.Lock()
-				m.logger.Debugf("add overlap get lock")
-				if m.bloomChain.after != nil {
-					m.logger.Debugf("add overlap release lock via after not null")
-					m.lock.Unlock()
-					time.Sleep(time.Second)
-					continue
-				}
-				m.bloomChain.after = boom.NewBloomFilter(m.cap, m.fpRate)
-				m.logger.Infof("add overlap release lock，after is created")
-				// changed to interleaved execution
-				intervalTicker = time.NewTicker(m.resetDuration)
-				m.lock.Unlock()
-				break
-			}
-		case <-m.ctx.Done():
-			intervalTicker.Stop()
-			return
-		}
-	}
-}
-
-func (m *OverlapBloom) AutoReset() {
-	intervalTicker := time.NewTicker(m.resetDuration)
-	m.logger.Infof("overlap bloom reset interval: %s", m.resetDuration)
-
-	for {
-		select {
-		case <-intervalTicker.C:
-			m.logger.Debugf("auto reset trigger")
-			m.lock.Lock()
-			m.logger.Debugf("auto reset get lock")
-			m.bloomChain.front = m.bloomChain.after
-			m.bloomChain.after = nil
-			m.logger.Infof("auto reset release lock, move after to front, set after = null dataId: %s", m.dataId)
-			m.lock.Unlock()
-		case <-m.ctx.Done():
-			intervalTicker.Stop()
-			return
-		}
-	}
-}
-
-func (m *OverlapBloom) Close() {
-	m.cancel()
-}
-
-func newOverlapBloomClient(dataId string, ctx context.Context, f boom.Filter, cap uint, fpRate float64, resetDuration time.Duration) boom.Filter {
-	childCtx, childCancel := context.WithCancel(ctx)
-	bloom := OverlapBloom{
-		dataId:        dataId,
-		bloomChain:    BloomChain{front: f},
-		resetDuration: resetDuration,
-		cap:           cap,
-		fpRate:        fpRate,
-		ctx:           childCtx,
-		cancel:        childCancel,
-		logger:        monitorLogger.With(zap.String("name", "overlapBloom"), zap.String("dataId", dataId)),
-	}
-
-	go bloom.AddOverlap()
-	go bloom.AutoReset()
-
-	return &bloom
-}
-
 type LayersBloomOptions struct {
 	layers int
 }
@@ -502,48 +385,4 @@ func CapDecreaseBloomDivisor(c int) LayersCapDecreaseBloomOption {
 	return func(options *LayersCapDecreaseBloomOptions) {
 		options.divisor = c
 	}
-}
-
-// LayersCapDecreaseOverlapBloom layers + overlap filter.
-// It is optional to choice base-filter: boom.BloomFilter or QuotientFilter
-type LayersCapDecreaseOverlapBloom struct {
-	blooms []boom.Filter
-}
-
-func (l *LayersCapDecreaseOverlapBloom) Add(data BloomStorageData) error {
-	key := []byte(data.Key)
-	for _, b := range l.blooms {
-		b.Add(key)
-	}
-	return nil
-}
-
-func (l *LayersCapDecreaseOverlapBloom) Exist(originKey string) (bool, error) {
-	key := []byte(originKey)
-
-	for _, b := range l.blooms {
-		exist := b.Test(key)
-		if !exist {
-			return false, nil
-		}
-	}
-
-	return true, nil
-}
-
-func newLayersCapDecreaseBloomClient(dataId string, ctx context.Context, options BloomOptions) (BloomOperator, error) {
-	var blooms []boom.Filter
-
-	curCap := options.layersCapDecreaseBloomOptions.cap
-	for i := 0; i < options.layersCapDecreaseBloomOptions.layers; i++ {
-		sbf := boom.NewDefaultStableBloomFilter(uint(curCap), options.fpRate)
-		// select overlapBloom as super stratum
-		bloom := newOverlapBloomClient(
-			dataId, ctx, sbf, uint(curCap), options.fpRate, options.normalOverlapBloomOptions.resetDuration,
-		)
-		blooms = append(blooms, bloom)
-		curCap = curCap / options.layersCapDecreaseBloomOptions.divisor
-	}
-
-	return &LayersCapDecreaseOverlapBloom{blooms: blooms}, nil
 }

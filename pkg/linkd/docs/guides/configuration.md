@@ -100,7 +100,7 @@ lifecycle:
 旧的 `max_operations`、`wait_milliseconds`、`max_concurrent_batches` YAML 键已删除，
 严格解析会拒绝它们；应移除这些键，只配置 `lifecycle.concurrency`。
 
-合并成员使用本进程内存批次池，默认 `control_plane.merge.member_batch_size: 128`、`concurrency: 8`。同组不同批次按空闲名额启动 goroutine 并行执行；`concurrency` 是在途批次数，成员准备/输出仍有独立执行名额。ES 与 MySQL 都显式提交已形成的批次，没有 ES 自动收集等待；ES 保留每项 seq_no/primary_term，MySQL 使用短事务批读版本和 UPDATE JOIN。成功成员独立确认，失败项保留待办重试；完成确认只更新意图字段。快照和引用的物理读写块为 128，Alert 仓储的数量/字节预算仍可能将较大的配置拆块。主流程 MySQL 使用直接快照条件写；其他控制操作保留已有 1ms SQL 合批。
+合并成员使用本进程内存批次池，默认 `control_plane.merge.member_batch_size: 128`、`concurrency: 8`。同组不同批次按空闲名额启动 goroutine 并行执行；`concurrency` 是在途批次数，成员准备/输出仍有独立执行名额。ES 显式提交已形成的批次，没有自动收集等待，并保留每项 seq_no/primary_term。成功成员独立确认，失败项保留待办重试；完成确认只更新意图字段。快照和引用的物理读写块为 128，Alert 仓储的数量/字节预算仍可能将较大的配置拆块。
 
 筛选关闭仅配置单次请求的内部并发：
 
@@ -165,7 +165,8 @@ severity:
     - { name: info, priority: 3 }
 
 resources:
-  mysql:
+  database:
+    driver: mysql # 可选：mysql（默认）或 dm（达梦 DM8，需使用 -tags dameng 构建启用）
     address: kingeye-mysql.example.com:3306
     database: kingeye
     username: reader
@@ -293,7 +294,7 @@ enrich:
 无丰富基线测试使用 `processors: []`。原临时顶层 `sleep_milliseconds` 已移入 datasource 分布配置。
 
 第三方只读资源统一由顶层 `resources` 配置：`mysql` 供 Kingeye 元数据 Reader 使用，
-`onemodel` 供统一实例、关联和业务拓扑查询使用，`kingeye_display` 供展示缓存转换使用，
+`onemodel` 供统一实例、关联和业务拓扑查询使用，`kingeye_display` 供展示缓存转换和 APM 应用查询使用，
 `dynamic_group` 供 monitor-resource 和 cmdb-access 从 Kingeye 已物化的 Redis hash 读取分组归属。
 KAC 兼容存储与处置凭据使用下节的 `plugins.kac`，不参与丰富查询。
 所有 EventSource、丰富预览及 OneModel 查询复用同一套资源定义；连接仍按实际依赖初始化，来源任务退出时关闭。
@@ -469,7 +470,7 @@ plugins:
 ```
 
 `alarm_event_index` 必须填写目标 KAC 原 alias，不能从蓝鲸应用凭据或 Linkd Repository 索引前缀推导。
-ES 连接独立于 `storage.repository`，所以 Linkd 使用 MySQL 时也可维护 KAC 原 ES 索引。
+ES 连接独立于 `storage.repository`，可独立指向目标 KAC Elasticsearch 集群。
 ES 认证可选 `api_key` 或 `basic_auth`，不能同时配置。
 
 | 配置 | 行为 |
@@ -607,11 +608,11 @@ Signal 仅在 Handler 安全完成后确认。Redis 按消息 ID 独立确认，
 不新增凑批等待，通道空闲立即发送。确认成功后才释放在途名额，失败保持原批重试；
 已发送或等待重试的批次不再扩大。Kafka 的连续 offset 前缀确认不受影响。
 
-选择 Elasticsearch Repository 时，Lifecycle 还会从 Mailbox prefix 派生
+Lifecycle 从 Mailbox prefix 派生
 `<key_prefix>:recent-alert` namespace，保存最近 Alert 写入。缓存 TTL 没有独立配置项，始终等于
 Active Alert `refresh_interval + 5s`，默认为 10 秒。Redis 读写错误不会回落到可能尚未 refresh 的
 Elasticsearch，而是保留 Event 重试。生产 Redis 应使用 `noeviction`，避免 current/ended key 被提前
-淘汰。MySQL Repository 不创建这些 key。
+淘汰。
 
 Helm 默认通过 `configuration.lifecycle.mailbox.backpressure` 配置高水位 2048、低水位 1024，开启 Cleaner 的下游背压。各来源 Signal Consumer Group 的 `lag + pending` 达到高水位时暂停该来源的新消息消费，降到低水位恢复；已接收消息与 Lifecycle 继续处理。可覆盖 values 调整水位；显式设置两者为 0 关闭控制。直接使用程序 YAML 且不配置水位时仍为 0/0。无论是否开启控制，Cleaner 都按 `cache_ttl_seconds` 懒采样并上报积压，Admin 使用同一指标显示；查询失败或 lag 未知保留未知语义，不显示为零。任务自己的未确认消息计数和字节软水位仍生效，Mailbox `max_pending` 默认 0。
 
@@ -692,6 +693,12 @@ linkd run all-in-one --config /etc/linkd/linkd.yaml
 `mysql` 使用 `address/database/username/password`。各 Reader 共享同一个连接池，并在所配置数据库中
 查询各自的表；AlarmSource 按 `bk_tenant_id + EventSourceID` 查询
 `alarm_collect_alarmsource.name`。
+
+`apm`、`monitor-resource` 和已发布的 `built_in_bk` 旧 `strategy + resource` 链使用
+`resources.kingeye_display.redis` 查询 APM 应用。Lifecycle 与 Control Plane Enrich Preview
+都需要连接 Kingeye 发布缓存的 Redis 实例和逻辑库，并具备对 `kapm:linkd:application:v1:*`
+执行 `GET` 的权限。缺少连接、读取失败或应用未命中时，实际执行 APM 查询的事件沿用
+`apm_application` 依赖诊断。
 
 `resources.onemodel` 配置 Strategy/Resource Processor 使用的 OneModel
 只读后端；默认 Elasticsearch，Doris 配置见上文。ES 模式读取 `kingeye_all_instance` alias 和 `kingeye_topo` 投影边；
@@ -844,7 +851,7 @@ Helm 中每个 worker 组可以通过 `LINKD_WORKER_LABELS` 注入 JSON 字符�
 `worker.labels`；变量未设置时保留 YAML 标签，`{}` 清空标签。输入限制为 16384 字节，继续遵守
 最多 32 个标签、键最多 128 字节、值最多 256 字节的校验。
 
-来源运行配置以 ES/MySQL 中的 Record/Release 为准。文件中的 `event_sources` 只供显式导入和本地模拟器使用，常驻进程不会自动导入。
+来源运行配置以 Elasticsearch 中的 Record/Release 为准。文件中的 `event_sources` 只供显式导入和本地模拟器使用，常驻进程不会自动导入。
 
 ```yaml
 dispatch:
@@ -1015,6 +1022,31 @@ control_plane:
 启用告警等级同步时，将以下块合并到控制面的配置。Worker 无需持有上游数据库凭据，
 通过现有控制面地址和 Worker token 接收配置。
 
+### 达梦数据库（DM8）支持与构建说明
+
+`resources.database` 与 `control_plane.dynamic_config.sources.<name>.database` 均支持配置外部只读关系型数据库，
+`driver` 可选 `mysql`（默认，可省略）或 `dm`（达梦 DM8）。历史配置 `resources.mysql` 与
+`control_plane.dynamic_config.sources.<name>.mysql` 保持向后兼容，但同一作用域下 `database` 与 `mysql` 互斥，
+不可同时配置。
+
+为遵守开源合规要求，开源仓库 `go.mod` 不包含达梦商业闭源驱动模块 `dm`，默认构建无需达梦驱动即可编译运行；
+若在未启用达梦驱动的二进制中配置 `driver: dm`，运行时会返回明确错误（`dameng driver is not enabled in this build`）。
+
+在发行流水线或本地验证中如需启用达梦驱动，可在工作区外通过 `GOWORK`（或构建期 `replace`）注入官方 `dm-go-driver`
+模块（模块路径为 `dm`），并使用 `-tags dameng` 构建（仅需官方驱动包，无需商业 GORM 方言包）：
+
+```bash
+# 示例：使用外部 go.work 注入达梦官方驱动模块并启用 -tags dameng 构建
+GOWORK=/path/to/dameng.work go build -tags dameng ./cmd/linkd
+```
+
+达梦大小写与标识填写说明：
+
+- **Schema 名（`database`）**：在达梦默认 `CASE_SENSITIVE=1`（大小写敏感）模式下，`database`（对应达梦 DSN 的 `schema`）必须与数据库实际目录中的大小写一致；未加引号 DDL 或 `dmDjango` 建出的 schema 通常为大写（如 `APP_SCHEMA`）。
+- **表名（`control_plane.dynamic_config.sources.<name>.table`）**：普通未加引号的表名（如 `alarm_alarmlevel`）在达梦方言下自动按大写双引号（`"ALARM_ALARMLEVEL"`）查询，同时兼容未加引号 DDL / `dmDjango` 及 `CASE_SENSITIVE=0`；若在 `CASE_SENSITIVE=1` 下显式创建了混合大小写表，可在配置中使用一对双引号包住单段表名（如 `table: '"AlarmLevels"'`）以原样保留大小写。
+
+真库端到端集成测试见 `tests/dameng/dameng_live_test.go`，通过环境变量 `LINKD_TEST_DM_ADDRESS` 启用。
+
 ```yaml
 control_plane:
   dynamic_config:
@@ -1022,7 +1054,8 @@ control_plane:
     sources:
       kingeye_levels:
         type: kingeye_alarmlevel
-        mysql:
+        database:
+          driver: mysql # 可选 mysql（默认）或 dm；与旧字段 mysql 互斥
           address: kingeye-mysql:3306
           database: kingeye
           username: linkd_reader
@@ -1036,7 +1069,7 @@ control_plane:
         source: kingeye_levels
 ```
 
-来源 MySQL 只需要 SELECT 权限。快照保存在 Linkd 自己的 `storage.repository`，其账户沿用
+来源数据库只需要 SELECT 权限。快照保存在 Linkd 自己的 `storage.repository`，其账户沿用
 现有 schema 初始化和读写权限；不会把快照写回 Kingeye。
 
 Redis 适配器可在后续绑定已确定的 dynamicconfig 字段。值须为完整等级数组，包含必填的

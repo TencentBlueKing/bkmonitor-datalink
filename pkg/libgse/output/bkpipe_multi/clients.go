@@ -18,6 +18,9 @@ import (
 	"github.com/elastic/beats/libbeat/beat"
 	"github.com/elastic/beats/libbeat/common"
 	"github.com/elastic/beats/libbeat/outputs"
+	"github.com/elastic/beats/libbeat/publisher"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 )
 
 const EventTaskIDMetaFieldName = "bk_task_id"
@@ -30,6 +33,7 @@ type output struct {
 	retryBackoff      *backoff.ExponentialBackOff
 	lastRetryTime     time.Time
 	nextRetryDuration time.Duration
+	connecting        bool
 }
 
 // taskRegistry 任务注册表。key 为任务ID，value 为任务发送配置的计算哈希值
@@ -38,10 +42,17 @@ var taskRegistry = map[string]string{}
 // outputRegistry 发送配置注册表。key 为任务发送配置的计算哈希值，value 为具体配置内容及生成的客户端对象
 var outputRegistry = map[string]*output{}
 
-var mutex sync.RWMutex
+var (
+	mutex          sync.RWMutex
+	clientsClosing bool
+	clientsCloseCh = make(chan struct{})
+)
 
 // RegisterTaskOutput 按任务ID注册发送配置
 func RegisterTaskOutput(taskID string, config common.ConfigNamespace) error {
+	if config.Name() != "" && gse.IsReliableMode() {
+		return fmt.Errorf("task %s: custom output %q is not supported when reliable_mode is enabled", taskID, config.Name())
+	}
 
 	mutex.Lock()
 	defer mutex.Unlock()
@@ -80,91 +91,138 @@ func RegisterTaskOutput(taskID string, config common.ConfigNamespace) error {
 // DeregisterTaskOutput 按任务ID反注册发送配置，当没有任务引用该配置时关闭对应的客户端连接
 func DeregisterTaskOutput(taskID string) {
 	mutex.Lock()
-	defer mutex.Unlock()
-
 	configHash, ok := taskRegistry[taskID]
 	if !ok {
+		mutex.Unlock()
 		return
 	}
 	delete(taskRegistry, taskID)
 
 	for _, hash := range taskRegistry {
 		if hash == configHash {
+			mutex.Unlock()
 			return
 		}
 	}
 
+	var clientToClose outputs.Client
 	if out, ok := outputRegistry[configHash]; ok {
-		if out.client != nil {
-			_ = out.client.Close()
-		}
+		clientToClose = out.client
 		delete(outputRegistry, configHash)
+	}
+	mutex.Unlock()
+
+	if clientToClose != nil {
+		_ = clientToClose.Close()
 	}
 }
 
-// LoadOutputClient 根据任务发送配置的哈希值，获取发送客户端对象
+// LoadOutputClient 根据任务发送配置的哈希值，获取发送客户端对象（锁外执行可取消连接）。
 func LoadOutputClient(
 	configHash string,
 	im outputs.IndexManager,
 	info beat.Info,
 	stats outputs.Observer,
 ) (outputs.Client, error) {
-
 	mutex.Lock()
-	defer mutex.Unlock()
+	if clientsClosing {
+		mutex.Unlock()
+		return nil, fmt.Errorf("output clients closing")
+	}
 
 	out, ok := outputRegistry[configHash]
-
 	if !ok {
+		mutex.Unlock()
 		return nil, fmt.Errorf("output config hash does not registered: %s", configHash)
 	}
-
-	if out.client == nil {
-
-		// 指数后退重试判断，避免短时间内多次重试导致不合理的资源占用
-		elaspedTime := time.Since(out.lastRetryTime)
-		if elaspedTime < out.nextRetryDuration {
-			//return nil, fmt.Errorf("client: %s, retry time not reached, remaining: %s", out.config.Name(), out.nextRetryDuration-elaspedTime)
-			return nil, nil
-		}
-		out.nextRetryDuration = out.retryBackoff.NextBackOff()
-		out.lastRetryTime = time.Now()
-
-		// 如果客户端尚未初始化，则需要走初始化流程
-		group, err := outputs.Load(im, info, stats, out.config.Name(), out.config.Config())
-		if err != nil {
-			return nil, err
-		}
-		outClient := group.Clients[0]
-		networkClient, ok := outClient.(outputs.NetworkClient)
-
-		if ok {
-			connectDone := make(chan error, 1)
-			go func() {
-				connectDone <- networkClient.Connect()
-			}()
-
-			select {
-			case err = <-connectDone:
-				if err != nil {
-					_ = outClient.Close()
-					return nil, fmt.Errorf("failed to connect to %s: %v", out.config.Name(), err)
-				}
-			case <-time.After(30 * time.Second):
-				go func() {
-					<-connectDone
-					_ = outClient.Close()
-				}()
-				return nil, fmt.Errorf("connect to %s timed out after 30s", out.config.Name())
-			}
-		}
-		out.client = outClient
-
-		// 一旦重试成功，则重置 backoff 计数器
-		out.retryBackoff.Reset()
+	if out.client != nil {
+		client := out.client
+		mutex.Unlock()
+		return client, nil
+	}
+	if out.connecting {
+		mutex.Unlock()
+		return nil, nil
 	}
 
-	return out.client, nil
+	// 指数后退重试判断，避免短时间内多次重试导致不合理的资源占用
+	elapsedTime := time.Since(out.lastRetryTime)
+	if elapsedTime < out.nextRetryDuration {
+		mutex.Unlock()
+		return nil, nil
+	}
+	out.nextRetryDuration = out.retryBackoff.NextBackOff()
+	out.lastRetryTime = time.Now()
+	out.connecting = true
+	outCfg := out.config
+	retryBackoff := out.retryBackoff
+	closeCh := clientsCloseCh
+	mutex.Unlock()
+
+	clearConnecting := func() {
+		mutex.Lock()
+		if cur, exists := outputRegistry[configHash]; exists {
+			cur.connecting = false
+		}
+		mutex.Unlock()
+	}
+
+	// 锁外构造并连接客户端，避免 30s Connect 持有全局锁阻塞 CloseOutputClients
+	group, err := outputs.Load(im, info, stats, outCfg.Name(), outCfg.Config())
+	if err != nil {
+		clearConnecting()
+		return nil, err
+	}
+	outClient := group.Clients[0]
+	if networkClient, ok := outClient.(outputs.NetworkClient); ok {
+		connectDone := make(chan error, 1)
+		go func() {
+			connectDone <- networkClient.Connect()
+		}()
+
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case err = <-connectDone:
+			timer.Stop()
+			if err != nil {
+				clearConnecting()
+				_ = outClient.Close()
+				return nil, fmt.Errorf("failed to connect to %s: %v", outCfg.Name(), err)
+			}
+		case <-closeCh:
+			timer.Stop()
+			clearConnecting()
+			go func() {
+				<-connectDone
+				_ = outClient.Close()
+			}()
+			return nil, fmt.Errorf("connect to %s canceled on shutdown", outCfg.Name())
+		case <-timer.C:
+			clearConnecting()
+			go func() {
+				<-connectDone
+				_ = outClient.Close()
+			}()
+			return nil, fmt.Errorf("connect to %s timed out after 30s", outCfg.Name())
+		}
+	}
+
+	mutex.Lock()
+	cur, stillExists := outputRegistry[configHash]
+	if clientsClosing || !stillExists {
+		if stillExists {
+			cur.connecting = false
+		}
+		mutex.Unlock()
+		_ = outClient.Close()
+		return nil, fmt.Errorf("output config %s closed during connect", configHash)
+	}
+	cur.connecting = false
+	cur.client = outClient
+	retryBackoff.Reset()
+	mutex.Unlock()
+
+	return outClient, nil
 }
 
 // SetEventTaskID 为事件注入任务ID属性，用于后续路由到正确的发送端
@@ -179,9 +237,26 @@ func SetEventTaskID(event beat.Event, taskID string) beat.Event {
 	return event
 }
 
+func hasCustomOutputRoute(events []publisher.Event) bool {
+	mutex.RLock()
+	defer mutex.RUnlock()
+	for i := range events {
+		if events[i].Content.Meta == nil {
+			continue
+		}
+		taskID, ok := events[i].Content.Meta[EventTaskIDMetaFieldName].(string)
+		if !ok {
+			continue
+		}
+		if _, exists := taskRegistry[taskID]; exists {
+			return true
+		}
+	}
+	return false
+}
+
 // GroupEventsByOutput 根据事件中的任务ID，按发送端类型进行分组
 func GroupEventsByOutput(events []beat.Event) map[string][]beat.Event {
-
 	mutex.RLock()
 	defer mutex.RUnlock()
 
@@ -208,23 +283,34 @@ func GroupEventsByOutput(events []beat.Event) map[string][]beat.Event {
 		}
 
 		groups[groupName] = append(groups[groupName], event)
-
 	}
 	return groups
 }
 
-// CloseOutputClients 关闭所有已初始化的 Output 客户端连接
+// CloseOutputClients 广播取消正在进行的自定义连接，并在锁外关闭全部已初始化客户端。
 func CloseOutputClients() {
-
 	mutex.Lock()
-	defer mutex.Unlock()
-
+	if !clientsClosing {
+		clientsClosing = true
+		close(clientsCloseCh)
+	}
+	var toClose []outputs.Client
 	for _, out := range outputRegistry {
 		if out.client == nil {
 			continue
 		}
-		// 忽略错误
-		_ = out.client.Close()
+		toClose = append(toClose, out.client)
 		out.client = nil
 	}
+	mutex.Unlock()
+
+	var wg sync.WaitGroup
+	for _, client := range toClose {
+		wg.Add(1)
+		go func(c outputs.Client) {
+			defer wg.Done()
+			_ = c.Close()
+		}(client)
+	}
+	wg.Wait()
 }

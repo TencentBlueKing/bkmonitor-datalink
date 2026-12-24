@@ -17,6 +17,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 )
 
 // Batch bounds for Runtime State storage round trips. They are constants on
@@ -119,10 +120,22 @@ func runtimeWitnessBytes(identity execution.StateKeyIdentity, witness runtimeWit
 	return bytes
 }
 
-// RuntimeWitnessStats is the witness cache as its gauges read it.
+// RuntimeWitnessStats is the witness cache as its gauges read it, and the
+// witnesses it let go of unconsumed since the process started, by when.
 type RuntimeWitnessStats struct {
 	Items int
 	Bytes int64
+	// Landed is the witnesses a window let go of as it landed - its keys no
+	// write of it took (ReleaseRuntimeWitnesses) - and Ended those an attempt
+	// left when it ended (ReleaseSlotWitnesses).
+	Landed, Ended RuntimeWitnessRelease
+}
+
+// RuntimeWitnessRelease is witnesses let go of without an apply taking
+// them: how many, and their bytes as the cache counted them.
+type RuntimeWitnessRelease struct {
+	Items uint64
+	Bytes uint64
 }
 
 // runtimeWitnessCache keeps preflight witnesses per query group for the Slot
@@ -135,6 +148,9 @@ type runtimeWitnessCache struct {
 	total    int
 	bytes    int64
 	sequence uint64
+	// landed and ended count the witnesses let go of unconsumed
+	// (RuntimeWitnessStats).
+	landed, ended RuntimeWitnessRelease
 }
 
 func newRuntimeWitnessCache() *runtimeWitnessCache {
@@ -179,6 +195,26 @@ func (cache *runtimeWitnessCache) markCached(slot execution.SlotIdentity, identi
 func (cache *runtimeWitnessCache) take(slot execution.SlotIdentity, identity execution.StateKeyIdentity) (runtimeWitness, bool) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	return cache.takeLocked(slot, identity)
+}
+
+// releaseLanded lets go of the witnesses of keys, slot's, a window read and
+// has landed: the ones its writes took are gone already, and no write of
+// the attempt takes the others - a window writes only its own keys, and a
+// key is read in one window of an attempt (worker landWindow). Each it
+// finds is counted as landed.
+func (cache *runtimeWitnessCache) releaseLanded(slot execution.SlotIdentity, keys []execution.StateKeyIdentity) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	for _, identity := range keys {
+		if witness, found := cache.takeLocked(slot, identity); found {
+			cache.landed.Items++
+			cache.landed.Bytes += uint64(runtimeWitnessBytes(identity, witness))
+		}
+	}
+}
+
+func (cache *runtimeWitnessCache) takeLocked(slot execution.SlotIdentity, identity execution.StateKeyIdentity) (runtimeWitness, bool) {
 	group := cache.groups[slot.QueryGroup]
 	if group == nil || group.slot != slot {
 		return runtimeWitness{}, false
@@ -217,10 +253,32 @@ func (cache *runtimeWitnessCache) forget(queryGroup execution.QueryGroupIdentity
 	delete(cache.groups, queryGroup)
 }
 
+// release drops the witnesses slot's preflights left once its attempt is
+// done applying: a member its round left unwritten took none of its own, and
+// would keep it until the Query Group's next Slot - the group being filled is
+// never evicted, so a large Query Group kept a round's worth. A Slot written
+// in windows has let go of each landed window's already (releaseLanded):
+// what is left is the last window's, or a window's the attempt ended
+// before it landed. A group of any other Slot is left alone: a later
+// one's, or the earlier Slot a supplement read under. Each dropped is
+// counted as ended.
+func (cache *runtimeWitnessCache) release(slot execution.SlotIdentity) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	group := cache.groups[slot.QueryGroup]
+	if group == nil || group.slot != slot {
+		return
+	}
+	cache.ended.Items += uint64(len(group.items))
+	cache.ended.Bytes += uint64(max(group.bytes, 0))
+	cache.dropLocked(group)
+	delete(cache.groups, slot.QueryGroup)
+}
+
 func (cache *runtimeWitnessCache) stats() RuntimeWitnessStats {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	return RuntimeWitnessStats{Items: cache.total, Bytes: cache.bytes}
+	return RuntimeWitnessStats{Items: cache.total, Bytes: cache.bytes, Landed: cache.landed, Ended: cache.ended}
 }
 
 // dropLocked takes a group's items and bytes off the totals; the caller
@@ -301,7 +359,7 @@ func classifyWitnessedMutation(witness runtimeWitness, mutation execution.StateM
 // race on that key is named as one, rather than as a reset or a move between
 // two counts that were never comparable.
 func (store *ExecutionStore) classifyFencedOutcome(
-	contractRef execution.FrozenExecutionContractRef, mutation execution.StateMutation, outcome FencedWriteOutcome, expectedFramed uint64,
+	ctx context.Context, contractRef execution.FrozenExecutionContractRef, mutation execution.StateMutation, outcome FencedWriteOutcome, expectedFramed uint64,
 ) execution.StateApplyItemResult {
 	item := execution.StateApplyItemResult{Identity: mutation.Identity}
 	if outcome.Err != nil {
@@ -323,7 +381,7 @@ func (store *ExecutionStore) classifyFencedOutcome(
 			item.Status, item.ReasonCode = execution.StateApplyDeterministicInvalid, execution.ReasonCode(contract.ReasonStateBudgetExceeded)
 			return item
 		}
-		view := decodeRuntime(raw, mutation.Identity, contractRef, mutation.ApplyVersion)
+		view := store.decodeRuntime(ctx, raw, mutation.Identity, contractRef, mutation.ApplyVersion)
 		if view.Status == execution.StateDeterministicInvalid {
 			item.Status, item.ReasonCode = execution.StateApplyDeterministicInvalid, view.ReasonCode
 			return item
@@ -484,7 +542,7 @@ func (pipeline *runtimeApplyPipeline) exchange(ctx context.Context, batch runtim
 			moved = true
 			continue
 		}
-		pipeline.result.Items[index] = pipeline.store.classifyFencedOutcome(pipeline.request.Contract, pipeline.request.Items[index], outcome, batch.expected[position])
+		pipeline.result.Items[index] = pipeline.store.classifyFencedOutcome(ctx, pipeline.request.Contract, pipeline.request.Items[index], outcome, batch.expected[position])
 		if batch.cached[position] && pipeline.store.restorable(ctx, pipeline.request, pipeline.request.Items[index].Identity, batch.writes[position], outcome) {
 			batch.writes[position].ExpectedMissing = outcome.Status == FencedWriteConflictMissing
 			batch.writes[position].ExpectedDigest = ""
@@ -569,12 +627,12 @@ func (store *ExecutionStore) applyRuntime(
 	written := make(map[string]struct{}, len(request.Items))
 	// staged is each pipelined write, for the State cache to keep once its
 	// outcome is known; a key written any other way is dropped from it.
-	staged := make(map[int]stateCacheEntry, len(request.Items))
+	staged := make(map[int]stagedWrite, len(request.Items))
 	unknown := func() {
 		// A request any part of which ended in doubt: a write of it may have
 		// landed, so none of its keys is served from the cache (rule 2).
-		for _, key := range keys {
-			store.cache.drop(key, StateCacheDepartUnknown)
+		for index, key := range keys {
+			store.cache.dropState(key, request.Contract.Slot.QueryGroup, request.Items[index].Identity, StateCacheDepartUnknown)
 		}
 	}
 	for index, mutation := range request.Items {
@@ -646,7 +704,7 @@ func (store *ExecutionStore) applyRuntime(
 			result.Items[index] = classified
 			continue
 		}
-		encoded, refusal, legacyIDs := store.frameForWrite(request, index, mutation, witness.framedRevision+1, !framed)
+		encoded, parts, refusal, legacyIDs := store.frameForWrite(request, index, mutation, witness.framedRevision+1, !framed)
 		if refusal.reason != "" {
 			item.Status, item.ReasonCode = execution.StateApplyDeterministicInvalid, execution.ReasonCode(refusal.reason)
 			item.RefusalRule = refusal.rule
@@ -657,12 +715,14 @@ func (store *ExecutionStore) applyRuntime(
 		write := FencedWrite{Key: keys[index], ExpectedMissing: witness.framedMissing, ExpectedDigest: witness.framedDigest,
 			Value: encoded, TTL: ttl}
 		if guard != nil {
-			staged[index] = stateCacheEntry{key: keys[index], group: request.Contract.Slot.QueryGroup, raw: encoded,
+			staged[index] = stagedWrite{parts: parts, entry: stateCacheEntry{key: keys[index], group: request.Contract.Slot.QueryGroup,
+				identity: mutation.Identity, raw: encoded,
 				digest: ExpectedValueDigest(encoded), applyVersion: mutation.ApplyVersion,
 				fence: execution.OwnerFence{QueryGroup: request.Contract.Slot.QueryGroup, OwnerID: guard.OwnerID,
 					OwnerEpoch: guard.OwnerEpoch, LeaseToken: guard.LeaseToken},
 				epoch: mutation.ApplyVersion.StateApplyEpoch, segmentStart: request.Contract.ScheduleSegmentStart,
-				slot: request.Contract.Slot.EvaluationTime, usableUntil: store.options.Now().Add(ttl - store.options.StateCacheReplayAge)}
+				slot: request.Contract.Slot.EvaluationTime, usableUntil: store.options.Now().Add(ttl - store.options.StateCacheReplayAge),
+				planInterval: longestEvaluationInterval(request.Retention)}}
 		}
 		if err := pipeline.add(ctx, batchBackend, target.Name, index, write, witness.framedRevision, witness.cached); err != nil {
 			unknown()
@@ -673,7 +733,7 @@ func (store *ExecutionStore) applyRuntime(
 		unknown()
 		return execution.StateApplyResult{}, err
 	}
-	store.keepWritten(keys, result, staged)
+	store.keepWritten(request.Contract.Slot.QueryGroup, keys, result, staged)
 	return result, result.Validate()
 }
 
@@ -685,7 +745,7 @@ func (store *ExecutionStore) applyRuntimeSequential(
 	framedKey string, ttl time.Duration, backend CompareAndSetBackend, checked bool,
 ) execution.StateApplyItemResult {
 	item := execution.StateApplyItemResult{Identity: mutation.Identity}
-	values, err := backend.MGet(ctx, []string{framedKey})
+	values, err := store.mget(ctx, backend, StateReadSequential, []string{framedKey})
 	if err != nil {
 		item.Status, item.ReasonCode = execution.StateApplyRetryable, execution.ReasonCode(contract.ReasonRedisUnavailable)
 		return item
@@ -694,7 +754,7 @@ func (store *ExecutionStore) applyRuntimeSequential(
 	if len(values) == 1 {
 		framedRaw = values[0]
 	}
-	view := store.readStoredRecord(execution.StatePreflightRequest{Contract: contractRef},
+	view := store.readStoredRecord(ctx, execution.StatePreflightRequest{Contract: contractRef},
 		execution.StatePreflightItem{Identity: mutation.Identity, ApplyVersion: mutation.ApplyVersion}, framedRaw, nil)
 	witness, _ := store.witnesses.take(contractRef.Slot, mutation.Identity)
 	if view.Status == execution.StateDeterministicInvalid {
@@ -704,7 +764,7 @@ func (store *ExecutionStore) applyRuntimeSequential(
 	if classified, proceed := classifyWitnessedMutation(witness, mutation); !proceed {
 		return classified
 	}
-	encoded, refusal, legacyIDs := store.encodeChecked(mutation, witness.framedRevision+1, checked)
+	encoded, _, refusal, legacyIDs := store.encodeChecked(mutation, witness.framedRevision+1, checked)
 	if refusal.reason != "" {
 		item.Status, item.ReasonCode = execution.StateApplyDeterministicInvalid, execution.ReasonCode(refusal.reason)
 		item.RefusalRule = refusal.rule
@@ -731,10 +791,11 @@ type writeRefusal struct {
 // encodeChecked is encodeForWrite of a mutation whose content was checked
 // whole (checked), or is checked whole now: a write that encodes a mutation
 // the admission framed encodes its content as it stands.
-func (store *ExecutionStore) encodeChecked(mutation execution.StateMutation, revision uint64, checked bool) ([]byte, writeRefusal, int) {
+func (store *ExecutionStore) encodeChecked(mutation execution.StateMutation, revision uint64,
+	checked bool) ([]byte, *packedParts, writeRefusal, int) {
 	if !checked {
 		if err := mutation.ValidateDigest(); err != nil {
-			return nil, writeRefusal{reason: contract.ReasonStateCorrupt, rule: PackedRuleMutationDigestMismatch}, 0
+			return nil, nil, writeRefusal{reason: contract.ReasonStateCorrupt, rule: PackedRuleMutationDigestMismatch}, 0
 		}
 	}
 	return store.encodeForWrite(mutation, revision)
@@ -743,23 +804,25 @@ func (store *ExecutionStore) encodeChecked(mutation execution.StateMutation, rev
 // encodeForWrite frames the record every write stores, naming the refusal
 // when it cannot: a record that disagrees with the framed contract is
 // STATE_CORRUPT - the producer sent something no representation can hold -
-// and one that frames but does not fit is the budget.
-func (store *ExecutionStore) encodeForWrite(mutation execution.StateMutation, revision uint64) ([]byte, writeRefusal, int) {
-	encoded, legacy, err := encodeRuntimePackedCounted(mutation, revision)
+// and one that frames but does not fit is the budget. The parts it framed
+// the record from come with it (packedParts).
+func (store *ExecutionStore) encodeForWrite(mutation execution.StateMutation,
+	revision uint64) ([]byte, *packedParts, writeRefusal, int) {
+	encoded, parts, legacy, err := encodeRuntimePackedParts(mutation, revision)
 	switch {
 	case errors.Is(err, ErrPackedContract):
 		// The rule travels with the reason. Eight rules share STATE_CORRUPT,
 		// and which one refused is the difference between a producer that
 		// stopped deriving record ids and one that sent two fingerprints for
 		// a Level - different code, different fix.
-		return nil, writeRefusal{contract.ReasonStateCorrupt, PackedRefusalRule(err), err.Error()}, 0
+		return nil, nil, writeRefusal{contract.ReasonStateCorrupt, PackedRefusalRule(err), err.Error()}, 0
 	case err != nil:
-		return nil, writeRefusal{contract.ReasonStateBudgetExceeded, RuntimeRuleValueNotEncodable, err.Error()}, 0
+		return nil, nil, writeRefusal{contract.ReasonStateBudgetExceeded, RuntimeRuleValueNotEncodable, err.Error()}, 0
 	case len(encoded) > store.options.MaxValueBytes:
-		return nil, writeRefusal{contract.ReasonStateBudgetExceeded, RuntimeRuleValueOverLimit,
+		return nil, nil, writeRefusal{contract.ReasonStateBudgetExceeded, RuntimeRuleValueOverLimit,
 			fmt.Sprintf("record encodes to %d bytes, over the value limit of %d bytes", len(encoded), store.options.MaxValueBytes)}, 0
 	}
-	return encoded, writeRefusal{}, legacy
+	return encoded, parts, writeRefusal{}, legacy
 }
 
 // runtimeValueSizeGroups bounds how many Query Groups the store remembers a
@@ -941,6 +1004,30 @@ type runtimeLoadPass struct {
 	// series that has no record of its own and whose Plan carries.
 	carry                                     bool
 	carryFound, carryMissing, carryUnreadable int
+	// members is, by item, each series' coverage when it is an open member
+	// of its Plan's stable segment: what the cache keeps a value read back
+	// by (keepReadback). Nil when the load keeps none: a read no write
+	// follows from (Unwitnessed), one under no fence, or no cache.
+	members []readbackMember
+	// verify is, by item, what the cache held of a series its Plan's sampled
+	// round reads back all the same (014 next7 3.6); verified what the
+	// checks found.
+	verify   map[int]cachedValue
+	verified execution.StateCacheVerifyFacts
+}
+
+// cachedValue is what the State cache held of a series: its bytes' entry,
+// or its compact member.
+type cachedValue struct {
+	entry  *stateCacheEntry
+	member *compactMember
+}
+
+// readbackMember is a series' coverage by its Plan's stable segment, when it
+// is an open member of it; member is false otherwise.
+type readbackMember struct {
+	member   bool
+	coverage segment.Coverage
 }
 
 func (batch *runtimeLoadBatch) reset() {
@@ -1041,8 +1128,18 @@ func (store *ExecutionStore) loadRuntimeBatch(
 	if len(batch.indexes) == 0 {
 		return 0, 0, false
 	}
+	purpose, verify := StateReadRuntime, 0
+	if pass.carry {
+		purpose = StateReadCarry
+	} else {
+		for _, index := range batch.indexes {
+			if _, checked := pass.verify[index]; checked {
+				verify++
+			}
+		}
+	}
 	fetchStarted := time.Now()
-	values, err := batch.target.Backend.MGet(ctx, batch.keys)
+	values, err := store.mgetVerifying(ctx, batch.target.Backend, purpose, batch.keys, verify)
 	if timing := execution.PreflightTimingFrom(ctx); timing != nil {
 		decodeStarted := time.Now()
 		timing.Fetch += decodeStarted.Sub(fetchStarted)
@@ -1067,7 +1164,7 @@ func (store *ExecutionStore) loadRuntimeBatch(
 			if len(raw) > largest {
 				largest = len(raw)
 			}
-			views[index].Carried = store.readCarriedRecord(request, item, raw, pass)
+			views[index].Carried = store.readCarriedRecord(ctx, request, item, raw, pass)
 			continue
 		}
 		view := execution.RuntimeStateView{Identity: item.Identity, Status: execution.StateMissingWarming}
@@ -1080,16 +1177,61 @@ func (store *ExecutionStore) loadRuntimeBatch(
 		if len(raw) > largest {
 			largest = len(raw)
 		}
-		views[index] = store.readFramedRecord(request, item, raw)
+		views[index] = store.readFramedRecord(ctx, request, item, raw)
+		if cached, checked := pass.verify[index]; checked {
+			store.verifyCached(request, item, batch.keys[position], raw, cached, pass)
+		}
+		if pass.members != nil {
+			store.keepReadback(request, item, batch.keys[position], raw, views[index], pass.members[index])
+		}
 	}
 	return loaded, largest, err == nil
+}
+
+// keepReadback offers the State cache a value the Slot's own preflight read
+// back (014 next7 3.1). A member its round leaves unwritten reads the same
+// bytes back round after round, Redis only renewing its key: it is kept,
+// stamped as a write's entry is, until its page's last renewal's life less
+// the replay age - which its key outlives - and its page's next renewal
+// moves that on (memberRenewed). A record that was not found, or did not
+// read, is no candidate; every other is counted by what became of it.
+func (store *ExecutionStore) keepReadback(request execution.StatePreflightRequest, item execution.StatePreflightItem, key string,
+	raw []byte, view execution.RuntimeStateView, member readbackMember) {
+	switch view.Status {
+	case execution.StateFoundReady, execution.StateFoundWarming, execution.StateFoundGapped:
+	default:
+		return
+	}
+	switch {
+	case !member.member:
+		store.cache.countReadback(StateCacheReadbackDeclinedNotMember)
+		return
+	case !member.coverage.Leaves:
+		store.cache.countReadback(StateCacheReadbackDeclinedOperation)
+		return
+	}
+	renewal := member.coverage.Renewal
+	usableUntil := time.UnixMilli(renewal.At + renewal.TTL).Add(-store.options.StateCacheReplayAge)
+	if !store.options.Now().Before(usableUntil) {
+		store.cache.countReadback(StateCacheReadbackDeclinedNoRenewal)
+		return
+	}
+	if !store.cache.keepReadback(stateCacheEntry{key: key, group: request.Contract.Slot.QueryGroup, identity: item.Identity, raw: raw,
+		digest: ExpectedValueDigest(raw), applyVersion: view.PersistedApplyVersion, fence: request.OwnerFence,
+		epoch: item.ApplyVersion.StateApplyEpoch, segmentStart: request.Contract.ScheduleSegmentStart,
+		slot: request.Contract.Slot.EvaluationTime, usableUntil: usableUntil,
+		interval: time.Duration(member.coverage.Interval) * time.Second}) {
+		store.cache.countReadback(StateCacheReadbackDeclinedRefused)
+		return
+	}
+	store.cache.countReadback(StateCacheReadbackKept)
 }
 
 // readCarriedRecord decodes a series' frame under the generation its Plan
 // carries from. Only a record that reads as a found one is carried; one that
 // is absent, oversize or does not read carries nothing, and each is counted.
 func (store *ExecutionStore) readCarriedRecord(
-	request execution.StatePreflightRequest, item execution.StatePreflightItem, raw []byte, pass *runtimeLoadPass,
+	ctx context.Context, request execution.StatePreflightRequest, item execution.StatePreflightItem, raw []byte, pass *runtimeLoadPass,
 ) *execution.RuntimeStateView {
 	if raw == nil {
 		pass.carryMissing++
@@ -1101,7 +1243,7 @@ func (store *ExecutionStore) readCarriedRecord(
 	}
 	previous := item.Identity
 	previous.StateGeneration = item.CarryFrom
-	view := decodeRuntime(raw, previous, request.Contract, item.ApplyVersion)
+	view := store.decodeRuntime(ctx, raw, previous, request.Contract, item.ApplyVersion)
 	switch view.Status {
 	case execution.StateFoundReady, execution.StateFoundWarming, execution.StateFoundGapped:
 		pass.carryFound++
@@ -1118,13 +1260,13 @@ func (store *ExecutionStore) readCarriedRecord(
 // derived id -- and was half of what reading a long-history Query Group's
 // state cost.
 func (store *ExecutionStore) readFramedRecord(
-	request execution.StatePreflightRequest, item execution.StatePreflightItem, framedRaw []byte,
+	ctx context.Context, request execution.StatePreflightRequest, item execution.StatePreflightItem, framedRaw []byte,
 ) execution.RuntimeStateView {
 	if framedRaw == nil || len(framedRaw) > store.options.MaxValueBytes {
-		return store.readStoredRecord(request, item, framedRaw, nil)
+		return store.readStoredRecord(ctx, request, item, framedRaw, nil)
 	}
-	decoded := decodeRuntime(framedRaw, item.Identity, request.Contract, item.ApplyVersion)
-	return store.readStoredRecord(request, item, framedRaw, &decoded)
+	decoded := store.decodeRuntime(ctx, framedRaw, item.Identity, request.Contract, item.ApplyVersion)
+	return store.readStoredRecord(ctx, request, item, framedRaw, &decoded)
 }
 
 // readStoredRecord turns the framed value one series holds into the view the
@@ -1140,7 +1282,7 @@ func (store *ExecutionStore) readFramedRecord(
 // binary's record, not garbage, and writing whole over it would roll the
 // series back silently on every cross-frame-version rollback.
 func (store *ExecutionStore) readStoredRecord(
-	request execution.StatePreflightRequest, item execution.StatePreflightItem, framedRaw []byte,
+	ctx context.Context, request execution.StatePreflightRequest, item execution.StatePreflightItem, framedRaw []byte,
 	framedDecoded *execution.RuntimeStateView,
 ) execution.RuntimeStateView {
 	if len(framedRaw) > store.options.MaxValueBytes {
@@ -1157,21 +1299,36 @@ func (store *ExecutionStore) readStoredRecord(
 		remember()
 		return execution.RuntimeStateView{Identity: item.Identity, Status: execution.StateMissingWarming}
 	}
-	witness.framedDigest = ExpectedValueDigest(framedRaw)
 	var decoded execution.RuntimeStateView
 	if framedDecoded != nil {
 		decoded = *framedDecoded
 	} else {
-		decoded = decodeRuntime(framedRaw, item.Identity, request.Contract, item.ApplyVersion)
+		decoded = store.decodeRuntime(ctx, framedRaw, item.Identity, request.Contract, item.ApplyVersion)
 	}
+	return store.witnessFound(request, item, ExpectedValueDigest(framedRaw), decoded)
+}
+
+// readKeptRecord is readStoredRecord for a value the State cache keeps
+// compact (014 next7 3.3): decoded already from bytes whose digest is
+// digest, finished and witnessed as those bytes would be.
+func (store *ExecutionStore) readKeptRecord(ctx context.Context, request execution.StatePreflightRequest, item execution.StatePreflightItem,
+	digest string, decoded execution.RuntimeStateView) execution.RuntimeStateView {
+	return store.witnessFound(request, item, digest, store.finishRuntime(ctx, decoded, item.Identity, request.Contract, item.ApplyVersion))
+}
+
+// witnessFound remembers a found record's view for the apply path, its
+// framed bytes' digest digest, unless the request is Unwitnessed; a record
+// that does not read is refused by name and not witnessed.
+func (store *ExecutionStore) witnessFound(request execution.StatePreflightRequest, item execution.StatePreflightItem, digest string,
+	decoded execution.RuntimeStateView) execution.RuntimeStateView {
 	if decoded.Status == execution.StateDeterministicInvalid {
 		return decoded
 	}
-	witness.framedRevision = decoded.BlobRevision
-	witness.missing = false
-	witness.blobRevision, witness.applyVersion, witness.mutationDigest = decoded.BlobRevision, decoded.PersistedApplyVersion, decoded.PersistedMutationDigest
-	witness.digest = witness.framedDigest
-	remember()
+	witness := runtimeWitness{framedDigest: digest, framedRevision: decoded.BlobRevision, blobRevision: decoded.BlobRevision,
+		applyVersion: decoded.PersistedApplyVersion, mutationDigest: decoded.PersistedMutationDigest, digest: digest}
+	if !request.Unwitnessed {
+		store.witnesses.remember(request.Contract.Slot, item.Identity, witness)
+	}
 	return decoded
 }
 
@@ -1196,12 +1353,12 @@ func (store *ExecutionStore) restorable(
 	default:
 		return false
 	}
-	last, found := store.cache.lastWritten(write.Key)
+	last, found := store.cache.lastWritten(write.Key, request.Contract.Slot.QueryGroup, identity)
 	if !found || ExpectedValueDigest(outcome.Current) == last.digest {
 		// This process wrote those bytes: its own concurrent write came first.
 		return false
 	}
-	view := decodeRuntime(outcome.Current, identity, request.Contract, last.applyVersion)
+	view := store.decodeRuntime(ctx, outcome.Current, identity, request.Contract, last.applyVersion)
 	if view.Status == execution.StateDeterministicInvalid ||
 		execution.CompareApplyVersion(view.PersistedApplyVersion, last.applyVersion) != execution.ApplyVersionPersistedOlder {
 		store.cache.countDeclined(StateCacheDeclineNewerVersion)
@@ -1247,19 +1404,28 @@ func (pipeline *runtimeApplyPipeline) restore(ctx context.Context, batch runtime
 	}
 }
 
+// stagedWrite is what a pipelined write stages for the State cache: the
+// entry the key's value would be kept as, and the parts its encoder framed
+// the value from, nil when the write has none (014 next9 1).
+type stagedWrite struct {
+	entry stateCacheEntry
+	parts *packedParts
+}
+
 // keepWritten brings the State cache up to what one request left: an
 // applied pipelined write is kept as the key's bytes, and any other outcome
 // takes the key out - a conflict, an already-applied or stale refusal, a
 // sequential write, whose bytes were not staged. A write in doubt takes out
 // every key of the request.
-func (store *ExecutionStore) keepWritten(keys []string, result execution.StateApplyResult, staged map[int]stateCacheEntry) {
+func (store *ExecutionStore) keepWritten(group execution.QueryGroupIdentity, keys []string, result execution.StateApplyResult,
+	staged map[int]stagedWrite) {
 	if store.cache == nil {
 		return
 	}
 	for _, item := range result.Items {
 		if item.Status == execution.StateApplyRetryable {
-			for _, key := range keys {
-				store.cache.drop(key, StateCacheDepartUnknown)
+			for index, key := range keys {
+				store.cache.dropState(key, group, result.Items[index].Identity, StateCacheDepartUnknown)
 			}
 			return
 		}
@@ -1268,10 +1434,21 @@ func (store *ExecutionStore) keepWritten(keys []string, result execution.StateAp
 		if keys[index] == "" {
 			continue
 		}
-		if entry, ok := staged[index]; ok && item.Status == execution.StateApplied {
-			store.cache.applied(entry)
+		if write, ok := staged[index]; ok && item.Status == execution.StateApplied {
+			store.cache.applied(write.entry, write.parts)
 			continue
 		}
-		store.cache.drop(keys[index], StateCacheDepartConflict)
+		store.cache.dropState(keys[index], group, item.Identity, StateCacheDepartConflict)
 	}
+}
+
+// longestEvaluationInterval is the longest evaluation interval a write's
+// retention names: the interval a value it writes is let go untouched by in
+// the State cache when nothing else names one (keepCompactLocked).
+func longestEvaluationInterval(requirements []execution.StateRetentionRequirement) time.Duration {
+	var longest time.Duration
+	for _, requirement := range requirements {
+		longest = max(longest, requirement.EvaluationInterval)
+	}
+	return longest
 }

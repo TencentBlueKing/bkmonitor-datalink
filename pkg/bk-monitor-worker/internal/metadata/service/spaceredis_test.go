@@ -1865,6 +1865,38 @@ func TestSpacePusher_ComposeVMShortLinkTableIdValuesBySpace(t *testing.T) {
 	}, data)
 }
 
+func TestSpacePusher_UnfilteredGlobalESRoute(t *testing.T) {
+	spaces := []space.Space{
+		{BkTenantId: "system", SpaceTypeId: models.SpaceTypeBKCC, SpaceId: "31"},
+		{BkTenantId: "system", SpaceTypeId: models.SpaceTypeBKCC, SpaceId: "32"},
+		{BkTenantId: "system", SpaceTypeId: models.SpaceTypeBKCI, SpaceId: "project"},
+		{BkTenantId: "other", SpaceTypeId: models.SpaceTypeBKCC, SpaceId: "33"},
+	}
+	tables := []resulttable.ResultTable{
+		{TableId: "shared_events.__default__", BkTenantId: "system", DefaultStorage: models.StorageTypeES, IsEnable: true},
+		{TableId: "private_events.log", BkTenantId: "system", DefaultStorage: models.StorageTypeES, IsEnable: true, BkBizId: 31},
+		{TableId: "shared_doris.log", BkTenantId: "system", DefaultStorage: models.StorageTypeDoris, IsEnable: true},
+		{TableId: "shared_all.log", BkTenantId: "system", DefaultStorage: models.StorageTypeES, IsEnable: true},
+	}
+	var options []resulttable.ResultTableOption
+	for _, table := range tables {
+		value := `{"space_type":"bkcc","filter_value":"none"}`
+		if table.TableId == "shared_all.log" {
+			value = `{"space_type":"all","filter_value":"none"}`
+		}
+		options = append(options, resulttable.ResultTableOption{
+			BkTenantId: table.BkTenantId, TableID: table.TableId,
+			OptionBase: models.OptionBase{ValueType: "dict", Value: value},
+		})
+	}
+
+	route := SpaceTableIdValues{"shared_events.__default__": map[string]any{"filters": []map[string]any{}}}
+	assert.Equal(t, SpaceTableIdValuesBySpace{"bkcc__31|system": route, "bkcc__32|system": route},
+		NewSpacePusher().ComposeGlobalTableIdValuesBySpace(options, tables, spaces))
+	_, err := parseQueryRouterConfig(options[0].Value, models.SpaceTypeBKCC, false)
+	assert.Error(t, err, "short links must reject none")
+}
+
 func TestSpacePusher_ComposeGlobalTableIdValuesBySpace(t *testing.T) {
 	pusher := NewSpacePusher()
 	spaces := []space.Space{

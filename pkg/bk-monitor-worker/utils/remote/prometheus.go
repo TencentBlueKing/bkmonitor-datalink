@@ -120,6 +120,8 @@ func NewPrometheusWriterClient(token, url string, headers map[string]string) *Pr
 		Transport: &http.Transport{
 			MaxIdleConns:        10,
 			MaxIdleConnsPerHost: 5,
+			// Keep minute-to-minute reuse but retire spare connections before the receiver's idle timeout.
+			IdleConnTimeout: 90 * time.Second,
 		},
 		Timeout: 10 * time.Second,
 	}

@@ -31,6 +31,7 @@ type item struct {
 	labels    map[string]string
 	timestamp int64
 	value     float64
+	count     int64
 }
 
 type items []item
@@ -38,7 +39,8 @@ type items []item
 type aggFormat struct {
 	ctx context.Context
 
-	aggInfoList aggInfoList
+	averageParts bool
+	aggInfoList  aggInfoList
 
 	promDataFormat func(k string) string
 
@@ -49,6 +51,9 @@ type aggFormat struct {
 	renameLabel bool
 
 	timeFormat func(i int64) int64
+
+	// truncated 是没有返回全部分组的维度，用请求里写的名字
+	truncated []string
 
 	dims  []string
 	item  item
@@ -128,6 +133,9 @@ func (a *aggFormat) ts(idx int, data elastic.Aggregations) error {
 		switch info := a.aggInfoList[idx].(type) {
 		case TermAgg:
 			if bucketRangeItems, ok := data.Range(info.Name); ok {
+				if bucketRangeItems.SumOfOtherDocCount > 0 && !slices.Contains(a.truncated, info.Requested) {
+					a.truncated = append(a.truncated, info.Requested)
+				}
 				if len(bucketRangeItems.Buckets) == 0 {
 					return nil
 				}
@@ -199,6 +207,17 @@ func (a *aggFormat) ts(idx int, data elastic.Aggregations) error {
 					return fmt.Errorf("%s is empty", info.Name)
 				}
 			case Avg:
+				if a.averageParts {
+					stats, ok := data.Stats(info.Name)
+					if !ok || stats == nil || (stats.Count > 0 && stats.Sum == nil) {
+						return fmt.Errorf("invalid stats aggregation %s", info.Name)
+					}
+					if stats.Count > 0 {
+						a.item.count = stats.Count
+						a.setMetricValue(stats.Sum)
+					}
+					break
+				}
 				if valueMetric, ok := data.Avg(info.Name); ok && valueMetric != nil {
 					a.setMetricValue(valueMetric.Value)
 				} else {

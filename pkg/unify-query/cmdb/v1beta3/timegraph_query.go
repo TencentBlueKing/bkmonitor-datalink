@@ -133,6 +133,10 @@ func (m *Model) prepareTimeGraphVMQuery(ctx context.Context, queryTs *structured
 	if timeGraphQueryStage(ctx) == "source-info" && queryRef.Count() == 0 {
 		metadata.SetStatus(ctx, metadata.QueryTsPartial, "source_info_no_route")
 	}
+	// 节点属性缺路由不进入 partial，也不访问后端；由 node_info_status 报 no_route。
+	if timeGraphQueryStage(ctx) == timeGraphNodeInfoStage && queryRef.Count() == 0 {
+		return "", nil, &nodeInfoNoRouteError{metric: timeGraphLoadMetricName(queryTs)}
+	}
 	expr, err := queryTs.ToPromExpr(ctx, nil)
 	if err != nil {
 		return "", nil, errors.WithMessage(err, "to prom expr")
@@ -638,8 +642,9 @@ func (loader *timeGraphMatrixLoader) queryWithQuality(queryCtx context.Context, 
 	// 分别记录：VM 的 partial 位与 source_info_no_route 状态同时出现时仍记 backend_partial，
 	// 它决定共享拓扑的取数路径。响应缺了请求的存储时 VM 实例只单独记录覆盖原因、不改 partial 位，
 	// 拓扑需要完整性，这里把它并入本查询的质量状态，单独记 vm_storage_coverage_mismatch:<存储>；
-	// 并入后状态会让 partial 位为真，所以这时 partial 位不再单记 backend_partial（两者同时出现时
-	// 只能看到覆盖不一致）。取数路径照样按后端不完整处理，见 markPartialRange。
+	// 并入后状态会让 partial 位为真，所以这时不能再由 partial 位推出 backend_partial；后端自己也报告
+	// 不完整时，loadPrepared 已在并入前把 backend_partial 记入状态，两个原因都会保留。取数路径照样按
+	// 后端不完整处理，见 markPartialRange。
 	addTimeGraphStorageCoverageReasons(queryCtx)
 	var partialReasons []string
 	if noRouteReason != "" {

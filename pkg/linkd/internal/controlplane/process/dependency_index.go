@@ -227,7 +227,7 @@ func (m *dependencyIndexManager) execute(ctx context.Context, job dependencyInde
 	if !current {
 		return policyruntime.ErrDependencyIndexNotReady
 	}
-	// 2. 只在准备过渡期建立搜索可见边界，MySQL实时查询不需要refresh。
+	// 2. 只在准备过渡期建立搜索可见边界。
 	if job.prepare || job.force {
 		if reader, ok := base.Candidates.(interface{ RefreshActiveAlerts(context.Context) error }); ok {
 			if err := reader.RefreshActiveAlerts(ctx); err != nil {

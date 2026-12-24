@@ -11,7 +11,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
@@ -352,6 +354,23 @@ func (catalog *viewGatedCatalog) FreezeSlotContract(ctx context.Context, request
 	return catalog.next.FreezeSlotContract(ctx, request)
 }
 
+// PeekSlotContractFact is the seal a Slot peeked ahead of its Runner asks for, under the gate a Slot's freeze passes:
+// the catalog's seal that observes nothing (scheduler.ContractPeeker), and none from a catalog without it - never its
+// freeze in its place, which a Slot frozen is counted by.
+func (catalog *viewGatedCatalog) PeekSlotContractFact(ctx context.Context, request execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
+	ctx, err := catalog.gated(ctx)
+	if err != nil {
+		return execution.FrozenSlotContractFact{}, err
+	}
+	peeker, seals := catalog.next.(scheduler.ContractPeeker)
+	if !seals {
+		return execution.FrozenSlotContractFact{}, errors.New("alarmd: the catalog seals no Slot contract without observing a freeze")
+	}
+	return peeker.PeekSlotContractFact(ctx, request)
+}
+
+var _ scheduler.ContractPeeker = (*viewGatedCatalog)(nil)
+
 // FreezeObservedSlotContract is the freeze a supplement asks for, under the
 // same gate: from the Segment's retained content alone when the catalog
 // offers it, the ordinary freeze otherwise.
@@ -385,4 +404,25 @@ func (executor *viewGatedExecutor) Execute(ctx context.Context, request executio
 		return execution.SlotExecutionResult{}, err
 	}
 	return executor.next.Execute(ctx, request)
+}
+
+// installedControlEpoch is the control epoch of the view this worker has
+// installed, for the worker's judgement of a Slot's segment skip word
+// (worker.Ports.InstalledControlEpoch): the epoch of the Leader that
+// published the view, read once per Slot. The client is set once built,
+// after the ports that read it; until then there is no view.
+type installedControlEpoch struct {
+	client atomic.Pointer[viewstream.Client]
+}
+
+func (source *installedControlEpoch) read() (uint64, bool) {
+	client := source.client.Load()
+	if client == nil {
+		return 0, false
+	}
+	view, installed := client.Installed()
+	if !installed {
+		return 0, false
+	}
+	return view.Version.ControlEpoch, true
 }

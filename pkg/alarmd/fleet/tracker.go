@@ -376,6 +376,10 @@ func failedExecution(outcome string) bool {
 }
 
 type queryGroupState struct {
+	// readiness is the object's normal Slots' timing over the last hour:
+	// their readiness slack, wall time and execution-slot waits
+	// (ReadinessSlack).
+	readiness *readinessWindow
 	// prunedSkip is the last span of Slots this object never had evaluated
 	// because its cursor was moved past a pruned part of the timeline. It
 	// outlives the rounds around it on purpose: the object recovers immediately
@@ -578,6 +582,12 @@ type queryGroupState struct {
 	// blocked" is read from this end.
 	reasonLastAt  time.Time
 	queryCooldown *observability.QueryCooldownFacts
+	// requestTargets is what the pool's latest failed query had asked for,
+	// and cooldownEpoch the epoch of the owner that said so: a handover's two
+	// owners both report the Query Group for a moment, and the newer one's
+	// word is kept (aggregate). Both clear with the pool.
+	requestTargets *observability.RequestTargetsFacts
+	cooldownEpoch  uint64
 	// demotedSince is when the object entered the pool: the first entered or
 	// extended event with no cooldown standing. Zero outside the pool. It is
 	// the bound a retained record is read against to decide whether the
@@ -604,6 +614,8 @@ type queryGroupState struct {
 	// queryRanges is what the latest round's primary queries were sent
 	// asking for, nil before any round named it (QueryRanges).
 	queryRanges *QueryRanges
+	// queryPhases is the latest completed Slot's query phases.
+	queryPhases *QueryPhases
 	// Once cooldown exposes a failure, keep that evidence visible until a real healthy completion.
 	cooldownExposed bool
 	strategies      map[StrategyRef]struct{}
@@ -626,8 +638,11 @@ type queryGroupState struct {
 	// that did, however it did.
 	failingSince time.Time
 	reasonCode   string
-	degradedRuns int
-	blockedRuns  int
+	// failedStep and progressRefusal are the latest failed round's step of
+	// Execute and refused Progress commit (Anomaly.FailedStep).
+	failedStep, progressRefusal string
+	degradedRuns                int
+	blockedRuns                 int
 	// awaitingViewSince is the first round of a blocked run every round of
 	// which the view refused only for not carrying the Query Group yet: the
 	// wait every Worker's start and every move has. Zero once any round of
@@ -724,6 +739,12 @@ type queryGroupState struct {
 	// retrying: what a span of Slots given up after it is attributed to
 	// (SkippedSpan.DependencyReason). Kept in memory only.
 	lastStoreFailure *storeFailure
+	// lastOtherFailure is the last failure of another name a round of this
+	// object reported: a query failure, or a round failed or retried under a
+	// code that is neither a store failure nor internal_unknown. A span with
+	// one in its window gave its Slots up for that, not for the replica's
+	// store calls failing (storeCallRunFor). Kept in memory only.
+	lastOtherFailure *storeFailure
 	// lastFailureSlot is the Slot the last failure was observed on, so a
 	// skip can carry the failure that preceded it only when it was this
 	// Slot's -- lastFailure itself is never cleared and would otherwise
@@ -994,6 +1015,9 @@ type Tracker struct {
 	// failure of the same object attributes the span to it
 	// (SetSkipDependencyWindow).
 	skipDependencyWindow time.Duration
+	// storeCallRun is the replica's latest run of failed calls to its own
+	// store (ObserveStoreCall); nil before any.
+	storeCallRun *StoreCallRun
 	// emptyEveryRoundAfter is how long an object that never returned records
 	// must have completed every round empty before NoData lists it as such;
 	// noDataAfter how long one that did must have gone without them.
@@ -1052,6 +1076,17 @@ type Tracker struct {
 	// writes.
 	bookkeeping        BookkeepingFacts
 	bookkeepingObjects map[string]struct{}
+	// fallbackWrites is the latest fallback_write pages, the oldest first, at
+	// most MaxFallbackWritesKept, and fallbackWritesEvicted the ones pushed
+	// out (FallbackWrites). Not by object: they outlive the object's state,
+	// for a page found unrenewed to be read after the fact.
+	fallbackWrites        []FallbackWriteFacts
+	fallbackWritesEvicted uint64
+	// crossPieceSplits is each split's latest watermark as its piece 0 wrote it here, at most
+	// MaxCrossPieceSplitsKept, and crossPieceSplitsEvicted the ones pushed out (CrossPieceSplits). Not by object:
+	// a split's piece 0 moves between objects' holders.
+	crossPieceSplits        map[string]CrossPieceSplitFacts
+	crossPieceSplitsEvicted uint64
 }
 
 // NewTracker wraps an observer. A nil next observer is allowed; the tracker is
@@ -1223,6 +1258,26 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		tracker.noteAnswerTruncation(queryGroup, observation, trace.EvaluationTime)
 		tracker.noteQueryRanges(queryGroup, observation, trace.EvaluationTime)
 	}
+	// The object's Slots' timing - its readiness slack, its Slots' wall time,
+	// its dispatches' waits for an execution slot and its period - kept for
+	// the slack it reads its data with to be read by object. Nothing else
+	// here reads them, and each goes on to whatever else it is.
+	switch observation.Stage {
+	case observability.StageSlotReadinessArrival, observability.StageSlotStarted, observability.StageSlotCompleted,
+		observability.StageQueryBudgetResolved:
+		tracker.noteReadiness(queryGroup, trace.EvaluationTime, observation)
+	}
+	// A page a round wrote whole because renewals did not keep it alive,
+	// kept for its line to be read after the fact; it goes on to whatever
+	// else it is.
+	if observation.Stage == observability.StageSegmentRenewalFallback {
+		tracker.noteFallbackWrite(queryGroup, trace.EvaluationTime, observation.SegmentFallback)
+	}
+	// A split's watermark is the split's, not a round of the object: kept, and nothing else of the object's row.
+	if observation.Stage == observability.StageRealtimeCrossPieceWatermark {
+		tracker.noteCrossPieceWatermark(queryGroup, trace.EvaluationTime, observation.CrossPieceWatermark)
+		return
+	}
 	if observation.Stage == observability.StageSourceLiveness {
 		tracker.noteSourceHeld(queryGroup, trace, observation.SourceLivenessHeld)
 		return
@@ -1288,6 +1343,8 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	// remembered for the span its Slots behind it may be given up in.
 	if code := storeFailureOf(observation); code != "" {
 		state.lastStoreFailure = &storeFailure{code: code, at: at}
+	} else if code := otherFailureOf(observation); code != "" {
+		state.lastOtherFailure = &storeFailure{code: code, at: at}
 	}
 	if shareSkip != nil {
 		state.noteShareRefusal(shareSkip.Share, shareSkip.FirstSlot, shareSkip.LastSlot, shareSkip.SlotCount, at)
@@ -1319,6 +1376,10 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	case observation.Stage == observability.StageSlotCompleted && observation.Err == nil:
 		state.shareRefusedLatest = false
 		state.noteShareUsage(observation.SlotBudgetUsage, trace.EvaluationTime, at)
+		if usage := observation.SlotBudgetUsage; usage != nil {
+			state.queryPhases = &QueryPhases{Slot: trace.EvaluationTime, WaitMillis: usage.QueryWaitMillis, BodyMillis: usage.QueryBodyMillis,
+				WaitMillisMax: usage.QueryWaitMillisMax, BodyMillisMax: usage.QueryBodyMillisMax}
+		}
 	}
 	if progress := observation.GapProgress; progress != nil {
 		if state.guards == nil {
@@ -1543,7 +1604,8 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		return
 	}
 	// A Slot that came after its recovery bound is committed without a query,
-	// under SNAPSHOT_UNAVAILABLE and the cause EXPIRED_REPLAY. It ran nothing,
+	// under SNAPSHOT_UNAVAILABLE and the cause EXPIRED_REPLAY, or QUERY_COOLDOWN
+	// when the degraded pool had its Query Group then. It ran nothing,
 	// so it says nothing about the query or any dependency, and it is not a
 	// round: it is a skip, on the record of what was never evaluated, and the
 	// row stays as the rounds left it. Read as a round it put the object on
@@ -1553,7 +1615,8 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	// Snapshot (filed under its cause, a defect) or one that could not be read
 	// until the bound (the dependency down it always read as). A line with no
 	// cause, from a build before causes, is read as it was.
-	if completion == snapshotUnavailableCompletion && observation.ProgressCompletionCause == string(model.CauseExpiredReplay) {
+	if completion == snapshotUnavailableCompletion && (observation.ProgressCompletionCause == string(model.CauseExpiredReplay) ||
+		observation.ProgressCompletionCause == string(model.CauseQueryCooldown)) {
 		tracker.extendSkipSpan(state, trace.EvaluationTime, trace.EvaluationTime, 1, true, at)
 		state.gapSkip.HeldBy = heldByOf(observation)
 		tracker.noteCatchUpSkip(state, at)
@@ -1621,6 +1684,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 				tracker.demotionExtensions++
 			}
 			state.queryCooldown = &copy
+			state.requestTargets, state.cooldownEpoch = observation.RequestTargets, observation.Trace.OwnerEpoch
 			state.cooldownExposed = true
 		case "recovered", "query_revision_changed":
 			// Counted only on the way out of the pool, not on every event that
@@ -1636,6 +1700,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 				tracker.lastDemotionExit = at
 			}
 			state.queryCooldown = nil
+			state.requestTargets, state.cooldownEpoch = nil, 0
 			state.demotedSince = time.Time{}
 			state.poolReason = ""
 		}
@@ -2229,6 +2294,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		state.degradedRuns++
 		state.currentKind = KindDegradedRun
 		state.reasonCode = executeOutcome
+		state.failedStep, state.progressRefusal = observation.SlotStep, observation.ProgressRefusal
 		// The view let the round reach execution: whatever wait there was
 		// is over.
 		state.awaitingViewSince, state.blockedNotWaiting = time.Time{}, false
@@ -2492,11 +2558,12 @@ func terminalCompletion(kind string) bool {
 // rowOf is the object's row as the list publishes it. Caller holds the lock.
 func (tracker *Tracker) rowOf(queryGroup string, state *queryGroupState) Anomaly {
 	anomaly := Anomaly{
-		QueryGroup:    queryGroup,
-		QueryCooldown: state.queryCooldown,
-		DemotedSince:  state.demotedSince,
-		Kind:          state.currentKind,
-		ReasonCode:    state.reasonCode, Cause: state.cause, CauseReason: state.causeReason, CauseScope: state.causeScope,
+		QueryGroup:     queryGroup,
+		QueryCooldown:  state.queryCooldown,
+		DemotedSince:   state.demotedSince,
+		RequestTargets: state.requestTargets, CooldownOwnerEpoch: state.cooldownEpoch, PoolReason: state.poolReason,
+		Kind:       state.currentKind,
+		ReasonCode: state.reasonCode, FailedStep: state.failedStep, ProgressRefusal: state.progressRefusal, Cause: state.cause, CauseReason: state.causeReason, CauseScope: state.causeScope,
 		CauseOrigin:      state.causeOrigin,
 		Coverage:         state.coverage,
 		CoverageRejected: state.coverageRejected,
@@ -2645,8 +2712,52 @@ func (tracker *Tracker) extendSkipSpan(state *queryGroupState, first, last int64
 	if failure := state.lastStoreFailure; failure != nil &&
 		!failure.at.Before(span.FirstAt.Add(-tracker.skipDependencyWindow)) {
 		failureAt := failure.at
-		span.DependencyReason, span.DependencyAt = failure.code, &failureAt
+		span.DependencyReason, span.DependencyAt, span.DependencyFrom = failure.code, &failureAt, DependencyFromObject
 	}
+	// The replica's own store calls failing while the span was given up: the
+	// object's rounds may never have named the store - a store read that ran
+	// out on its caller's deadline fails as internal_unknown, and a Slot
+	// behind it is skipped without failing - and the span is the outage's
+	// all the same. The object's own failure, when it has one, stays first.
+	// Only for an object that named nothing else in the window: one whose own
+	// query failed gave its Slots up for that.
+	from := span.FirstAt.Add(-tracker.skipDependencyWindow)
+	named := state.lastOtherFailure != nil && !state.lastOtherFailure.at.Before(from)
+	if run, found := tracker.storeCallRunFor(span.FirstAt, at); found && (span.DependencyFrom == DependencyFromObject || !named) {
+		if span.DependencyFrom != DependencyFromObject {
+			runTo := run.To
+			span.DependencyReason, span.DependencyAt, span.DependencyFrom = contract.ReasonRedisUnavailable, &runTo, DependencyFromReplica
+		}
+		// A span crossing several runs keeps every run's reasons: the runs it
+		// met before, and the latest as it stands now.
+		if !run.From.Equal(span.callsRunFrom) {
+			span.callsBefore = copyCounts(span.DependencyCalls)
+			span.callsRunFrom = run.From
+		}
+		span.DependencyCalls = copyCounts(span.callsBefore)
+		if span.DependencyCalls == nil {
+			span.DependencyCalls = map[string]int{}
+		}
+		for reason, count := range run.Reasons {
+			span.DependencyCalls[reason] += count
+		}
+	}
+}
+
+// otherFailureOf is a failure of another name the observation reports, or
+// empty: a query failure's code, or a round failed or retried under a code
+// that is neither a store failure nor internal_unknown (which a store call run
+// out on its caller's deadline is named).
+func otherFailureOf(observation observability.Observation) string {
+	if failure := observation.QueryFailure; failure != nil && failure.Code != "" {
+		return failure.Code
+	}
+	code := string(observation.ReasonCode)
+	if observation.Stage == observability.StageSlotCompleted && code != "" && code != string(observability.ReasonInternalUnknown) &&
+		!storeOutageCode(code) && (observation.Result == observability.Result(observability.ResultFailed) || observation.Result == observability.ResultRetrying) {
+		return code
+	}
+	return ""
 }
 
 // noteAnswerTruncation keeps whether the object's latest answered query may
@@ -2733,6 +2844,22 @@ func memoryGapOf(state *queryGroupState) *MemoryGap {
 		gap.Until = &until
 	}
 	return gap
+}
+
+// QueryPhases is the object's latest completed Slot's query phases, when
+// this process has seen a Slot of it complete. Answered from the owner, like
+// QueryRanges.
+func (tracker *Tracker) QueryPhases(queryGroup string) (QueryPhases, bool) {
+	if tracker == nil {
+		return QueryPhases{}, false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	state := tracker.groups[queryGroup]
+	if state == nil || state.queryPhases == nil {
+		return QueryPhases{}, false
+	}
+	return *state.queryPhases, true
 }
 
 // QueryRanges is what the object's latest round's primary queries were sent
@@ -2921,17 +3048,24 @@ func (tracker *Tracker) SeriesMatchedIn(held map[string]struct{}, within time.Du
 	since := tracker.now().Add(-within)
 	total := uint64(0)
 	for queryGroup := range held {
-		state := tracker.groups[queryGroup]
-		if state == nil {
-			continue
-		}
-		for _, plan := range state.planSeries {
-			if plan.Matched > 0 && !plan.LastSeenAt.Before(since) {
-				total += uint64(plan.Matched)
-			}
-		}
+		total += tracker.seriesMatchedLocked(queryGroup, since)
 	}
 	return total
+}
+
+// seriesMatchedLocked is the series an object's Plans seen since then bound.
+func (tracker *Tracker) seriesMatchedLocked(queryGroup string, since time.Time) uint64 {
+	state := tracker.groups[queryGroup]
+	if state == nil {
+		return 0
+	}
+	matched := uint64(0)
+	for _, plan := range state.planSeries {
+		if plan.Matched > 0 && !plan.LastSeenAt.Before(since) {
+			matched += uint64(plan.Matched)
+		}
+	}
+	return matched
 }
 
 // HasConclusion reports whether the object already has conclusive evidence.

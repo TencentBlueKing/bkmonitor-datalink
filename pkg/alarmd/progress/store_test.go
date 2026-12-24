@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -1017,6 +1018,13 @@ func (fake *controlFake) FencedCompareAndSet(_ context.Context, request ownershi
 	if status == "" {
 		status = ownership.FencedCASApplied
 	}
+	// Compared as the production script compares: a record written behind
+	// the owner (fake.value set by a test) is a conflict, which the owner
+	// reads again and writes over once more.
+	if status == ownership.FencedCASApplied &&
+		(request.ExpectedMissing != fake.missing || !fake.missing && !bytes.Equal(request.Expected, fake.value)) {
+		status = ownership.FencedCASConflict
+	}
 	if status == ownership.FencedCASApplied {
 		fake.value, fake.missing = append([]byte(nil), request.Value...), false
 	}
@@ -1157,7 +1165,7 @@ func TestLoadProgressBatchKeepsEveryEntryInPlace(t *testing.T) {
 	if fake.calls != 1 || len(results) != len(identities) || len(errs) != len(identities) {
 		t.Fatalf("calls=%d results=%d errs=%d", fake.calls, len(results), len(errs))
 	}
-	if errs[0] != nil || results[0].Status != execution.ProgressFound || results[0].Progress == nil || *results[0].Progress != persisted {
+	if errs[0] != nil || results[0].Status != execution.ProgressFound || results[0].Progress == nil || !reflect.DeepEqual(*results[0].Progress, persisted) {
 		t.Fatalf("found entry=(%+v, %v)", results[0], errs[0])
 	}
 	if errs[1] != nil || results[1].Status != execution.ProgressMissing {
@@ -1177,7 +1185,7 @@ func TestLoadProgressBatchKeepsEveryEntryInPlace(t *testing.T) {
 	// and answers the same.
 	plain := &controlFake{value: mustEncode(t, persisted)}
 	single, singleErrs := mustStore(t, plain).LoadProgressBatch(context.Background(), []execution.ProgressIdentity{found})
-	if singleErrs[0] != nil || single[0].Status != execution.ProgressFound || *single[0].Progress != persisted {
+	if singleErrs[0] != nil || single[0].Status != execution.ProgressFound || !reflect.DeepEqual(*single[0].Progress, persisted) {
 		t.Fatalf("fallback entry=(%+v, %v)", single[0], singleErrs[0])
 	}
 }
@@ -1243,7 +1251,7 @@ func TestLoadProgressWithinAnswersThePrefixAdmittedInPlace(t *testing.T) {
 	if read != 3 || len(results) != 3 || len(errs) != 3 {
 		t.Fatalf("read %d with %d results, want the three before the record refused", read, len(results))
 	}
-	if errs[0] != nil || results[0].Progress == nil || *results[0].Progress != persisted {
+	if errs[0] != nil || results[0].Progress == nil || !reflect.DeepEqual(*results[0].Progress, persisted) {
 		t.Fatalf("found entry (%+v, %v)", results[0], errs[0])
 	}
 	if errs[1] == nil || errs[2] == nil || errs[2].Error() != "WRONGTYPE" {

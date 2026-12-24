@@ -9,6 +9,9 @@
 
 package relation
 
+// PodOwnerNone 是 kube-state-metrics 给没有 owner 的 Pod 写的 created_by_kind、created_by_name。
+const PodOwnerNone = "<none>"
+
 // defaultResourceDefinitions 默认资源定义，覆盖 CMDB、K8s、APM、应用版本等资源。
 // Required=true 的字段为索引字段（主键），Required=false 的字段为扩展信息字段。
 var defaultResourceDefinitions = []*ResourceDefinition{
@@ -35,6 +38,17 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 		},
 	},
 	{
+		// bcs_cluster 是 K8s 集群，主键只有 bcs_cluster_id，是所有 K8s 资源主键的子集，所以不参与源类型推断：
+		// bk-monitor 的 KubernetesCMDBEnricher 有一类请求的 source_info 只够推断出集群，
+		// 现在报无法推断；推断成集群后会拿到整个集群的主机，告警被挂到排第一的那台主机上。
+		Namespace:           NamespaceAll,
+		Name:                "bcs_cluster",
+		SkipSourceInference: true,
+		Fields: []FieldDefinition{
+			{Name: "bcs_cluster_id", Required: true},
+		},
+	},
+	{
 		Namespace: NamespaceAll,
 		Name:      "container",
 		Fields: []FieldDefinition{
@@ -52,6 +66,19 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 			{Name: "bcs_cluster_id", Required: true},
 			{Name: "namespace", Required: true},
 			{Name: "pod", Required: true},
+		},
+	},
+	{
+		// pod_owner 是 Pod 的直接 owner（kube_pod_info 的 created_by_kind、created_by_name），覆盖
+		// ReplicaSet、StatefulSet、DaemonSet、Job 以外的 owner，例如直接管理 Pod 的 Deployment 和各类 CRD。
+		// kube-state-metrics 给没有 owner 的 Pod 写 "<none>"，它不是实体。
+		Namespace: NamespaceAll,
+		Name:      "pod_owner",
+		Fields: []FieldDefinition{
+			{Name: "bcs_cluster_id", Required: true},
+			{Name: "namespace", Required: true},
+			{Name: "created_by_kind", Required: true, ExcludeValues: []string{PodOwnerNone}},
+			{Name: "created_by_name", Required: true, ExcludeValues: []string{PodOwnerNone}},
 		},
 	},
 	{
@@ -228,6 +255,19 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 			{Name: "env_type", Required: false},
 			{Name: "service_version", Required: false},
 			{Name: "service_type", Required: false},
+			// 主机名、物理位置与负载均衡：BMW 写进 host_info_relation 的标签（不经扩展字段白名单），
+			// 读方按需经 topology_range 的 node_info_types 或 target_info_show 带回
+			{Name: "bk_host_name", Required: false},
+			{Name: "rack_id", Required: false},
+			{Name: "rack_name", Required: false},
+			{Name: "idc_unit_id", Required: false},
+			{Name: "idc_unit_name", Required: false},
+			{Name: "idc_id", Required: false},
+			{Name: "sub_zone_id", Required: false},
+			{Name: "sub_zone_name", Required: false},
+			{Name: "idc_city_id", Required: false},
+			{Name: "idc_city_name", Required: false},
+			{Name: "clb_vip", Required: false},
 		},
 	},
 }
@@ -240,11 +280,18 @@ var defaultResourceDefinitions = []*ResourceDefinition{
 var defaultRelationDefinitions = []*RelationDefinition{
 	{Namespace: NamespaceAll, Name: "node_with_system", FromResource: "node", ToResource: "system"},
 	{Namespace: NamespaceAll, Name: "node_with_pod", FromResource: "pod", ToResource: "node", IsBelongsTo: true},
+	// 节点所在的集群。部分部署的空间路由不到 kube_node_info，所以读 node_with_pod_relation：关系查询按两端主键
+	// (bcs_cluster_id, node) 计数，得到的正是节点到集群的对应，只覆盖有 Pod 的节点。只在调用方显式点名时使用，
+	// 原因同上面 bcs_cluster 的读数：集群是同集群所有节点的公共父节点，进了默认关系范围，从节点出发两跳就经集群
+	// 连到同集群的全部节点，现有调用方拿到的邻域会扩成整个集群，与按集群推断是同一种错挂。
+	{Namespace: NamespaceAll, Name: "bcs_cluster_with_node", FromResource: "node", ToResource: "bcs_cluster", IsBelongsTo: true, ExplicitOnly: true, Labels: map[string]string{"metric_name": "node_with_pod_relation"}},
 	{Namespace: NamespaceAll, Name: "job_with_pod", FromResource: "pod", ToResource: "job", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "container_with_pod", FromResource: "container", ToResource: "pod", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "pod_with_replicaset", FromResource: "pod", ToResource: "replicaset", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "pod_with_statefulset", FromResource: "pod", ToResource: "statefulset", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "daemonset_with_pod", FromResource: "pod", ToResource: "daemonset", IsBelongsTo: true},
+	// Pod 的直接 owner，取自 kube-state-metrics 的 kube_pod_info，不需要单独写关系指标。
+	{Namespace: NamespaceAll, Name: "pod_with_pod_owner", FromResource: "pod", ToResource: "pod_owner", IsBelongsTo: true, Labels: map[string]string{"metric_name": "kube_pod_info"}},
 	{Namespace: NamespaceAll, Name: "deployment_with_replicaset", FromResource: "replicaset", ToResource: "deployment", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "pod_with_service", FromResource: "pod", ToResource: "service", IsBelongsTo: true},
 	{Namespace: NamespaceAll, Name: "datasource_with_pod", FromResource: "datasource", ToResource: "pod"},
@@ -302,6 +349,7 @@ func DefaultStaticProviderConfig() StaticProviderConfig {
 			IsDirectional: schema.IsDirectional,
 			IsBelongsTo:   schema.IsBelongsTo,
 			MetricName:    schema.MetricName,
+			ExplicitOnly:  schema.ExplicitOnly,
 		})
 	}
 

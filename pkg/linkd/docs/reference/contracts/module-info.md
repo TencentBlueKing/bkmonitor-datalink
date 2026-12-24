@@ -1,7 +1,7 @@
 # 模块基础信息 API
 
 `GET /api/v1/module-info` 供 Admin 服务端发现当前 Linkd 控制面生效的部署、Repository 查询目标和连接信息。
-无需在 Admin 重复配置 repository、deployment、ES/MySQL/Redis 地址或实体查询 alias。
+无需在 Admin 重复配置 repository、deployment、ES/Redis 地址或实体查询 alias。
 
 ## 鉴权和敏感字段
 
@@ -50,7 +50,6 @@
       "refresh_interval_seconds": 5,
       "active_alert_refresh_interval_seconds": 5
     },
-    "mysql": {"status": "unavailable", "reason": "repository_not_mysql"},
     "redis": {
       "status": "configured",
       "connection": {"mode": "standalone", "address": "redis:6379", "password": "example-password", "database": 0}
@@ -96,28 +95,6 @@ AlertLog 也按所属 AlertID 的 `create_at` 分桶，**不是**按日志的 `c
 均为从 epoch 对齐的 UTC `[start,end)` 区间，物理桶日期格式 `YYYYMMDD`；优先查询全量 alias，避免按过滤时间猜测桶。
 业务时间过滤字段分别为 `received_at`、`update_at`、`created_time`，ES 类型为 `date_nanos`；保留纳秒精度。
 刷新间隔是最终可见性预算的配置，不承诺实时快照。
-
-### MySQL
-
-主 Repository 为 MySQL 时，`storage.mysql` 返回：
-
-```json
-{
-  "status": "configured",
-  "address": "mysql:3306",
-  "database": "linkd",
-  "username": "example-user",
-  "password": "example-password",
-  "event_table": "linkd_events",
-  "alert_table": "linkd_alerts",
-  "alert_log_table": "linkd_alert_logs"
-}
-```
-
-默认模式省略 `username/password`。实体表名固定且无 ES alias/时间桶，查询须限定 `bk_tenant_id`。
-Event 时间列 `received_at_ns`、AlertLog 时间列 `created_time_ns` 为 Unix 纳秒，不能转成 JS number 后分页；
-Alert 查询时间使用 JSON `payload.update_at`。Event 业务字段位于 `payload`，处理状态位于独立 `processing`。
-非 MySQL Repository 返回 `unavailable/repository_not_mysql`，不把辅助 MySQL 连接冒充实体查询库。
 
 ### Redis、Kafka、KAC 与运行设置
 

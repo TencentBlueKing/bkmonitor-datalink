@@ -94,6 +94,13 @@ func (backend *poolBackend) stepSeconds() int64 {
 }
 
 func (backend *poolBackend) roundTrip(request *http.Request) (*http.Response, error) {
+	// A cold start's listing of dimension values (015 C2 section 4.9, (d))
+	// is answered at once with none, no query of the pool's: the backend's
+	// index answers, its data is what is slow.
+	if request.URL.Path == "/query/ts/info/tag_values" {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(bytes.NewBufferString(`{"values":{}}`)), Request: request}, nil
+	}
 	deadline, ok := request.Context().Deadline()
 	if !ok {
 		return nil, fmt.Errorf("a Slot query without a deadline")
@@ -135,6 +142,7 @@ func (backend *poolBackend) roundTrip(request *http.Request) (*http.Response, er
 	if err != nil {
 		return nil, err
 	}
+	end = askedWindowEnd(end, payload.NotTimeAlign)
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(map[string]any{"series": []any{map[string]any{
 		"name": "_result0", "columns": []string{"_time", "_value"}, "types": []string{"float", "float"},
@@ -270,7 +278,7 @@ func (h *poolProbeHarness) isANormalRoundsBudget(remaining time.Duration) bool {
 func (h *poolProbeHarness) round(minute int64) ([]poolRequest, []observability.QueryCooldownFacts) {
 	h.t.Helper()
 	h.backend.clock.Store(upToTheSecondMillis((h.base+minute*60)*1000 + h.readWait().Milliseconds() + 500))
-	if err := runScheduledOnceSettled(h.ctx, h.bundle); err != nil {
+	if err := runScheduledOnceSettled(h.t, h.ctx, h.bundle); err != nil {
 		h.t.Fatalf("minute %d: %v", minute, err)
 	}
 	h.mu.Lock()
@@ -310,7 +318,7 @@ func (h *poolProbeHarness) passCounting(at int64) ([]poolRequest, []observabilit
 	// The source answers a Slot due by the second its read falls in.
 	at = upToTheSecondMillis(at)
 	h.backend.clock.Store(at)
-	if err := runScheduledOnceSettled(h.ctx, h.bundle); err != nil {
+	if err := runScheduledOnceSettled(h.t, h.ctx, h.bundle); err != nil {
 		h.t.Fatalf("pass at base+%d ms: %v", at-h.base*1000, err)
 	}
 	h.mu.Lock()

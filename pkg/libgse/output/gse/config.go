@@ -10,10 +10,12 @@
 package gse
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/host"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
@@ -34,16 +36,21 @@ func (a *BKAddressingType) Unpack(s string) error {
 
 type Config struct {
 	// gse client config
-	RetryTimes     uint          `config:"retrytimes"`
-	RetryInterval  time.Duration `config:"retryinterval"`
-	Nonblock       bool          `config:"nonblock"`
-	EventBufferMax int32         `config:"eventbuffermax"`
-	MsgQueueSize   uint32        `config:"mqsize"`
-	Endpoint       string        `config:"endpoint"`
-	WriteTimeout   time.Duration `config:"writetimeout"` // unit: second
-	FastMode       bool          `config:"fastmode"`     // 是否启用高性能模式（默认不启用）
-	Concurrency    int           `config:"concurrency"`  // 并发数（仅在高性能模式下生效）
-	FlowLimit      int           `config:"flowlimit"`    // unit: Bytes（仅在大于 0 时生效）
+	RetryTimes       uint                     `config:"retrytimes"`
+	RetryInterval    time.Duration            `config:"retryinterval"`
+	RetryMaxInterval time.Duration            `config:"retrymaxinterval"`
+	DialTimeout      time.Duration            `config:"dialtimeout"`
+	ReliableMode     bool                     `config:"reliable_mode"`
+	StartupWaitAgent *bool                    `config:"startup_wait_agent"`
+	RateLimit        bkcommon.RateLimitConfig `config:"rate_limit"`
+	Nonblock         bool                     `config:"nonblock"`
+	EventBufferMax   int32                    `config:"eventbuffermax"`
+	MsgQueueSize     uint32                   `config:"mqsize"`
+	Endpoint         string                   `config:"endpoint"`
+	WriteTimeout     time.Duration            `config:"writetimeout"` // unit: second
+	FastMode         bool                     `config:"fastmode"`     // 是否启用高性能模式（默认不启用）
+	Concurrency      int                      `config:"concurrency"`  // 并发数（仅在高性能模式下生效）
+	FlowLimit        int                      `config:"flowlimit"`    // unit: Bytes（仅在大于 0 时生效）
 
 	BKAddressing BKAddressingType `config:"bk_addressing"`
 	HostIP       string           `config:"hostip"`
@@ -53,6 +60,14 @@ type Config struct {
 	// monitor config
 	MonitorID  int32 `config:"monitorid"`  // <= 0 : disable bk monitor tag
 	ResourceID int32 `config:"resourceid"` // <= 0 : disable resource report
+}
+
+func (c *Config) Validate() error {
+	if !c.ReliableMode && c.RateLimit.HasExplicitRateLimit() {
+		return fmt.Errorf("rate_limit requires reliable_mode=true; use flowlimit when reliable_mode=false")
+	}
+	_, err := bkcommon.ValidateAndNormalizeRateLimit(int64(c.FlowLimit), c.RateLimit)
+	return err
 }
 
 var defaultConfig = Config{

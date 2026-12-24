@@ -18,8 +18,6 @@ func TestElasticsearchMergeProgressCASContract(t *testing.T) {
 	WithElasticsearchTestStore(t, runMergeProgressContract)
 }
 
-func TestMySQLMergeProgressCASContract(t *testing.T) { WithMySQLTestStore(t, runMergeProgressContract) }
-
 func runMergeProgressContract(t *testing.T, s *Store, reopen func() *Store) {
 	ctx := t.Context()
 	// 派生引用允许按固定 key 重放；快照与进度不使用这个覆盖写入口。

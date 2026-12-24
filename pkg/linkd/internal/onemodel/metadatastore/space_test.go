@@ -46,9 +46,15 @@ func (c spaceConnection) QueryContext(ctx context.Context, q string, args []driv
 	return c.query(ctx, q, args)
 }
 
-type spaceRows struct{ values []driver.Value }
+type spaceRows struct {
+	cols   []string
+	values []driver.Value
+}
 
 func (r *spaceRows) Columns() []string {
+	if len(r.cols) > 0 {
+		return r.cols
+	}
 	return []string{"bk_tenant_id", "space_id", "is_global", "id"}
 }
 
@@ -94,5 +100,57 @@ func TestSpaceDirectoryResolvesNonBKCCPrimaryKey(t *testing.T) {
 				t.Fatal("cross-tenant lookup", found, err)
 			}
 		})
+	}
+}
+
+func TestCMDBModelsUsesLengthPredicate(t *testing.T) {
+	t.Parallel()
+	var gotSQL string
+	db := sql.OpenDB(spaceConnector{query: func(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+		gotSQL = q
+		if len(args) != 1 || args[0].Value != "tenant-a" {
+			t.Fatalf("unexpected args: %#v", args)
+		}
+		return &spaceRows{values: []driver.Value{"tenant-a", "host-model", "cmdb", "host"}}, nil
+	}})
+	defer func() { _ = db.Close() }()
+	directory, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := directory.CMDBModels(t.Context(), "tenant-a")
+	if err != nil || len(models) != 1 || models[0].ModelID != "host-model" || models[0].CMDBObjectID != "host" {
+		t.Fatalf("CMDBModels = (%+v, err=%v)", models, err)
+	}
+	if !strings.Contains(gotSQL, "LENGTH(bk_cmdb_obj_id) > 0") || strings.Contains(gotSQL, "<>''") {
+		t.Fatalf("CMDBModels SQL not Oracle-mode safe: %s", gotSQL)
+	}
+}
+
+func TestModelAllowsNullCMDBObjectID(t *testing.T) {
+	t.Parallel()
+	db := sql.OpenDB(spaceConnector{query: func(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+		if !strings.Contains(q, "FROM object_model_v2 WHERE bk_tenant_id=? AND model_id=?") {
+			t.Fatalf("unexpected query: %s", q)
+		}
+		if len(args) != 2 || args[0].Value != "tenant-a" || args[1].Value != "custom-NullCMDB" {
+			t.Fatalf("unexpected args: %#v", args)
+		}
+		return &spaceRows{
+			cols: []string{"bk_tenant_id", "model_id", "datasource", "bk_cmdb_obj_id", "attribute_config"},
+			values: []driver.Value{
+				"tenant-a", "custom-NullCMDB", "cmdb", nil,
+				[]byte(`{"config":[{"bk_property_id":"env","bk_property_type":"string"}]}`),
+			},
+		}, nil
+	}})
+	defer func() { _ = db.Close() }()
+	directory, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, found, err := directory.Model(t.Context(), "tenant-a", "custom-NullCMDB")
+	if err != nil || !found || model.CMDBObjectID != "" || len(model.AttributeTypes) != 1 {
+		t.Fatalf("Model(null bk_cmdb_obj_id) = (%+v, found=%v, err=%v)", model, found, err)
 	}
 }

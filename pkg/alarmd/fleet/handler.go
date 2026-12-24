@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategycache"
 )
 
@@ -198,9 +199,13 @@ type HealthResponse struct {
 	// past its own retry deadline. The count alone reads the same whether the
 	// retry path is working or stopped; this is what separates them.
 	DemotedDueOldestSeconds int `json:"demoted_due_oldest_seconds,omitempty"`
-	DemotionEntries         int `json:"demotion_entries"`
-	DemotionExtensions      int `json:"demotion_extensions"`
-	DemotionExits           int `json:"demotion_exits"`
+	// QueryCooldown is the paused objects by pool reason
+	// (HealthQueryCooldown): counts, not names, and not on the public
+	// summary.
+	QueryCooldown      *HealthQueryCooldown `json:"query_cooldown,omitempty"`
+	DemotionEntries    int                  `json:"demotion_entries"`
+	DemotionExtensions int                  `json:"demotion_extensions"`
+	DemotionExits      int                  `json:"demotion_exits"`
 	// DemotionRestored, DemotionHandovers and DemotionReentries: see View.
 	// Entries plus restored equal exits plus handovers plus the pool now.
 	DemotionRestored  int `json:"demotion_restored"`
@@ -376,6 +381,29 @@ type HealthResponse struct {
 	// which strategy, Query Group and host, and both addresses. The count
 	// admission_cmdb_address_differs_total says how often.
 	AddressDiffers []AddressDiffersSample `json:"address_differs_samples,omitempty"`
+	// LookbackUncovered names the owned objects, across the replicas, the
+	// late-data lookback has no fresh measurement of: the largest by the
+	// series their Plans bound, at most MaxLookbackUncovered, each with its
+	// replica and why (alarmd_lookback_uncovered_groups counts them all).
+	LookbackUncovered []LookbackUncoveredFacts `json:"lookback_uncovered,omitempty"`
+	// ReadinessSlack names the objects, across the replicas, whose normal
+	// Slots read their data with the most slack past 2 s over the last hour,
+	// each with its replica, period, series, slack, wall time and waits for an
+	// execution slot: where the slack slot_readiness_slack_seconds counts
+	// comes from, at most MaxReadinessSlack.
+	ReadinessSlack []ReadinessSlackFacts `json:"readiness_slack,omitempty"`
+	// FallbackWrites names the pages, across the replicas, that a round
+	// wrote whole because renewals did not keep them alive, the latest first,
+	// each with its replica and its fallback line's facts, at most
+	// MaxFallbackWrites (state_segment_renewal_total{fallback_write} counts
+	// them all); FallbackWritesEvicted the older ones not named.
+	FallbackWrites        []FallbackWriteFacts `json:"fallback_writes,omitempty"`
+	FallbackWritesEvicted uint64               `json:"fallback_writes_evicted,omitempty"`
+	// CrossPieceSplits names the splits, across the replicas, by the watermark their piece 0 last wrote, those
+	// standing first, each with its replica, at most MaxCrossPieceSplits; CrossPieceSplitsEvicted the ones not named
+	// (016 B9 section 6.2, item 4).
+	CrossPieceSplits        []CrossPieceSplitFacts `json:"cross_piece_splits,omitempty"`
+	CrossPieceSplitsEvicted uint64                 `json:"cross_piece_splits_evicted,omitempty"`
 	// TrackerDropped is what the replicas' object tables lost because they
 	// were full: rounds, truncations and ranges never recorded, with the
 	// latest objects named. Absent while nothing was lost.
@@ -871,6 +899,11 @@ type DetailResponse struct {
 	// count that does not recover is read against its strategy's windows
 	// here: it asks N + R periods and accepts one.
 	LastQueryRanges *QueryRanges `json:"last_query_ranges,omitempty"`
+	// LastQueryPhases is the object's latest completed Slot's queries split
+	// at their answers' first byte - the query service's wait and the body
+	// carried and decoded - from the replica that tracks it: the Query
+	// Group's own reading, which a completed Slot writes no line of.
+	LastQueryPhases *QueryPhases `json:"last_query_phases,omitempty"`
 	// PlanCarries is where each of the object's Plans' Runtime State comes
 	// from: the generation it runs under and since when, and the generation
 	// and strategy revision an edit carried history from.
@@ -878,6 +911,20 @@ type DetailResponse struct {
 	// carried_from. PlanCarriesUnavailable names why it could not be read.
 	PlanCarries            *controlplane.PlanCarriesReading `json:"plan_carries,omitempty"`
 	PlanCarriesUnavailable string                           `json:"plan_carries_unavailable,omitempty"`
+	// PlanSegments is each of the object's Plans' stable segments: its mark
+	// as Redis holds it - the round that wrote it, the position its open
+	// segments are read up to, its page count and page renewals, no member -
+	// and what the answering replica last did with them, the read's source
+	// (the cache hit or not) and the write's result. Read on this request
+	// only. PlanSegmentsUnavailable names why it could not be read.
+	PlanSegments            *segment.PlansReading `json:"plan_segments,omitempty"`
+	PlanSegmentsUnavailable string                `json:"plan_segments_unavailable,omitempty"`
+	// Wake is where the object stands in its cycle by the answering
+	// replica's due index - its next Slot, when that is due, its period -
+	// for an object it runs: the facts a listed row carries, here for a
+	// healthy object too, which no column lists. Absent on a replica that
+	// neither tracks the object nor holds a due entry for it.
+	Wake *WakeFacts `json:"wake,omitempty"`
 	// TrackedBy is the replica whose latest snapshot lists the object as
 	// owned, when the answering replica does not track it, and
 	// TrackedByAsOf that snapshot's time. Best effort: right after the
@@ -1058,6 +1105,7 @@ func healthOf(view *View, part ReplicaPart, at time.Time) HealthResponse {
 		Unattributed:         part.Attribution.Unknown,
 		Impact:               part.Impact.Impact(),
 		DemotedDue:           view.DemotedDue, DemotedDueOldestSeconds: view.DemotedDueOldestSeconds,
+		QueryCooldown:      healthQueryCooldownOf(view, part.QueryPause),
 		DemotionEntries:    view.DemotionEntries,
 		DemotionExtensions: view.DemotionExtensions, DemotionExits: view.DemotionExits,
 		DemotionRestored: view.DemotionRestored, DemotionHandovers: view.DemotionHandovers,
@@ -1085,6 +1133,9 @@ func healthOf(view *View, part ReplicaPart, at time.Time) HealthResponse {
 		Dependencies:   dependencyList(view.Dependencies), DependenciesReplica: view.DependenciesReplica,
 		DependenciesReplicas: view.DependenciesReplicas, ReplicasNotReady: view.ReplicasNotReady,
 		Overdue: view.Overdue, Dispatch: view.Dispatch, Schedule: view.Schedule, AddressDiffers: view.AddressDiffers, TrackerDropped: view.TrackerDropped,
+		LookbackUncovered: view.LookbackUncovered, ReadinessSlack: view.ReadinessSlack,
+		FallbackWrites: view.FallbackWrites, FallbackWritesEvicted: view.FallbackWritesEvicted,
+		CrossPieceSplits: view.CrossPieceSplits, CrossPieceSplitsEvicted: view.CrossPieceSplitsEvicted,
 		EffectiveTimeUnread: view.EffectiveTimeUnread, EffectiveTimeUnreadTotal: view.EffectiveTimeUnreadTotal,
 		AwaitingFirstRound: view.AwaitingFirstRound, Undetermined: view.Undetermined, UndeterminedTotal: view.UndeterminedTotal,
 		Gaps: view.Gaps, Capacity: view.Capacity,
@@ -1441,6 +1492,19 @@ func objectDetail(response http.ResponseWriter, request *http.Request, service *
 	if ranges, known := service.LocalQueryRanges(queryGroup); known {
 		body.LastQueryRanges = &ranges
 	}
+	if phases, known := service.LocalQueryPhases(queryGroup); known {
+		body.LastQueryPhases = &phases
+	}
+	if segments, bound, err := service.PlanSegments(request.Context(), queryGroup); bound {
+		switch {
+		case errors.Is(err, controlplane.ErrScheduleUnavailable):
+			body.PlanSegmentsUnavailable = "no_open_segment"
+		case err != nil:
+			body.PlanSegmentsUnavailable = "read_failed"
+		default:
+			body.PlanSegments = &segments
+		}
+	}
 	if carries, bound, err := service.PlanCarries(request.Context(), queryGroup); bound {
 		switch {
 		case errors.Is(err, controlplane.ErrScheduleUnavailable):
@@ -1453,9 +1517,17 @@ func objectDetail(response http.ResponseWriter, request *http.Request, service *
 	}
 	// A healthy object has a row in no snapshot. The replica that tracks it
 	// builds one on request; another replica says which one does.
+	if wake, bound := service.LocalWake(queryGroup); bound && wake.Known {
+		body.Wake = &wake
+	}
 	if len(body.Facts) == 0 && check == "" {
 		if row, tracked := service.LocalRow(queryGroup); tracked {
 			body.Tracked = &row
+			if body.Wake == nil {
+				if wake, bound := service.LocalWake(queryGroup); bound {
+					body.Wake = &wake
+				}
+			}
 		} else if owner, at, owned := view.OwnerOf(queryGroup); owned {
 			body.TrackedBy = owner
 			if !at.IsZero() {

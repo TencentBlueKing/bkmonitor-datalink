@@ -47,6 +47,20 @@
     },
     {
       "namespace": "__all__",
+      "name": "bcs_cluster",
+      "fields": [
+        {
+          "namespace": "",
+          "name": "bcs_cluster_id",
+          "required": true
+        }
+      ],
+      "labels": null,
+      "spec": null,
+      "skip_source_inference": true
+    },
+    {
+      "namespace": "__all__",
       "name": "container",
       "fields": [
         {
@@ -96,6 +110,40 @@
           "namespace": "",
           "name": "pod",
           "required": true
+        }
+      ],
+      "labels": null,
+      "spec": null
+    },
+    {
+      "namespace": "__all__",
+      "name": "pod_owner",
+      "fields": [
+        {
+          "namespace": "",
+          "name": "bcs_cluster_id",
+          "required": true
+        },
+        {
+          "namespace": "",
+          "name": "namespace",
+          "required": true
+        },
+        {
+          "namespace": "",
+          "name": "created_by_kind",
+          "required": true,
+          "exclude_values": [
+            "\u003cnone\u003e"
+          ]
+        },
+        {
+          "namespace": "",
+          "name": "created_by_name",
+          "required": true,
+          "exclude_values": [
+            "\u003cnone\u003e"
+          ]
         }
       ],
       "labels": null,
@@ -519,6 +567,61 @@
           "namespace": "",
           "name": "service_type",
           "required": false
+        },
+        {
+          "namespace": "",
+          "name": "bk_host_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "rack_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "rack_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_unit_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_unit_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "sub_zone_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "sub_zone_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_city_id",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "idc_city_name",
+          "required": false
+        },
+        {
+          "namespace": "",
+          "name": "clb_vip",
+          "required": false
         }
       ],
       "labels": null,
@@ -547,6 +650,20 @@
       "is_belongs_to": true,
       "labels": null,
       "spec": null
+    },
+    {
+      "namespace": "__all__",
+      "name": "bcs_cluster_with_node",
+      "from_resource": "node",
+      "to_resource": "bcs_cluster",
+      "category": "",
+      "is_directional": false,
+      "is_belongs_to": true,
+      "labels": {
+        "metric_name": "node_with_pod_relation"
+      },
+      "spec": null,
+      "explicit_only": true
     },
     {
       "namespace": "__all__",
@@ -601,6 +718,19 @@
       "is_directional": false,
       "is_belongs_to": true,
       "labels": null,
+      "spec": null
+    },
+    {
+      "namespace": "__all__",
+      "name": "pod_with_pod_owner",
+      "from_resource": "pod",
+      "to_resource": "pod_owner",
+      "category": "",
+      "is_directional": false,
+      "is_belongs_to": true,
+      "labels": {
+        "metric_name": "kube_pod_info"
+      },
       "spec": null
     },
     {

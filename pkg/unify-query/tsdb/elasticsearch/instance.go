@@ -23,7 +23,6 @@ import (
 	elastic "github.com/olivere/elastic/v7"
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
@@ -140,12 +139,14 @@ func (i *Instance) getClient(ctx context.Context, connect Connect, options ...el
 	user := *metadata.GetUser(ctx)
 	if i.bkData != nil {
 		var err error
-		_, headers, err = bkapi.QueryAuth(ctx, i.bkData, user.TenantID, headers)
+		_, headers, err = bkapi.QueryAuthForUser(ctx, i.bkData, user, headers)
 		if err != nil {
 			return nil, err
 		}
+		headers = bkapi.QueryHeadersForUser(user, headers)
+	} else {
+		headers = user.Headers(headers)
 	}
-	headers = user.Headers(headers)
 	if len(headers) > 0 {
 		httpHeaders := make(http.Header, len(headers))
 		for k, v := range headers {
@@ -342,13 +343,13 @@ func (i *Instance) fieldMapWithIndexFields(ctx context.Context, fieldAlias metad
 	for idx := len(indexes) - 1; idx >= 0; idx-- {
 		index := indexes[idx]
 		if in, ok := mappings[index]; ok && in != nil {
-			iof.Parse(settings[index], in)
-			indexFields.fields[index] = mappingFieldNames(in)
+			indexFields.fields[index] = iof.ParseIndex(index, settings[index], in)
 		}
 	}
 
-	span.Set("field-map-length", len(iof.FieldsMap()))
-	return iof.FieldsMap(), physicalIndexes, indexFields, nil
+	fields := iof.FieldsMap()
+	span.Set("field-map-length", len(fields))
+	return fields, physicalIndexes, indexFields, nil
 }
 
 func buildESQuerySource(ctx context.Context, qb *metadata.Query, fact *FormatFactory, forceUnmappedTypes map[string]string) (*elastic.SearchSource, elastic.Query, string, error) {
@@ -597,8 +598,15 @@ func (i *Instance) queryWithAgg(ctx context.Context, qo *queryOption, fact *Form
 
 	span.Set("time-series-length", len(qr.Timeseries))
 	recordPartialShardResult(ctx, sr)
+	// 调用方自己要求了更少的条数时，只返回前几组是它要的结果，不算截断。
+	if fact.size == i.maxSize {
+		decode := metadata.GetFieldFormat(ctx).DecodeFunc()
+		for _, requested := range fact.truncated {
+			metadata.AddTruncatedDimensions(ctx, decode(requested))
+		}
+	}
 
-	return remote.FromQueryResult(true, qr)
+	return fact.averageParts.SeriesSet(qr)
 }
 
 func (i *Instance) getAlias(ctx context.Context, query *metadata.Query, start, end time.Time) ([]string, error) {
@@ -929,6 +937,9 @@ func (i *Instance) QuerySeriesSet(
 	}
 
 	fact := newSeriesFormatFactory(ctx, query, fieldMap, qo.start, qo.end, unit, size)
+	if query.Aggregates.TargetMethod() == function.Avg {
+		fact.averageParts = make(function.AverageParts)
+	}
 
 	if len(query.Aggregates) == 0 {
 		return storage.ErrSeriesSet(fmt.Errorf("aggregates is empty"))
@@ -955,6 +966,19 @@ func newSeriesFormatFactory(
 	for k, v := range query.FieldAlias {
 		reverseAlias[v] = k
 	}
+	decode := func(s string) string {
+		ns := s
+		// 格式转换
+		if decodeFunc != nil {
+			ns = decodeFunc(ns)
+		}
+
+		// 别名替换
+		if alias, ok := query.FieldAlias[ns]; ok {
+			ns = alias
+		}
+		return ns
+	}
 
 	return NewFormatFactory(ctx).
 		WithTransform(func(s string) string {
@@ -969,20 +993,7 @@ func newSeriesFormatFactory(
 				ns = encodeFunc(ns)
 			}
 			return ns
-		}, func(s string) string {
-			ns := s
-			// 格式转换
-			if decodeFunc != nil {
-				ns = decodeFunc(ns)
-			}
-
-			// 别名替换
-			if alias, ok := query.FieldAlias[ns]; ok {
-				ns = alias
-			}
-			return ns
-		},
-		).
+		}, decode).
 		// PromQL 的 by 子句只做格式转换、不认别名（见 structured.QueryTs 生成语句处），
 		// 出端若只留别名键，按原始字段名分组就会匹配不上而丢维度，这里补一份同口径的键。
 		WithAliasFreeEncode(func(s string) string {
@@ -991,7 +1002,7 @@ func newSeriesFormatFactory(
 			}
 			return s
 		}).
-		WithIncludeValues(function.LabelMap(ctx, query)).
+		WithIncludeValues(function.IncludeValues(ctx, query, decode)).
 		WithIsReference(metadata.GetQueryParams(ctx).IsReference).
 		WithQuery(query.Field, query.TimeField, start, end, unit, size).
 		WithFieldMap(fieldMap).
@@ -1012,7 +1023,7 @@ func (i *Instance) QueryLabelNames(ctx context.Context, query *metadata.Query, s
 	allFieldNames := lo.Keys(fieldMap)
 
 	filteredLabelNames := lo.Filter(allFieldNames, func(fieldName string, _ int) bool {
-		return !lo.Contains(ignoreLabelNames, fieldName)
+		return !fieldMap[fieldName].SearchOnly && !lo.Contains(ignoreLabelNames, fieldName)
 	})
 
 	sort.Strings(filteredLabelNames)

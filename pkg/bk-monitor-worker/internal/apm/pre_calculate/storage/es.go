@@ -12,9 +12,11 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	elasticsearch "github.com/elastic/go-elasticsearch/v7"
@@ -27,40 +29,108 @@ import (
 
 type Converter func(io.ReadCloser) (any, error)
 
-var (
-	BytesConverter Converter = func(body io.ReadCloser) (any, error) {
-		defer body.Close()
-
-		var resInstance EsQueryResult
-		if err := jsonx.Decode(body, &resInstance); err != nil {
-			return nil, err
-		}
-
-		resMap := make([]map[string]any, 0, len(resInstance.Hits.Hits))
-		for _, item := range resInstance.Hits.Hits {
-			resMap = append(resMap, item.Source)
-		}
-
-		return resMap, nil
+var AggsCountConvert Converter = func(body io.ReadCloser) (any, error) {
+	var resInstance EsQueryResult
+	if err := jsonx.Decode(body, &resInstance); err != nil {
+		return nil, err
 	}
 
-	AggsCountConvert Converter = func(body io.ReadCloser) (any, error) {
-		var resInstance EsQueryResult
-		if err := jsonx.Decode(body, &resInstance); err != nil {
-			return nil, err
+	res := make(map[string]int)
+	for k, item := range resInstance.Aggregations {
+		v, vE := item["value"]
+		if vE {
+			res[k] = v
 		}
-
-		res := make(map[string]int)
-		for k, item := range resInstance.Aggregations {
-			v, vE := item["value"]
-			if vE {
-				res[k] = v
-			}
-		}
-
-		return res, nil
 	}
-)
+	return res, nil
+}
+
+// VisitESSearchHits streams one hit at a time. The caller owns the body and
+// publishes results after the full response has been parsed successfully.
+func VisitESSearchHits(body io.Reader, visit func(map[string]any) error) error {
+	decoder := json.NewDecoder(body)
+	return visitESObject(decoder, func(field string) error {
+		switch strings.ToLower(field) {
+		case "hits":
+			return visitESObject(decoder, func(field string) error {
+				switch strings.ToLower(field) {
+				case "total":
+					var total EsQueryHitTotal
+					return decoder.Decode(&total)
+				case "hits":
+					return visitESHitArray(decoder, visit)
+				default:
+					return skipESValue(decoder)
+				}
+			})
+		case "aggregations":
+			var aggregations map[string]map[string]int
+			return decoder.Decode(&aggregations)
+		default:
+			return skipESValue(decoder)
+		}
+	})
+}
+
+func visitESObject(decoder *json.Decoder, visit func(string) error) error {
+	start, err := decoder.Token()
+	if err != nil || start == nil {
+		return err
+	}
+	if start != json.Delim('{') {
+		return errors.New("expected an object in ES search response")
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if err := visit(key.(string)); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}
+
+func visitESHitArray(decoder *json.Decoder, visit func(map[string]any) error) error {
+	start, err := decoder.Token()
+	if err != nil || start == nil {
+		return err
+	}
+	if start != json.Delim('[') {
+		return errors.New("expected an array of ES search hits")
+	}
+	for decoder.More() {
+		var hit EsQueryHitItem
+		if err := decoder.Decode(&hit); err != nil {
+			return err
+		}
+		if err := visit(hit.Source); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}
+
+func skipESValue(decoder *json.Decoder) error {
+	for depth := 0; ; {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
+}
 
 type EsStorageData struct {
 	DataId     string

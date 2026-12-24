@@ -11,7 +11,6 @@ package storage
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/config"
 	"linkd/internal/policy"
 )
@@ -107,60 +105,6 @@ func WithElasticsearchTestStore(t *testing.T, run func(*testing.T, *Store, func(
 		t.Cleanup(func() { _ = reopened.Close() })
 		return reopened
 	})
-}
-
-// TestMySQLPolicyContract 使用独立测试数据库，绝不在传入 DSN 的数据库清理表。
-func TestMySQLPolicyContract(t *testing.T) { WithMySQLTestStore(t, runContract) }
-
-// WithMySQLTestStore 仅供外部集成测试复用同一独立数据库与清理边界。
-func WithMySQLTestStore(t *testing.T, run func(*testing.T, *Store, func() *Store)) {
-	dsn := os.Getenv("LINKD_TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("set LINKD_TEST_MYSQL_DSN")
-	}
-	parsed, err := driver.ParseDSN(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed.DBName = ""
-	admin, err := sql.Open("mysql", parsed.FormatDSN())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = admin.Close() }()
-	name := fmt.Sprintf("linkd_policy_%d_%d", os.Getpid(), time.Now().UnixNano())
-	if _, err := admin.ExecContext(t.Context(), "CREATE DATABASE `"+name+"`"); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if _, err := admin.ExecContext(ctx, "DROP DATABASE `"+name+"`"); err != nil {
-			t.Error(err)
-		}
-	}()
-	cfg := config.StorageConfig{Repository: config.RepositoryTypeMySQL, MySQL: &config.MySQLConfig{Address: parsed.Addr, Database: name, Username: parsed.User, Password: parsed.Passwd}}
-	s, err := Open(t.Context(), cfg, "policy-contract")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	run(t, s, func() *Store {
-		reopened, err := Open(t.Context(), cfg, "policy-contract")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = reopened.Close() })
-		return reopened
-	})
-	other, err := Open(t.Context(), cfg, "other-deployment")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = other.Close() }()
-	if _, _, err := other.Get(t.Context(), "records", "scope:a"); !errors.Is(err, policy.ErrNotFound) {
-		t.Fatalf("deployment leaked: %v", err)
-	}
 }
 
 func runContract(t *testing.T, s *Store, reopen func() *Store) {

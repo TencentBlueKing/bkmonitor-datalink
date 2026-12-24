@@ -105,6 +105,9 @@ type AbsenceInput struct {
 	// dropped in validation. Roster then holds the members that did resolve,
 	// a lower bound. Judged as a round that is not FULL (A1).
 	RosterUnresolved bool
+	// CrossPiece makes the round a piece's of a Plan split by series hash, which judges none of its groups and
+	// tracks them for piece 0 (CrossPieceTracking); nil for a Plan not split.
+	CrossPiece *CrossPieceTracking
 }
 
 // trackingExpired says whether an absence that began at firstAbsent has run

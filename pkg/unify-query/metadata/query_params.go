@@ -83,6 +83,32 @@ type QueryParams struct {
 
 	IsReference bool
 	IsSkipK8s   bool
+
+	// KeepSystemLabels keeps the system label in result series: set when the expression itself uses it or was left as
+	// written with the switch off (query/systemlabel.Rewrite), otherwise the result paths strip it.
+	KeepSystemLabels bool
+	// SystemLabelRelabels tells the result paths the expression rewrote labels (query/systemlabel Result.Relabels),
+	// so salted series colliding once the system label is stripped are reported apart from an ingestion defect.
+	SystemLabelRelabels bool
+	// SystemLabelActive is the request's one decision on the system label (query/systemlabel Active): the switch is on
+	// and a table it reads may hold the label in its read window. Every result path strips the label only when it is
+	// set; a request that never decided (one reading no VM table) leaves it unset and runs as before the label existed.
+	SystemLabelActive bool
+}
+
+func (q *QueryParams) SetSystemLabelActive(active bool) *QueryParams {
+	q.SystemLabelActive = active
+	return q
+}
+
+func (q *QueryParams) SetKeepSystemLabels(keep bool) *QueryParams {
+	q.KeepSystemLabels = keep
+	return q
+}
+
+func (q *QueryParams) SetSystemLabelRelabels(relabels bool) *QueryParams {
+	q.SystemLabelRelabels = relabels
+	return q
 }
 
 func (q *QueryParams) SetIsSkipK8s(isSkipK8s bool) *QueryParams {

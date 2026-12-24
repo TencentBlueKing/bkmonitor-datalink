@@ -174,9 +174,7 @@ func (p *Processor) Exec() {
 			}()
 
 			ctx, cancel := t.AddTaskMetadata2Context(p.BaseCtxFn(), msg, deadline)
-			defer func() {
-				cancel()
-			}()
+			defer cancel()
 
 			// check context before starting a worker goroutine.
 			select {
@@ -200,33 +198,53 @@ func (p *Processor) Exec() {
 				resCh <- p.Perform(ctx, task)
 			}()
 
-			select {
-			case <-p.Abort:
-				// time is up, push the message back to queue and quit this worker goroutine.
-				logger.Debugf("Quitting worker. task id=%s", msg.ID)
-				p.Requeue(lease, msg)
-				return
-			case <-lease.Done():
-				logger.Debugf("Lease expired for task id=%s", msg.ID)
-				metrics.RunTaskFailureTotal(msg.Kind)
-				cancel()
-				p.HandleFailedMessage(ctx, lease, msg, errors.New("task lease expired"))
-				return
-			case <-ctx.Done():
-				logger.Debugf("task context canceled for task id=%s", msg.ID)
-				metrics.RunTaskFailureTotal(msg.Kind)
-				p.HandleFailedMessage(ctx, lease, msg, ctx.Err())
-				return
-			case resErr := <-resCh:
-				if resErr != nil {
-					logger.Debugf("task error for task id=%s, error: %v", msg.ID, resErr)
+			for {
+				var renew <-chan time.Time
+				if expires := lease.Deadline(); !deadline.Before(expires) {
+					// Only long-running tasks need to renew before the forwarder reclaims them.
+					renew = time.After(time.Until(expires) / 2)
+				}
+				select {
+				case <-renew:
+					if !lease.IsValid() {
+						return
+					}
+					expires, err := p.Broker.ExtendLease(msg.Queue, msg.ID)
+					if err != nil {
+						logger.Warnf("Could not extend lease for task id=%s: %v", msg.ID, err)
+						continue
+					}
+					if !lease.Reset(expires) {
+						return
+					}
+				case <-p.Abort:
+					// time is up, push the message back to queue and quit this worker goroutine.
+					logger.Debugf("Quitting worker. task id=%s", msg.ID)
+					p.Requeue(lease, msg)
+					return
+				case <-lease.Done():
+					logger.Debugf("Lease expired for task id=%s", msg.ID)
 					metrics.RunTaskFailureTotal(msg.Kind)
-					p.HandleFailedMessage(ctx, lease, msg, resErr)
+					cancel()
+					p.HandleFailedMessage(ctx, lease, msg, errors.New("task lease expired"))
+					return
+				case <-ctx.Done():
+					logger.Debugf("task context canceled for task id=%s", msg.ID)
+					metrics.RunTaskFailureTotal(msg.Kind)
+					p.HandleFailedMessage(ctx, lease, msg, ctx.Err())
+					return
+				case resErr := <-resCh:
+					if resErr != nil {
+						logger.Debugf("task error for task id=%s, error: %v", msg.ID, resErr)
+						metrics.RunTaskFailureTotal(msg.Kind)
+						p.HandleFailedMessage(ctx, lease, msg, resErr)
+						return
+					}
+					metrics.RunTaskDurationSeconds(msg.Kind, beginTime)
+					metrics.RunTaskSuccessTotal(msg.Kind)
+					p.HandleSucceededMessage(lease, msg)
 					return
 				}
-				metrics.RunTaskDurationSeconds(msg.Kind, beginTime)
-				metrics.RunTaskSuccessTotal(msg.Kind)
-				p.HandleSucceededMessage(lease, msg)
 			}
 		}()
 	}
@@ -238,7 +256,8 @@ func (p *Processor) Requeue(l *common.Lease, msg *t.TaskMessage) {
 		// If lease is not valid, do not write to redis; Let recoverer take care of it.
 		return
 	}
-	ctx, _ := context.WithDeadline(context.Background(), l.Deadline())
+	ctx, cancel := context.WithDeadline(context.Background(), l.Deadline())
+	defer cancel()
 	err := p.Broker.Requeue(ctx, msg)
 	if err != nil {
 		logger.Errorf("Could not push task id=%s back to queue: %v", msg.ID, err)
@@ -262,7 +281,8 @@ func (p *Processor) MarkAsComplete(l *common.Lease, msg *t.TaskMessage) {
 		// If lease is not valid, do not write to redis; Let recoverer take care of it.
 		return
 	}
-	ctx, _ := context.WithDeadline(context.Background(), l.Deadline())
+	ctx, cancel := context.WithDeadline(context.Background(), l.Deadline())
+	defer cancel()
 	err := p.Broker.MarkAsComplete(ctx, msg)
 	if err != nil {
 		errMsg := fmt.Sprintf("Could not move task id=%s type=%q from %q to %q:  %+v",
@@ -277,7 +297,8 @@ func (p *Processor) MarkAsDone(l *common.Lease, msg *t.TaskMessage) {
 		// If lease is not valid, do not write to redis; Let recoverer take care of it.
 		return
 	}
-	ctx, _ := context.WithDeadline(context.Background(), l.Deadline())
+	ctx, cancel := context.WithDeadline(context.Background(), l.Deadline())
+	defer cancel()
 	err := p.Broker.Done(ctx, msg)
 	if err != nil {
 		errMsg := fmt.Sprintf(
@@ -310,7 +331,8 @@ func (p *Processor) HandleFailedMessage(ctx context.Context, l *common.Lease, ms
 
 // Retry retry task with a intervals
 func (p *Processor) Retry(l *common.Lease, msg *t.TaskMessage, e error, isFailure bool) {
-	ctx, _ := context.WithDeadline(context.Background(), l.Deadline())
+	ctx, cancel := context.WithDeadline(context.Background(), l.Deadline())
+	defer cancel()
 	d := p.RetryDelayFunc(msg.Retried, e, t.NewTask(msg.Kind, msg.Payload))
 	retryAt := time.Now().Add(d)
 	err := p.Broker.Retry(ctx, msg, retryAt, e.Error(), isFailure)
@@ -325,7 +347,8 @@ func (p *Processor) Retry(l *common.Lease, msg *t.TaskMessage, e error, isFailur
 
 // Archive archive the task
 func (p *Processor) Archive(l *common.Lease, msg *t.TaskMessage, e error) {
-	ctx, _ := context.WithDeadline(context.Background(), l.Deadline())
+	ctx, cancel := context.WithDeadline(context.Background(), l.Deadline())
+	defer cancel()
 	err := p.Broker.Archive(ctx, msg, e.Error())
 	if err != nil {
 		errMsg := fmt.Sprintf(

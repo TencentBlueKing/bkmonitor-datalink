@@ -12,6 +12,7 @@ package notifier
 import (
 	"context"
 	"crypto/sha512"
+	"slices"
 	"time"
 
 	"github.com/Shopify/sarama"
@@ -23,6 +24,10 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/runtimex"
 )
+
+// Limit the raw records queued per partition. A record can retain the entire
+// Sarama fetch response, and the notifier already has a decoded Span buffer.
+const kafkaPrefetchMessages = 32
 
 type kafkaConfig struct {
 	KafkaTopic    string
@@ -130,6 +135,8 @@ func (c consumeHandler) Cleanup(_ sarama.ConsumerGroupSession) error {
 // Once the Messages() channel is closed, the Handler must finish its processing
 // loop and exit.
 func (c consumeHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	sessionCtx := session.Context()
+	needsResumeOffset := claim.InitialOffset() == sarama.OffsetNewest
 	for {
 		select {
 		case msg, ok := <-claim.Messages():
@@ -145,11 +152,21 @@ func (c consumeHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim 
 			}
 
 			metrics.AddApmNotifierReceiveMessageCount(c.dataId, c.topic)
-			if session != nil {
-				c.sendSpans(msg.Value)
-				session.MarkMessage(msg, "")
+
+			// Keep only the offset metadata while waiting for downstream capacity.
+			topic, partition, offset := msg.Topic, msg.Partition, msg.Offset
+			if spans, valid := c.decodeSpans(msg.Value); valid && !c.enqueueSpans(sessionCtx, spans) {
+				if needsResumeOffset {
+					// Resume at this record. Without a concrete offset, a new
+					// session starts at the then-current end of the partition.
+					session.MarkOffset(topic, partition, offset, "")
+				}
+				return nil
 			}
-		case <-session.Context().Done():
+			// Malformed messages are skipped and marked, as before.
+			session.MarkOffset(topic, partition, offset+1, "")
+			needsResumeOffset = false
+		case <-sessionCtx.Done():
 			logger.Infof("kafka consume handler session done. topic: %s groupId: %s", c.topic, c.groupId)
 			return nil
 		case <-c.ctx.Done():
@@ -159,23 +176,37 @@ func (c consumeHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim 
 	}
 }
 
-func (c consumeHandler) sendSpans(message []byte) {
+func (c consumeHandler) enqueueSpans(sessionCtx context.Context, spans []window.StandardSpan) bool {
+	if sessionCtx.Err() != nil || c.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-sessionCtx.Done():
+		return false
+	case <-c.ctx.Done():
+		return false
+	case c.spans <- spans:
+		return true
+	}
+}
+
+func (c consumeHandler) decodeSpans(message []byte) ([]window.StandardSpan, bool) {
 	start := time.Now()
-	var res []window.StandardSpan
 
 	var msg window.OriginMessage
 	if err := jsonx.Unmarshal(message, &msg); err != nil {
 		logger.Errorf("kafka received a abnormal message! dataId: %s error: %s message: %s", c.dataId, err, message)
-		return
+		return nil, false
 	}
 
+	spans := slices.Grow([]window.StandardSpan(nil), len(msg.Items))
 	for _, item := range msg.Items {
 		s := window.ToStandardSpan(item)
-		res = append(res, s)
+		spans = append(spans, s)
 		metrics.RecordQueueSpanDelta(c.dataId, s.StartTime)
 	}
 	metrics.RecordNotifierParseSpanDuration(c.dataId, c.topic, start)
-	c.spans <- res
+	return spans, true
 }
 
 func newKafkaNotifier(dataId string, setters ...Option) (Notifier, error) {
@@ -194,7 +225,7 @@ func newKafkaNotifier(dataId string, setters ...Option) (Notifier, error) {
 		config.KafkaUsername,
 		config.KafkaPassword,
 	)
-	authConfig := getConnectionSASLConfig(config.KafkaUsername, config.KafkaPassword)
+	authConfig := getConnectionSASLConfig(config.KafkaUsername, config.KafkaPassword, args.qps)
 	group, err := sarama.NewConsumerGroup([]string{config.KafkaHost}, config.KafkaGroupId, authConfig)
 	if err != nil {
 		logger.Errorf(
@@ -230,11 +261,14 @@ func newKafkaNotifier(dataId string, setters ...Option) (Notifier, error) {
 }
 
 // getConnectionSASLConfig Establish a connection by SHA512
-func getConnectionSASLConfig(username, password string) *sarama.Config {
+func getConnectionSASLConfig(username, password string, qps int) *sarama.Config {
 	config := sarama.NewConfig()
 	config.Producer.Return.Successes = true
 	config.Version = sarama.V0_10_2_1
 	config.Consumer.Offsets.Initial = sarama.OffsetNewest
+	if qps > 0 {
+		config.ChannelBufferSize = kafkaPrefetchMessages
+	}
 
 	if username != "" && password != "" {
 		config.Net.SASL.Enable = true

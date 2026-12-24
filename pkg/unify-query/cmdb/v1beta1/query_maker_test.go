@@ -32,6 +32,7 @@ func TestMakeQuery(t *testing.T) {
 		indexMatcher map[string]string
 		expandMatch  map[string]string
 		promQL       string
+		infoPromQL   string // MakeTargetInfoQueryTs; empty when there is no second query
 		step         string
 	}
 
@@ -90,7 +91,7 @@ func TestMakeQuery(t *testing.T) {
 				"version": "3.9.3269",
 			},
 			step:   "1m",
-			promQL: `count by (bcs_cluster_id, node) (count_over_time(bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node!="",pod!=""}[1m]) * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (count_over_time(bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!=""}[1m]) * on (bcs_cluster_id, namespace, pod, container) group_left () (count_over_time(bkmonitor:container_info_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!="",version="3.9.3269"}[1m])))))`,
+			promQL: `count by (bcs_cluster_id, node) (count_over_time(bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node!="",pod!=""}[1m]) * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (count_over_time(bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!=""}[1m]) * on (bcs_cluster_id, namespace, pod, container) group_left () (count by (bcs_cluster_id, namespace, pod, container) (count_over_time(bkmonitor:container_info_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!="",version="3.9.3269"}[1m]))))))`,
 		},
 		{
 			name:       "level 3 with expand show",
@@ -101,7 +102,8 @@ func TestMakeQuery(t *testing.T) {
 				"namespace":      "ns1",
 				"bcs_cluster_id": "cluster1",
 			},
-			promQL: `(count by (bk_host_id) (bkmonitor:host_with_system_relation{bk_host_id!="",bk_target_ip!=""} * on (bk_target_ip) group_left () (count by (bk_target_ip) (bkmonitor:node_with_system_relation{bcs_cluster_id="cluster1",bk_target_ip!="",node!=""} * on (bcs_cluster_id, node) group_left () (count by (bcs_cluster_id, node) (bkmonitor:node_with_pod_relation{bcs_cluster_id="cluster1",namespace="ns1",node!="",pod="pod1"})))))) * on (bk_host_id) group_left (version, env_name, env_type, service_version, service_type) bkmonitor:host_info_relation{bk_host_id!=""}`,
+			promQL:     `count by (bk_host_id) (bkmonitor:host_with_system_relation{bk_host_id!="",bk_target_ip!=""} * on (bk_target_ip) group_left () (count by (bk_target_ip) (bkmonitor:node_with_system_relation{bcs_cluster_id="cluster1",bk_target_ip!="",node!=""} * on (bcs_cluster_id, node) group_left () (count by (bcs_cluster_id, node) (bkmonitor:node_with_pod_relation{bcs_cluster_id="cluster1",namespace="ns1",node!="",pod="pod1"})))))`,
+			infoPromQL: `count by (bk_host_id, version, env_name, env_type, service_version, service_type, bk_host_name, rack_id, rack_name, idc_unit_id, idc_unit_name, idc_id, sub_zone_id, sub_zone_name, idc_city_id, idc_city_name, clb_vip) (bkmonitor:host_info_relation{bk_host_id!=""})`,
 		},
 		{
 			name: "level 2 and 1m with expand info and expand show",
@@ -111,7 +113,8 @@ func TestMakeQuery(t *testing.T) {
 			},
 			expandShow: true,
 			step:       "1m",
-			promQL:     `(count by (bcs_cluster_id, namespace, pod, container) (count_over_time(bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container!="",namespace!="",pod!=""}[1m]) * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (count_over_time(bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node="node_1",pod!=""}[1m]))))) * on (bcs_cluster_id, namespace, pod, container) group_left (version) count_over_time(bkmonitor:container_info_relation{bcs_cluster_id!="",container!="",namespace!="",pod!=""}[1m])`,
+			promQL:     `count by (bcs_cluster_id, namespace, pod, container) (count_over_time(bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container!="",namespace!="",pod!=""}[1m]) * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (count_over_time(bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node="node_1",pod!=""}[1m]))))`,
+			infoPromQL: `count by (bcs_cluster_id, namespace, pod, container, version) (count_over_time(bkmonitor:container_info_relation{bcs_cluster_id!="",container!="",namespace!="",pod!=""}[1m]))`,
 		},
 		{
 			name: "level 2 with expand info",
@@ -122,7 +125,7 @@ func TestMakeQuery(t *testing.T) {
 			expandMatch: map[string]string{
 				"version": "3.9.3269",
 			},
-			promQL: `count by (bcs_cluster_id, node) (bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node!="",pod!=""} * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!=""} * on (bcs_cluster_id, namespace, pod, container) group_left () (bkmonitor:container_info_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!="",version="3.9.3269"}))))`,
+			promQL: `count by (bcs_cluster_id, node) (bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node!="",pod!=""} * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!=""} * on (bcs_cluster_id, namespace, pod, container) group_left () (count by (bcs_cluster_id, namespace, pod, container) (bkmonitor:container_info_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!="",version="3.9.3269"})))))`,
 		},
 		{
 			name: "level3",
@@ -142,7 +145,7 @@ func TestMakeQuery(t *testing.T) {
 			expandMatch: map[string]string{
 				"version": "3.9.3269",
 			},
-			promQL: `count by (bk_target_ip) (bkmonitor:node_with_system_relation{bcs_cluster_id!="",bk_target_ip!="",node!=""} * on (bcs_cluster_id, node) group_left () (count by (bcs_cluster_id, node) (bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node!="",pod!=""} * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!=""} * on (bcs_cluster_id, namespace, pod, container) group_left () (bkmonitor:container_info_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!="",version="3.9.3269"}))))))`,
+			promQL: `count by (bk_target_ip) (bkmonitor:node_with_system_relation{bcs_cluster_id!="",bk_target_ip!="",node!=""} * on (bcs_cluster_id, node) group_left () (count by (bcs_cluster_id, node) (bkmonitor:node_with_pod_relation{bcs_cluster_id!="",namespace!="",node!="",pod!=""} * on (bcs_cluster_id, namespace, pod) group_left () (count by (bcs_cluster_id, namespace, pod) (bkmonitor:container_with_pod_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!=""} * on (bcs_cluster_id, namespace, pod, container) group_left () (count by (bcs_cluster_id, namespace, pod, container) (bkmonitor:container_info_relation{bcs_cluster_id!="",container="unify-query",namespace!="",pod!="",version="3.9.3269"})))))))`,
 		},
 		{
 			name: "level4",
@@ -179,6 +182,15 @@ func TestMakeQuery(t *testing.T) {
 					assert.Equal(t, c.promQL, promQLString)
 				}
 			}
+
+			infoQueryTs, infoErr := queryMaker.MakeTargetInfoQueryTs()
+			assert.NoError(t, infoErr)
+			infoPromQL := ""
+			if infoQueryTs != nil {
+				infoPromQL, infoErr = infoQueryTs.ToPromQL(ctx)
+				assert.NoError(t, infoErr)
+			}
+			assert.Equal(t, c.infoPromQL, infoPromQL)
 		})
 	}
 }

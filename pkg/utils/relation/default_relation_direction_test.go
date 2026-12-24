@@ -35,7 +35,14 @@ func TestDefaultRelationBelongsToChildToParent(t *testing.T) {
 		"apm_service_instance_with_pod":         {"pod", "apm_service_instance"},
 		"apm_service_instance_with_system":      {"system", "apm_service_instance"},
 		"ingress_with_service":                  {"service", "ingress"},
+		"pod_with_pod_owner":                    {"pod", "pod_owner"},
+		"bcs_cluster_with_node":                 {"node", "bcs_cluster"},
 	}
+	// 静态关系里只有这些由别的指标承载，其余按名字写关系指标：Pod 的直接 owner 是 kube-state-metrics 的 kube_pod_info；
+	// 节点所在的集群读 node_with_pod_relation（部分部署的空间路由不到 kube_node_info）。
+	staticMetrics := map[string]string{"pod_with_pod_owner": "kube_pod_info", "bcs_cluster_with_node": "node_with_pod_relation"}
+	// 只有节点到集群这一条只在显式点名时使用，其余关系都在默认关系范围里。
+	explicitOnly := map[string]bool{"bcs_cluster_with_node": true}
 	plain := map[string]bool{
 		"node_with_system": true, "host_with_system": true, "domain_with_service": true,
 		"datasource_with_pod": true, "datasource_with_node": true, "bklogconfig_with_datasource": true,
@@ -50,6 +57,7 @@ func TestDefaultRelationBelongsToChildToParent(t *testing.T) {
 	seen := map[string]bool{}
 	for _, definition := range DefaultRelationDefinitions() {
 		seen[definition.Name] = true
+		require.Equal(t, explicitOnly[definition.Name], definition.ExplicitOnly, definition.Name)
 		switch {
 		case definition.Category == string(RelationCategoryDynamic):
 			require.False(t, definition.IsBelongsTo, definition.Name)
@@ -66,6 +74,7 @@ func TestDefaultRelationBelongsToChildToParent(t *testing.T) {
 		if definition.Category != string(RelationCategoryDynamic) {
 			// 名字与指标名按两端类型的字母序生成，交换 from/to 不改变它们。
 			require.Equal(t, definition.Name+"_relation", definition.GetRelationName(), definition.Name)
+			require.Equal(t, staticMetrics[definition.Name], definition.Labels["metric_name"], definition.Name)
 		}
 	}
 	require.Len(t, seen, len(belongs)+len(plain)+len(metrics))

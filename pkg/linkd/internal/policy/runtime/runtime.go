@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/blueking"
 	"linkd/internal/cmdb"
 	"linkd/internal/config"
@@ -26,6 +25,7 @@ import (
 	onemodelassembly "linkd/internal/onemodel/assembly"
 	"linkd/internal/onemodel/metadatastore"
 	"linkd/internal/policy"
+	"linkd/internal/sqldb"
 )
 
 // Runtime 在一个控制面/来源任务内复用有界连接池，缺少资源按本次策略不可求值处理。
@@ -51,25 +51,21 @@ func Open(resources config.ResourcesConfig, bk config.BluekingConfig) (*Runtime,
 	var cmdbDirectory cmdb.ModelDirectory
 	var pager onemodel.TargetPager
 	var topology onemodel.TargetTopology
-	if resources.MySQL != nil {
-		cfg := resources.MySQL
-		dsn := driver.NewConfig()
-		dsn.User = cfg.Username
-		dsn.Passwd = cfg.Password
-		dsn.Net = "tcp"
-		dsn.Addr = cfg.Address
-		dsn.DBName = cfg.Database
-		dsn.Timeout = 3 * time.Second
-		dsn.ReadTimeout = 3 * time.Second
-		dsn.WriteTimeout = 3 * time.Second
-		db, err := sql.Open("mysql", dsn.FormatDSN())
+	if cfg := resources.EffectiveDatabase(); cfg != nil {
+		db, err := sqldb.OpenSQL(sqldb.Config{
+			Driver:       cfg.EffectiveDriver(),
+			Address:      cfg.Address,
+			Database:     cfg.Database,
+			Username:     cfg.Username,
+			Password:     cfg.Password,
+			Timeout:      3 * time.Second,
+			ReadTimeout:  3 * time.Second,
+			WriteTimeout: 3 * time.Second,
+		}, 4, 2, 30*time.Minute)
 		if err != nil {
 			return nil, err
 		}
 		r.db = db
-		db.SetMaxOpenConns(4)
-		db.SetMaxIdleConns(2)
-		db.SetConnMaxLifetime(30 * time.Minute)
 		reader, err := metadatastore.New(db)
 		if err != nil {
 			_ = r.Close()

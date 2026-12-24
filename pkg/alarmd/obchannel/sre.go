@@ -4,6 +4,7 @@
 package obchannel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/feed"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/node"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/pod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sre/redact"
@@ -85,8 +87,17 @@ const (
 	OpRollout  = "workload.rollout"
 )
 
+// The feed operations write synthetic points to a test topic for end-to-end
+// acceptance (sre/feed).
+const (
+	OpFeedTopicCreate = "feed.topic_create"
+	OpFeedSend        = "feed.send"
+	OpFeedGet         = "feed.get"
+	OpFeedEvents      = "feed.events"
+)
+
 var (
-	SREActionOps     = []string{OpNodeExec, OpNodeGet, OpNodeCancel, OpNodeEnded, "pod.exec", pod.OpDeletePod, pod.OpRestartWorkload, pod.OpScaleWorkload, pod.OpReadSecret, pod.OpReadConfigMap, OpSetImage, OpRevert, pod.OpListResources, pod.OpDryRun, pod.OpApply, pod.OpDelete, pod.OpPatch, pod.OpEditConfigMapText}
+	SREActionOps     = []string{OpNodeExec, OpNodeGet, OpNodeCancel, OpNodeEnded, "pod.exec", pod.OpDeletePod, pod.OpRestartWorkload, pod.OpScaleWorkload, pod.OpReadSecret, pod.OpReadConfigMap, OpSetImage, OpRevert, pod.OpListResources, pod.OpDryRun, pod.OpApply, pod.OpDelete, pod.OpPatch, pod.OpEditConfigMapText, OpFeedTopicCreate, OpFeedSend}
 	SREActionResults = []string{SREResultDone, SREResultTargetChanged, SREResultForbidden, SREResultRefused, SREResultFailed, SREResultUnknown}
 )
 
@@ -120,6 +131,14 @@ func sreResult(err error) (string, string) {
 			return SREResultForbidden, change.Code
 		}
 		return SREResultFailed, change.Code
+	}
+	var fed *feed.Error
+	if errors.As(err, &fed) {
+		switch fed.Code {
+		case feed.CodeKafkaFailed, feed.CodeStoreFailed, feed.CodeTopicConfigMismatch, feed.CodeCallDeadline:
+			return SREResultFailed, fed.Code
+		}
+		return SREResultRefused, fed.Code
 	}
 	var named *pod.Error
 	if !errors.As(err, &named) {
@@ -201,7 +220,14 @@ type SREOptions struct {
 	// ReceiptsReason. Writing them is the audit's.
 	Receipts       *SREReceipts
 	ReceiptsReason string
-	Now            func() time.Time
+	// Feed runs the feed operations; nil leaves them unavailable, for
+	// FeedReason, or as feed_unconfigured.
+	Feed       *feed.Provider
+	FeedReason string
+	// FeedEvents is where alarmd writes its events, which feed.events
+	// reads; nil leaves it unavailable.
+	FeedEvents *feed.EventSource
+	Now        func() time.Time
 }
 
 // SREOperations runs on the channel. These operations do not accept a Worker
@@ -811,7 +837,102 @@ func SREOperations(options SREOptions) []Operation {
 			return out
 		},
 	})
+	ops = append(ops, feedOperations(options.Feed, options.FeedReason, audit, now)...)
+	ops = append(ops, feedEventsOperation(options.Feed, options.FeedReason, options.FeedEvents))
 	return append(ops, nodeOperations(options, audit)...)
+}
+
+// feedOperations are the feed's operations on provider: creating a test
+// topic and sending to it, execs, audited; reading the registry or a run, a
+// read.
+func feedOperations(provider *feed.Provider, reason string, audit func(context.Context, time.Time, SREAction, error), now func() time.Time) []Operation {
+	available := func() Availability {
+		if provider == nil {
+			if reason == "" {
+				reason = feed.CodeUnconfigured + ": this deployment states no feed cluster (sre.feed.kafka)"
+			}
+			return Availability{Reason: reason}
+		}
+		return Availability{Available: true}
+	}
+	wrap := func(value any, err error) Outcome {
+		out := Outcome{Value: value, Complete: err == nil}
+		if err != nil {
+			var named *feed.Error
+			if errors.As(err, &named) {
+				out.Error = &Failure{Code: named.Code, Message: named.Message}
+			} else {
+				out.Error = &Failure{Code: feed.CodeKafkaFailed, Message: err.Error()}
+			}
+		}
+		return out
+	}
+	one, zero, minInterval, maxPage := int64(1), int64(0), int64(feed.MinIntervalMS), int64(feed.MaxMessagesPerPage)
+	sendLimits := map[string]any{"min_interval_ms": feed.MinIntervalMS, "max_series": feed.MaxSeries, "max_message_bytes": feed.MaxMessageBytes,
+		"max_call_ms": feed.MaxCallDuration.Milliseconds(), "max_call_messages": feed.MaxCallMessages, "max_run_ms": feed.MaxRunDuration.Milliseconds(),
+		"max_run_messages": feed.MaxRunMessages, "run_retention_ms": feed.RunRetention.Milliseconds(), "concurrent_sends": 1,
+		"rate":  "one message per tick and a tick at least a second apart: at most 1 message and max_message_bytes a second",
+		"scope": "registered topics only (feed.topic_create); the topic's metadata is read for every topic, never by name, and nothing is written to a topic the cluster does not have"}
+	limits := map[string]any{"topic_prefix": feed.TopicPrefix, "max_topics": feed.MaxTopics, "partitions": feed.TopicPartitions,
+		"replicas": feed.TopicReplicas, "topic_config": feed.TopicConfig(),
+		"scope": "the feed cluster the deployment states (sre.feed.kafka) only; only topics named with the prefix are created, none is deleted"}
+	return []Operation{
+		{ID: OpFeedTopicCreate, Summary: "在 feed 集群上建一条造数用的测试 topic：名字必须以 " + feed.TopicPrefix + " 开头，集群上已有同名的就拒；1 分区 1 副本，显式设 retention、segment 和 CreateTime，建完回读配置逐项核对，不符报 topic_config_mismatch、不登记。登记表跟着 topic 活、最多 " + fmt.Sprint(feed.MaxTopics) + " 条，先清掉集群上已经没有的条目再查上限。不删 topic。每次调用都留审计记录。",
+			Effect: "exec", EvidenceScope: "sre_feed", ExecutionPool: "exec", ExecutionTimeout: MaxExecutionTimeout, Availability: available, Limits: limits,
+			Fields: map[string]Field{"topic": {Type: "string", MinLength: 1, MaxLength: 249}}, Required: []string{"topic"}, OutputSchema: SchemaOf(feed.CreateReceipt{}),
+			Run: func(ctx context.Context, p Params) Outcome {
+				started := now()
+				name := p.String("topic")
+				v, err := provider.CreateTopic(ctx, name)
+				detail := ""
+				if err == nil {
+					detail = fmt.Sprintf("registered %d/%d, pruned %d", v.Registered, v.Limit, len(v.Pruned))
+				}
+				audit(ctx, started, SREAction{Op: OpFeedTopicCreate, Kind: "KafkaTopic", Name: name, Detail: detail}, err)
+				return wrap(v, err)
+			}},
+		{ID: OpFeedSend, Summary: "往登记表里的一条测试 topic 按时间表发点（自定义上报原始格式，GSE 外壳加 data 条目）：每 tick 一条消息、每组序列一个条目，事件时间 = anchor + tick × interval_ms + event_time_offset_ms，anchor 是 run 第一次调用的时刻；带 run 续发，空当超过一个 interval 的 tick 不补发、记 skipped。每个点带维度 " + feed.RunDimension + "=<run>，消息 key 是 run、header " + feed.RunHeader + "。上限超了按 limit_exceeded:<项> 拒；同一时刻只跑一个发送。不自动建 topic。每次调用都留审计记录。",
+			Effect: "exec", EvidenceScope: "sre_feed", ExecutionPool: "exec", ExecutionTimeout: MaxExecutionTimeout, Availability: available, Limits: sendLimits,
+			Fields: map[string]Field{"topic": {Type: "string", MinLength: 1, MaxLength: 249}, "data_id": {Type: "integer", Minimum: &one},
+				"run": {Type: "string", MinLength: 1, MaxLength: 64}, "format": {Type: "string", Enum: []string{feed.FormatCustomReport}},
+				"series": {Type: "array", MinItems: 1, Items: &Field{Type: "object", Properties: map[string]Field{
+					"dimensions": {Type: "object", AdditionalProperties: true}, "target": {Type: "string", MinLength: 1, MaxLength: 256}}, Required: []string{"dimensions"}}},
+				"metrics":              {Type: "object", AdditionalProperties: true, Description: "metric name -> {constant: v} | {values: [v...]} (values[tick % len]) | {cross: {base, over, every}} (over at every k-th tick)"},
+				"interval_ms":          {Type: "integer", Minimum: &minInterval},
+				"ticks":                {Type: "integer", Minimum: &one},
+				"event_time_offset_ms": {Type: "integer"}},
+			Required: []string{"topic", "data_id", "format", "series", "metrics", "interval_ms", "ticks"}, OutputSchema: SchemaOf(feed.SendReceipt{}),
+			Run: func(ctx context.Context, p Params) Outcome {
+				started := now()
+				request, err := sendRequest(p)
+				var v feed.SendReceipt
+				if err == nil {
+					v, err = provider.Send(ctx, request)
+				}
+				audit(ctx, started, SREAction{Op: OpFeedSend, Kind: "KafkaTopic", Name: request.Topic,
+					Detail: fmt.Sprintf("run %s sent %d next_tick %d", v.Run, v.Sent, v.NextTick)}, err)
+				return wrap(v, err)
+			}},
+		{ID: OpFeedGet, Summary: "读 feed：不带 run 时读登记表（每条测试 topic 的配置、建立时间、最近一次写入、集群上还在不在，以及登记了但集群上已经没有的条目个数，只报告不清理，下一次 feed.topic_create 清）；带 run 时读这个 run 的记录（anchor、interval、下一个 tick、skipped、每次调用的时间表）和一页消息，每条带分区、offset、事件时间、消息时间戳和它送出的点。",
+			EvidenceScope: "sre_feed", ExecutionPool: "sre", ExecutionTimeout: 30 * time.Second, Availability: available, Limits: limits,
+			Fields: map[string]Field{"run": {Type: "string", MinLength: 1, MaxLength: 64}, "offset": {Type: "integer", Minimum: &zero},
+				"limit": {Type: "integer", Minimum: &one, Maximum: &maxPage}},
+			OutputSchema: SchemaOf(feed.Registry{}),
+			Run: func(ctx context.Context, p Params) Outcome {
+				run := p.String("run")
+				if run == "" {
+					v, err := provider.Registry(ctx)
+					return wrap(v, err)
+				}
+				v, err := provider.Run(ctx, run, int64(p.Int("offset", 0)), int64(p.Int("limit", feed.MaxMessagesPerPage)))
+				out := wrap(v, err)
+				if err == nil && v.NextOffset > 0 {
+					out.Complete = false
+					out.Next = []Call{{Operation: OpFeedGet, Params: Params{"run": run, "offset": v.NextOffset, "limit": p.Int("limit", feed.MaxMessagesPerPage)}, Reason: "读这个 run 的下一页消息。"}}
+				}
+				return out
+			}},
+	}
 }
 
 // listSummary is a list page's one line: how many it holds and whether, and
@@ -966,4 +1087,77 @@ func boundedText(text string, limit int) string {
 		return text
 	}
 	return strings.ToValidUTF8(text[:limit], "") + "..."
+}
+
+// sendRequest is the request a feed.send call's parameters state; a series
+// or a metric rule in a shape the feed does not read is refused by name.
+func sendRequest(p Params) (feed.SendRequest, error) {
+	request := feed.SendRequest{Topic: p.String("topic"), Run: p.String("run"), Format: p.String("format"),
+		DataID: int64(p.Int("data_id", 0)), IntervalMS: int64(p.Int("interval_ms", 0)), Ticks: int64(p.Int("ticks", 0)),
+		EventTimeOffsetMS: int64(p.Int("event_time_offset_ms", 0))}
+	decode := func(name string, into any) error {
+		encoded, err := json.Marshal(p[name])
+		if err != nil {
+			return err
+		}
+		decoder := json.NewDecoder(bytes.NewReader(encoded))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode(into)
+	}
+	if err := decode("series", &request.Series); err != nil {
+		return request, &feed.Error{Code: feed.CodeInvalidRequest, Message: "series: " + err.Error()}
+	}
+	if err := decode("metrics", &request.Metrics); err != nil {
+		return request, &feed.Error{Code: feed.CodeInvalidRequest, Message: "metrics: " + err.Error()}
+	}
+	return request, nil
+}
+
+// feedEventsOperation reads alarmd's event topic for a feed run's events: the
+// end of an end-to-end delay. It is offered where the feed is.
+func feedEventsOperation(provider *feed.Provider, reason string, source *feed.EventSource) Operation {
+	available := func() Availability {
+		switch {
+		case provider == nil && reason != "":
+			return Availability{Reason: reason}
+		case provider == nil:
+			return Availability{Reason: feed.CodeUnconfigured + ": this deployment states no feed cluster (sre.feed.kafka)"}
+		case source == nil:
+			return Availability{Reason: "feed_events_unavailable: this process states no event cluster (kafka.brokers)"}
+		}
+		return Availability{Available: true}
+	}
+	one := int64(1)
+	return Operation{ID: OpFeedEvents, Summary: "读 alarmd 的事件 topic，找一个 feed run 的事件：从 since 对应的 offset 读到读开始时各分区的末尾，或读到第一条时间晚于 until 加宽限（grace_ms，写出端各 Pod 的钟和重试让分区里的时间戳不单调）的消息；只算时间不晚于 until 的，不进消费组、不提交位点；维度里 " + feed.RunDimension + " 等于 run 的算这个 run 的。每个 event_id 只给最早那次写出的分区、offset、消息时间戳（生产方设的 CreateTime，topic 若是 LogAppendTime 则是 broker 写入时间）和写出次数。扫描条数有上限，没读完的分区写明读到哪。",
+		EvidenceScope: "sre_feed", ExecutionPool: "sre", ExecutionTimeout: 60 * time.Second, Availability: available,
+		Limits: map[string]any{"default_messages": feed.DefaultEventMessages, "max_messages": feed.MaxEventMessages, "consumer_group": "none; nothing committed"},
+		Fields: map[string]Field{"run": {Type: "string", MinLength: 1, MaxLength: 64}, "since": {Type: "string", MinLength: 1, MaxLength: 64, Description: "RFC 3339"},
+			"until": {Type: "string", MinLength: 1, MaxLength: 64, Description: "RFC 3339; now when left out"}, "max_messages": {Type: "integer", Minimum: &one}},
+		Required: []string{"run", "since"}, OutputSchema: SchemaOf(feed.EventsReceipt{}),
+		Run: func(ctx context.Context, p Params) Outcome {
+			request := feed.EventsRequest{Run: p.String("run"), MaxMessages: int64(p.Int("max_messages", 0))}
+			for key, into := range map[string]*time.Time{"since": &request.Since, "until": &request.Until} {
+				if value := p.String(key); value != "" {
+					at, err := time.Parse(time.RFC3339Nano, value)
+					if err != nil {
+						return Outcome{Error: &Failure{Code: feed.CodeInvalidRequest, Message: key + " is not an RFC 3339 time"}}
+					}
+					*into = at
+				}
+			}
+			v, err := feed.ReadEvents(ctx, *source, request)
+			out := Outcome{Value: v, Complete: err == nil && !v.Truncated}
+			if err != nil {
+				var named *feed.Error
+				if errors.As(err, &named) {
+					out.Error = &Failure{Code: named.Code, Message: named.Message}
+				} else {
+					out.Error = &Failure{Code: feed.CodeKafkaFailed, Message: err.Error()}
+				}
+			}
+			if v.Truncated {
+				out.Limitations = append(out.Limitations, "Not every partition was read to its end: see partitions[].next, and read again from a later since or with a larger max_messages.")
+			}
+			return out
+		}}
 }

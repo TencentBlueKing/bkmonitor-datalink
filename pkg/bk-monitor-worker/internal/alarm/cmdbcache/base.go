@@ -12,6 +12,7 @@ package cmdbcache
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +39,10 @@ var (
 
 func init() {
 	cmdbApiClients = make(map[string]*cmdb.Client)
+}
+
+func shouldSkipBiz(bizID int) bool {
+	return slices.Contains(cfg.CmdbCacheSkipBizIDs, bizID)
 }
 
 // getCmdbApi Get cmdb api client instance with lock
@@ -83,7 +88,7 @@ func getCmdbApi(tenantId string) (*cmdb.Client, error) {
 	client, err := cmdb.New(
 		config,
 		bkapi.OptJsonBodyProvider(),
-		OptRateLimitResultProvider(cfg.CmdbApiRateLimitQPS, cfg.CmdbApiRateLimitBurst, cfg.CmdbApiRateLimitTimeout),
+		bkapi.OptJsonResultProvider(),
 		api.NewHeaderProvider(map[string]string{"X-Bk-Tenant-Id": tenantId}),
 	)
 	if err != nil {

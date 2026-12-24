@@ -40,6 +40,9 @@ type Info struct {
 	Expands        map[string]map[string]string `json:"expands,omitempty"`
 	RelationConfig map[string]map[string]any    `json:"relation_config,omitempty"`
 	Links          []Link                       `json:"links,omitempty"`
+	// Attributes 实体自身的属性标签（例如主机的物理位置），不经扩展字段白名单，
+	// 合进该实体的 <资源>_info_relation：有自有扩展或继承到扩展时合进那一条，都没有时单独写一条
+	Attributes map[string]string `json:"attributes,omitempty"`
 }
 
 // ResourceInfo 扩展信息 map[{资源ID}]Info

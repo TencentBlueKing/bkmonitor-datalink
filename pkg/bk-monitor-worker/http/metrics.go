@@ -74,11 +74,11 @@ func addMetricMiddleware(svr *gin.Engine) {
 		startTime := time.Now()
 		c.Next()
 		status := c.Writer.Status()
-		method, reqPath := c.Request.Method, c.Request.URL.Path
+		method, reqPath := c.Request.Method, c.FullPath()
 		// NOTE: 20x 和 30x 都是成功场景，其它为失败场景
 		if status >= http.StatusOK && status < http.StatusBadRequest {
 			metrics.RequestApiTotal(method, reqPath, "success")
-			metrics.RequestApiCostTime(c.Request.Method, c.Request.URL.Path, startTime)
+			metrics.RequestApiCostTime(method, reqPath, startTime)
 		} else {
 			metrics.RequestApiTotal(method, reqPath, "failure")
 		}

@@ -29,7 +29,8 @@ type liveReserveCollector struct {
 func newLiveReserveCollector() *liveReserveCollector {
 	return &liveReserveCollector{
 		reserve: prometheus.NewDesc(prometheus.BuildFQName("", metricSubsystem, "live_query_reserve_seconds"),
-			"This process's measured post-query tail, pooled across its Query Groups: a read's deadline is its "+
+			"This process's measured post-query tail, pooled across its Query Groups - from a Slot's query returning, "+
+				"for a Slot read in slices its last slice returning, to the Slot returning: a read's deadline is its "+
 				"consumer deadline less this (or a group's own longer tail) instead of the frozen reserve, and a round "+
 				"is judged short of time against that deadline. Zero before enough Slots are measured, when the frozen "+
 				"reserve applies.", nil, nil),

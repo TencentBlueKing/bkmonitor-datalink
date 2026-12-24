@@ -92,10 +92,10 @@ type MaintainerOptions struct {
 type WorkerHealthMaintainer struct {
 	ctx context.Context
 
-	id          string
-	queues      []string
-	config      MaintainerOptions
-	redisClient redis.UniversalClient
+	id            string
+	heartbeatKeys []string
+	config        MaintainerOptions
+	redisClient   redis.UniversalClient
 }
 
 type WorkerInfo struct {
@@ -113,8 +113,7 @@ func (w *WorkerHealthMaintainer) Start() {
 		select {
 		case <-ticker.C:
 			data, _ := jsonx.Marshal(fixInfo)
-			for _, queueName := range w.queues {
-				workerKey := common.WorkerKey(queueName, w.id)
+			for _, workerKey := range w.heartbeatKeys {
 				w.redisClient.Set(w.ctx, workerKey, data, w.config.infoTtl)
 			}
 		case <-w.ctx.Done():
@@ -133,13 +132,29 @@ func NewWorkerHealthMaintainer(ctx context.Context, queues []string) (*WorkerHea
 
 	broker := rdb.GetRDB()
 
+	id := commonUtils.GenerateProcessorId()
 	return &WorkerHealthMaintainer{
-		id:          commonUtils.GenerateProcessorId(),
-		ctx:         ctx,
-		config:      options,
-		redisClient: broker.Client(),
-		queues:      queues,
+		id:            id,
+		ctx:           ctx,
+		config:        options,
+		redisClient:   broker.Client(),
+		heartbeatKeys: workerHeartbeatKeys(id, queues, config.FTAClean.Enabled),
 	}, nil
+}
+
+func workerHeartbeatKeys(id string, queues []string, ftaEnabled bool) []string {
+	keys := make([]string, 0, len(queues))
+	for _, queue := range queues {
+		key := common.WorkerKey(queue, id)
+		if queue == common.FTACleanQueue {
+			if !ftaEnabled {
+				continue
+			}
+			key = common.FTACleanScope + key
+		}
+		keys = append(keys, key)
+	}
+	return keys
 }
 
 type WorkerTaskMaintainer struct {

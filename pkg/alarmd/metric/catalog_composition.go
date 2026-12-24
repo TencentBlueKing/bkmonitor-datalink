@@ -34,6 +34,7 @@ type catalogCompositionCollector struct {
 	plans             *prometheus.Desc
 	objects           *prometheus.Desc
 	withheld          *prometheus.Desc
+	noted             *prometheus.Desc
 	noDataPlans       *prometheus.Desc
 	plansByWireFormat *prometheus.Desc
 	inertPlans        *prometheus.Desc
@@ -74,8 +75,9 @@ func newCatalogCompositionCollector() *catalogCompositionCollector {
 				"Plans; the rest did not, and the object page says which strategies. Reported by the "+
 				"leader only.", "disposition"),
 		withheld: descriptor("catalog_withheld_objects",
-			"Source objects the Catalog the leader last built did not turn into a Plan, by what happened "+
-				"to them and why. The disposition alone cannot be acted on: a CONFIG_REJECTED strategy has "+
+			"Source objects the Catalog the leader last built did not run, by what happened to them and "+
+				"why: every disposition but ACCEPTED and CONFIG_NOTED, whose objects run and are in "+
+				"catalog_noted_objects. The disposition alone cannot be acted on: a CONFIG_REJECTED strategy has "+
 				"stopped detecting, a STALE_CONFIG one is still running its last good Plan, and the reason "+
 				"names the configuration that caused either. The reason is the control plane's own word, "+
 				"carried as written -- a reason added at its site appears here under its name the first "+
@@ -85,10 +87,20 @@ func newCatalogCompositionCollector() *catalogCompositionCollector {
 				"at zero regardless, because their zero is a claim somebody acts on and a claim that "+
 				"reads the same as 'this build does not produce that reason' is not one. Every pair "+
 				"reading zero is the expected state and is also what 'nothing was computed' looks like, "+
-				"so read it against catalog_objects: these pairs partition every object that is not "+
-				"ACCEPTED, the same pass produces both, and a zero that adds up against that sum is a "+
-				"zero that was computed. "+
+				"so read it against catalog_objects: these pairs partition every object that is neither "+
+				"ACCEPTED nor CONFIG_NOTED, the same pass produces both, and a zero that adds up against "+
+				"that sum is a zero that was computed. "+
 				"Reported by the leader only.", "disposition", "reason"),
+		noted: descriptor("catalog_noted_objects",
+			"Source objects the Catalog the leader last built runs with a note on their configuration "+
+				"(CONFIG_NOTED), by reason: a part read otherwise than written, the way the platform's own "+
+				"reader reads it, or one that runs as written and cannot do what it appears to, a REAL_TIME "+
+				"item polled rather than read in process among them. These objects are Plans and detect; "+
+				"they are not in catalog_withheld_objects, which counts what did not run. The reason is the "+
+				"control plane's own word, as there. Most reasons are absent from a scrape that had no "+
+				"objects under them; a few are published at zero regardless, because their zero is a claim "+
+				"somebody acts on. Summed, these equal catalog_objects{disposition=\"CONFIG_NOTED\"}. "+
+				"Reported by the leader only.", "reason"),
 		noDataPlans: descriptor("catalog_no_data_plans",
 			"Plans in the Catalog the leader last built that detect no-data, by where their expected set "+
 				"comes from: the target's hosts, the groups the item has seen, or the item as a whole. "+
@@ -167,6 +179,7 @@ func (c *catalogCompositionCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.plans
 	ch <- c.objects
 	ch <- c.withheld
+	ch <- c.noted
 	ch <- c.noDataPlans
 	ch <- c.plansByWireFormat
 	ch <- c.inertPlans
@@ -201,6 +214,9 @@ func (c *catalogCompositionCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(
 			c.withheld, prometheus.GaugeValue, float64(count), string(key.Disposition), key.Reason,
 		)
+	}
+	for reason, count := range composition.Noted {
+		ch <- prometheus.MustNewConstMetric(c.noted, prometheus.GaugeValue, float64(count), reason)
 	}
 	for source, count := range composition.NoDataPlans {
 		ch <- prometheus.MustNewConstMetric(c.noDataPlans, prometheus.GaugeValue, float64(count), string(source))

@@ -26,6 +26,7 @@ type Client struct {
 
 // New cmdb client
 func New(configProvider define.ClientConfigProvider, opts ...define.BkApiClientOption) (*Client, error) {
+	opts = append(opts, bkapi.OptTransport(sharedTransport()))
 	client, err := bkapi.NewBkApiClient("cmdb", configProvider, opts...)
 	if err != nil {
 		return nil, err

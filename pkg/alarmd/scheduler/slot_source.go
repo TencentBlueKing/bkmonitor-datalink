@@ -196,6 +196,16 @@ type ScheduleProgressReader interface {
 	LoadProgress(context.Context, execution.ProgressIdentity) (execution.ProgressLoadResult, error)
 }
 
+// OwnerProgressReader is the optional read a Progress reader may offer the
+// Query Group's owner: the record as the owner last read or wrote it under
+// the fence it holds, instead of the key read again each round
+// (progress.Store.LoadProgressFor). A reader without it is read with
+// LoadProgress every round, which is the behaviour before the owner's record
+// existed.
+type OwnerProgressReader interface {
+	LoadProgressFor(context.Context, execution.ProgressIdentity, execution.OwnerFence) (execution.ProgressLoadResult, error)
+}
+
 // PrunedCursorAdvancer is the optional write side a Progress reader may
 // offer: moving a cursor that points into a pruned part of the timeline to
 // the earliest retained Slot. A reader without it leaves such a cursor
@@ -247,8 +257,10 @@ type ProductionSlotSource struct {
 	readinessDiverted atomic.Int64
 }
 
-// QueryLatency answers how long a Query Group's query has taken here, and
-// false when this process has no reading for it.
+// QueryLatency answers how long a Query Group's query has taken, and false
+// when there is no reading of it. The group's own (WithQueryLatency) answers
+// true also with zero: the group was measured here, and its readings have
+// all aged (lookback QueryDuration).
 type QueryLatency func(execution.QueryGroupIdentity) (time.Duration, bool)
 
 // WithQueryLatency lets the source judge whether a round taken over with
@@ -391,6 +403,89 @@ func (source *ProductionSlotSource) peekSlotReadHoldMillis(schedule execution.Fr
 	return source.readHoldMillis(nil, slot), nil
 }
 
+// PeekNextSlot is the Slot the Query Group's Runner runs next as its Progress stands, asked without running it: its
+// Progress' next Slot, or - no Progress yet, a group new to the catalog - the first Slot its schedule holds, from its
+// initial frozen schedule on through any segment holding none, as the Runner's first round takes it. A realtime group
+// is held from it (016 B6). A schedule retired before its first Slot has none. Nothing is written.
+func (source *ProductionSlotSource) PeekNextSlot(ctx context.Context) (execution.EvaluationTime, error) {
+	identity := execution.ProgressIdentity{QueryGroup: source.queryGroup}
+	load, err := source.progress.LoadProgress(ctx, identity)
+	if err != nil {
+		return 0, err
+	}
+	if err := load.Validate(identity); err != nil {
+		return 0, err
+	}
+	if load.Status != execution.ProgressMissing {
+		return load.Progress.NextSlot, nil
+	}
+	schedule, err := source.catalog.ReadInitialFrozenSchedule(ctx, source.queryGroup)
+	if err != nil {
+		return 0, err
+	}
+	_, next, retired, err := source.firstAvailableSchedule(ctx, schedule)
+	if err != nil {
+		return 0, err
+	}
+	if retired {
+		return 0, ErrProgressOffSchedule
+	}
+	return next, nil
+}
+
+// PeekSlotContract is the contract the Slot at at would be frozen with now, asked without freezing it: the Slot's
+// schedule and due Plans as its Runner reads them, its read hold peeked (peekSlotReadHoldMillis), and the contract
+// the catalog seals from them - what a realtime group is held by ahead of its next Slot, and an early point judged by
+// ahead of its own (016 B5, B6). Nothing is written: SlotReadHold would write the hold as in force from at, and the
+// Slots before it could no longer be written. A Slot its schedule does not hold has none. A Slot already begun and
+// left unfinished is frozen again with the hold it began under (readHoldMillis), which a peek does not read: the Slot
+// is past being peeked for, its period closing.
+func (source *ProductionSlotSource) PeekSlotContract(ctx context.Context, at execution.EvaluationTime) (execution.FrozenExecutionContractRef, error) {
+	if source == nil || at <= 0 {
+		return execution.FrozenExecutionContractRef{}, errors.New("alarmd scheduler: a peek is of one Slot of its Query Group")
+	}
+	schedule, err := source.catalog.ReadFrozenSchedule(ctx, source.queryGroup, at)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	if err := source.validateSchedule(schedule, at); err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	duePlans := schedule.DuePlanRefs(at)
+	if len(duePlans) == 0 {
+		return execution.FrozenExecutionContractRef{}, ErrProgressOffSchedule
+	}
+	hold, err := source.peekSlotReadHoldMillis(schedule, at)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	if hold < 0 || hold > execution.MaxReadHoldMillis {
+		return execution.FrozenExecutionContractRef{}, ErrSlotContractDrift
+	}
+	request := execution.FreezeSlotContractRequest{
+		QueryGroup: source.queryGroup, ScheduleRevision: schedule.Segment.ScheduleRevision,
+		ScheduleSegmentStart: schedule.Segment.Start, EvaluationTime: at, DuePlans: duePlans, ReadHoldMillis: hold,
+	}
+	// Sealed as a peek is, observing no freeze: a freeze reports the frozen Plan generation stage once a Slot, and
+	// every realtime group's peeks would be read as Slots frozen. A catalog without that seal peeks none.
+	peeker, seals := source.catalog.(ContractPeeker)
+	if !seals {
+		return execution.FrozenExecutionContractRef{}, errors.New("alarmd scheduler: the catalog seals no Slot contract without observing a freeze")
+	}
+	fact, err := peeker.PeekSlotContractFact(ctx, request)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	if err := fact.Validate(request); err != nil {
+		return execution.FrozenExecutionContractRef{}, fmt.Errorf("%w: %v", ErrSlotContractDrift, err)
+	}
+	if fact.Contract.SnapshotRevision != schedule.Segment.Publication.SnapshotRevision ||
+		fact.Contract.QueryRevision != schedule.Segment.QueryRevision {
+		return execution.FrozenExecutionContractRef{}, ErrSlotContractDrift
+	}
+	return fact.Contract, nil
+}
+
 // WithTakeoverClock lets the source tell a Slot due before this process took
 // its Query Group over -- replayed within the replay age -- from one the
 // Query Group fell behind on while held here, which the distance rule gives
@@ -508,7 +603,7 @@ func NewProductionSlotSource(
 func (source *ProductionSlotSource) Next(
 	ctx context.Context,
 	queryGroup execution.QueryGroupIdentity,
-) (_ FrozenSlot, _ bool, _ SlotDueFacts, nextErr error) {
+) (frozen FrozenSlot, _ bool, _ SlotDueFacts, nextErr error) {
 	// A timeline whose bytes do not decode blocks the source by that name
 	// whichever read met it first. Navigation already said so; the
 	// retirement check before it, the first Segment's read and the recovery
@@ -545,7 +640,7 @@ func (source *ProductionSlotSource) Next(
 	source.takeovers.Anchor(queryGroup, initialFence, at)
 	decision = "progress_load"
 	identity := execution.ProgressIdentity{QueryGroup: source.queryGroup}
-	load, err := source.progress.LoadProgress(ctx, identity)
+	load, err := source.loadOwnedProgress(ctx, identity, initialFence)
 	if err != nil {
 		var deterministic interface{ DeterministicControlFact() }
 		if errors.As(err, &deterministic) {
@@ -556,6 +651,20 @@ func (source *ProductionSlotSource) Next(
 	if err := load.Validate(identity); err != nil {
 		return FrozenSlot{}, false, SlotDueFacts{}, err
 	}
+	// The Slot navigated from this read carries which of the group's Plans
+	// consumed their pieces' sources, as it said them, so the Slot reads no
+	// Progress of its own to know (016 B9 6.1). A skip on the way keeps them
+	// (progress.Store.SkipPrunedRange); a group without Progress consumed
+	// none.
+	consumed := &execution.PlansConsumed{Plans: []execution.PlanSourcesFrom{}}
+	if load.Progress != nil {
+		consumed.Plans = append(consumed.Plans, load.Progress.SourcesConsumed...)
+	}
+	defer func() {
+		if nextErr == nil {
+			frozen.SourcesConsumed = consumed
+		}
+	}()
 	if load.Progress != nil && load.Progress.UnfinishedRange != nil {
 		// A restored range is backlog by construction: its cursor is in the past,
 		// so it is due now and carries no bound. This is the structural reason the
@@ -664,9 +773,12 @@ func (source *ProductionSlotSource) Next(
 	// below can carry it out. An empty due Plan set has already returned, so a
 	// Slot that reaches this line always has an interval to report.
 	dueInterval := minimumAlignedInterval(schedule, nextSlot)
-	if notDueUntil := source.firstRoundSecond(schedule, nextSlot, dueInterval, load.Progress); at.Unix() < notDueUntil {
+	if dueAt := source.firstRoundAt(schedule, nextSlot, load.Progress); at.UnixMilli() < dueAt {
 		decision = "future_slot"
-		return FrozenSlot{}, false, SlotDueFacts{NotDueUntilUnix: notDueUntil, NextSlotUnix: int64(nextSlot), IntervalSeconds: dueInterval}, nil
+		// The second before the one the round is due in, so the walk reaches
+		// the Query Group ahead of it and the recovery queue starts it there.
+		return FrozenSlot{}, false, SlotDueFacts{NotDueUntilUnix: dueAt/1000 - 1, DueAtUnixMilli: dueAt,
+			NextSlotUnix: int64(nextSlot), IntervalSeconds: dueInterval}, nil
 	}
 	decision = "read_hold"
 	hold, err := source.slotReadHoldMillis(ctx, schedule, load.Progress, nextSlot, initialFence)
@@ -770,12 +882,22 @@ func (source *ProductionSlotSource) Next(
 		RecoveryUntilUnixMilli:         recoveryUntil,
 		KeepUntilUnixMilli:             keepUntil,
 		Dispatch: SlotDispatchContext{Operation: operation, OwnerFence: currentFence,
-			AssignmentGeneration: currentAssignment.AssignmentGeneration, ContentScope: declaredContentScope(schedule.Segment)},
+			AssignmentGeneration: currentAssignment.AssignmentGeneration, ContentScope: declaredContentScope(schedule.Segment),
+			SegmentSkip: currentAssignment.SegmentSkip, SegmentSkipNoData: currentAssignment.SegmentSkipNoData},
 		ExpectedNextSlot: nextSlot,
 		Recovery:         recovery,
 		FollowingSlot:    followingSlot(schedule, nextSlot),
 	}
-	if load.Progress != nil && load.Progress.NextSlot == nextSlot && load.Progress.UnfinishedSlot == nil &&
+	if queryCooldownHeld(ctx) && at.UnixMilli() < recoveryUntil {
+		// While the pool holds the Query Group and before the Slot's recovery
+		// bound, a Slot past its distance (or its wait) is the hold's to keep,
+		// not to give up: no range is built - built here, one step a grid
+		// point, the Runner let each go - and no gate refusal is reported, the
+		// pool and the COOLING schedule already saying why the group is behind.
+		// The Runner holds the Slot (heldPastDistance); when the cooldown ends
+		// the hold is over and the range below closes the run at once. At the
+		// recovery bound the range's age branch is built as before.
+	} else if load.Progress != nil && load.Progress.NextSlot == nextSlot && load.Progress.UnfinishedSlot == nil &&
 		ctx.Value(rangeFlightContextKey{}) == queryGroup && recovery.Disposition == ReplayExpired {
 		outcome := refusedRange(observability.RangeGateApplied)
 		if rangeSlot, refusal, rangeErr := source.buildExpiredRange(ctx, slot, schedule, at); rangeErr != nil {
@@ -926,13 +1048,19 @@ func followingSlot(schedule execution.FrozenQueryGroupSchedule, at execution.Eva
 
 // ShortPeriodCohortForInterval names the cohort of an evaluation interval as
 // the dispatcher labels its queue decisions: the three short cohorts by
-// name, "other" for any other interval, "unknown" for none.
+// name, "60s" for one minute, "other" for any other interval, "unknown" for
+// none. One minute has a cohort of its own because the single-strategy
+// limit is judged on it, and folded into other it could not be read apart
+// from the longer periods.
 func ShortPeriodCohortForInterval(interval int64) string {
 	if interval <= 0 {
 		return "unknown"
 	}
 	if cohort := shortPeriodCohortForInterval(interval); cohort != "" {
 		return cohort
+	}
+	if interval == 60 {
+		return "60s"
 	}
 	return "other"
 }
@@ -991,7 +1119,8 @@ func (source *ProductionSlotSource) slotFromProjection(
 		// and replays declare nothing (declaredContentScope).
 		Dispatch: SlotDispatchContext{Operation: operation, OwnerFence: currentFence,
 			AssignmentGeneration: currentAssignment.AssignmentGeneration,
-			ContentScope:         source.projectionContentScope(ctx, projection)},
+			ContentScope:         source.projectionContentScope(ctx, projection), SegmentSkip: currentAssignment.SegmentSkip,
+			SegmentSkipNoData: currentAssignment.SegmentSkipNoData},
 		ExpectedNextSlot: projection.Contract.Slot.EvaluationTime, Recovery: recovery,
 		ShortPeriodCohort: source.cohortForSlot(ctx, projection.Contract.Slot.EvaluationTime),
 	}
@@ -1057,7 +1186,8 @@ func (source *ProductionSlotSource) snapshotUnavailableSlot(
 		RecoveryUntilUnixMilli:         recoveryUntil,
 		KeepUntilUnixMilli:             keepUntil,
 		Dispatch: SlotDispatchContext{Operation: operation, OwnerFence: currentFence,
-			AssignmentGeneration: currentAssignment.AssignmentGeneration, ContentScope: declaredContentScope(schedule.Segment)},
+			AssignmentGeneration: currentAssignment.AssignmentGeneration, ContentScope: declaredContentScope(schedule.Segment),
+			SegmentSkip: currentAssignment.SegmentSkip, SegmentSkipNoData: currentAssignment.SegmentSkipNoData},
 		ExpectedNextSlot: nextSlot,
 		Recovery:         recovery,
 		FollowingSlot:    followingSlot(schedule, nextSlot),
@@ -1162,7 +1292,7 @@ func (source *ProductionSlotSource) classifyRecoveryOf(
 			Distance:    1,
 			Age:         age,
 		}
-		aged = source.expiryDecided(aged, evaluationTime, at)
+		aged = pooledExpiry(ctx, source.expiryDecided(aged, evaluationTime, at))
 		source.observeReplayExpiry(ctx, evaluationTime, aged)
 		if beforeTakeover {
 			source.observeReplayTakeover(ctx, evaluationTime, observability.ReplayTakeoverAgeExceeded, age, at.Sub(takenOver))
@@ -1191,16 +1321,24 @@ func (source *ProductionSlotSource) classifyRecoveryOf(
 	if err != nil {
 		return "", SlotRecoveryFacts{}, err
 	}
+	// An expiry the pool's hold keeps is decided and not reported: the Runner
+	// holds the Slot rather than giving it up, and it is reported once, when
+	// it is (heldPastDistance). Reported every time it was decided, a held
+	// Slot counted an expiry a grid point.
 	if expired {
-		facts = source.expiryDecided(facts, evaluationTime, at)
-		source.observeReplayExpiry(ctx, evaluationTime, facts)
+		facts = pooledExpiry(ctx, source.expiryDecided(facts, evaluationTime, at))
+		if !queryCooldownHeld(ctx) {
+			source.observeReplayExpiry(ctx, evaluationTime, facts)
+		}
 		return execution.OperationNormal, facts, nil
 	}
 	if distance > source.recovery.MaxReplaySlots {
 		facts.Disposition = ReplayExpired
 		facts.Reason = ReplayExpiredByDistance
-		facts = source.expiryDecided(facts, evaluationTime, at)
-		source.observeReplayExpiry(ctx, evaluationTime, facts)
+		facts = pooledExpiry(ctx, source.expiryDecided(facts, evaluationTime, at))
+		if !queryCooldownHeld(ctx) {
+			source.observeReplayExpiry(ctx, evaluationTime, facts)
+		}
 		return execution.OperationNormal, facts, nil
 	}
 	return execution.OperationReplay, facts, nil
@@ -1247,7 +1385,7 @@ func (source *ProductionSlotSource) observeReplayExpiry(
 			// given up on for distance says nothing about how it got that far
 			// behind, and the four Query Groups that did this for hours were
 			// being held every round by something this line never named.
-			HeldBy: HeldByFromContext(ctx),
+			HeldBy: expiryHeldBy(ctx),
 		},
 	})
 }
@@ -1276,9 +1414,12 @@ func (source *ProductionSlotSource) observeReplayExpiry(
 // What "cannot finish" means is the group's own query duration where this
 // process has read it; where it has not - every group just taken over - the
 // previous owner's reading, as the group's read-hold record keeps it; and
-// TakeoverDivertFloor otherwise. A group that never completes a first read in
-// time never gets a reading, and stays on the fallback, as does a group whose
-// record keeps no reading (a group never measured keeps no record). A round with more
+// TakeoverDivertFloor otherwise. A group none of whose first reads completes
+// whole within a normal round's budget - its normal rounds cut at their
+// deadline, and any replay short of time slower than that budget timing
+// nothing (lookback timedRead) - never gets a reading, and stays on the
+// fallback, as does a group whose record keeps no reading (a group never
+// measured keeps no record). A round with more
 // budget left than that runs as a normal round, as any round does. A round
 // due before the takeover is reported as a takeover diverted
 // (ReplayTakeoverFacts), any other as readiness_late (SlotDiversionFacts):
@@ -1333,9 +1474,15 @@ func (source *ProductionSlotSource) divertShortOfTime(
 // group is judged only by a reading. A reading is evidence and applies to any
 // group: the group's own first, then the previous owner's its read-hold
 // record keeps (InheritedQueryDuration), a measurement of the same query and
-// so a reading too. A group that never completes a first read in time never
-// gets a reading, and stays on the fallback, as does a group whose record
-// keeps no reading (a group never measured keeps no record).
+// so a reading too. A group none of whose first reads completes whole within
+// a normal round's budget - a normal round's cut at its deadline, a replay
+// short of time's slower than that budget (lookback timedRead) - never gets a
+// reading, and stays on the fallback, as does a group whose record keeps no
+// reading (a group never measured keeps no record). The inherited reading
+// stands in only until the group is measured here: once it is, a group whose
+// own readings have all aged - every round of it diverted and none of its
+// replays timed, or cut - is on the fallback too, not on a reading older
+// than its own, which would divert it again.
 //
 // The inherited reading is asked only when there is no own one, and outside
 // every lock of the source's: the read-hold controller takes the group's own
@@ -1352,11 +1499,13 @@ func (source *ProductionSlotSource) divertBound(evaluationTime execution.Evaluat
 }
 
 // queryReading is how long the group's query takes by the first reading
-// there is - its own here, then its previous owner's - and which it was.
+// there is - its own here, then its previous owner's while it has none here
+// - and which it was. A group measured here whose readings have aged has
+// none.
 func (source *ProductionSlotSource) queryReading() (time.Duration, string, bool) {
 	if source.queryLatency != nil {
-		if observed, ok := source.queryLatency(source.queryGroup); ok {
-			return observed, observability.TakeoverFloorObserved, true
+		if observed, measured := source.queryLatency(source.queryGroup); measured {
+			return observed, observability.TakeoverFloorObserved, observed > 0
 		}
 	}
 	if source.inheritedLatency != nil {
@@ -1505,18 +1654,13 @@ func (source *ProductionSlotSource) slotReadAtUnixMilli(evaluationTime execution
 		Add(execution.ReadWaitWithinQueryBudget(source.queryGroup, queryBudget, source.settlingWait)).UnixMilli() + hold
 }
 
-// firstRoundMinimumInterval is the shortest evaluation interval whose first
-// round waits for its read. A round waiting for the second and the tick reads up
-// to two seconds after the data is ready. A minute's Slot has more than thirty
-// left after its read and can spare them. A shorter one reads close to its
-// deadline, or past it, and is run at its grid point as it always was.
-const firstRoundMinimumInterval = 60
-
-// firstRoundSecond is the second before which a round of this Slot has nothing
-// to do. The grid point used to be, and a Slot run there froze, fenced and wrote
-// its projection, all to be told by access to come back when its data had landed,
-// and then did it again: six round trips and some forty commands, for most of the
-// Slots of a deployment. Now the first round is the read.
+// firstRoundAt is the instant, in Unix milliseconds, before which a round of this
+// Slot has nothing to do: its read, whatever its period. The grid point used to be
+// that instant, and a Slot
+// run there froze, fenced and wrote its projection, all to be told by access to
+// come back when its data had landed, and then did it again: six round trips and
+// some forty commands, for most of the Slots of a deployment. Now the first round
+// is the read.
 //
 // It leaves the read hold out. A held Slot's first round is still turned away by
 // access, by name: the hold is frozen in that round, and the few it would save do
@@ -1526,27 +1670,46 @@ const firstRoundMinimumInterval = 60
 // the grid point. It now reads with the primary, and the wait in place it used to
 // spend inside its execution goes away.
 //
-// The grid point stands for a Slot already begun, whose round is a recovery, and for
-// a schedule whose deadline cannot be derived, which the round goes on to name. A
-// source that was not told the settling wait reads at the grid point by the same sum.
-func (source *ProductionSlotSource) firstRoundSecond(
+// A period under a minute kept its grid point while a round waiting for its read
+// started on the tick after the whole second the read fell in, up to two seconds
+// late, which a short window could not spare. Its grid-point round was turned
+// away by access and let in again at the read by the recovery queue's timer: a
+// freeze and a turn-away every round, for the periods that run most often. With
+// the round started at the instant it is due at, it waits for its read as a
+// minute's does. A ten-second period reads at most sixteen seconds past its grid
+// point, ten to settle and up to six of its phase, against a query deadline at
+// twenty-five, and keeps nine seconds after its read.
+//
+// The grid point stands for a Slot already begun, whose round is a recovery; for
+// a schedule whose deadline cannot be derived, which the round goes on to name;
+// and for a read at or past its query deadline - a period too short for the
+// settling wait and the reserve - whose round at the grid point is bound
+// unavailable, as it was. A source that was not told the settling wait reads at
+// the grid point by the same sum. Either way the instant is named, and the round
+// is started at it the same way.
+//
+// The instant is not rounded: the round is judged by the millisecond it is due
+// at. The bound the due index is given is the second before the one that instant
+// falls in, earlier than the instant, so the index never holds back a Query Group
+// the source would answer due, and a dispatch it predicts due is not read as an
+// overshoot.
+func (source *ProductionSlotSource) firstRoundAt(
 	schedule execution.FrozenQueryGroupSchedule,
 	slot execution.EvaluationTime,
-	interval int64,
 	progress *execution.ScheduleProgress,
 ) int64 {
-	first := int64(slot)
-	if interval < firstRoundMinimumInterval ||
-		(progress != nil && progress.UnfinishedSlot != nil && progress.UnfinishedSlot.Contract.Slot.EvaluationTime == slot) {
+	first := int64(slot) * 1000
+	if progress != nil && progress.UnfinishedSlot != nil && progress.UnfinishedSlot.Contract.Slot.EvaluationTime == slot {
 		return first
 	}
 	deadline, err := source.scheduleQueryDeadline(schedule, slot)
 	if err != nil {
 		return first
 	}
-	// Up to the second, as the due index compares: the bound stays the second the
-	// source first answers due, so a dispatch inside it is not read as an overshoot.
-	return (source.slotReadAtUnixMilli(slot, deadline, 0) + 999) / 1000
+	if read := source.slotReadAtUnixMilli(slot, deadline, 0); read < deadline {
+		return read
+	}
+	return first
 }
 
 // replayDistanceBoundary is the grid point at which this Slot's replay
@@ -1743,6 +1906,20 @@ func (source *ProductionSlotSource) CloseRetiredReadHold(ctx context.Context) (b
 		counter.RetireCloseFailed(err)
 	}
 	return closed, err
+}
+
+// loadOwnedProgress is the round's read of the Query Group's Progress, under
+// the fence the round holds: from the owner's record when the reader keeps
+// one (OwnerProgressReader), from the key otherwise. Only the stored record
+// is kept there; the Slot the round runs is still navigated from it and the
+// timeline as it is now, so a timeline the Leader rewrote is run the next
+// round either way.
+func (source *ProductionSlotSource) loadOwnedProgress(ctx context.Context, identity execution.ProgressIdentity,
+	fence execution.OwnerFence) (execution.ProgressLoadResult, error) {
+	if owner, ok := source.progress.(OwnerProgressReader); ok {
+		return owner.LoadProgressFor(ctx, identity, fence)
+	}
+	return source.progress.LoadProgress(ctx, identity)
 }
 
 func (source *ProductionSlotSource) closeRetiredReadHold(ctx context.Context) (bool, error) {

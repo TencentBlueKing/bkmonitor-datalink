@@ -59,10 +59,22 @@ type Recorder struct {
 	capacityLoadBound bool
 	retainedMu        sync.Mutex
 	retainedBound     bool
-	resourceMu        sync.Mutex
-	resourceBound     bool
-	observations      observationMetrics
-	phaseTwo          phaseTwoMetrics
+	sliceMemoryMu     sync.Mutex
+	sliceMemoryBound  bool
+	// windowedSlotsMu guards windowedSlotsBound (BindWindowedSlots).
+	windowedSlotsMu    sync.Mutex
+	windowedSlotsBound bool
+	// segmentStore* guard the Plans' segments' binding (segment_store.go).
+	segmentStoreMu    sync.Mutex
+	segmentStoreBound bool
+	// computeCost* guard the owned Query Groups' compute cost binding
+	// (compute_cost.go).
+	computeCostMu    sync.Mutex
+	computeCostBound bool
+	resourceMu       sync.Mutex
+	resourceBound    bool
+	observations     observationMetrics
+	phaseTwo         phaseTwoMetrics
 }
 
 func NewRecorder(build BuildInfo) *Recorder {
@@ -96,6 +108,10 @@ func NewRecorder(build BuildInfo) *Recorder {
 		collectors.NewGoCollector(collectors.WithGoCollectorRuntimeMetrics(
 			collectors.GoRuntimeMetricsRule{Matcher: regexp.MustCompile(`^/cpu/classes/`)},
 			collectors.GoRuntimeMetricsRule{Matcher: regexp.MustCompile(`^/sched/latencies:seconds$`)},
+			// The memory limit and GC percent the process runs under, as the
+			// runtime holds them: set in the process from the container's
+			// limit (applyPhaseTwoGoRuntime), with no other reading of them.
+			collectors.GoRuntimeMetricsRule{Matcher: regexp.MustCompile(`^/gc/(gogc:percent|gomemlimit:bytes)$`)},
 		)),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		// Where the live heap comes from, by allocating function; see heap_sites.go.

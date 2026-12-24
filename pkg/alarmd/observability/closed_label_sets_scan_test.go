@@ -63,6 +63,7 @@ var labelSetFoldAllowed = map[string]string{
 	"level_outcome_reason|BACKEND_CAPABILITY_MISSING": "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|GAPPED":                     "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|REDIS_UNAVAILABLE":          "(c) folded by design: LevelOutcomeReasonLabel",
+	"level_outcome_reason|PIECE_SOURCE_UNSETTLED":     "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|STATE_BUDGET_EXCEEDED":      "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|STATE_CORRUPT":              "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|STATE_READ_DEADLINE":        "(c) folded by design: LevelOutcomeReasonLabel",
@@ -204,7 +205,8 @@ func closedLabelSets() []labelSet {
 		},
 		{
 			name: "readiness_basis", fields: []fieldSink{{"observability.ReadinessDeferralFacts", "Basis"}},
-			known: oneOf(ReadinessBasisSettleWait, ReadinessBasisReadHold, ReadinessBasisOther),
+			known: oneOf(ReadinessBasisSettleWait, ReadinessBasisReadHold, ReadinessBasisWatermark, ReadinessBasisRealtimeNotHeld,
+				ReadinessBasisRealtimeCrosscheck, ReadinessBasisOther),
 		},
 		{
 			name: "query_unavailable_attribution", fields: []fieldSink{{"observability.QueryUnavailableFacts", "Attribution"}},
@@ -637,8 +639,10 @@ type scanIndex struct {
 	functions map[string][]*scanFunc
 	methods   map[string][]*scanFunc
 	enclosing map[*ast.FuncDecl]*scanFunc
-	// fields is each struct type's field types, by type name.
+	// fields is each struct type's field types, by type name; embeds the
+	// types each embeds, whose fields it is read through (declaring).
 	fields map[string]map[string]string
+	embeds map[string][]string
 	// calls is every call in the module, by the name it calls.
 	calls map[string][]scanCall
 	// writes is every write of a struct field, by type and field.
@@ -675,6 +679,7 @@ func buildScanIndex(root string) (*scanIndex, error) {
 		methods:   map[string][]*scanFunc{},
 		enclosing: map[*ast.FuncDecl]*scanFunc{},
 		fields:    map[string]map[string]string{},
+		embeds:    map[string][]string{},
 		calls:     map[string][]scanCall{},
 		writes:    map[string][]scanWrite{},
 		locals:    map[*ast.FuncDecl]map[string]string{},
@@ -766,6 +771,7 @@ func (index *scanIndex) add(file *scanFile) {
 						if len(field.Names) == 0 {
 							embedded := qualifiedType(file, field.Type)
 							index.fields[owner][embedded[strings.LastIndex(embedded, ".")+1:]] = embedded
+							index.embeds[owner] = append(index.embeds[owner], embedded)
 						}
 					}
 				case *ast.ValueSpec:
@@ -867,6 +873,9 @@ func (index *scanIndex) indexWrites() {
 						typ := resolver.typeOf(scope, selector.X)
 						if typ == "" {
 							continue
+						}
+						if declaring := index.declaring(typ, selector.Sel.Name); declaring != "" {
+							typ = declaring
 						}
 						key := typ + "|" + selector.Sel.Name
 						index.writes[key] = append(index.writes[key], scanWrite{scope: scope, expr: node.Rhs[i]})
@@ -1786,6 +1795,9 @@ func (r *scanResolver) globalField(scope *scanScope, selector *ast.SelectorExpr,
 	if owner == "" {
 		return r.leaf(scope, selector)
 	}
+	if declaring := r.index.declaring(owner, selector.Sel.Name); declaring != "" {
+		owner = declaring
+	}
 	key := owner + "|" + selector.Sel.Name
 	if r.sinks[key] {
 		return nil
@@ -2153,7 +2165,27 @@ func (r *scanResolver) typeOf(scope *scanScope, expression ast.Expr) string {
 		if owner == "" {
 			return ""
 		}
+		if declaring := r.index.declaring(owner, typed.Sel.Name); declaring != "" {
+			owner = declaring
+		}
 		return r.index.fields[owner][typed.Sel.Name]
+	}
+	return ""
+}
+
+// declaring is the struct type that declares field as a field of owner: owner
+// itself, or a type it embeds, as Go promotes the embedded type's fields; empty
+// when neither does.
+func (index *scanIndex) declaring(owner, field string) string {
+	for depth, owners := 0, []string{owner}; depth < 4 && len(owners) > 0; depth++ {
+		var next []string
+		for _, candidate := range owners {
+			if _, declared := index.fields[candidate][field]; declared {
+				return candidate
+			}
+			next = append(next, index.embeds[candidate]...)
+		}
+		owners = next
 	}
 	return ""
 }
@@ -2257,7 +2289,7 @@ func (r *scanResolver) returns(scope *scanScope, call *ast.CallExpr, result, dep
 // that enumerates what its producer can return, or shown to be outside any
 // closed set. By kind:
 //
-//	B1 (19): a range variable or a slice or map element whose producers are other closed lists;
+//	B1 (20): a range variable or a slice or map element whose producers are other closed lists;
 //	B2 (10): a map key or composite key of an output aggregation;
 //	B3 (8): a call through an interface or a func value;
 //	B4 (5): a value decoded from the store;
@@ -2277,7 +2309,8 @@ var closedLabelSetUnresolved = map[string]string{
 	"level_outcome_reason|evaluation/evaluator.go|evaluateRecordWith|f.ReasonCode":                                                                                   "PENDING B6",
 	"level_outcome_reason|evaluation/evaluator.go|evaluateRecordWith|guarded":                                                                                        "PENDING B1",
 	"level_outcome_reason|execution/gap_scope_reason.go|RoundGuardReasonForLevel|reason":                                                                             "PENDING B1",
-	"level_outcome_reason|state/execution_v2_store.go|decodeRuntime|reason":                                                                                          "PENDING B4",
+	"level_outcome_reason|state/execution_v2_store.go|decodeRuntimeCovered|reason":                                                                                   "PENDING B4",
+	"level_outcome_reason|state/execution_v2_store.go|finishRuntimeCovered|reason":                                                                                   "PENDING B4",
 	"level_outcome_reason|worker/resume_applied_series.go|resumedSeriesResult|guard.ReasonCode":                                                                      "PENDING B6",
 	"operation|cmd/alarmd/runtime_phase_two_production.go|AcquireQueryPermit|operation":                                                                              "PENDING B3",
 	"operation|scheduler/slot_source.go|classifyRecovery|source.classifyRecoveryOf(ctx, evaluationTime, deadline, nil, hold, at, fence)":                             "PENDING B3",
@@ -2287,6 +2320,7 @@ var closedLabelSetUnresolved = map[string]string{
 	"output_event_kind|worker/coordinator.go|writeEvents|dropped.EventKind":                                                                                          "PENDING B2",
 	"query_failure_code|access/uq/rejection.go|rejectionClass|strconv.Itoa(status)":                                                                                  "PENDING B5",
 	"query_failure_code|worker/stream_session.go|physicalFailureReason|execution.AttributeUnavailable(facts, execution.ReasonCode(contract.ReasonQueryUnavailable))": "PENDING B6",
+	"reason|access/source.go|readinessInvalidBindings|reason":                                                                                                        "PENDING B1",
 	"reason|cmd/alarmd/runtime_phase_two_production.go|Execute|result.CompletionCause.Reason":                                                                        "PENDING B6",
 	"reason|cmd/alarmd/runtime_phase_two_production.go|Execute|result.ReasonCode":                                                                                    "PENDING B6",
 	"reason|cmd/alarmd/slot_failure_reason.go|slotFailureReason|admission.QueryFailure()":                                                                            "PENDING B3",
@@ -2301,12 +2335,12 @@ var closedLabelSetUnresolved = map[string]string{
 	"reason|scheduler/query_cooldown.go|restoreQueryCooldown|record.Reason":                                                                                          "PENDING B4",
 	"reason|scheduler/slot_source.go|repairedLanding|repair.ReasonCode()":                                                                                            "PENDING B3",
 	"reason|state/execution_v2_no_data.go|applyOneNoData|reason":                                                                                                     "PENDING B4",
-	"reason|state/execution_v2_store.go|decodeRuntime|reason":                                                                                                        "PENDING B4",
+	"reason|state/execution_v2_store.go|decodeRuntimeCovered|reason":                                                                                                 "PENDING B4",
+	"reason|state/execution_v2_store.go|finishRuntimeCovered|reason":                                                                                                 "PENDING B4",
 	"reason|viewstream/client.go|reprobe|fmt.Sprintf(\"missing=%d probed=%t\", missing, probed)":                                                                     "PENDING B5",
 	"reason|viewstream/client.go|serveOnce|client.discovery.Leader(ctx)":                                                                                             "PENDING B3",
 	"reason|viewstream/client.go|session|body.Refusal.Reason":                                                                                                        "PENDING B5",
 	"reason|viewstream/server.go|admit|server.admission.Admit(ctx, hello.WorkerId, hello.StreamToken)":                                                               "PENDING B3",
-	"reason|worker/coordinator.go|Execute|begin.ReasonCode":                                                                                                          "PENDING B6",
 	"reason|worker/coordinator.go|Execute|finalization.ReasonCode":                                                                                                   "PENDING B6",
 	"reason|worker/coordinator.go|admitDuePlanActivations|result.ReasonCode":                                                                                         "PENDING B6",
 	"reason|worker/coordinator.go|admitPlan|result.ReasonCode":                                                                                                       "PENDING B6",
@@ -2326,7 +2360,8 @@ var closedLabelSetUnresolved = map[string]string{
 	"reason|worker/supplement.go|supplementAdmitted|result.ReasonCode":                                                                                               "PENDING B6",
 	"result|cmd/alarmd/runtime_phase_two_production.go|Execute|result.Result":                                                                                        "PENDING B6",
 	"state_admission_reason|worker/coordinator.go|firstStateAdmissionFailureReason|item.ReasonCode":                                                                  "PENDING B6",
-	"state_preflight_reason|state/execution_v2_store.go|decodeRuntime|reason":                                                                                        "PENDING B4",
+	"state_preflight_reason|state/execution_v2_store.go|decodeRuntimeCovered|reason":                                                                                 "PENDING B4",
+	"state_preflight_reason|state/execution_v2_store.go|finishRuntimeCovered|reason":                                                                                 "PENDING B4",
 	"wire_format|kafka/output_partial.go|partialRejection|formats[index]":                                                                                            "PENDING B2",
 	"wire_format|kafka/trigger_event_sink.go|WriteBatch|key.format":                                                                                                  "PENDING B2",
 	"wire_format|metric/phase_two.go|observe|format":                                                                                                                 "PENDING B2",

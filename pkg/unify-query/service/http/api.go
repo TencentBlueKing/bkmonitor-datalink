@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -25,6 +26,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/set"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/structured"
@@ -84,22 +86,22 @@ func HandlerFieldKeys(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-filed-keys")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	queryRef, err := infoParamsToQueryRef(ctx, params)
@@ -126,8 +128,8 @@ func HandlerFieldKeys(c *gin.Context) {
 				return
 			}
 
-			res, err := instance.QueryLabelValues(ctx, qry, labels.MetricName, qb.Start, qb.End)
-			if err != nil {
+			res, qErr := instance.QueryLabelValues(ctx, qry, labels.MetricName, qb.Start, qb.End)
+			if qErr != nil {
 				return
 			}
 			lbl.Add(res...)
@@ -166,22 +168,22 @@ func HandlerTagKeys(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-tag-keys")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	queryRef, err := infoParamsToQueryRef(ctx, params)
@@ -208,8 +210,8 @@ func HandlerTagKeys(c *gin.Context) {
 				return
 			}
 
-			res, err := instance.QueryLabelNames(ctx, qry, qb.Start, qb.End)
-			if err != nil {
+			res, qErr := instance.QueryLabelNames(ctx, qry, qb.Start, qb.End)
+			if qErr != nil {
 				return
 			}
 			lbl.Add(res...)
@@ -247,8 +249,7 @@ func HandlerTagValues(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-tag-values")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
@@ -258,15 +259,16 @@ func HandlerTagValues(c *gin.Context) {
 	params.Limit = effectiveLimit
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 	span.Set("effective-limit", effectiveLimit)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(paramsStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	queryRef, err := infoParamsToQueryRef(ctx, params)
@@ -355,22 +357,22 @@ func HandlerTimeSeries(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-time-series")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, ignoreTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	data := &InfoData{}
@@ -403,22 +405,22 @@ func HandlerSeries(c *gin.Context) {
 	ctx, span := trace.NewSpan(ctx, "handler-series")
 	defer span.End(&err)
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, rejectTsDBMap)
 	if err != nil {
 		resp.failed(ctx, err)
 		return
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsStr,
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	queryRef, err := infoParamsToQueryRef(ctx, params)
@@ -432,6 +434,7 @@ func HandlerSeries(c *gin.Context) {
 
 	var (
 		wg   sync.WaitGroup
+		mu   sync.Mutex
 		data = &SeriesData{
 			Measurement: "",
 			Keys:        make([]string, 0),
@@ -442,10 +445,16 @@ func HandlerSeries(c *gin.Context) {
 		seriesSet = set.New[string]()
 
 		paramsSet = set.New[string]()
+		// 指定 keys 时列固定为指定的 keys，最后去掉所有行都没有的列
+		presentSet = set.New[string]()
 	)
 
 	for _, k := range params.Keys {
 		paramsSet.Add(k)
+	}
+	if paramsSet.Size() > 0 {
+		data.Keys = paramsSet.ToArray()
+		sort.Strings(data.Keys)
 	}
 
 	qb := metadata.GetQueryParams(ctx)
@@ -456,7 +465,10 @@ func HandlerSeries(c *gin.Context) {
 			defer wg.Done()
 
 			seriesQuery := *qry
-			if params.Limit > 0 && len(data.Series) > params.Limit {
+			mu.Lock()
+			full := params.Limit > 0 && len(data.Series) > params.Limit
+			mu.Unlock()
+			if full {
 				return
 			}
 
@@ -470,11 +482,13 @@ func HandlerSeries(c *gin.Context) {
 				return
 			}
 
-			res, err := instance.QuerySeries(ctx, &seriesQuery, qb.Start, qb.End)
-			if err != nil {
+			res, qErr := instance.QuerySeries(ctx, &seriesQuery, qb.Start, qb.End)
+			if qErr != nil {
 				return
 			}
 
+			mu.Lock()
+			defer mu.Unlock()
 			for _, r := range res {
 				// 首先获取 series key，为了避免数据冲突，只获取一次
 				if keySet.Size() == 0 {
@@ -488,8 +502,10 @@ func HandlerSeries(c *gin.Context) {
 						}
 					}
 
-					data.Keys = keySet.ToArray()
-					sort.Strings(data.Keys)
+					if paramsSet.Size() == 0 {
+						data.Keys = keySet.ToArray()
+						sort.Strings(data.Keys)
+					}
 				}
 
 				var (
@@ -498,10 +514,13 @@ func HandlerSeries(c *gin.Context) {
 				)
 				for _, k := range data.Keys {
 					v, ok := r[k]
-					if !ok {
-						v = ""
+					if ok {
+						presentSet.Add(k)
 					}
 					series = append(series, v)
+					// 带长度前缀，避免 ["a", "bc"] 与 ["ab", "c"] 拼成同一个 key
+					buf.WriteString(strconv.Itoa(len(v)))
+					buf.WriteByte(':')
 					buf.WriteString(v)
 				}
 
@@ -515,9 +534,29 @@ func HandlerSeries(c *gin.Context) {
 	})
 
 	wg.Wait()
+	if paramsSet.Size() > 0 {
+		keep := make([]bool, len(data.Keys))
+		for i, k := range data.Keys {
+			keep[i] = presentSet.Existed(k)
+		}
+		data.Keys = filterByIndex(data.Keys, keep)
+		for i, series := range data.Series {
+			data.Series[i] = filterByIndex(series, keep)
+		}
+	}
 	data.TraceID = span.TraceID()
 
 	resp.success(ctx, data)
+}
+
+func filterByIndex(s []string, keep []bool) []string {
+	out := make([]string, 0, len(s))
+	for i, v := range s {
+		if keep[i] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // HandlerLabelValues
@@ -653,21 +692,21 @@ func HandlerFieldMap(c *gin.Context) {
 		}
 	}()
 
-	params := &Params{}
-	err = json.NewDecoder(c.Request.Body).Decode(params)
+	params, err := readInfoParams(ctx, c, allowTsDBMap)
 	if err != nil {
 		return
 	}
 
 	paramsStr, _ := json.Marshal(params)
+	paramsLogStr := log.Truncate(paramsStr)
 	span.Set("request-url", c.Request.URL.String())
 	span.Set("request-header", c.Request.Header)
-	span.Set("request-data", paramsStr)
+	span.Set("request-data", paramsLogStr)
 
 	metadata.NewMessage(
 		metadata.MsgQueryInfo,
 		"%s, header: %+v, data: %+v",
-		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), string(paramsStr),
+		c.Request.URL.String(), trace.RedactHeaders(c.Request.Header), paramsLogStr,
 	).Info(ctx)
 
 	queryRef, err := infoParamsToQueryRef(ctx, params)
@@ -706,6 +745,9 @@ func HandlerFieldMap(c *gin.Context) {
 			}
 
 			for k, v := range res {
+				if v.SearchOnly {
+					continue
+				}
 				lock.Lock()
 				if _, ok := dataMap[k]; !ok {
 					keys = append(keys, k)

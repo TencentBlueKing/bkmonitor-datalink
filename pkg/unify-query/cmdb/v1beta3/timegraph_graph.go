@@ -12,6 +12,7 @@ package v1beta3
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -552,7 +553,7 @@ func (q *TimeGraph) MakeQueryTsWithWindow(ctx context.Context, spaceUID string, 
 	}
 
 	sourcePrefix, targetPrefix := q.relationEndpointPrefixes(relation, source, target)
-	indexes, values := q.relationQueryFields(info, source, target, sourcePrefix, targetPrefix, relation.Category == string(RelationCategoryDynamic))
+	indexes, values, excludes := q.relationQueryFields(info, source, target, sourcePrefix, targetPrefix, relation.Category == string(RelationCategoryDynamic))
 	if len(indexes) == 0 {
 		return nil, fmt.Errorf("relation %s -> %s has no configured primary fields", source, target)
 	}
@@ -568,9 +569,12 @@ func (q *TimeGraph) MakeQueryTsWithWindow(ctx context.Context, spaceUID string, 
 				Operator:      structured.ConditionEqual,
 			})
 		} else {
+			// 未给值的主键字段要求非空，并排除该字段表示缺失的取值（多值不等于渲染成锚定的反向正则）。
+			notValues := []string{""}
+			notValues = append(notValues, excludes[index]...)
 			fieldList = append(fieldList, structured.ConditionField{
 				DimensionName: index,
-				Value:         []string{""},
+				Value:         notValues,
 				Operator:      structured.ConditionNotEqual,
 			})
 		}
@@ -622,9 +626,12 @@ func timeGraphQueryWindow(window time.Duration) structured.Window {
 	return structured.Window(prommodel.Duration(window).String())
 }
 
-func (q *TimeGraph) relationQueryFields(info cmdb.Matcher, source, target cmdb.Resource, sourcePrefix, targetPrefix string, dynamic bool) ([]string, map[string]string) {
+// relationQueryFields 返回关系查询的维度（排序）、给定的取值，以及各维度表示缺失的取值（按标签名，
+// 动态关系带 from_/to_ 前缀；两端是同一字段时取并集）。
+func (q *TimeGraph) relationQueryFields(info cmdb.Matcher, source, target cmdb.Resource, sourcePrefix, targetPrefix string, dynamic bool) ([]string, map[string]string, map[string][]string) {
 	fields := make(map[string]struct{})
 	values := make(map[string]string)
+	var excludes map[string][]string
 	addFields := func(resource cmdb.Resource, prefix string, allowBare bool) {
 		for _, field := range q.nodeBuilder.resourceIndexes(resource) {
 			label := field
@@ -639,6 +646,14 @@ func (q *TimeGraph) relationQueryFields(info cmdb.Matcher, source, target cmdb.R
 				}
 			}
 			fields[label] = struct{}{}
+			for _, value := range q.nodeBuilder.resourceExcludeValues(resource, field) {
+				if excludes == nil {
+					excludes = make(map[string][]string)
+				}
+				if !slices.Contains(excludes[label], value) {
+					excludes[label] = append(excludes[label], value)
+				}
+			}
 		}
 	}
 	addFields(source, sourcePrefix, true)
@@ -648,7 +663,7 @@ func (q *TimeGraph) relationQueryFields(info cmdb.Matcher, source, target cmdb.R
 		indexes = append(indexes, field)
 	}
 	sort.Strings(indexes)
-	return indexes, values
+	return indexes, values, excludes
 }
 
 // MakeResourceInfoQueryTs 构造资源 info 关系查询。与普通关系指标不同，结果

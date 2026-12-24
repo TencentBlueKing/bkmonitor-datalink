@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
@@ -25,6 +26,13 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/middleware"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/trace"
+)
+
+const (
+	// stopTrafficDelay 是停机后继续接收新连接的时间：实例从 Service 后端摘除要传播到各节点，这期间仍有新连接进来。
+	stopTrafficDelay = 5 * time.Second
+	// drainTimeout 是等待进行中请求的上限；与 stopTrafficDelay 之和须小于 Kubernetes 默认的 30 秒停机宽限期。
+	drainTimeout = 20 * time.Second
 )
 
 // Service
@@ -127,9 +135,28 @@ func newEngine() (engine *gin.Engine, public, private *gin.RouterGroup) {
 			SlowQueryThreshold: SlowQueryThreshold,
 		}),
 		middleware.JwtAuthMiddleware(JwtEnabled, JwtPublicKey, JwtBkAppCodeSpaces),
+		middleware.QueryFlags(),
 	)
 	private = engine.Group("/")
 	return engine, public, private
+}
+
+// Drain 在停机时先让请求走完：继续服务到流量切走，再停止接收新连接并等待进行中的请求。
+// 它须在取消根 context 之前调用，查询依赖的其他服务此时仍在运行。
+func (s *Service) Drain(ctx context.Context) {
+	if s.server == nil {
+		return
+	}
+	if err := drainServer(s.server, stopTrafficDelay, drainTimeout); err != nil {
+		log.Warnf(ctx, "http requests still running after drain: %s", err)
+	}
+}
+
+func drainServer(server *gohttp.Server, delay, timeout time.Duration) error {
+	time.Sleep(delay)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return server.Shutdown(ctx)
 }
 
 // Wait

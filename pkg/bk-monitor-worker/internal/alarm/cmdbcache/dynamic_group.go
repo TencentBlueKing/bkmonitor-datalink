@@ -18,6 +18,7 @@ import (
 	"github.com/mitchellh/mapstructure"
 	"github.com/pkg/errors"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api/cmdb"
@@ -95,7 +96,7 @@ func getDynamicGroupRelatedIds(ctx context.Context, bkTenantId string, bizID int
 		func(page int) define.Operation {
 			return cmdbApi.ExecuteDynamicGroup().SetContext(ctx).SetPathParams(map[string]string{"bk_biz_id": strconv.Itoa(bizID), "id": dynamicGroupID}).SetBody(map[string]any{"bk_biz_id": bizID, "id": dynamicGroupID, "fields": []string{field}, "page": map[string]any{"start": page * cmdbApiPageSize, "limit": cmdbApiPageSize, "sort": field}})
 		},
-		10,
+		cfg.CmdbPageConcurrent,
 	)
 	if err != nil {
 		return nil, err
@@ -145,7 +146,7 @@ func getDynamicGroupList(ctx context.Context, bkTenantId string, bizID int) (map
 		func(page int) define.Operation {
 			return cmdbApi.SearchDynamicGroup().SetContext(ctx).SetPathParams(map[string]string{"bk_biz_id": strconv.Itoa(bizID)}).SetBody(map[string]any{"bk_biz_id": bizID, "page": map[string]any{"start": page * cmdbApiPageSize, "limit": cmdbApiPageSize, "sort": "id"}})
 		},
-		10,
+		cfg.CmdbPageConcurrent,
 	)
 	if err != nil {
 		return nil, err

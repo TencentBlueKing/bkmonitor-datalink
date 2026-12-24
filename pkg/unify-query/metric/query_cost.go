@@ -118,6 +118,14 @@ var (
 		},
 		[]string{"query_type"},
 	)
+	queryGuardrailRejectTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "unify_query",
+			Name:      "query_guardrail_reject_total",
+			Help:      "Total number of queries rejected by query guardrails.",
+		},
+		[]string{"api", "source_type", "reason"},
+	)
 )
 
 // QueryCostProfileObserve records bounded-cardinality observations only. It
@@ -169,4 +177,18 @@ func QueryResultCapacityObserve(ctx context.Context, queryType string, points, c
 			float64(capacity)/float64(points),
 		)
 	}
+}
+
+func normalizeRequestSourceType(sourceType string) string {
+	switch sourceType {
+	case "username", "strategy", "backend":
+		return sourceType
+	default:
+		return "other"
+	}
+}
+
+// QueryGuardrailRejectInc 记录命中查询保护护栏被拒绝的次数。
+func QueryGuardrailRejectInc(ctx context.Context, api, sourceType, reason string) {
+	counterInc(ctx, queryGuardrailRejectTotal.WithLabelValues(api, normalizeRequestSourceType(sourceType), reason))
 }

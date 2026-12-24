@@ -35,7 +35,7 @@ func TestFrozenContractKeepsScheduleAsProvenance(t *testing.T) {
 func TestScheduleProgressUsesQueryGroupIdentity(t *testing.T) {
 	fields := fieldNames(reflect.TypeOf(execution.ScheduleProgress{}))
 	want := []string{"Identity", "NextSlot", "LastFullSlot", "LastCompletionKind", "CurrentOrRecentGap", "UnfinishedSlot", "UnfinishedRange", "LastCompletion",
-		"LastDataSlot", "EmptyRunSinceSlot"}
+		"LastDataSlot", "EmptyRunSinceSlot", "SourcesConsumed"}
 	if !reflect.DeepEqual(fields, want) {
 		t.Fatalf("ScheduleProgress fields = %v, want %v", fields, want)
 	}
@@ -43,7 +43,7 @@ func TestScheduleProgressUsesQueryGroupIdentity(t *testing.T) {
 
 func TestProgressContractsDoNotFreezeNextSlotAfterCompletion(t *testing.T) {
 	if got, want := fieldNames(reflect.TypeOf(execution.SlotExecutionRequest{})),
-		[]string{"ShortPeriodCohort", "Contract", "DuePlanTargets", "EarliestQueryDeadlineUnixMilli", "RecoveryUntilUnixMilli", "KeepUntilUnixMilli", "ReplayExpired", "ShareExceeded", "QueryCooldownHeld", "QueryCooldownProbe", "Operation", "AttemptNo", "OwnerFence", "ExpectedNextSlot", "ExpiredRange", "ContentScope", "Supplement"}; !reflect.DeepEqual(got, want) {
+		[]string{"ShortPeriodCohort", "Contract", "DuePlanTargets", "EarliestQueryDeadlineUnixMilli", "RecoveryUntilUnixMilli", "KeepUntilUnixMilli", "ReplayExpired", "ShareExceeded", "QueryCooldownHeld", "QueryCooldownProbe", "Operation", "ReplayDistance", "ReplayAgeMillis", "AttemptNo", "OwnerFence", "ExpectedNextSlot", "ExpiredRange", "ContentScope", "SegmentSkip", "SegmentSkipNoData", "Supplement", "SourcesConsumed"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("SlotExecutionRequest fields = %v, want %v", got, want)
 	}
 	if got, want := fieldNames(reflect.TypeOf(execution.ProgressCommitRequest{})),
@@ -106,7 +106,7 @@ func TestSlotExecutionRequestCarriesValidatedNonIdentityFrozenExecutionFacts(t *
 
 func TestQueryAttemptFactsStayOutsideBusinessIdentity(t *testing.T) {
 	if got, want := fieldNames(reflect.TypeOf(execution.QueryExecutionRequest{})),
-		[]string{"Contract", "Operation", "AttemptNo", "Slice"}; !reflect.DeepEqual(got, want) {
+		[]string{"Contract", "Operation", "AttemptNo", "ReplayDistance", "ReplayAgeMillis", "Slice", "FollowingRead"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("QueryExecutionRequest fields = %v, want %v", got, want)
 	}
 	if got, want := fieldNames(reflect.TypeOf(execution.SlotIdentity{})),

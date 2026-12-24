@@ -42,12 +42,12 @@ MQ delivery
 - `plugins.kac` 全局开启兼容存储和处置通知，覆盖普通来源、内置合并来源及各租户；
   `alarm_event` 沿用 KAC 原索引定义，一个 Alert 生命周期对应一条稳定文档。
   通用 Kafka V1 Hook 已移除，残留 `type: kafka` 声明忽略；全局 KAC 插件启用时跳过旧 KAC Kafka Hook。
-- MySQL 和 Elasticsearch 都只承诺单对象 CAS；跨对象步骤依赖稳定身份和幂等流水恢复。Cleaner 确认
+- Elasticsearch 仅承诺单对象 CAS；跨对象步骤依赖稳定身份和幂等流水恢复。Cleaner 确认
   原消息后不再扫描 Event 补发 Signal，因此 Redis Mailbox 必须依靠自身持久化和复制保证已确认数据。
 - Elasticsearch Event create 使用 `refresh=false`；Cleaner 在主分片确认后入 Mailbox，Lifecycle 和重复
   Event 核对通过 realtime GET 读取，不依赖 `_search` 可见性。
 - Elasticsearch Lifecycle 使用共享 Redis Recent Alert 缓存跨越可配置的 search refresh 窗口；Alert create/CAS
-  使用 `refresh=false`，缓存写入失败时 Event 保留在 Mailbox 重试。MySQL 不启用该缓存。
+  使用 `refresh=false`，缓存写入失败时 Event 保留在 Mailbox 重试。
 - Elasticsearch 使用控制面进程内三个独立任务分别执行 Schema 与 Active 资源对账、时间桶维护和 Alert 归档：
   Event 按 received_at，AlertHistory 与 AlertLog 按 Alert 创建锚点分桶；终态 Alert 由有界 Worker 连续批量从
   Active 热索引幂等归档到 History，积压期间批次之间不等待固定周期。

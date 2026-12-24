@@ -27,6 +27,11 @@ type response struct {
 }
 
 func (r *response) failed(ctx context.Context, err error) {
+	// 每个失败请求都留下可定位的一笔，放在任何提前返回之前：span 上的有界分类，加一行 [query_failed]。
+	status, class := metadata.FailureStatus(err), metadata.FailureClass(err)
+	trace.SpanFromContext(ctx).Set("error.class", class)
+	logQueryFailed(ctx, r.c, status, class)
+
 	metadata.RecordRequestFailure(ctx, err)
 	user := metadata.GetUser(ctx)
 	metric.APIRequestInc(ctx, r.c.Request.URL.Path, metric.StatusFailed, user.SpaceUID, user.Source)
@@ -36,10 +41,14 @@ func (r *response) failed(ctx context.Context, err error) {
 		return
 	}
 
-	r.c.JSON(metadata.FailureStatus(err), ErrResponse{
+	errResp := ErrResponse{
 		TraceID: trace.TraceIDFromContext(ctx),
 		Err:     err.Error(),
-	})
+	}
+	if limitErr, ok := metadata.IsQueryLimitError(err); ok {
+		errResp.Code = limitErr.Code
+	}
+	r.c.JSON(status, errResp)
 }
 
 func (r *response) success(ctx context.Context, data any) {
@@ -97,5 +106,6 @@ type DataResponse struct {
 
 type ErrResponse struct {
 	TraceID string `json:"trace_id,omitempty"`
+	Code    string `json:"code,omitempty"`
 	Err     string `json:"error"`
 }

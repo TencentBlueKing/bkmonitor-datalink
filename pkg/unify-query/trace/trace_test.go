@@ -118,3 +118,46 @@ func TestDiagnosticHeadersPreserveValuesAndOwnTheirCopies(t *testing.T) {
 	require.Equal(t, "diagnostic", redactHeaders("diagnostic"))
 	require.Nil(t, redactHeaders(nil))
 }
+
+// X-Alarmd-Strategy keeps its value in traces and logs only when it is the strategy list alarmd writes:
+// digits and commas, optionally ending with +N, at most 256 bytes. Anything else shows as [INVALID].
+func TestAlarmdStrategyHeaderKeepsOnlyStrategyLists(t *testing.T) {
+	longest := strings.Repeat("9", maxAlarmdStrategyBytes)
+	for _, value := range []string{"4101", "4101,4102", "4101,4102,+2", "+3", longest} {
+		require.Equal(t, value, AlarmdStrategy(value), value)
+	}
+	for _, value := range []string{
+		"", "+", ",", "4101,", ",4101", "4101,,4102", "4101,+2,4102", "4101,+2,+3", "+2,4101",
+		"-1", "4101 ", " 4101", "4101;drop", "4101\n4102", "abc", "4101,x", "０１", longest + "9",
+		strings.Repeat("1,", 128) + "1",
+	} {
+		require.Equal(t, InvalidHeaderValue, AlarmdStrategy(value), "%q", value)
+	}
+
+	headers := http.Header{
+		"X-Alarmd-Strategy": {"4101,4102,+2", "4101;drop"},
+		"Authorization":     {"Bearer private"},
+		"Cookie":            {"session=private"},
+	}
+	redacted := RedactHeaders(headers)
+	require.Equal(t, []string{"4101,4102,+2", InvalidHeaderValue}, redacted["X-Alarmd-Strategy"])
+	require.Equal(t, []string{"[REDACTED]"}, redacted["Authorization"])
+	require.Equal(t, []string{"[REDACTED]"}, redacted["Cookie"])
+	require.Equal(t, "4101;drop", headers["X-Alarmd-Strategy"][1], "caller headers must remain unchanged")
+
+	flat := redactHeaders(map[string]string{"x-alarmd-strategy": strings.Repeat("1", maxAlarmdStrategyBytes+1), "Authorization": "private"}).(map[string]string)
+	require.Equal(t, InvalidHeaderValue, flat["x-alarmd-strategy"])
+	require.Equal(t, "[REDACTED]", flat["Authorization"])
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer func() { require.NoError(t, provider.Shutdown(context.Background())) }()
+	_, rawSpan := provider.Tracer("test").Start(context.Background(), "request")
+	(&Span{span: rawSpan}).Set("request-header", headers)
+	rawSpan.End()
+	value := recorder.Ended()[0].Attributes()[0].Value.AsString()
+	require.Contains(t, value, "4101,4102,+2")
+	require.Contains(t, value, InvalidHeaderValue)
+	require.NotContains(t, value, "private")
+	require.NotContains(t, value, "drop")
+}

@@ -21,9 +21,11 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	queryMod "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
@@ -49,7 +51,7 @@ type QueryOutput struct {
 }
 
 type QueryTs struct {
-	// TsDBMap 查询路由匹配中的 tsDB 列表 key:reference_name
+	// TsDBMap 仅供内部调用指定存储。cluster_metrics 和 struct_to_promql 忽略此字段，其他结构体查询接口收到此字段时返回 400。
 	TsDBMap map[string]TsDBs `json:"tsdb_map,omitempty"`
 	// SpaceUid 空间ID
 	SpaceUid string `json:"space_uid,omitempty"`
@@ -341,9 +343,22 @@ func (q *QueryTs) toQueryPlan(ctx context.Context, mode queryMode) (QueryPlan, e
 				query.AggregateMethodList[i].Dimensions = MergeDimensions(query.AggregateMethodList[i].Dimensions, q.AddDimensions)
 			}
 		}
+	}
 
-		tsDBs := q.TsDBMap[query.ReferenceName]
-		metricPlan, err := query.toQueryMetricPlan(ctx, q.SpaceUid, tsDBs, mode)
+	// VM 直查以整个表达式执行，只有所有引用都能使用同一类后端时才切换。
+	routes, err := q.planRollups(ctx, mode)
+	if err != nil {
+		return QueryPlan{}, err
+	}
+	for index, query := range q.QueryList {
+		var plan rollupPlan
+		if routes != nil {
+			plan = routes[index]
+		} else if tables := q.TsDBMap[query.ReferenceName]; len(tables) > 0 {
+			plan.sources = tables
+		}
+		query.rollup = plan.target
+		metricPlan, err := query.toQueryMetricPlan(ctx, q.SpaceUid, plan, mode)
 		if err != nil {
 			return QueryPlan{}, err
 		}
@@ -434,12 +449,17 @@ type PromExprOption struct {
 	ReferenceNameLabelMatcher   map[string][]*labels.Matcher
 	FunctionReplace             map[string]string
 	IgnoreTimeAggregationEnable bool
+	// KeepTableIDConditions 为 true 时，TableIDConditions 写成 __bk_query_label_selector_<维度> 留在表达式里，
+	// 只用于结构体与 PromQL 互转（ToPromQL）。执行和预览只用它选表：这段 matcher 不是序列上的标签，
+	// 写进存储语句会让语句不合法，即使语法能过也匹配不到数据。
+	KeepTableIDConditions bool
 }
 
 func (q *QueryTs) ToPromQL(ctx context.Context) (promQLString string, checkErr error) {
 	promExprOpt := &PromExprOption{
 		ReferenceNameMetric:       make(map[string]string),
 		ReferenceNameLabelMatcher: make(map[string][]*labels.Matcher),
+		KeepTableIDConditions:     true,
 	}
 	for _, ql := range q.QueryList {
 		if len(q.AddDimensions) > 0 {
@@ -526,7 +546,7 @@ func (q *QueryTs) toPromExpr(
 			return nil, fmt.Errorf("query_list contains nil query")
 		}
 		query := sourceQuery
-		if copyInputs {
+		if copyInputs || sourceQuery.rollup != nil {
 			query = cloneQueryForPromExpr(sourceQuery)
 		}
 		if query.Step == "" {
@@ -552,6 +572,20 @@ func (q *QueryTs) toPromExpr(
 	}
 
 	return result, nil
+}
+
+// ValidateTableIDConditions 给选表之前就有副作用的入口用（query_raw_with_scroll 先建会话再选表）：
+// 只校验之后会经 DataList 选表的查询，范围与 ToQueryMetric 一致——bkdata 不选表，预先给了 tsdb_map 的引用不选表。
+func (q *QueryTs) ValidateTableIDConditions(ctx context.Context) error {
+	for _, query := range q.QueryList {
+		if query == nil || query.DataSource == BkData || len(q.TsDBMap[query.ReferenceName]) > 0 {
+			continue
+		}
+		if err := ValidateTableIDConditions(ctx, query.TableID, query.TableIDConditions); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func cloneQueryForPromExpr(source *Query) *Query {
@@ -581,6 +615,7 @@ func clonePromExprOption(source *PromExprOption) *PromExprOption {
 		ReferenceNameLabelMatcher:   make(map[string][]*labels.Matcher, len(source.ReferenceNameLabelMatcher)),
 		FunctionReplace:             make(map[string]string, len(source.FunctionReplace)),
 		IgnoreTimeAggregationEnable: source.IgnoreTimeAggregationEnable,
+		KeepTableIDConditions:       source.KeepTableIDConditions,
 	}
 	for key, value := range source.ReferenceNameMetric {
 		option.ReferenceNameMetric[key] = value
@@ -610,6 +645,7 @@ type TimeField struct {
 }
 
 type Query struct {
+	rollup *rollupTarget
 	// DataSource 暂不使用
 	DataSource string `json:"data_source,omitempty" swaggerignore:"true"`
 	// TableID 数据实体ID，容器指标可以为空
@@ -895,16 +931,18 @@ func (q *Query) Aggregates() (aggs metadata.Aggregates, err error) {
 
 // ToQueryMetric 通过 spaceUid 转换成可查询结构体
 func (q *Query) ToQueryMetric(ctx context.Context, spaceUid string, tsDBs TsDBs) (*metadata.QueryMetric, error) {
-	plan, err := q.toQueryMetricPlan(ctx, spaceUid, tsDBs, timeSeriesQuery)
+	if len(tsDBs) == 0 {
+		tsDBs = nil
+	}
+	plan, err := q.toQueryMetricPlan(ctx, spaceUid, rollupPlan{sources: tsDBs}, timeSeriesQuery)
 	return plan.queries, err
 }
 
 // toQueryMetricPlan 解析一个逻辑查询；Raw 按存储目标执行，时序查询按历史时间分段执行。
-func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs TsDBs, mode queryMode) (queryMetricPlan, error) {
+func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, route rollupPlan, mode queryMode) (queryMetricPlan, error) {
 	var (
 		referenceName = q.ReferenceName
 		metricName    = q.FieldName
-		tableID       = q.TableID
 		err           error
 	)
 
@@ -915,20 +953,23 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		ReferenceName: referenceName,
 		MetricName:    metricName,
 	}
-	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}
-	if mode == rawQuery {
-		plan.routes = &metadata.QueryMetric{ReferenceName: referenceName, MetricName: metricName}
+	// Rewrite only after all references have matched. Aggregates builds the
+	// storage pushdown before the target field and conditions are applied.
+	if route.target != nil && route.target.doris && q.TimeAggregation.Function == rollupIncrease {
+		copyQuery := *q
+		copyQuery.TimeAggregation.Function = SumOT
+		q = &copyQuery
 	}
-
 	var aggregates metadata.Aggregates
 	aggregates, err = q.Aggregates()
 	if err != nil {
 		return queryMetricPlan{}, err
 	}
 
+	qp := metadata.GetQueryParams(ctx)
+
 	// 注入时区和时区偏移，用于聚合处理
 	var timeZoneOffset int64
-	qp := metadata.GetQueryParams(ctx)
 	if qp.Timezone != "" && qp.Timezone != "UTC" {
 		utcAlignStart := function.TimeOffset(qp.Start, "UTC", qp.Step)
 		// 不同时区对齐时间的差值
@@ -942,9 +983,13 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		}
 	}
 
-	allConditions, err := q.Conditions.AnalysisConditions()
-	if err != nil {
-		return queryMetricPlan{}, err
+	tsDBs := route.sources
+	allConditions := route.conditions
+	if allConditions == nil {
+		allConditions, err = q.Conditions.AnalysisConditions()
+		if err != nil {
+			return queryMetricPlan{}, err
+		}
 	}
 
 	// 如果 DataSource 为空，则自动补充
@@ -959,22 +1004,23 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 		return queryMetricPlan{queries: metric, routes: metric}, err
 	}
 
-	isSkipField := false
-	if metricName == "" || q.DataSource == BkLog || q.DataSource == BkApm {
-		isSkipField = true
-	}
-	if len(tsDBs) == 0 {
-		tsDBs, err = GetTsDBList(ctx, &TsDBOption{
-			SpaceUid:          spaceUid,
-			TableID:           tableID,
-			FieldName:         metricName,
-			IsRegexp:          q.IsRegexp,
-			AllConditions:     allConditions,
-			IsSkipSpace:       metadata.GetUser(ctx).IsSkipSpace(),
-			IsSkipK8s:         metadata.GetQueryParams(ctx).IsSkipK8s,
-			IsSkipField:       isSkipField,
-			TableIDConditions: q.TableIDConditions,
-		})
+	if route.target != nil {
+		target := route.target
+		copyQuery := *q
+		q = &copyQuery
+		q.FieldName = target.table.MetricName
+		tsDBs = TsDBs{target.table}
+		allConditions = MergeConditionField(allConditions, target.conditions)
+		if target.doris {
+			q.DataSource = BkApm
+			if target.shift != 0 {
+				q.OffsetForward = target.shift < 0
+				q.Offset = model.Duration(target.shift.Abs()).String()
+			}
+			aggregates[0].Field = q.FieldName
+		}
+	} else if tsDBs == nil {
+		tsDBs, err = q.resolveMetricTables(ctx, spaceUid, allConditions)
 		if err != nil {
 			return queryMetricPlan{}, err
 		}
@@ -991,9 +1037,16 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 	// 查询路由匹配中的 tsDB 列表
 	routeBaseStart, routeBaseEnd := q.routeTimeRange(qp)
 	routeLookback, routeLookForward := q.routeOverlapDuration(qp.LookBackDelta)
+	type storageQuery struct {
+		query *metadata.Query
+		route queryMod.StorageIDRange
+	}
+	batches := make([][]storageQuery, 0, len(tsDBs))
+	var pendingQueries []*metadata.Query
+	var hasStorageSwitch bool
 	for _, tsDB := range tsDBs {
 		storageRanges := tsDB.GetStorageIDRangesWithDirectionalOverlap(routeBaseStart, routeBaseEnd, routeLookback, routeLookForward)
-		targets := make(map[rawStorageTarget]struct{})
+		var batch []storageQuery
 
 		for _, storageRange := range storageRanges {
 			query, buildErr := q.buildStorageQuery(ctx, tsDB, storageRange, aggregates, allConditions)
@@ -1005,6 +1058,39 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 				continue
 			}
 
+			batch = append(batch, storageQuery{query: query, route: storageRange})
+			pendingQueries = append(pendingQueries, query)
+		}
+		hasStorageSwitch = hasStorageSwitch || len(batch) > 1
+		batches = append(batches, batch)
+	}
+	// 同一结果表命中多个历史路由时，下推的时序聚合与 reference 共用物理目标合并。
+	if mode == timeSeriesQuery && (qp.IsReference || (q.IsDomSampled && hasStorageSwitch)) &&
+		q.SQL == "" && (q.DataSource == BkLog || q.DataSource == BkApm) &&
+		canMergeEventAggregate(aggregates, pendingQueries) {
+		mode = eventAggregateQuery
+		for _, query := range pendingQueries {
+			aggs := query.Aggregates
+			aggs[0].MergeByTarget = true
+			if len(aggs) == 2 && len(aggs[1].Dimensions) > 0 {
+				// 物理目标按同一组维度聚合。保留值聚合的维度顺序，再追加外层时间桶独有的维度。
+				aggs[0].Dimensions = lo.Uniq(append(aggs[0].Dimensions, aggs[1].Dimensions...))
+				aggs[1].Dimensions = nil
+			}
+		}
+	}
+	plan := queryMetricPlan{queries: queryMetric, routes: queryMetric}
+	if mode != timeSeriesQuery {
+		plan.routes = &metadata.QueryMetric{ReferenceName: referenceName, MetricName: metricName}
+	}
+	if mode == rawQuery {
+		restoreMergedDorisPagination(pendingQueries)
+	}
+	for _, batch := range batches {
+		targets := make(map[rawStorageTarget]struct{})
+		for _, pending := range batch {
+			query, storageRange := pending.query, pending.route
+
 			routedQuery := *query
 			if !storageRange.IsZero() {
 				routedQuery.RouteStart = storageRange.Start
@@ -1015,7 +1101,7 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 				routedQuery.RouteQueryStart = storageRange.QueryStart
 				routedQuery.RouteQueryEnd = storageRange.QueryEnd
 			}
-			if mode == rawQuery {
+			if mode != timeSeriesQuery {
 				plan.routes.QueryList = append(plan.routes.QueryList, &routedQuery)
 				target := rawTarget(query)
 				if _, exists := targets[target]; exists {
@@ -1039,9 +1125,11 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 				queryMergePairs = append(queryMergePairs, fmt.Sprintf("%s->%s", oq.TableID, query.TableID))
 				// merge db 只合并 DB 列表，主 query 固定选择 TableID 较小的记录，避免上游 tsDB 顺序变化导致结果不稳定。
 				if query.TableID < oq.TableID {
+					query.DirectTables = append(append([]metadata.PhysicalTable(nil), oq.DirectTables...), query.DirectTables...)
 					query.DBs = append(oq.DBs, query.DB)
 					queryMap[target] = query
 				} else {
+					oq.DirectTables = append(oq.DirectTables, query.DirectTables...)
 					oq.DBs = append(oq.DBs, query.DB)
 				}
 			} else {
@@ -1067,7 +1155,15 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, tsDBs Ts
 	for _, key := range storageKeys {
 		qry := queryMap[key]
 		sort.Strings(qry.DBs)
+		if opt := q.ResultTableOptions.GetOption(qry.TableUUID()); opt != nil {
+			qry.ResultTableOption = opt
+		}
 		queryMetric.QueryList = append(queryMetric.QueryList, qry)
+	}
+	if mode == rawQuery {
+		if bindErr := bindBkSqlPaginationTargets(queryMetric.QueryList, q.ResultTableOptions); bindErr != nil {
+			return queryMetricPlan{}, bindErr
+		}
 	}
 
 	span.Set("query_metric_length", len(queryMetric.QueryList))
@@ -1150,11 +1246,30 @@ func queryCostDuration(value string) time.Duration {
 	return time.Duration(duration)
 }
 
+// ConditionRenderErrors 是条件渲染成 InfluxQL 条件和 VM 选择器时遇到的不支持算子。两种渲染对所有存储都会做，
+// 错误只在查询最终落到对应存储时返回（buildStorageQuery），ES、Doris、BkSql 等存储不受影响。
+type ConditionRenderErrors struct {
+	InfluxDB error
+	VM       error
+}
+
+// ForStorage 返回 storageType 对应渲染路径上的错误。
+func (e ConditionRenderErrors) ForStorage(storageType string) error {
+	switch storageType {
+	case metadata.VictoriaMetricsStorageType:
+		return e.VM
+	case metadata.InfluxDBStorageType:
+		return e.InfluxDB
+	default:
+		return nil
+	}
+}
+
 func (q *Query) BuildMetadataQuery(
 	ctx context.Context,
 	tsDB *queryMod.TsDBV2,
 	queryConditions [][]ConditionField,
-) *metadata.Query {
+) (*metadata.Query, ConditionRenderErrors) {
 	var (
 		field        string
 		fields       []string
@@ -1171,6 +1286,7 @@ func (q *Query) BuildMetadataQuery(
 			},
 		}
 		allCondition AllConditions
+		renderErrs   ConditionRenderErrors
 		err          error
 	)
 
@@ -1192,14 +1308,15 @@ func (q *Query) BuildMetadataQuery(
 				"offset %s 格式异常 %s",
 				q.Offset, err.Error(),
 			).Warn(ctx)
-			return nil
+			return nil, renderErrs
 		}
 		query.OffsetInfo.OffSet = time.Duration(dTmp)
 	}
 
 	if len(queryConditions) > 0 {
 		// influxdb 查询特殊处理逻辑
-		influxdbConditions := ConvertToPromBuffer(queryConditions)
+		influxdbConditions, influxErr := ConvertToPromBuffer(queryConditions)
+		renderErrs.InfluxDB = influxErr
 		if len(influxdbConditions) > 0 {
 			whereList.Append(
 				promql.AndOperator,
@@ -1281,11 +1398,16 @@ func (q *Query) BuildMetadataQuery(
 	}
 
 	if len(filterConditions) > 0 {
+		// 空间过滤条件都是 eq，渲染不会失败
+		filterBuffer, filterErr := ConvertToPromBuffer(filterConditions)
+		if renderErrs.InfluxDB == nil {
+			renderErrs.InfluxDB = filterErr
+		}
 		whereList.Append(
 			promql.AndOperator,
 			promql.NewTextWhere(
 				promql.MakeOrExpression(
-					ConvertToPromBuffer(filterConditions),
+					filterBuffer,
 				),
 			),
 		)
@@ -1320,16 +1442,21 @@ func (q *Query) BuildMetadataQuery(
 	query.ClusterName = tsDB.ClusterName
 	query.TagsKey = tsDB.TagsKey
 	query.DB = tsDB.DB
+	query.PhysicalTables = tsDB.PhysicalTables
 	query.VmRt = tsDB.VmRt
+	query.SaltSwitchovers = tsDB.SaltSwitchovers
 	query.CmdbLevelVmRt = tsDB.CmdbLevelVmRt
 	query.StorageName = tsDB.StorageName
 	query.TimeField = tsDB.TimeField
 	query.NeedAddTime = tsDB.NeedAddTime
 	query.SourceType = tsDB.SourceType
 
+	if q.rollup != nil {
+		query.RollupDimensions = q.rollup.dynamic
+	}
 	query.AllConditions = allCondition.MetaDataAllConditions()
 	query.Condition = whereList.String()
-	query.VmCondition, query.VmConditionNum = allCondition.VMString(query.VmRt, vmMetric, q.IsRegexp)
+	query.VmCondition, query.VmConditionNum, renderErrs.VM = allCondition.VMString(query.VmRt, vmMetric, q.IsRegexp)
 
 	// 写入 ES / Doris 所需内容
 	query.SQL = q.SQL
@@ -1352,9 +1479,10 @@ func (q *Query) BuildMetadataQuery(
 	}
 
 	jsonString, _ := json.Marshal(query)
-	span.Set("query-json", jsonString)
+	span.Set("query-json-size", len(jsonString))
+	span.Set("query-json", log.Truncate(jsonString))
 
-	return query
+	return query, renderErrs
 }
 
 func (q *Query) ToPromExpr(ctx context.Context, promExprOpt *PromExprOption) (parser.Expr, error) {
@@ -1429,7 +1557,11 @@ func (q *Query) ToPromExpr(ctx context.Context, promExprOpt *PromExprOption) (pa
 		}
 	}
 
-	if q.AlignInfluxdbResult && q.TimeAggregation.Window != "" {
+	if q.rollup != nil && q.rollup.doris {
+		// 每个点已完成窗口聚合，限制到当前采样点，避免缺点时读到上一个窗口。
+		q.TimeAggregation = TimeAggregation{Function: LastOT, Window: "1ms"}
+		originalOffset = q.rollup.shift
+	} else if q.AlignInfluxdbResult && q.TimeAggregation.Window != "" {
 		dTmp, err = model.ParseDuration(q.Step)
 		if err != nil {
 			return nil, metadata.NewMessage(
@@ -1467,11 +1599,18 @@ func (q *Query) ToPromExpr(ctx context.Context, promExprOpt *PromExprOption) (pa
 		metricName = ""
 	}
 
-	routeMs, err := q.TableIDConditions.ToPromMatchers(ctx, encodeFunc)
-	if err != nil {
-		return nil, err
+	// 表标签条件只在结构体与 PromQL 互转时写回表达式；执行路径已在 ToQueryReference 里用它选过表。
+	if promExprOpt != nil && promExprOpt.KeepTableIDConditions {
+		// 互转与执行用同一个校验：畸形条件不能被改写成别的匹配（contains 写成 =、空算子写成 =）再写回。
+		if err := ValidateTableIDConditions(ctx, q.TableID, q.TableIDConditions); err != nil {
+			return nil, err
+		}
+		routeMs, err := q.TableIDConditions.ToPromMatchers(ctx, encodeFunc)
+		if err != nil {
+			return nil, err
+		}
+		matchers = append(matchers, routeMs...)
 	}
-	matchers = append(matchers, routeMs...)
 
 	result = &parser.VectorSelector{
 		Name:          metricName,

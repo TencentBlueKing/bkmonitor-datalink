@@ -21,6 +21,7 @@ import (
 	elastic "github.com/olivere/elastic/v7"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
+	"github.com/samber/lo"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/esquery"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/esregexpcompat"
@@ -142,6 +143,9 @@ type TimeAgg struct {
 type TermAgg struct {
 	Name   string
 	Orders metadata.Orders
+
+	// Requested 是请求里写的维度名，用于向调用方说明哪个维度被截断
+	Requested string
 }
 
 type ReverNested struct {
@@ -175,6 +179,9 @@ type FormatFactory struct {
 	aggInfoList aggInfoList
 	orders      metadata.Orders
 
+	// truncated 是解析聚合结果时，分组超出 size 没有全部返回的维度，用请求里写的名字
+	truncated []string
+
 	size     int
 	timezone string
 
@@ -182,10 +189,11 @@ type FormatFactory struct {
 	end        time.Time
 	timeFormat string
 
+	averageParts                  function.AverageParts
 	isReference                   bool
 	explicitDateHistogramInterval bool
 
-	labelMap map[string][]function.LabelMapValue
+	includeValues map[string][]string
 }
 
 func NewFormatFactory(ctx context.Context) *FormatFactory {
@@ -215,23 +223,27 @@ func (f *FormatFactory) WithExplicitDateHistogramInterval(supported bool) *Forma
 	return f
 }
 
-func (f *FormatFactory) WithIncludeValues(labelMap map[string][]function.LabelMapValue) *FormatFactory {
-	if labelMap == nil {
-		return f
-	}
-
-	var newLabelMap map[string][]function.LabelMapValue
-	if f.decode == nil {
-		newLabelMap = labelMap
-	} else {
-		newLabelMap = make(map[string][]function.LabelMapValue, len(labelMap))
-		for k, v := range labelMap {
-			newLabelMap[f.decode(k)] = v
-		}
-	}
-
-	f.labelMap = newLabelMap
+// WithIncludeValues 设置各字段分组时只保留的取值，见 function.IncludeValues。
+func (f *FormatFactory) WithIncludeValues(values map[string][]string) *FormatFactory {
+	f.includeValues = values
 	return f
+}
+
+// includesByValue 表示 include 里写条件的取值能对上字段的分组名。
+// 分词和归一化会改写取值，日期、浮点、IP 的条件可以命中写法不同的值（当天、最接近的浮点数、网段）：
+// ES 查询时按这些规则匹配，include 只按原样比较。各索引类型不同时只留下其中一种，看不出另一种，也不算。
+func (f *FormatFactory) includesByValue(field string) bool {
+	option, ok := f.fieldsMap[field]
+	if !ok {
+		return true
+	}
+	switch option.FieldType {
+	case KeyWord, "wildcard", "byte", "short", Integer, Long, "boolean":
+	default:
+		return false
+	}
+	_, someNormalized := option.WildcardIndexGroups[metadata.WildcardFieldNormalization]
+	return !option.HasMixedTypes && option.WildcardCase != metadata.WildcardFieldNormalization && !someNormalized
 }
 
 func (f *FormatFactory) WithIsReference(isReference bool) *FormatFactory {
@@ -427,10 +439,9 @@ func (f *FormatFactory) ParserQueryString(ctx context.Context, q string, isPrefi
 
 func (f *FormatFactory) FieldType() map[string]string {
 	ft := make(map[string]string)
-	for k := range f.fieldsMap {
-		nv := f.GetFieldType(k)
-		if nv != "" {
-			ft[k] = nv
+	for k, field := range f.fieldsMap {
+		if !field.SearchOnly && field.Existed() {
+			ft[k] = field.FieldType
 		}
 	}
 	return ft
@@ -475,9 +486,10 @@ func (f *FormatFactory) timeAgg(name string, window time.Duration, timezoneOffse
 	f.nestedAgg(name)
 }
 
-func (f *FormatFactory) termAgg(name string, isFirst bool) {
+func (f *FormatFactory) termAgg(name, requested string, isFirst bool) {
 	info := TermAgg{
-		Name: name,
+		Name:      name,
+		Requested: requested,
 	}
 
 	for _, order := range f.orders {
@@ -559,6 +571,7 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 	// 这份双键与 metadata.FieldAlias.AddAliasKeysWhenOriginalFieldPresent 是同一套过渡方案，将来一起清理。
 	// reference 查询直出聚合结果、下游按结果列取值，补键会凭空多出一列导致错位，
 	// 所以改成把别名键重命名为请求名：列数不变，且与 /query/ts、bksql 的返回口径一致。
+	af.averageParts = f.averageParts != nil
 	af.extraLabelKeys = f.extraLabelKeys
 	af.renameLabel = f.isReference
 
@@ -569,6 +582,7 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 	if err != nil {
 		return nil, err
 	}
+	f.truncated = af.truncated
 
 	timeSeriesMap := make(map[string]*prompb.TimeSeries)
 	keySort := make([]string, 0)
@@ -606,6 +620,10 @@ func (f *FormatFactory) AggDataFormat(data elastic.Aggregations, metricLabel *pr
 		}
 
 		timeSeriesMap[seriesKey].Labels = tsLabels
+		if f.averageParts != nil {
+			f.averageParts.Append(timeSeriesMap[seriesKey], im.timestamp, im.value, float64(im.count))
+			continue
+		}
 		timeSeriesMap[seriesKey].Samples = append(timeSeriesMap[seriesKey].Samples, prompb.Sample{
 			Value:     im.value,
 			Timestamp: im.timestamp,
@@ -713,6 +731,10 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 				agg = curAgg
 				name = curName
 			case Avg:
+				if f.averageParts != nil {
+					name, agg = FieldValue, elastic.NewStatsAggregation().Field(info.FieldName)
+					continue
+				}
 				curName := FieldValue
 				curAgg := elastic.NewAvgAggregation().Field(info.FieldName)
 				if agg != nil {
@@ -869,23 +891,14 @@ func (f *FormatFactory) Agg() (name string, agg elastic.Aggregation, err error) 
 			if f.size > 0 {
 				curAgg = curAgg.Size(f.size)
 			}
-			fieldLabelValues, ok := f.labelMap[info.Name]
-			if ok && len(fieldLabelValues) > 0 {
-				var filteredFieldLabelValues []any
-				for _, labelMapValue := range fieldLabelValues {
-					// 只有为非空的值并且操作符为等于时才添加到include子句
-					value := labelMapValue.Value
-					operator := labelMapValue.Operator
-					if value != "" && operator == metadata.ConditionEqual {
-						filteredFieldLabelValues = append(filteredFieldLabelValues, value)
-					}
-				}
-				if len(filteredFieldLabelValues) > 0 {
-					curAgg = curAgg.IncludeValues(filteredFieldLabelValues...)
-				}
+			if values := f.includeValues[info.Name]; len(values) > 0 && f.includesByValue(info.Name) {
+				curAgg = curAgg.IncludeValues(lo.ToAnySlice(values)...)
 			}
 
 			for _, order := range info.Orders {
+				if f.averageParts != nil && order.Name == FieldValue {
+					order.Name += ".avg"
+				}
 				curAgg = curAgg.Order(order.Name, order.Ast)
 			}
 			if agg != nil {
@@ -942,7 +955,7 @@ func (f *FormatFactory) EsAgg(aggregates metadata.Aggregates) (string, elastic.A
 				}
 				f.recordRequestedDimension(requested, dim)
 
-				f.termAgg(dim, idx == 0)
+				f.termAgg(dim, requested, idx == 0)
 			}
 		default:
 			err := fmt.Errorf("esAgg aggregation is not support with: %+v", am)
@@ -1111,7 +1124,8 @@ func (f *FormatFactory) Query(allConditions metadata.AllConditions) (elastic.Que
 						return nil
 					}
 					// 根据字段类型，判断是否使用 isExistsQuery 方法判断非空
-					fieldType := f.GetFieldType(key)
+					fieldOption := f.fieldsMap[key]
+					fieldType := fieldOption.FieldType
 					isExistsQuery := true
 					if fieldType == Text || fieldType == KeyWord {
 						isExistsQuery = false
@@ -1163,7 +1177,8 @@ func (f *FormatFactory) Query(allConditions metadata.AllConditions) (elastic.Que
 										query = elastic.NewMatchPhraseQuery(key, value)
 									}
 								case structured.ConditionContains, structured.ConditionNotContains:
-									if fieldType == KeyWord {
+									// 混合 text 映射及仅用于查询的字段，沿用调用方传入的显式通配符。
+									if fieldType == KeyWord && !(con.IsWildcard && (fieldOption.IsAnalyzed || fieldOption.SearchOnly)) {
 										// 针对 value 里的 * 进行转义
 										var (
 											nv    []rune
@@ -1188,7 +1203,7 @@ func (f *FormatFactory) Query(allConditions metadata.AllConditions) (elastic.Que
 											query = elastic.NewMatchPhraseQuery(key, value)
 										}
 									} else {
-										query = elastic.NewWildcardQuery(key, value)
+										query = esquery.Wildcard(key, value, fieldOption, "")
 									}
 								case structured.ConditionRegEqual, structured.ConditionNotRegEqual:
 									rewrite := esregexpcompat.Rewrite(value)

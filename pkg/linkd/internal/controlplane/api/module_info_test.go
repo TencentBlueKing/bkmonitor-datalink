@@ -94,7 +94,7 @@ func TestModuleInfoConnectionDiscoveryAndSecrets(t *testing.T) {
 		if es.TimePartition.Timezone != "UTC" || es.TimePartition.Epoch != "1970-01-05T00:00:00Z" || es.TimePartition.EventBucketDays != 3 || es.TimePartition.AlertHistoryBucketDays != 5 || es.TimePartition.AlertLogBucketDays != 9 || es.RefreshIntervalSeconds != 5 {
 			t.Fatal("incorrect normalized time partition")
 		}
-		if info.Storage.MySQL.Status != "unavailable" || info.Storage.Redis.Connection.Database != 2 || info.KAC.AlertTargets[0] != "alarm_event" || info.KAC.Addresses[0] != "https://kac-es:9200" {
+		if info.Storage.Redis.Connection.Database != 2 || info.KAC.AlertTargets[0] != "alarm_event" || info.KAC.Addresses[0] != "https://kac-es:9200" {
 			t.Fatal("incorrect backend scoping")
 		}
 		if info.Metrics.Status != "available" || info.Metrics.ListenAddress != "[::]:9464" || info.Metrics.Path != "/metrics" || info.Kafka.Status != "source_scoped" || info.Capabilities["policies"].Status != "unavailable" || info.Capabilities["onemodel"].Status != "unavailable" || info.Capabilities["event_sources"].Status != "available" {
@@ -112,7 +112,7 @@ func TestModuleInfoConnectionDiscoveryAndSecrets(t *testing.T) {
 }
 
 func TestModuleInfoBackendModes(t *testing.T) {
-	for _, backend := range []string{"none", "mysql", "basic", "unauthenticated"} {
+	for _, backend := range []string{"none", "basic", "unauthenticated"} {
 		t.Run(backend, func(t *testing.T) {
 			cfg := moduleConfig()
 			cfg.Plugins = config.PluginsConfig{}
@@ -120,9 +120,6 @@ func TestModuleInfoBackendModes(t *testing.T) {
 			switch backend {
 			case "none":
 				cfg.Storage = nil
-			case "mysql":
-				cfg.Storage.Repository = config.RepositoryTypeMySQL
-				cfg.Storage.MySQL = &config.MySQLConfig{Address: "mysql:3306", Database: "linkd", Username: "mysql-user", Password: "mysql-secret"}
 			case "basic":
 				cfg.Storage.Elasticsearch.APIKey = ""
 				cfg.Storage.Elasticsearch.BasicAuth = &config.BasicAuthConfig{Username: "basic-user", Password: "basic-secret"}
@@ -147,14 +144,6 @@ func TestModuleInfoBackendModes(t *testing.T) {
 				case "none":
 					if info.Storage.Status != "unavailable" || info.Storage.Redis.Status != "unavailable" || info.Storage.Repository != "" {
 						t.Fatal("unconfigured storage was invented")
-					}
-				case "mysql":
-					m := info.Storage.MySQL
-					if m.Status != "configured" || m.Address != "mysql:3306" || m.Database != "linkd" || m.EventTable != "linkd_events" || m.AlertTable != "linkd_alerts" || m.AlertLogTable != "linkd_alert_logs" || info.Storage.Elasticsearch.Status != "unavailable" || info.Storage.Elasticsearch.QueryLayout != nil {
-						t.Fatal("incorrect MySQL entity layout")
-					}
-					if (m.Username == "mysql-user") != secrets || (m.Password == "mysql-secret") != secrets {
-						t.Fatal("incorrect MySQL secret mode")
 					}
 				case "basic":
 					auth := info.Storage.Elasticsearch.Auth

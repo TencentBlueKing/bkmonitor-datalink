@@ -219,11 +219,6 @@ func TestLoadStorage(t *testing.T) {
 
 	path := writeConfig(t, `storage:
   repository: elasticsearch
-  mysql:
-    address: 127.0.0.1:13306
-    database: test
-    username: test
-    password: mysql-secret
   elasticsearch:
     addresses: [http://127.0.0.1:9200]
     number_of_replicas: 0
@@ -242,15 +237,14 @@ func TestLoadStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load() error = %v", err)
 	}
-	if cfg.Storage == nil || cfg.Storage.MySQL == nil || cfg.Storage.Elasticsearch == nil ||
+	if cfg.Storage == nil || cfg.Storage.Elasticsearch == nil ||
 		cfg.Storage.Redis == nil {
 		t.Fatalf("load() storage = %#v", cfg.Storage)
 	}
 	if cfg.Storage.Repository != RepositoryTypeElasticsearch {
 		t.Fatalf("load() storage repository = %q", cfg.Storage.Repository)
 	}
-	if cfg.Storage.MySQL.Password != "mysql-secret" ||
-		cfg.Storage.Elasticsearch.BasicAuth.Password != "elastic-secret" ||
+	if cfg.Storage.Elasticsearch.BasicAuth.Password != "elastic-secret" ||
 		cfg.Storage.Redis.Password != "redis-secret" {
 		t.Fatalf("load() did not preserve runtime storage secrets: %#v", cfg.Storage)
 	}
@@ -470,16 +464,16 @@ func TestLoadRejectsInvalidStorage(t *testing.T) {
   redis:
     address: 127.0.0.1:16379
 `,
-			wantError: "storage.repository must be one of",
+			wantError: "storage.repository must be",
 		},
 		{
-			name: "selected mysql missing",
+			name: "removed mysql repository",
 			content: `storage:
   repository: mysql
   redis:
     address: 127.0.0.1:16379
 `,
-			wantError: "storage.mysql is required",
+			wantError: "storage.repository must be",
 		},
 		{
 			name: "selected elasticsearch missing",
@@ -491,15 +485,15 @@ func TestLoadRejectsInvalidStorage(t *testing.T) {
 			wantError: "storage.elasticsearch is required",
 		},
 		{
-			name: "mysql invalid address",
+			name: "removed storage mysql field",
 			content: `storage:
   mysql:
-    address: localhost
+    address: 127.0.0.1:13306
     database: test
     username: test
     password: secret
 `,
-			wantError: "storage.mysql.address must be host:port",
+			wantError: "field mysql not found",
 		},
 		{
 			name: "elasticsearch invalid url",
@@ -660,11 +654,8 @@ func TestLoadRejectsInvalidStorage(t *testing.T) {
 		{
 			name: "unknown storage field",
 			content: `storage:
-  mysql:
-    address: 127.0.0.1:13306
-    database: test
-    username: test
-    password: secret
+  elasticsearch:
+    addresses: [http://127.0.0.1:9200]
     dsn: forbidden
 `,
 			wantError: "field dsn not found",
@@ -978,9 +969,6 @@ func TestMarshalRedactedStorageSecrets(t *testing.T) {
 	cfg := Config{
 		Logging: logging.DefaultConfig(),
 		Storage: &StorageConfig{
-			MySQL: &MySQLConfig{
-				Address: "mysql:3306", Database: "linkd", Username: "linkd", Password: "mysql-secret",
-			},
 			Elasticsearch: &ElasticsearchConfig{
 				Addresses: []string{"http://elasticsearch:9200"}, APIKey: "elastic-secret",
 			},
@@ -998,15 +986,15 @@ func TestMarshalRedactedStorageSecrets(t *testing.T) {
 		t.Fatalf("MarshalRedacted() error = %v", err)
 	}
 	output := string(data)
-	for _, secret := range []string{"mysql-secret", "elastic-secret", "redis-secret", "sentinel-secret"} {
+	for _, secret := range []string{"elastic-secret", "redis-secret", "sentinel-secret"} {
 		if strings.Contains(output, secret) {
 			t.Fatalf("MarshalRedacted() leaked %q: %s", secret, output)
 		}
 	}
-	if strings.Count(output, "'******'") != 4 {
+	if strings.Count(output, "'******'") != 3 {
 		t.Fatalf("MarshalRedacted() = %s", output)
 	}
-	if cfg.Storage.MySQL.Password != "mysql-secret" || cfg.Storage.Elasticsearch.APIKey != "elastic-secret" ||
+	if cfg.Storage.Elasticsearch.APIKey != "elastic-secret" ||
 		cfg.Storage.Redis.Password != "redis-secret" || cfg.Storage.Redis.Sentinel.Password != "sentinel-secret" {
 		t.Fatalf("MarshalRedacted() changed original storage config = %#v", cfg.Storage)
 	}

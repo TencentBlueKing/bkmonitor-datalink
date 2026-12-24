@@ -19,6 +19,7 @@ import (
 	"github.com/TencentBlueKing/bk-apigateway-sdks/core/define"
 	"github.com/pkg/errors"
 
+	cfg "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/api/cmdb"
@@ -82,7 +83,7 @@ func getBusinessList(ctx context.Context, bkTenantId string) ([]map[string]any, 
 		func(page int) define.Operation {
 			return cmdbApi.SearchBusiness().SetContext(ctx).SetBody(map[string]any{"page": map[string]any{"start": page * cmdbApiPageSize, "limit": cmdbApiPageSize, "sort": "bk_biz_id"}})
 		},
-		10,
+		cfg.CmdbPageConcurrent,
 	)
 	if err != nil {
 		return nil, err

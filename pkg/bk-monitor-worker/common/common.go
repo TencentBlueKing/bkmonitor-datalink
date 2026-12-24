@@ -112,6 +112,12 @@ func WorkersKey(hostname string, pid int, serverID string) string {
 	return fmt.Sprintf("bmw:workers:{%s:%d:%s}", hostname, pid, serverID)
 }
 
+// FTACleanScope isolates daemon registrations, bindings and eligible heartbeats
+// from older controllers which remove bindings for unrecognized task kinds.
+const FTACleanScope = "fta-clean:"
+
+const FTACleanQueue = "fta-clean"
+
 // WorkerKey 一个worker可以监听多个队列 以队列名称作为前缀便于快速定位某个队列下的worker
 func WorkerKey(queue, workerIdentification string) string {
 	return fmt.Sprintf("%s:%s", WorkerKeyQueuePrefix(queue), workerIdentification)

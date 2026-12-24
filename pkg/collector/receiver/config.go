@@ -10,12 +10,17 @@
 package receiver
 
 import (
+	"errors"
+	"math"
+	"strings"
+
 	"github.com/elastic/beats/libbeat/common/transport/tlscommon"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/confengine"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/define"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/internal/mapstructure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/collector/internal/throttle"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
 type Config struct {
@@ -59,36 +64,156 @@ type SkywalkingRule struct {
 	Field   string `mapstructure:"field"`
 }
 
-// LoadConfigFrom 允许 receiver 加载 skywalking 应用层级自定义参数下发配置
+type histogramRule struct {
+	Scope   string    `config:"scope_name"`
+	Metric  string    `config:"metric_name"`
+	Buckets []float64 `config:"buckets"`
+}
+
+type applicationConfigs struct {
+	skywalking map[string]SkywalkingConfig
+	remote     map[string]remoteConfig
+}
+
+type histogramKey struct{ scope, metric string }
+
+type histogramIndex map[histogramKey][]float64
+
+type remoteConfig struct {
+	defaults histogramIndex
+	services map[string]histogramIndex
+}
+
+// SDKConfig 是单次请求持有的只读快照，服务级规则按指标覆盖应用规则。
+type SDKConfig struct {
+	defaults, overrides histogramIndex
+}
+
+// HistogramBuckets 按分组和指标名返回含 +Inf 的只读边界。
+func (cfg SDKConfig) HistogramBuckets(scope, metric string) []float64 {
+	key := histogramKey{scope, metric}
+	if bounds := cfg.overrides[key]; bounds != nil {
+		return bounds
+	}
+	return cfg.defaults[key]
+}
+
+type remoteScope struct {
+	ID  string `config:"id"`
+	SDK struct {
+		RPC struct {
+			Rules []histogramRule `config:"histogram_buckets"`
+		} `config:"rpc"`
+	} `config:"sdk_remote_config"`
+}
+
+func compileRemoteConfig(conf *confengine.Config) (remoteConfig, error) {
+	var input struct {
+		Default  remoteScope   `config:"default"`
+		Services []remoteScope `config:"service"`
+	}
+	if err := conf.Unpack(&input); err != nil {
+		return remoteConfig{}, err
+	}
+	var cfg remoteConfig
+	if rules := input.Default.SDK.RPC.Rules; rules != nil {
+		cfg.defaults = compileHistogramRules(rules)
+		if cfg.defaults == nil {
+			return remoteConfig{}, errors.New("invalid application histogram rules")
+		}
+	}
+	for _, service := range input.Services {
+		rules := service.SDK.RPC.Rules
+		if rules == nil {
+			continue
+		}
+		if cfg.services == nil {
+			cfg.services = make(map[string]histogramIndex)
+		}
+		if strings.TrimSpace(service.ID) == "" || cfg.services[service.ID] != nil {
+			return remoteConfig{}, errors.New("missing or duplicate service id")
+		}
+		index := compileHistogramRules(rules)
+		if index == nil {
+			return remoteConfig{}, errors.New("invalid service histogram rules")
+		}
+		cfg.services[service.ID] = index
+	}
+	return cfg, nil
+}
+
+// 空索引表示显式清空；nil 表示非法规则。
+func compileHistogramRules(rules []histogramRule) histogramIndex {
+	if len(rules) > 50 {
+		return nil
+	}
+	index := make(histogramIndex, len(rules))
+	for _, rule := range rules {
+		key := histogramKey{strings.TrimSpace(rule.Scope), strings.TrimSpace(rule.Metric)}
+		if key.scope == "" || key.metric == "" || index[key] != nil {
+			return nil
+		}
+		if len(rule.Buckets) == 0 || len(rule.Buckets) > 50 {
+			return nil
+		}
+		var prev float64
+		for _, bound := range rule.Buckets {
+			if bound <= prev || math.IsNaN(bound) || math.IsInf(bound, 1) {
+				return nil
+			}
+			prev = bound
+		}
+		index[key] = append(rule.Buckets, math.Inf(1))
+	}
+	return index
+}
+
+// LoadConfigFrom 保留原有 Skywalking 配置读取接口。
 func LoadConfigFrom(conf *confengine.Config) map[string]SkywalkingConfig {
+	return loadApplicationConfigs(conf, nil).skywalking
+}
+
+func loadApplicationConfigs(conf *confengine.Config, previous *applicationConfigs) *applicationConfigs {
 	var apmConf define.ApmConfig
-	batches := make(map[string]SkywalkingConfig)
+	apps := &applicationConfigs{
+		skywalking: make(map[string]SkywalkingConfig),
+		remote:     make(map[string]remoteConfig),
+	}
 	if err := conf.UnpackChild(define.ConfigFieldApmConfig, &apmConf); err != nil {
-		return batches
+		return apps
 	}
 
-	type T struct {
+	type subConfig struct {
 		Type           string         `config:"type"`
 		Token          string         `config:"token"`
 		SkywalkingConf map[string]any `config:"skywalking_agent"`
 	}
 
-	subConfig := confengine.LoadConfigPatterns(apmConf.Patterns)
-	for _, subConf := range subConfig {
-		var input T
+	for _, subConf := range confengine.LoadConfigPatterns(apmConf.Patterns) {
+		var input subConfig
 		if err := subConf.Unpack(&input); err != nil {
 			continue
 		}
-		if input.Type != define.ConfigTypeSubConfig {
+		if input.Type != define.ConfigTypeSubConfig || input.Token == "" {
 			continue
 		}
 
+		// 单个应用校验失败时保留它的上一版，其他应用和 SkyWalking 独立更新。
+		cfg, err := compileRemoteConfig(subConf)
+		if err != nil {
+			logger.Warn("invalid SDK remote config, retaining previous application snapshot")
+			if previous != nil {
+				cfg = previous.remote[input.Token]
+			}
+		}
+		apps.remote[input.Token] = cfg
+
 		var swConfig SkywalkingConfig
-		err := mapstructure.Decode(input.SkywalkingConf, &swConfig)
+		err = mapstructure.Decode(input.SkywalkingConf, &swConfig)
 		if err != nil {
 			continue
 		}
-		batches[input.Token] = swConfig
+		apps.skywalking[input.Token] = swConfig
 	}
-	return batches
+	return apps
 }

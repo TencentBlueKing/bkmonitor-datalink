@@ -92,6 +92,7 @@ func TestTimeGraphSwaggerPublicFieldsAndRoutes(t *testing.T) {
 		cmdb.CompactTopologyNode{},
 		cmdb.CompactTopologyEdge{},
 		cmdb.CompactTopologyPartial{},
+		cmdb.TopologyNodeInfoStatus{},
 	} {
 		typeOf := reflect.TypeOf(value)
 		t.Run(typeOf.Name(), func(t *testing.T) {
@@ -125,6 +126,11 @@ func TestTimeGraphSwaggerPublicFieldsAndRoutes(t *testing.T) {
 	}
 	queryProperties := schemaObject(t, schemaObject(t, definitions["cmdb.SharedTopologyQuery"])["properties"])
 	require.ElementsMatch(t, []any{"snapshots", cmdb.CompactTopologyFormat}, schemaObject(t, queryProperties["response_format"])["enum"])
+	// 节点属性状态的取值有界，与模型常量一致。
+	statusProperties := schemaObject(t, schemaObject(t, definitions["cmdb.TopologyNodeInfoStatus"])["properties"])
+	require.ElementsMatch(t, []any{cmdb.TopologyNodeInfoOK, cmdb.TopologyNodeInfoNoRoute, cmdb.TopologyNodeInfoError, cmdb.TopologyNodeInfoTruncated}, schemaObject(t, statusProperties["status"])["enum"])
+	itemProperties := schemaObject(t, schemaObject(t, definitions["service_http_api.SharedTopologyResponseItemDocumentation"])["properties"])
+	require.NotEmpty(t, schemaObject(t, itemProperties["node_info_status"])["description"])
 }
 
 // checkWireFields follows the published references for the concrete response.
@@ -182,6 +188,12 @@ func TestTimeGraphSwaggerDescribesMixedWireResponse(t *testing.T) {
 			Timestamp: 1000, Nodes: []cmdb.SharedTopologyNode{{ID: 42, ResourceType: "node", Dimensions: cmdb.Matcher{"id": "root"}}},
 			Edges: []cmdb.SharedTopologyEdge{}, Partial: true, PartialReason: "backend_partial",
 		}}},
+		cmdb.SharedTopologyResponseData{Code: 200, PointCount: 1, NodeInfoStatus: map[string]cmdb.TopologyNodeInfoStatus{
+			"host": {Status: cmdb.TopologyNodeInfoError, FailedBatches: 1, FailedNodes: 2}, "module": {Status: cmdb.TopologyNodeInfoOK},
+		}, Snapshots: []cmdb.SharedTopologySnapshot{}},
+		cmdb.CompactTopologyResponseData{Code: 200, PointCount: 1, ResponseFormat: cmdb.CompactTopologyFormat, NodeInfoStatus: map[string]cmdb.TopologyNodeInfoStatus{
+			"host": {Status: cmdb.TopologyNodeInfoTruncated, FailedBatches: 1, FailedNodes: 1},
+		}, Compact: &cmdb.CompactTopology{Version: 1, Timestamps: []int64{1000}, Nodes: []cmdb.CompactTopologyNode{}, Edges: []cmdb.CompactTopologyEdge{}, Partial: []cmdb.CompactTopologyPartial{}}},
 		cmdb.CompactTopologyResponseData{Code: 200, PointCount: 1, ResponseFormat: cmdb.CompactTopologyFormat, Compact: &cmdb.CompactTopology{
 			Version: 1, Timestamps: []int64{1000}, Nodes: []cmdb.CompactTopologyNode{{ID: "18446744073709551615", ResourceType: "node", Dimensions: cmdb.Matcher{"id": "root"}, Mask: []string{"0000000000000001"}}},
 			Edges: []cmdb.CompactTopologyEdge{}, Partial: []cmdb.CompactTopologyPartial{}, NodeOccurrences: 1,

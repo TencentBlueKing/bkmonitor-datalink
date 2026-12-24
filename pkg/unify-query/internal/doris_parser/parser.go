@@ -75,7 +75,7 @@ func ParseDorisSQLWithVisitor(ctx context.Context, q string, opt *Option) (sql s
 	if err = checkInputConsumed(tokens); err != nil {
 		return "", fmt.Errorf("parse doris sql (%s) error: %v", q, err.Error())
 	}
-	if err = checkSupportedSyntax(tree); err != nil {
+	if err = checkSupportedSyntax(tree, opt != nil && opt.RejectSubquery); err != nil {
 		return "", fmt.Errorf("parse doris sql (%s) error: %v", q, err.Error())
 	}
 	tree.Accept(stmt)

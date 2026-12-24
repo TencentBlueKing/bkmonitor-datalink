@@ -149,6 +149,7 @@ type VmResponse struct {
 		BksqlCallElapsedTime int                      `json:"bksql_call_elapsed_time"`
 		Device               string                   `json:"device"`
 		ResultTableIds       []string                 `json:"result_table_ids"`
+		ResultTableErrorMap  map[string]string        `json:"result_table_error_map,omitempty"`
 		SelectFieldsOrder    []any                    `json:"select_fields_order"`
 		SQL                  string                   `json:"sql"`
 		VmQueryCluster       *metadata.VmQueryCluster `json:"vm_query_cluster,omitempty"`

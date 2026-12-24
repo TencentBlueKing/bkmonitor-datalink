@@ -3295,4 +3295,6 @@ type Option struct {
 	RejectSelectAllUnion bool
 	Offset               int
 	Limit                int
+	// RejectSubquery 拒绝表达式里的子查询：它的表名不会替换成授权表，直连 Doris 时会以平台账号读到其他表。
+	RejectSubquery bool
 }

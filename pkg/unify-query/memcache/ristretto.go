@@ -71,3 +71,8 @@ func (c *Ristretto) Del(key string) {
 func (c *Ristretto) Clear() {
 	c.cache.Clear()
 }
+
+// Wait returns once the sets and deletes issued before it are applied: ristretto applies them from a buffer.
+func (c *Ristretto) Wait() {
+	c.cache.Wait()
+}

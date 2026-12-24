@@ -23,9 +23,13 @@ import (
 
 type Option struct {
 	reverseFieldAlias map[string]string
+	// sqlErr 记下 String() 渲染 SQL 时遇到的第一个错误，所有节点共用，由根节点的 Error() 返回
+	sqlErr *error
 
 	FieldsMap       metadata.FieldsMap
 	FieldEncodeFunc func(string) string
+	// NativeSQL 表示 SQL 由 UQ 直接交给存储执行，不经计算平台的查询引擎重新输出，值不做 CheckSQLStringValue 检查
+	NativeSQL bool
 }
 
 // ParseLuceneWithVisitor 解析
@@ -40,6 +44,7 @@ func ParseLuceneWithVisitor(ctx context.Context, q string, opt Option) Node {
 	}()
 
 	opt.reverseFieldAlias = make(map[string]string)
+	opt.sqlErr = new(error)
 	for k, v := range opt.FieldsMap {
 		if v.AliasName != "" {
 			opt.reverseFieldAlias[v.AliasName] = k

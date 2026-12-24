@@ -87,14 +87,13 @@ func (kvs *KVStore) Put(key string, value string) error {
 	})
 }
 
-func (kvs *KVStore) BulkPut(kvParis map[string]string) error {
-	if len(kvParis) == 0 {
+func (kvs *KVStore) BulkPut(kvPairs map[string]string) error {
+	if len(kvPairs) == 0 {
 		return nil
 	}
-	var err error
 
-	keys := make([]string, 0, len(kvParis))
-	for k := range kvParis {
+	keys := make([]string, 0, len(kvPairs))
+	for k := range kvPairs {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -102,17 +101,22 @@ func (kvs *KVStore) BulkPut(kvParis map[string]string) error {
 	return kvs.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(bucketName)
 		for _, key := range keys {
-			if kvParis[key] == "" {
-				bucket.Delete([]byte(key))
-			} else {
-				var buf bytes.Buffer
-				if err = gob.NewEncoder(&buf).Encode(kvParis[key]); err != nil {
-					continue
+			val := kvPairs[key]
+			if val == "" {
+				if err := bucket.Delete([]byte(key)); err != nil {
+					return err
 				}
-				bucket.Put([]byte(key), buf.Bytes())
+				continue
+			}
+			var buf bytes.Buffer
+			if err := gob.NewEncoder(&buf).Encode(val); err != nil {
+				return err
+			}
+			if err := bucket.Put([]byte(key), buf.Bytes()); err != nil {
+				return err
 			}
 		}
-		return err
+		return nil
 	})
 }
 

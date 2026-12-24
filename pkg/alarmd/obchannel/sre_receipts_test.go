@@ -166,7 +166,8 @@ func TestEveryRecordedActionIsFiledAsAChangeACommandOrAnAccess(t *testing.T) {
 		"pod.exec": SREEffectExec, pod.OpDeletePod: SREEffectChange, pod.OpRestartWorkload: SREEffectChange, pod.OpScaleWorkload: SREEffectChange,
 		pod.OpReadSecret: SREEffectAccess, pod.OpReadConfigMap: SREEffectAccess, OpSetImage: SREEffectChange, OpRevert: SREEffectChange,
 		pod.OpListResources: SREEffectAccess, pod.OpDryRun: SREEffectAccess, pod.OpApply: SREEffectChange, pod.OpDelete: SREEffectChange,
-		pod.OpPatch: SREEffectChange, pod.OpEditConfigMapText: SREEffectChange,
+		pod.OpPatch: SREEffectChange, pod.OpEditConfigMapText: SREEffectChange, OpFeedTopicCreate: SREEffectChange,
+		OpFeedSend: SREEffectExec,
 	}
 	for _, op := range SREActionOps {
 		effect, decided := want[op]

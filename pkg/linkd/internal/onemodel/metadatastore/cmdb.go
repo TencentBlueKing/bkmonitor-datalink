@@ -19,7 +19,7 @@ func (d *Directory) CMDBModels(ctx context.Context, tenant string) ([]onemodel.M
 		return nil, err
 	}
 	defer cancel()
-	rows, err := d.db.QueryContext(call, "SELECT bk_tenant_id, model_id, datasource, bk_cmdb_obj_id FROM object_model_v2 WHERE bk_tenant_id=? AND datasource='cmdb' AND bk_cmdb_obj_id<>'' ORDER BY model_id LIMIT 1025", tenant)
+	rows, err := d.db.QueryContext(call, "SELECT bk_tenant_id, model_id, datasource, bk_cmdb_obj_id FROM object_model_v2 WHERE bk_tenant_id=? AND datasource='cmdb' AND LENGTH(bk_cmdb_obj_id) > 0 ORDER BY model_id LIMIT 1025", tenant)
 	if err != nil {
 		return nil, err
 	}

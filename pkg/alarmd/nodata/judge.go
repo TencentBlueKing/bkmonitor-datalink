@@ -127,6 +127,8 @@ type absenceJudge struct {
 	history  rosterVersionFold
 	whole    GroupMemory
 	wholeFed bool
+	// cross is a piece's round of a Plan split by series hash (CrossPieceTracking), nil otherwise.
+	cross *crossPieceRound
 
 	facts        AbsenceFacts
 	kept         uint64
@@ -143,6 +145,8 @@ type absenceSummary struct {
 	// FreshPresent says some group is remembered as seen in this round with
 	// no absence: the round had data the memory records.
 	FreshPresent bool
+	// CrossPiece is a piece's round's delta, nil for a Plan not split.
+	CrossPiece *CrossPieceDelta
 }
 
 // newAbsenceJudge prepares one round's judgement. input.Memory is not read;
@@ -180,6 +184,9 @@ func newAbsenceJudgeOver(
 			Present: uint64(len(present)), Dropped: input.Dropped,
 			RosterSource: input.Roster.Source, RosterVersion: input.Roster.Version,
 		},
+	}
+	if input.CrossPiece != nil {
+		judge.cross = newCrossPieceRound(*input.CrossPiece, input.PeriodSeconds, len(present) > 0)
 	}
 	switch {
 	case input.Completeness != execution.CompletenessFull || input.AnswerTruncated || input.RosterUnresolved:
@@ -303,10 +310,18 @@ func (judge *absenceJudge) Finish() (absenceSummary, []GroupJudgement, error) {
 	} else if exhaustedAt == 0 {
 		exhaustedAt = judge.loadedExhaustedAt
 	}
-	return absenceSummary{
+	summary := absenceSummary{
 		Facts: judge.facts, Roster: roster, TrackingExhaustedAt: exhaustedAt,
 		WholeItemPresent: wholePresent, FreshPresent: judge.freshPresent,
-	}, judgements, nil
+	}
+	if judge.cross != nil {
+		delta := judge.cross.finish()
+		if roster.Source == RosterTargetStatic || roster.Source == RosterTargetPlan {
+			delta.Roster, delta.RosterKeys = crossPieceRosterOf(roster, judge.present, judge.cross.tracking.RosterPublishedAt)
+		}
+		summary.CrossPiece = &delta
+	}
+	return summary, judgements, nil
 }
 
 // expects says whether the expected set holds this group.
@@ -339,6 +354,15 @@ type groupRound struct {
 // touches only this group, which is why the order of the groups does not
 // matter and the order of the steps does.
 func (judge *absenceJudge) judge(key string, loaded GroupMemory, inMemory bool, mode judgeMode) GroupJudgement {
+	if judge.cross != nil {
+		// A piece judges none of its groups, and closes none: piece 0 does both.
+		_, present := judge.present[key]
+		_, foreign := judge.foreign[key]
+		group := &groupRound{key: key, input: loaded, inMemory: inMemory, current: loaded, kept: inMemory,
+			present: present, foreign: foreign, whole: key == WholeItemGroup().Key()}
+		judge.judgeCrossPiece(group)
+		return judge.judgementOf(group, loaded, inMemory)
+	}
 	entry := loaded
 	if inMemory {
 		var closed bool
@@ -399,12 +423,17 @@ func (judge *absenceJudge) judge(key string, loaded GroupMemory, inMemory bool, 
 		judge.closeDropped(group, expected, false)
 	}
 
+	return judge.judgementOf(group, loaded, inMemory)
+}
+
+// judgementOf is a group's judgement once the round has made of it what it makes.
+func (judge *absenceJudge) judgementOf(group *groupRound, loaded GroupMemory, inMemory bool) GroupJudgement {
 	if !group.kept {
 		group.current = GroupMemory{}
 	}
 	stored := group.kept && group.current != (GroupMemory{})
 	judgement := GroupJudgement{
-		Key: key, Verdict: group.verdict, Closing: group.closing, Memory: group.current, Kept: group.kept,
+		Key: group.key, Verdict: group.verdict, Closing: group.closing, Memory: group.current, Kept: group.kept,
 		Changed: inMemory != stored || (inMemory && stored && loaded != group.current),
 		Loaded:  loaded, InMemory: inMemory,
 	}

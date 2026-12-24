@@ -178,6 +178,25 @@ var (
 		[]string{"data_id", "metric"},
 	)
 
+	// apmRelationMetricAliveKeyCount relation metrics kept in memory and written every interval
+	apmRelationMetricAliveKeyCount = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: ApmNamespace,
+			Name:      "relation_metric_alive_key_count",
+			Help:      "relation metric alive key count",
+		},
+		[]string{"data_id"},
+	)
+	// apmRelationMetricExpiredKeyTotal relation metrics dropped because they were not observed within ttl
+	apmRelationMetricExpiredKeyTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: ApmNamespace,
+			Name:      "relation_metric_expired_key_total",
+			Help:      "relation metric expired key total",
+		},
+		[]string{"data_id"},
+	)
+
 	apmQueueSpanDelta = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: ApmNamespace,
@@ -209,6 +228,14 @@ func RecordHandleTraceDelta(dataId string, t int) {
 
 func RecordApmRelationMetricFindCount(dataId, metric string, n int) {
 	apmRelationMetricFindCount.WithLabelValues(dataId, metric).Add(float64(n))
+}
+
+func AddApmRelationMetricAliveKeyCount(dataId string, delta int) {
+	apmRelationMetricAliveKeyCount.WithLabelValues(dataId).Add(float64(delta))
+}
+
+func AddApmRelationMetricExpiredKeyTotal(dataId string, n int) {
+	apmRelationMetricExpiredKeyTotal.WithLabelValues(dataId).Add(float64(n))
 }
 
 func AddApmPreCalcRateLimitedCount(dataId, limiter string) {
@@ -282,6 +309,8 @@ func init() {
 		apmPreCalcWindowSpanTotal,
 		apmPreCalcRateLimitedCount,
 		apmRelationMetricFindCount,
+		apmRelationMetricAliveKeyCount,
+		apmRelationMetricExpiredKeyTotal,
 		apmQueueSpanDelta,
 		apmHandleTraceDelta,
 	)

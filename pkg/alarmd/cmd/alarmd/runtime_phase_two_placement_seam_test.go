@@ -27,7 +27,7 @@ func TestNoInjectedPlacementIsTheCompatibilityAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := phaseTwoWorkerEligibility(expected, nil)
+	got, err := phaseTwoWorkerEligibility(expected, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestAnInjectedPlacementNarrowsTheCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	placement := &pinnedWorkers{pins: map[execution.QueryGroupIdentity]string{"qg": "worker-b"}}
-	eligibility, err := phaseTwoWorkerEligibility(expected, placement)
+	eligibility, err := phaseTwoWorkerEligibility(expected, nil, placement)
 	if err != nil {
 		t.Fatal(err)
 	}

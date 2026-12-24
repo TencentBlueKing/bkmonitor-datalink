@@ -108,16 +108,19 @@ func MetricKind(kind string) string {
 	return LabelOther
 }
 
+// MetricGapKinds is the closed set of gap kinds the metric label passes through; any other folds into LabelOther.
+var MetricGapKinds = []GapKind{GapDenominatorUnavailable, GapReplicaMissing, GapSnapshotStale, GapListTruncated,
+	GapOwnershipShortfall, GapCoverageInconsistent, GapNoReplicas, GapUndetermined, GapControlFactsUnavailable,
+	GapRegistryUnavailable, GapSnapshotsUnreadable, GapSnapshotsDeferred}
+
 // MetricGapKind maps a gap onto the closed label set.
 func MetricGapKind(kind GapKind) string {
-	switch kind {
-	case GapDenominatorUnavailable, GapReplicaMissing, GapSnapshotStale, GapListTruncated,
-		GapOwnershipShortfall, GapCoverageInconsistent, GapNoReplicas, GapUndetermined, GapControlFactsUnavailable,
-		GapRegistryUnavailable, GapSnapshotsUnreadable, GapSnapshotsDeferred:
-		return string(kind)
-	default:
-		return LabelOther
+	for _, known := range MetricGapKinds {
+		if kind == known {
+			return string(kind)
+		}
 	}
+	return LabelOther
 }
 
 // MetricFailureCategory maps a query failure onto the closed label set the

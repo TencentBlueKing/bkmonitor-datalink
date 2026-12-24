@@ -20,6 +20,8 @@ import (
 // PlanSlotInput is one Plan's whole no-data round: what the Slot saw, what the
 // store held, and the version facts a write would need.
 type PlanSlotInput struct {
+	// CrossPiece is AbsenceInput.CrossPiece: the Plan is a piece of one split by series hash.
+	CrossPiece *CrossPieceTracking
 	// NoData and Scope are the two things the decision reads off the Plan. The
 	// worker holds the compiled form rather than the frozen one, and passing a
 	// half-filled Plan across so this could read two fields off it would put an
@@ -134,6 +136,9 @@ type PlanJudge struct {
 type PlanJudgement struct {
 	Outcome SlotOutcome
 	Facts   AbsenceFacts
+	// CrossPiece is a piece's round's changes of its two hashes and its record's facts (CrossPieceDelta); nil for
+	// a Plan not split, and for a round that read no group.
+	CrossPiece *CrossPieceDelta
 	// Judged says the round's verdicts are to be said and its memory carried
 	// forward. A round that judged nothing writes nothing: the memory it would
 	// write is the memory it started with, and writing it back would burn a
@@ -177,6 +182,7 @@ func NewPlanJudge(input PlanSlotInput) (*PlanJudge, error) {
 			input.Identity.Plan.StrategyID, input.Snapshot.Status, input.Snapshot.ReasonCode)
 	}
 	absence, outcome, err := newSlotJudgeWith(SlotInput{
+		CrossPiece:       input.CrossPiece,
 		Plan:             &contract.EvaluationPlanV2{NoData: input.NoData, TargetScope: input.Scope, TargetPlan: input.Plan},
 		EvaluationTime:   input.EvaluationTime,
 		PeriodSeconds:    input.PeriodSeconds,
@@ -282,7 +288,7 @@ func (judge *PlanJudge) finish() (PlanJudgement, []GroupJudgement, error) {
 			return PlanJudgement{}, nil, err
 		}
 	}
-	judgement := PlanJudgement{Outcome: judge.outcome, Facts: summary.Facts}
+	judgement := PlanJudgement{Outcome: judge.outcome, Facts: summary.Facts, CrossPiece: summary.CrossPiece}
 	partial := judge.outcome == OutcomeSkippedQueryNotFull || judge.outcome == OutcomeSkippedAnswerTruncated ||
 		judge.outcome == OutcomeSkippedTargetSelectorUnavailable || judge.outcome == OutcomeSkippedTargetMembersDropped
 	// judgedPresent: a last-seen the round wrote now, or the whole item

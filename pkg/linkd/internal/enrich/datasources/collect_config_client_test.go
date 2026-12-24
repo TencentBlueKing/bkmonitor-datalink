@@ -14,6 +14,7 @@ package datasources
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"strings"
@@ -21,8 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 	"linkd/internal/enrich"
 	"linkd/internal/enrich/models"
+	"linkd/internal/sqldb"
 )
 
 func TestNewCollectConfigClientValidatesConfig(t *testing.T) {
@@ -47,7 +51,8 @@ func TestCollectConfigClientGetCollectConfigUsesSchemaFields(t *testing.T) {
 		if !strings.HasPrefix(query, "SELECT uid, bk_tenant_id, bk_object_code, bk_inst_id, final_biz_id, CASE JSON_UNQUOTE(JSON_EXTRACT(spec, '$.remote_collect_info.is_remote_collect')) WHEN 'true' THEN 1 ELSE 0 END AS remote_collect, JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS bk_collect_task_id, JSON_TYPE(JSON_EXTRACT(status, '$.bk_collect_task_id')) AS task_id_type FROM core_v1alpha1_collect ") ||
 			!strings.Contains(query, "bk_tenant_id = ? AND active = ?") ||
 			!strings.Contains(query, "JSON_UNQUOTE(JSON_EXTRACT(status, '$.bk_collect_task_id')) = ?") ||
-			!strings.Contains(query, "delete_status") || !strings.Contains(query, "LIMIT ") {
+			!strings.Contains(query, "(JSON_UNQUOTE(JSON_EXTRACT(status, '$.delete_status')) IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(status, '$.delete_status')) NOT IN (?, ?))") ||
+			strings.Contains(query, "COALESCE(") || !strings.Contains(query, "LIMIT ") {
 			t.Errorf("unexpected query: %s", query)
 		}
 		if len(args) < 5 || args[0].Value != "tenant-a" || args[1].Value != true || args[2].Value != "0017" ||
@@ -211,5 +216,38 @@ func TestCollectConfigClientCancelsInFlightQuery(t *testing.T) {
 	}
 	if err := <-result; !errors.Is(err, context.Canceled) {
 		t.Fatalf("GetCollectConfig() error=%v, want context.Canceled", err)
+	}
+}
+
+func TestCollectConfigClientUsesJSONValueOnDamengDialector(t *testing.T) {
+	t.Parallel()
+	db, err := gorm.Open(sqldb.NewDMDialector(&sql.DB{}), &gorm.Config{
+		DryRun:               true,
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open(dm): %v", err)
+	}
+	var gotSQL string
+	if err := db.Callback().Query().After("gorm:query").Register("capture_dm_sql", func(tx *gorm.DB) {
+		gotSQL = tx.Statement.SQL.String()
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	client, err := NewCollectConfigClient(CollectConfigClientConfig{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.GetCollectConfig(context.Background(), "tenant-dm", "12345"); err != nil {
+		t.Fatalf("dry-run GetCollectConfig(dm): %v", err)
+	}
+	if !strings.Contains(gotSQL, `FROM "CORE_V1ALPHA1_COLLECT"`) ||
+		!strings.Contains(gotSQL, "JSON_VALUE(spec, '$.remote_collect_info.is_remote_collect')") ||
+		!strings.Contains(gotSQL, "JSON_VALUE(status, '$.bk_collect_task_id')") ||
+		!strings.Contains(gotSQL, "(JSON_VALUE(status, '$.delete_status') IS NULL OR JSON_VALUE(status, '$.delete_status') NOT IN (?, ?))") ||
+		strings.Contains(gotSQL, "COALESCE(") ||
+		strings.Contains(gotSQL, "JSON_UNQUOTE") {
+		t.Fatalf("unexpected DM collect config SQL: %s", gotSQL)
 	}
 }

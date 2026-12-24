@@ -156,7 +156,12 @@ type levelOutcomeIdentity struct {
 func expectedLevelOutcomeIdentities(input InternalExecution, plan DuePlan) (map[levelOutcomeIdentity]struct{}, error) {
 	wanted := make(map[levelOutcomeIdentity]struct{})
 	for _, binding := range input.Inputs {
-		if binding.Consumer.Plan != plan.Identity || binding.Role != InputRolePrimary {
+		// An item detected over several inputs is judged wherever any of
+		// them holds a point of a series (evaluation's withMultiDetectRounds),
+		// so its other inputs' records are selected as the PRIMARY's are. A
+		// record of one series at one time is the same anchor whichever input
+		// holds it: its id derives from the two.
+		if binding.Consumer.Plan != plan.Identity || binding.Role != InputRolePrimary && binding.Role != InputRoleMultiDetectInput {
 			continue
 		}
 		add := func(series SeriesIdentityDigest, anchor RecordAnchor) {
@@ -180,6 +185,11 @@ func expectedLevelOutcomeIdentities(input InternalExecution, plan DuePlan) (map[
 					RecordID: record.RecordID(), SourceTime: record.SourceTime(),
 				})
 			}
+		}
+		// A record the PRIMARY could not use is still the PRIMARY's round;
+		// the other inputs' rounds are their records alone.
+		if binding.Role != InputRolePrimary {
+			continue
 		}
 		for _, fact := range binding.QualityFacts {
 			if fact.ImpactScope == ImpactSeries {
@@ -292,7 +302,7 @@ func validateLevelOutcome(
 			constrained = true
 		}
 	}
-	guardReasons := loadedGuardReasons(plan.Identity, outcome.LevelID, stateIdentity, states, gaps)
+	guardReasons := loadedGuardReasons(plan, outcome, stateIdentity, states, gaps, true)
 	if len(guardReasons) != 0 {
 		switch outcome.Outcome {
 		case LevelOutcomeNormal:
@@ -340,7 +350,11 @@ func validateLevelOutcome(
 				// A Level its effective time suppressed, on whole inputs, says
 				// so instead: it was not evaluated for that reason, and the
 				// guard stays on its state, where the exact-guard rules read it.
-				if _, ok := guardReasons[outcome.ReasonCode]; !ok && disposition != PlanRetryPending &&
+				// A Level guard that has lapsed carries no reason
+				// (LevelGuardLapsed): with nothing else up, the outcome says
+				// its own, under the exact-guard rule.
+				carried := loadedGuardReasons(plan, outcome, stateIdentity, states, gaps, false)
+				if _, ok := carried[outcome.ReasonCode]; !ok && len(carried) != 0 && disposition != PlanRetryPending &&
 					!finalGapGuardsOutcome(finalMarkers, outcome) && !effectiveTimeSuppressed(input, outcome) {
 					return resultContractViolation(codeOutcomeUnknownDropsGuardReason, "UNKNOWN Level outcome does not preserve its active guard reason")
 				}
@@ -503,13 +517,21 @@ func loadedSeriesWarmingCompleted(
 	return matchingMutation
 }
 
+// loadedGuardReasons is the reasons the guards loaded for the outcome's Level
+// are up for: the series' guard, the Level's own, and the Plan's gap marker
+// over the Level. A Level guard that has lapsed for the outcome's record
+// (LevelGuardLapsed, as the evaluator reads it) still holds the Level - no
+// NORMAL under it - but carries its reason no longer, and is among them only
+// with lapsed.
 func loadedGuardReasons(
-	plan PlanIdentity,
-	levelID uint32,
+	plan DuePlan,
+	outcome LevelOutcome,
 	stateIdentity StateKeyIdentity,
 	states StatePreflightResult,
 	gaps GapLoadResult,
+	lapsed bool,
 ) map[ReasonCode]struct{} {
+	levelID := outcome.LevelID
 	reasons := make(map[ReasonCode]struct{})
 	if view, found := states.Find(stateIdentity); found {
 		if view.SeriesGuard != nil {
@@ -517,13 +539,14 @@ func loadedGuardReasons(
 		}
 		for _, level := range view.Levels {
 			if level.LevelID == levelID &&
-				(level.HistoryCompleteness == HistoryWarming || level.HistoryCompleteness == HistoryGapped) {
+				(level.HistoryCompleteness == HistoryWarming || level.HistoryCompleteness == HistoryGapped) &&
+				(lapsed || !LevelGuardLapsed(plan, level, outcome.Record.SourceTime)) {
 				reasons[level.GapReasonCode] = struct{}{}
 			}
 		}
 	}
 	for _, marker := range gaps.Items {
-		if marker.Status != GapFound || marker.Identity.Plan != plan {
+		if marker.Status != GapFound || marker.Identity.Plan != plan.Identity {
 			continue
 		}
 		for _, scope := range marker.Scopes {
@@ -925,6 +948,7 @@ func InputAllowsStateAdvance(all []NamedInputBinding, outcome LevelOutcome) bool
 
 func validateDegradedGuardCoverage(
 	input InternalExecution,
+	due DuePlan,
 	result PlanEvaluationResult,
 	states StatePreflightResult,
 	gaps GapLoadResult,
@@ -974,7 +998,7 @@ func validateDegradedGuardCoverage(
 			// anybody could clear.
 			continue
 		}
-		if finalStateGuardsOutcome(finalStates, outcome) || finalGapGuardsOutcome(finalMarkers, outcome) {
+		if finalStateGuardsOutcome(due, finalStates, outcome) || finalGapGuardsOutcome(finalMarkers, outcome) {
 			continue
 		}
 		return resultContractViolation(codeGuardMissingForDegradedOutcome,
@@ -1219,7 +1243,12 @@ func markerReasonMatches(markers map[GapScope]GapScopeState, scope GapScope, rea
 	return found && marker.ReasonCode == reason
 }
 
-func finalStateGuardsOutcome(states map[StateKeyIdentity]RuntimeStateView, outcome LevelOutcome) bool {
+// finalStateGuardsOutcome reports whether a State the record ends with holds
+// the outcome's guard: the series' guard for its reason, or the Level's for
+// its reason while it has not lapsed for the outcome's record
+// (LevelGuardLapsed). A Level the record writes is this record's: its view
+// carries no write time (finalStateViews), and it has not lapsed.
+func finalStateGuardsOutcome(due DuePlan, states map[StateKeyIdentity]RuntimeStateView, outcome LevelOutcome) bool {
 	for identity, state := range states {
 		if identity.Plan != outcome.Plan || identity.SeriesIdentityDigest != outcome.SeriesIdentityDigest {
 			continue
@@ -1230,7 +1259,7 @@ func finalStateGuardsOutcome(states map[StateKeyIdentity]RuntimeStateView, outco
 		for _, level := range state.Levels {
 			if level.LevelID == outcome.LevelID &&
 				(level.HistoryCompleteness == HistoryWarming || level.HistoryCompleteness == HistoryGapped) &&
-				level.GapReasonCode == outcome.ReasonCode {
+				level.GapReasonCode == outcome.ReasonCode && !LevelGuardLapsed(due, level, outcome.Record.SourceTime) {
 				return true
 			}
 		}

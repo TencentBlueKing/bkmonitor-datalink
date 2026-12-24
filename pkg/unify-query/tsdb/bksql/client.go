@@ -54,7 +54,7 @@ func (c *Client) curlGet(ctx context.Context, method string, req QuerySyncReques
 		method = curl.Post
 	}
 	user := *metadata.GetUser(ctx)
-	auth, headers, err := bkapi.QueryAuth(ctx, c.bkData, user.TenantID, c.headers)
+	auth, headers, err := bkapi.QueryAuthForUser(ctx, c.bkData, user, c.headers)
 	if err != nil {
 		return err
 	}
@@ -82,7 +82,7 @@ func (c *Client) curlGet(ctx context.Context, method string, req QuerySyncReques
 		curl.Options{
 			UrlPath: c.url,
 			Body:    body,
-			Headers: user.Headers(headers),
+			Headers: bkapi.QueryHeadersForUser(user, headers),
 		},
 		res,
 	)

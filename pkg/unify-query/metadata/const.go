@@ -11,6 +11,7 @@ package metadata
 
 const (
 	BkQuerySourceHeader = "Bk-Query-Source"
+	QueryUsernameHeader = "X-Bk-Query-Username"
 	SpaceUIDHeader      = "X-Bk-Scope-Space-Uid"
 	SkipSpaceHeader     = "X-Bk-Scope-Skip-Space"
 	TenantIDHeader      = "X-Bk-Tenant-Id"

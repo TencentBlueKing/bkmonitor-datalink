@@ -13,8 +13,6 @@ const (
 	DefaultExpirationPath = "metadata.cache.default_expiration_path"
 	CleanupIntervalPath   = "metadata.cache.cleanup_interval_path"
 
-	MaxVmConditionNum = ""
-
 	MaDruidQueryRawSuffixPath  = "metadata.druid_query.raw_suffix"
 	MaDruidQueryCmdbSuffixPath = "metadata.druid_query.cmdb_suffix"
 )

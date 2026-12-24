@@ -29,6 +29,11 @@ const (
 
 	LevelConnectorAND = "AND"
 	LevelConnectorOR  = "OR"
+	// LevelConnectorStrictAND joins the inputs of an item detected over
+	// several: the level is anomalous when every input is, normal when every
+	// input is decided and one is not, and undecided when any input is -
+	// a miss beside an input that cannot be read is no miss.
+	LevelConnectorStrictAND = "STRICT_AND"
 
 	ReasonMalformedJSON              = "MALFORMED_JSON"
 	ReasonSchemaMajorUnsupported     = "SCHEMA_MAJOR_UNSUPPORTED"
@@ -161,6 +166,10 @@ const (
 	// is aggregated to the labels of the one detection reads.
 	ReasonQueryNamedOutputDuplicateKey = "QUERY_NAMED_OUTPUT_DUPLICATE_KEY"
 	ReasonReadinessBudgetInvalid       = "READINESS_BUDGET_INVALID"
+	// ReasonSaltSwitchover names a Plan's round not read because an input of it reads across a salt switchover of a
+	// table it reads (016 section 5.7): VM holds each series under its old labels and its new ones at once there, and
+	// what reads both is biased, high or low. It ends by itself once the reads are past the switchover.
+	ReasonSaltSwitchover = "SALT_SWITCHOVER"
 	// ReasonQueryNotReady names a Slot deferred because the window it would
 	// query is not in yet. It is the normal pacing of every Slot, and the
 	// highest-volume observation alarmd makes, so it needs its own name:
@@ -229,8 +238,18 @@ const (
 	ReasonEffectiveTimeUnknown  = "EFFECTIVE_TIME_UNKNOWN"
 	ReasonHistoryWarming        = "HISTORY_WARMING"
 	ReasonHistoryGapped         = "HISTORY_GAPPED"
-	ReasonKafkaUnavailable      = "KAFKA_UNAVAILABLE"
-	ReasonRedisUnavailable      = "REDIS_UNAVAILABLE"
+	// ReasonMultiDetectInputMissing names an input of an item detected over
+	// several that has no point of the series at the PRIMARY's source time:
+	// the round is undecided for the series, neither an anomaly nor a miss.
+	ReasonMultiDetectInputMissing = "MULTI_DETECT_INPUT_MISSING"
+	ReasonKafkaUnavailable        = "KAFKA_UNAVAILABLE"
+	ReasonRedisUnavailable        = "REDIS_UNAVAILABLE"
+	// ReasonPieceSourceUnsettled names a piece's Plan put off while a Query
+	// Group its piece was re-cut from has not settled past the cutover - the
+	// Slot it had in flight then not landed yet, within that Slot's
+	// completion deadline - so the piece would take up its sources without
+	// that Slot's round (016 B9 6.1).
+	ReasonPieceSourceUnsettled = "PIECE_SOURCE_UNSETTLED"
 	// ReasonStateReadTimeout names a Runtime State read this process issued
 	// that did not come back inside its own timeout. It is not
 	// REDIS_UNAVAILABLE, and the difference is the whole point: the dependency
@@ -307,10 +326,21 @@ const (
 	// distribution, not the Slot's size, is what refuses); or the slice's
 	// conditions made the query longer than the store takes
 	// (QUERY_TOO_LONG). Each refuses the Slot every round until the strategy
-	// changes.
+	// changes. LEAVES_EXHAUSTED is a split the tree has no leaves left for
+	// (inputslice.MaxLeaves): the values may be spread well enough, but the
+	// Slot needs more slices than one Slot is read in - its size against the
+	// slice limit, not the values, is what refuses, and the reading is that
+	// limit and what the Slot holds beside its slices.
 	ReasonInputSliceUnsupported       = "INPUT_SLICE_UNSUPPORTED"
 	ReasonInputSliceValueConcentrated = "INPUT_SLICE_VALUE_CONCENTRATED"
+	ReasonInputSliceLeavesExhausted   = "INPUT_SLICE_LEAVES_EXHAUSTED"
 	ReasonInputSliceQueryTooLong      = "INPUT_SLICE_QUERY_TOO_LONG"
+	// ReasonReadAheadContextEnded names a Slot that took on a slice read
+	// ahead whose read then ended with its context ended: its series were
+	// the Slot's already, and what came after them may be missing, so the
+	// Slot fails rather than complete on part of a slice. Retryable: the
+	// retry reads the slice again.
+	ReasonReadAheadContextEnded = "READ_AHEAD_CONTEXT_ENDED"
 	// ReasonSupplementKeptReadAbsent names a supplement of a Slot whose
 	// queries, planned again from the Slot's frozen plan, are not all the
 	// query the lookback kept the late read of. Nothing is run and nothing
@@ -420,8 +450,14 @@ const (
 	// time to run in.
 	ReasonCompletionOffsetBelowReserve = "COMPLETION_OFFSET_BELOW_RESERVE"
 	ReasonResourceHardStop             = "RESOURCE_HARD_STOP"
-	ReasonSlotBudgetExceeded           = "SLOT_BUDGET_EXCEEDED"
-	ReasonOutputACKUnknown             = "OUTPUT_ACK_UNKNOWN"
+	// ReasonResourcePoolOverRelease names a release that would have taken one
+	// of the process's reservation counts below zero - given back more than it
+	// holds, twice or by a stream holding none: a fault of this build's own.
+	// The count stops at zero instead of wrapping, which would refuse every
+	// Slot of the process until it restarts.
+	ReasonResourcePoolOverRelease = "RESOURCE_POOL_OVER_RELEASE"
+	ReasonSlotBudgetExceeded      = "SLOT_BUDGET_EXCEEDED"
+	ReasonOutputACKUnknown        = "OUTPUT_ACK_UNKNOWN"
 	// ReasonOutputConversionRejected: the output converter would not write a
 	// decision (no frozen strategy revision, no series identity, no primary
 	// level, a business identity that is not a number, ...). Decided in this
@@ -440,8 +476,21 @@ const (
 	// (decision-016 per-batch admission). Nothing was sent; the Plan waits,
 	// and the Slot retries after the next renewal or ends with the lease.
 	// Named apart from OUTPUT_ACK_UNKNOWN because no broker was asked.
-	ReasonOutputLeaseExpiring    = "OUTPUT_LEASE_EXPIRING"
-	ReasonStateWriteRetryable    = "STATE_WRITE_RETRYABLE"
+	ReasonOutputLeaseExpiring = "OUTPUT_LEASE_EXPIRING"
+	ReasonStateWriteRetryable = "STATE_WRITE_RETRYABLE"
+	// ReasonSegmentWriteFailed names a Slot whose round left members' State
+	// unwritten (014 B3 stage 3) and whose stable segments' write did not
+	// land - refused, failed or of unknown result: the members' reads rest
+	// on the pages and mark the round wrote, so its Progress waits.
+	// Retryable: the next attempt of the Slot writes every member whole.
+	ReasonSegmentWriteFailed = "SEGMENT_WRITE_FAILED"
+	// ReasonSegmentReadFailed names a Slot dispatched with a segment skip
+	// word whose stable segments did not read - the read failed, a Plan's
+	// or the generation it carries from did not answer, or the pool did not
+	// take the books: members left by an earlier round would read short.
+	// Retryable: the retry, its segments failing again, reads them as stored
+	// and writes every member whole (014 B3 §9.7).
+	ReasonSegmentReadFailed      = "SEGMENT_READ_FAILED"
 	ReasonStateCorrupt           = "STATE_CORRUPT"
 	ReasonStateSchemaUnsupported = "STATE_SCHEMA_UNSUPPORTED"
 	ReasonStateBudgetExceeded    = "STATE_BUDGET_EXCEEDED"
@@ -526,9 +575,13 @@ type DatasetContractV2 struct {
 	SchemaDigest        string   `json:"schema_digest"`
 	NormalizationDigest string   `json:"normalization_digest"`
 	IdentityFields      []string `json:"identity_fields"`
-	SourceTimeField     string   `json:"source_time_field"`
-	CollectionTimeField string   `json:"collection_time_field,omitempty"`
-	ReceivedTimeField   string   `json:"received_time_field"`
+	// DynamicDimensionsExclude names the labels a dataset of dynamic dimensions leaves out of a series' dimensions
+	// and identity, which are otherwise all its labels; empty but where the compiler names some, and only beside
+	// dynamic dimensions.
+	DynamicDimensionsExclude []string `json:"dynamic_dimensions_exclude,omitempty"`
+	SourceTimeField          string   `json:"source_time_field"`
+	CollectionTimeField      string   `json:"collection_time_field,omitempty"`
+	ReceivedTimeField        string   `json:"received_time_field"`
 }
 
 type InputProjectionV2 struct {
@@ -619,7 +672,12 @@ type EvaluationPlanV2 struct {
 	// NoData is the item's no-data detection setting. Absent means the item
 	// does not detect no-data; see NoDataConfigV1 for why enablement is the
 	// presence of the section rather than a field inside it.
-	NoData     *NoDataConfigV1 `json:"no_data,omitempty"`
+	NoData *NoDataConfigV1 `json:"no_data,omitempty"`
+	// Realtime is the item's realtime part (016): the metric it reads from
+	// its result table's topic and the conditions its points are judged by.
+	// Absent for an item that is queried; a pointer, omitted when nil, so
+	// every other Plan serializes exactly as it did.
+	Realtime   *RealtimeItemV2 `json:"realtime,omitempty"`
 	StrategyIR StrategyIRV2    `json:"strategy_ir"`
 	// WireFormat is the format this Plan's events are published as, decided
 	// when the Plan was built and frozen with it so a retried Slot cannot
@@ -812,9 +870,10 @@ func (plan EvaluationPlanV2) MarshalJSON() ([]byte, error) {
 		TargetScope           *TargetScopeV2         `json:"target_scope,omitempty"`
 		TargetPlan            *TargetPlanV1          `json:"target_plan,omitempty"`
 		NoData                *NoDataConfigV1        `json:"no_data,omitempty"`
+		Realtime              *RealtimeItemV2        `json:"realtime,omitempty"`
 		StrategyIR            StrategyIRV2           `json:"strategy_ir"`
 		WireFormat            string                 `json:"wire_format,omitempty"`
-	}{plan.EffectiveTimeSnapshot, plan.PlanID, plan.StrategyRef, plan.InputProjection, plan.SourceCompatibility, plan.OutputIdentity, plan.SubjectFacts, plan.LegacyOutput, plan.TargetScope, plan.TargetPlan, plan.NoData, plan.StrategyIR, plan.WireFormat})
+	}{plan.EffectiveTimeSnapshot, plan.PlanID, plan.StrategyRef, plan.InputProjection, plan.SourceCompatibility, plan.OutputIdentity, plan.SubjectFacts, plan.LegacyOutput, plan.TargetScope, plan.TargetPlan, plan.NoData, plan.Realtime, plan.StrategyIR, plan.WireFormat})
 }
 
 type PlanSetV2 struct {
@@ -1109,6 +1168,12 @@ type TriggerEventV1 struct {
 	// read beside the detection. Nil on the events of a strategy without
 	// named outputs.
 	DetectionSnapshot json.RawMessage `json:"-"`
+	// ObservedByInput says Observed.Values holds each input's own value
+	// under the input's reference, as the event of an item detected over
+	// several inputs does (015 F1 section 7), for the output to write them so
+	// rather than as one observed value. Beside the event like the snapshot,
+	// so neither the event id nor its semantic digest moves with it.
+	ObservedByInput bool `json:"-"`
 	// StrategyFacts is the Plan's (EvaluationPlanV2.StrategyFacts), for the
 	// output to carry (extra_data.strategy_facts): beside the event and not
 	// in it, like the signal type. Nil where the Plan has none.

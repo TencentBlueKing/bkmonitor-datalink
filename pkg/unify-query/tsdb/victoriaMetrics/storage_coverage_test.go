@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
-	"github.com/stretchr/testify/require"
 )
 
 // Exercise the actual VM response decoder for range and instant queries, including
@@ -127,4 +128,15 @@ func TestStorageCoverageReasonIsBounded(t *testing.T) {
 	require.Equal(t, "vm_storage_coverage_mismatch", storageCoverageReason(nil))
 	require.Equal(t, "vm_storage_coverage_mismatch:a,b,c", storageCoverageReason([]string{"a", "b", "c"}))
 	require.Equal(t, "vm_storage_coverage_mismatch:a,b,c,+2", storageCoverageReason([]string{"a", "b", "c", "d", "e"}))
+}
+
+func TestQueryPartialPreservesStatusAndLimitsRTDetails(t *testing.T) {
+	mock.Init()
+	ctx := metadata.InitHashID(context.Background())
+	metadata.SetStatus(ctx, metadata.SpaceTableIDFieldIsNotExists, "existing route error")
+	resp := &VmResponse{}
+	resp.Data.ResultTableErrorMap = map[string]string{"e": "E", "d": "D", "c": "C", "b": "B", "a": "A"}
+
+	require.True(t, resp.queryPartial(ctx, false))
+	require.Equal(t, &metadata.Status{Code: metadata.QueryTsPartial, Message: "existing route error; a: A; b: B; c: C; +2 RT"}, metadata.GetStatus(ctx))
 }

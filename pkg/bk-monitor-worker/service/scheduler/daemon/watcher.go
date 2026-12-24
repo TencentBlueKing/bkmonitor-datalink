@@ -130,7 +130,7 @@ func (d *DefaultWatcher) handleDeleteWorker(workerKey string, workerMark watchWo
 	logger.Infof("[WORKER DELETE] Remove worker: %s detected, "+
 		"offline time: %s, survival: %d", workerMark.workerInfo.Id, now, survival)
 
-	if err := GetBinding().deleteWorkerBinding(workerMark.workerInfo.Id); err != nil {
+	if err := GetBinding().deleteWorkerBinding(workerMark.workerInfo.Id, nil); err != nil {
 		logger.Infof("Failed to delete worker(workerId: %s) binding, error: %s", workerMark.workerInfo.Id, err)
 	}
 }

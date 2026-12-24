@@ -237,11 +237,11 @@ func TestPriorityGroupStrategyRunsStandaloneAndIsNamed(t *testing.T) {
 		t.Fatalf("a strategy without priority was named: %#v", records)
 	}
 	// The zero is a reading: no strategy here is arbitrated by priority.
-	key := controlplane.WithheldKey{Disposition: controlplane.DispositionConfigNoted, Reason: controlplane.ReasonPriorityIgnored}
-	if count, reported := controlplane.ComposeCatalog(standalone).Withheld[key]; !reported || count != 0 {
+	key := controlplane.ReasonPriorityIgnored
+	if count, reported := controlplane.ComposeCatalog(standalone).Noted[key]; !reported || count != 0 {
 		t.Fatalf("PRIORITY_IGNORED reported=%v count=%d, want a zero that is published", reported, count)
 	}
-	if count := controlplane.ComposeCatalog(build(t, `"priority":1,"priority_group_key":"PGK:group",`)).Withheld[key]; count != 1 {
+	if count := controlplane.ComposeCatalog(build(t, `"priority":1,"priority_group_key":"PGK:group",`)).Noted[key]; count != 1 {
 		t.Fatalf("PRIORITY_IGNORED count=%d, want the one named Plan", count)
 	}
 }

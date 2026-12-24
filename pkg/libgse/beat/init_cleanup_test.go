@@ -36,6 +36,7 @@ func resetBeatState(t *testing.T) {
 		resourceMutex.Unlock()
 
 		mutex.Lock()
+		StopRequested = make(chan struct{})
 		commonBKBeat = BKBeat{
 			Finished:    false,
 			BeaterState: BeaterBeforeOpening,
@@ -119,7 +120,7 @@ func TestFreeResourceClosesStorageExactlyOnce(t *testing.T) {
 	original := closeStorage
 	t.Cleanup(func() { closeStorage = original })
 	closeCount := 0
-	closeStorage = func() { closeCount++ }
+	closeStorage = func() error { closeCount++; return nil }
 
 	markStorageInited()
 	freeResource()

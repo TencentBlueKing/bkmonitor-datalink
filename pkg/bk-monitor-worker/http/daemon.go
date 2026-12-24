@@ -12,11 +12,13 @@ package http
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	rdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/broker/redis"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/common"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/alarm/ftaclean"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/service/scheduler/daemon"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/task"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/utils/jsonx"
@@ -36,6 +38,11 @@ func ReloadDaemonTask(c *gin.Context) {
 		return
 	}
 
+	if len(params.Payload) > 0 && strings.HasPrefix(params.UniId, ftaclean.Kind+"-") {
+		BadReqResponse(c, "FTA shard payload is managed by the worker")
+		return
+	}
+
 	daemonTaskBytes, err := getDaemonTask(params.UniId)
 	if err != nil {
 		BadReqResponse(c, "get daemonTask failed, error: %v", err)
@@ -46,6 +53,19 @@ func ReloadDaemonTask(c *gin.Context) {
 		return
 	}
 
+	if strings.HasPrefix(params.UniId, ftaclean.Kind+"-") {
+		var shard task.SerializerTask
+		if err := jsonx.Unmarshal(daemonTaskBytes, &shard); err != nil {
+			ServerErrResponse(c, "reload FTA shard: %v", err)
+			return
+		}
+		if err := daemon.FTACleanBinding().Reload(shard); err != nil {
+			ServerErrResponse(c, "reload FTA shard: %v", err)
+			return
+		}
+		Response(c, &gin.H{"data": params.UniId})
+		return
+	}
 	broker := rdb.GetRDB()
 	// 检查是否已经存在于重载队列中
 	exist, err := broker.Client().SIsMember(context.Background(), common.DaemonReloadReqChannel(), params.UniId).Result()
@@ -81,8 +101,15 @@ func ReloadDaemonTask(c *gin.Context) {
 	Response(c, &gin.H{"data": fmt.Sprintf("send %s to channel: %s", params.UniId, common.DaemonReloadReqChannel())})
 }
 
+func daemonTaskKey(taskUniId string) string {
+	if strings.HasPrefix(taskUniId, ftaclean.Kind+"-") {
+		return common.FTACleanScope + common.DaemonTaskKey()
+	}
+	return common.DaemonTaskKey()
+}
+
 func getDaemonTask(taskUniId string) ([]byte, error) {
-	tasks, err := rdb.GetRDB().Client().SMembers(context.Background(), common.DaemonTaskKey()).Result()
+	tasks, err := rdb.GetRDB().Client().SMembers(context.Background(), daemonTaskKey(taskUniId)).Result()
 	if err != nil {
 		return nil, err
 	}

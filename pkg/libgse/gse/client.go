@@ -10,34 +10,52 @@
 package gse
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"os"
-	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/elastic/beats/libbeat/common"
 	"github.com/elastic/beats/libbeat/logp"
 
+	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/monitoring"
 )
 
 // Config GseClient config
 type Config struct {
-	ReconnectTimes uint          `config:"reconnecttimes"`
-	RetryTimes     uint          `config:"retrytimes"`
-	RetryInterval  time.Duration `config:"retryinterval"`
-	MsgQueueSize   uint          `config:"mqsize"`
-	WriteTimeout   time.Duration `config:"writetimeout"`
-	ReadTimeout    time.Duration `config:"readtimeout"`
-	Endpoint       string        `config:"endpoint"`
-	Nonblock       bool          `config:"nonblock"` // TODO not used now
+	ReconnectTimes   uint          `config:"reconnecttimes"`
+	RetryTimes       uint          `config:"retrytimes"`
+	RetryInterval    time.Duration `config:"retryinterval"`
+	RetryMaxInterval time.Duration `config:"retrymaxinterval"` // 断连退避上限，默认 30s
+	DialTimeout      time.Duration `config:"dialtimeout"`      // 单次拨号超时，默认 5s
+
+	// 单一可靠模式总开关（默认 false，严格兼容存量）：
+	// 开启后启用断连无限退避背压、写后 ACK、退出可中断等可靠能力。
+	ReliableMode bool `config:"reliable_mode"`
+	// 可靠模式下启动期遇到 Agent 不可用是否可取消退避等待（reliable_mode=true 时默认 true）。
+	StartupWaitAgent *bool `config:"startup_wait_agent"`
+
+	// 保留旧版标量限速配置，确保 `flowlimit: 2097152` 解码兼容。
+	LegacyFlowLimit int64 `config:"flowlimit"`
+	// 新版统一流控配置，使用独立对象键名 `rate_limit`。
+	RateLimit bkcommon.RateLimitConfig `config:"rate_limit"`
+
+	MsgQueueSize uint          `config:"mqsize"`
+	WriteTimeout time.Duration `config:"writetimeout"`
+	ReadTimeout  time.Duration `config:"readtimeout"`
+	Endpoint     string        `config:"endpoint"`
+	Nonblock     bool          `config:"nonblock"` // TODO not used now
 }
 
 const (
@@ -49,13 +67,15 @@ const (
 )
 
 var defaultConfig = Config{
-	MsgQueueSize:   1,
-	WriteTimeout:   5 * time.Second,
-	ReadTimeout:    60 * time.Second,
-	Nonblock:       false,
-	RetryTimes:     3,
-	RetryInterval:  3 * time.Second,
-	ReconnectTimes: 3,
+	MsgQueueSize:     1,
+	WriteTimeout:     5 * time.Second,
+	ReadTimeout:      60 * time.Second,
+	Nonblock:         false,
+	RetryTimes:       3,
+	RetryInterval:    3 * time.Second,
+	RetryMaxInterval: 30 * time.Second,
+	DialTimeout:      5 * time.Second,
+	ReconnectTimes:   3,
 }
 
 var (
@@ -71,6 +91,9 @@ var (
 	metricGseClientSendFailed  = monitoring.NewInt("gse_client_send_failed")  // 发送失败的数量
 	metricGseClientSendTotal   = monitoring.NewInt("gse_client_send_total")   // 发送成功的数量
 
+	metricGseClientSendBytesTotal         = monitoring.NewInt("gse_client_send_bytes_total")
+	metricGseClientBlockedDurationSeconds = monitoring.NewFloat("gse_client_blocked_duration_seconds")
+
 	metricGseAgentReceived      = monitoring.NewInt("gse_agent_received")
 	metricGseAgentReceiveFailed = monitoring.NewInt("gse_agent_receive_failed")
 	GseCheck                    = false
@@ -82,71 +105,161 @@ var (
 type GseClient struct {
 	socket       GseConnection
 	agentInfo    AgentInfo
+	agentInfoMu  sync.RWMutex
 	quitChan     chan bool
 	checkRetry   chan struct{}
-	connectTimes uint        // 用于重连计数：达到限额后，将使用原socket进行通讯
-	msgChan      chan GseMsg // msg queue
-	msgQueueSize uint        // msg queue szie
+	connectTimes atomic.Int64 // 用于重连计数：达到限额后，将使用原socket进行通讯
+	msgChan      chan sendEnvelope
+	msgQueueSize uint // msg queue szie
 	cfg          Config
-	silentQuit   bool
+	silentQuit   atomic.Bool
 	timeoutCount int
+
+	// 可靠模式并发与生命周期同步原语
+	sendMu          sync.Mutex
+	closing         bool
+	inFlightSenders sync.WaitGroup
+	quitCtx         context.Context
+	quitCancel      context.CancelFunc
+	quitCh          chan struct{}
+	senderDone      chan struct{}
+	closeOnce       sync.Once
+
+	// 控制报文独立槽位（不占用 msgChan）
+	confPending  atomic.Bool
+	confNotifyCh chan struct{}
+
+	limiter          *bkcommon.AdaptiveFlowLimiter
+	blocked          atomic.Bool
+	blockedSinceNano atomic.Int64
+
+	hookMu        sync.RWMutex
+	onUnblockedFn func()
+
+	logMu     sync.Mutex
+	lastLogAt time.Time
+
+	randMu sync.Mutex
+	rng    *rand.Rand
 }
 
 const maxTimeoutCount = 128 // 当连续超时达到此阈值时 采集器重连
 
+// ValidateAndNormalizeConfig 校验并填充 GseClient 配置默认值。
+func ValidateAndNormalizeConfig(c *Config) error {
+	if c == nil {
+		return errors.New("nil gse client config")
+	}
+	if c.MsgQueueSize == 0 {
+		c.MsgQueueSize = 1
+	}
+	if c.WriteTimeout <= 0 {
+		c.WriteTimeout = 5 * time.Second
+	}
+	if c.ReadTimeout <= 0 {
+		c.ReadTimeout = 60 * time.Second
+	}
+	if c.RetryInterval <= 0 {
+		c.RetryInterval = 3 * time.Second
+	}
+	if c.RetryMaxInterval <= 0 {
+		c.RetryMaxInterval = 30 * time.Second
+	}
+	if c.RetryMaxInterval < c.RetryInterval {
+		logp.Warn("gse retrymaxinterval (%s) < retryinterval (%s), clamping to %s",
+			c.RetryMaxInterval, c.RetryInterval, c.RetryInterval)
+		c.RetryMaxInterval = c.RetryInterval
+	}
+	if c.DialTimeout <= 0 {
+		c.DialTimeout = defaultDialTimeout
+	}
+	if c.StartupWaitAgent == nil {
+		wait := c.ReliableMode
+		c.StartupWaitAgent = &wait
+	}
+
+	if !c.ReliableMode && c.RateLimit.HasExplicitRateLimit() {
+		return errors.New("rate_limit requires reliable_mode=true; use flowlimit when reliable_mode=false")
+	}
+	normRateLimit, err := bkcommon.ValidateAndNormalizeRateLimit(c.LegacyFlowLimit, c.RateLimit)
+	if err != nil {
+		return err
+	}
+	c.RateLimit = normRateLimit
+	return nil
+}
+
 // NewGseClient create a gse client
 // host set to default gse ipc path, different from linux and windows
 func NewGseClient(cfg *common.Config) (*GseClient, error) {
-	// parse config
 	c := defaultConfig
-	err := cfg.Unpack(&c)
-	if err != nil {
+	if err := cfg.Unpack(&c); err != nil {
 		logp.Err("unpack config error, %v", err)
+		return nil, err
+	}
+	return NewGseClientFromConfig(c)
+}
+
+func NewGseClientFromConfig(c Config) (*GseClient, error) {
+	if err := ValidateAndNormalizeConfig(&c); err != nil {
+		logp.Err("validate gse client config error, %v", err)
 		return nil, err
 	}
 	logp.Info("gse client config: %+v", c)
 
-	cli := GseClient{
-		cfg:          c,
-		connectTimes: 0,
-		msgQueueSize: c.MsgQueueSize,
-	}
-	cli.socket = NewGseConnection()
-	cli.socket.SetTimeoutTime(c.ReadTimeout, c.WriteTimeout)
-	if c.Endpoint != "" {
-		cli.socket.SetHost(c.Endpoint)
-	}
-	cli.checkRetry = make(chan struct{}, 1)
-	return &cli, nil
-}
-
-func NewGseClientFromConfig(c Config) (*GseClient, error) {
-	logp.Info("gse client config: %+v", c)
-
-	cli := GseClient{
+	quitCtx, quitCancel := context.WithCancel(context.Background())
+	cli := &GseClient{
 		cfg:          c,
 		msgQueueSize: c.MsgQueueSize,
+		quitChan:     make(chan bool),
+		quitCtx:      quitCtx,
+		quitCancel:   quitCancel,
+		quitCh:       make(chan struct{}),
+		confNotifyCh: make(chan struct{}, 1),
+		checkRetry:   make(chan struct{}, 1),
+		limiter:      bkcommon.NewAdaptiveFlowLimiter(c.RateLimit),
+		rng:          rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
-	cli.socket = NewGseConnection()
-	cli.socket.SetTimeoutTime(c.ReadTimeout, c.WriteTimeout)
+	conn := NewGseConnection()
+	conn.SetTimeoutTime(c.ReadTimeout, c.WriteTimeout)
+	conn.SetDialTimeout(c.DialTimeout)
 	if c.Endpoint != "" {
-		cli.socket.SetHost(c.Endpoint)
+		conn.SetHost(c.Endpoint)
 	}
-	cli.checkRetry = make(chan struct{}, 1)
-	return &cli, nil
+	cli.socket = conn
+	return cli, nil
 }
 
 // Start : start client
 // start to recv msg and get agent info
 // run as goroutine
 func (c *GseClient) Start() error {
-	c.msgChan = make(chan GseMsg, c.msgQueueSize)
-	c.quitChan = make(chan bool)
+	c.sendMu.Lock()
+	closing := c.closing
+	c.sendMu.Unlock()
+	if closing {
+		return ErrClientClosed
+	}
 
-	err := c.connect()
+	var err error
+	if c.cfg.ReliableMode {
+		err = c.connectReliable(c.quitCtx)
+	} else {
+		err = c.connect()
+	}
 	if err != nil {
+		c.CloseSilent()
 		return err
 	}
+
+	c.sendMu.Lock()
+	if c.closing {
+		c.sendMu.Unlock()
+		return ErrClientClosed
+	}
+	c.msgChan = make(chan sendEnvelope, c.msgQueueSize)
+	c.senderDone = make(chan struct{})
+	c.sendMu.Unlock()
 
 	go c.recvMsgFromAgent()
 	// default request agent info evry 31s
@@ -158,8 +271,14 @@ func (c *GseClient) Start() error {
 
 // StartWithoutCheckConn : start client without check connection
 func (c *GseClient) StartWithoutCheckConn() {
-	c.msgChan = make(chan GseMsg, c.msgQueueSize)
-	c.quitChan = make(chan bool)
+	c.sendMu.Lock()
+	if c.closing {
+		c.sendMu.Unlock()
+		return
+	}
+	c.msgChan = make(chan sendEnvelope, c.msgQueueSize)
+	c.senderDone = make(chan struct{})
+	c.sendMu.Unlock()
 
 	go c.recvMsgFromAgent()
 	// default request agent info evry 31s
@@ -170,19 +289,67 @@ func (c *GseClient) StartWithoutCheckConn() {
 
 // Close : release resources
 func (c *GseClient) Close() {
-	logp.Err("gse client closed")
-	close(c.quitChan)
-	c.socket.Close()
-	return
+	c.closeInternal(false)
 }
 
 // CloseSilent : release resources silently
 // 静默关闭 不打印 Err 日志
 func (c *GseClient) CloseSilent() {
-	c.silentQuit = true
-	close(c.quitChan)
-	c.socket.Close()
-	return
+	c.closeInternal(true)
+}
+
+func (c *GseClient) closeInternal(silent bool) {
+	c.closeOnce.Do(func() {
+		if silent {
+			c.silentQuit.Store(true)
+		} else {
+			logp.Err("gse client closed")
+		}
+
+		c.sendMu.Lock()
+		c.closing = true
+		cancel := c.quitCancel
+		quitCh := c.quitCh
+		legacyQuit := c.quitChan
+		senderDone := c.senderDone
+		msgChan := c.msgChan
+		c.sendMu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if quitCh != nil {
+			close(quitCh)
+		}
+		if legacyQuit != nil {
+			close(legacyQuit)
+		}
+
+		if rc, ok := c.socket.(reliableConnection); ok {
+			_ = rc.ClosePermanent()
+		} else if c.socket != nil {
+			_ = c.socket.Close()
+		}
+
+		// 等待所有已通过 closing 检查的 Send/TrySend 退出，此后 msgChan 绝无新写入。
+		c.inFlightSenders.Wait()
+
+		// 可靠模式下所有等待均可被 quitCtx 打断，必须等 msgSender 彻底退出后再唯一排空 msgChan。
+		if c.cfg.ReliableMode && senderDone != nil {
+			<-senderDone
+		}
+
+		if msgChan != nil {
+			for {
+				select {
+				case env := <-msgChan:
+					completeEnvelope(env, ErrClientClosed)
+				default:
+					return
+				}
+			}
+		}
+	})
 }
 
 // ==========================================
@@ -191,15 +358,28 @@ func (c *GseClient) CloseSilent() {
 // client will update info from gse agent every 1min
 // request from agent first time when client start
 func (c *GseClient) GetAgentInfo() (AgentInfo, error) {
-	return c.agentInfo, nil
+	c.agentInfoMu.RLock()
+	info := c.agentInfo
+	c.agentInfoMu.RUnlock()
+	return info, nil
+}
+
+func (c *GseClient) getAgentInfoCopy() AgentInfo {
+	c.agentInfoMu.RLock()
+	info := c.agentInfo
+	c.agentInfoMu.RUnlock()
+	return info
+}
+
+func (c *GseClient) isAgentInfoEmpty() bool {
+	info := c.getAgentInfoCopy()
+	return info.IsEmpty()
 }
 
 // Send : send msg to client
 // will bolck when queue is full
 func (c *GseClient) Send(msg GseMsg) error {
-	c.msgChan <- msg
-	metricGseClientReceived.Add(1)
-	return nil
+	return c.enqueueEnvelope(msg, false)
 }
 
 // SendSync : send msg to client synchronously
@@ -295,7 +475,7 @@ func (c *GseClient) connect() error {
 		// 持续 10s 钟未收到数据则判定异常
 		for n <= 10 {
 			n++
-			if c.agentInfo.IsEmpty() {
+			if c.isAgentInfoEmpty() {
 				time.Sleep(time.Second)
 			} else {
 				recv = true
@@ -309,7 +489,7 @@ func (c *GseClient) connect() error {
 			case c.checkRetry <- struct{}{}:
 			default:
 			}
-			logp.Err("try recv data from socket %d times, agentInfo: %+v", retryTimes, c.agentInfo)
+			logp.Err("try recv data from socket %d times, agentInfo: %+v", retryTimes, c.getAgentInfoCopy())
 			time.Sleep(intervalTime)
 			retryTimes++
 
@@ -318,7 +498,7 @@ func (c *GseClient) connect() error {
 			continue
 		}
 
-		fmt.Printf("%s [Bingo]: gse check success, take: %v, program exit, agentInfo: %+v\n", time.Now().Format(time.RFC3339), time.Since(t0), c.agentInfo)
+		fmt.Printf("%s [Bingo]: gse check success, take: %v, program exit, agentInfo: %+v\n", time.Now().Format(time.RFC3339), time.Since(t0), c.getAgentInfoCopy())
 		c.CloseSilent()
 		os.Exit(0) // 链接成功 退出检查
 	}
@@ -367,21 +547,21 @@ func (c *GseClient) reconnect() {
 // request agent info every interval time
 func (c *GseClient) updateAgentInfo(interval time.Duration) {
 	logp.Info("gse client start update agent info")
-	err := c.requestAgentInfo()
-	if err != nil {
+	if err := c.requestAgentInfo(); err != nil && !errors.Is(err, ErrClientClosed) {
 		logp.Err("gse client send sync cfg command failed, %v", err)
 	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-time.After(interval):
+		case <-ticker.C:
 			logp.Debug("gse", "send sync cfg command")
-			err := c.requestAgentInfo()
-			if err != nil {
+			if err := c.requestAgentInfo(); err != nil && !errors.Is(err, ErrClientClosed) {
 				logp.Err("gse client send sync cfg command failed, error %v", err)
 				continue
 			}
-		case <-c.quitChan:
-			if !c.silentQuit {
+		case <-c.quitCh:
+			if !c.silentQuit.Load() {
 				logp.Err("gse client updateAgentInfo quit")
 			}
 			return
@@ -391,20 +571,40 @@ func (c *GseClient) updateAgentInfo(interval time.Duration) {
 
 // msgSender : get msg from queue, send it to agent
 func (c *GseClient) msgSender() {
+	if c.senderDone != nil {
+		defer close(c.senderDone)
+	}
 	logp.Info("gse client start send msg")
 	for {
+		if c.isClosed() {
+			return
+		}
+		if c.cfg.ReliableMode {
+			c.flushPendingControl()
+		}
+
 		select {
-		case msg := <-c.msgChan:
-			err := c.sendRawData(msg.ToBytes())
+		case <-c.confNotifyCh:
+			if c.cfg.ReliableMode {
+				c.flushPendingControl()
+			}
+		case env := <-c.msgChan:
+			err := c.sendRawData(env.msg.ToBytes())
+			completeEnvelope(env, err)
 			if err != nil {
 				metricGseClientSendFailed.Add(1)
-				// program quit if send error
-				logp.Err("gse client send failed")
+				if errors.Is(err, ErrClientClosed) {
+					if !c.silentQuit.Load() {
+						logp.Err("gse client msgSender quit")
+					}
+					return
+				}
+				logp.Err("gse client send failed: %v", err)
 				continue
 			}
 			metricGseClientSendTotal.Add(1)
-		case <-c.quitChan:
-			if !c.silentQuit {
+		case <-c.quitCh:
+			if !c.silentQuit.Load() {
 				logp.Err("gse client msgSender quit")
 			}
 			return
@@ -414,10 +614,20 @@ func (c *GseClient) msgSender() {
 
 // sendRawData : send binary data
 func (c *GseClient) sendRawData(data []byte) error {
+	if c.cfg.ReliableMode {
+		return c.sendRawDataReliable(data)
+	}
+	return c.sendRawDataLegacy(data)
+}
+
+func (c *GseClient) sendRawDataLegacy(data []byte) error {
 	retry := c.cfg.RetryTimes
 	var err error
 	var n int
 	for retry > 0 {
+		if c.isClosed() {
+			return ErrClientClosed
+		}
 		n, err = c.socket.Write(data)
 		if err == nil {
 			logp.Debug("gse", "send size: %d", n)
@@ -439,7 +649,7 @@ func (c *GseClient) sendRawData(data []byte) error {
 		}
 		logp.Err(
 			"gse client sendRawDat failed: isReconnect=>%t, connectTimes=>%d, Err=>%v",
-			isReconnect, c.connectTimes, err)
+			isReconnect, c.connectTimes.Load(), err)
 		time.Sleep(c.cfg.RetryInterval)
 
 		// 如果写超时则持续写入，避免数据丢失
@@ -451,23 +661,29 @@ func (c *GseClient) sendRawData(data []byte) error {
 	return err
 }
 
-// 获取unix连接异常信息
+// 获取unix连接异常信息（无 unsafe.Pointer，使用标准 errors.Is/As 判定）
 func (c *GseClient) getOpErrno(err error) int {
-	if err == syscall.EINVAL {
+	if err == nil {
 		return EINVAL
 	}
-	if err == errNoConnection {
+	if errors.Is(err, syscall.EINVAL) {
+		return EINVAL
+	}
+	if errors.Is(err, errNoConnection) || errors.Is(err, ErrClientClosed) {
 		return ErrNotConnected
 	}
-	// 转换成*net.OpError
-	opErr := (*net.OpError)(unsafe.Pointer(reflect.ValueOf(err).Pointer()))
-	opError := opErr.Err.Error()
-	if strings.Contains(opError, "i/o timeout") {
-		return ErrIOTimeout
-	} else if strings.Contains(opError, "pipe") {
-		return EPIPE
-	} else if strings.Contains(opError, "use of closed network connection") {
+	if errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "use of closed network connection") {
 		return ErrNetClosing
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ErrIOTimeout
+	}
+	if os.IsTimeout(err) || strings.Contains(err.Error(), "i/o timeout") {
+		return ErrIOTimeout
+	}
+	if errors.Is(err, syscall.EPIPE) || strings.Contains(err.Error(), "broken pipe") || strings.Contains(err.Error(), "pipe") {
+		return EPIPE
 	}
 	return EINVAL
 }
@@ -487,114 +703,186 @@ func (c *GseClient) isReconnectable(opErrno int) bool {
 	}
 
 	// 当连接次数超过重连次数限制，使用原socket进行通讯
-	return c.cfg.ReconnectTimes >= c.connectTimes
+	return int64(c.cfg.ReconnectTimes) >= c.connectTimes.Load()
 }
 
 // 如果是服务端关闭，则重设连接次数
 func (c *GseClient) onServerClose() {
-	c.connectTimes = 0
-	return
+	c.connectTimes.Store(0)
 }
 
 // 向gse agent写入成功时减少重连次数
 func (c *GseClient) onReconnectSuccess() {
-	c.connectTimes++
-	return
+	c.connectTimes.Add(1)
 }
 
 // 向gse agent写入失败的处理操作
 func (c *GseClient) onWriteSuccess() {
-	if c.connectTimes > 0 {
-		c.connectTimes--
+	for {
+		cur := c.connectTimes.Load()
+		if cur <= 0 {
+			return
+		}
+		if c.connectTimes.CompareAndSwap(cur, cur-1) {
+			return
+		}
 	}
-	return
 }
 
 // RequestAgentInfo : request agent info
 func (c *GseClient) requestAgentInfo() error {
 	logp.Debug("gse", "request agent info")
+	if c.cfg.ReliableMode {
+		c.RequestAgentInfoAsync()
+		return nil
+	}
 	msg := NewGseRequestConfMsg()
 	return c.Send(msg)
 }
 
 // agentInfoMsgHandler: parse to agent info
-func (c *GseClient) agentInfoMsgHandler(buf []byte) {
-	var err error
-	if err = json.Unmarshal(buf, &c.agentInfo); nil != err {
+func (c *GseClient) agentInfoMsgHandler(buf []byte) bool {
+	var parsed AgentInfo
+	if err := json.Unmarshal(buf, &parsed); err != nil {
 		logp.Err("gse client data is not json, %s", string(buf))
+		return false
 	}
-	c.agentInfo.Hostname, err = os.Hostname()
+	hostname, err := os.Hostname()
 	if err != nil {
-		c.agentInfo.Hostname = ""
+		hostname = ""
 	}
-	logp.Debug("gse", "update agent info, %+v", c.agentInfo)
+	parsed.Hostname = hostname
+
+	c.agentInfoMu.Lock()
+	c.agentInfo = parsed
+	c.agentInfoMu.Unlock()
+	logp.Debug("gse", "update agent info, %+v", parsed)
+	return true
 }
 
 func (c *GseClient) recvMsgFromAgent() {
 	logp.Info("gse client start recv msg")
+	eofBackoff := c.cfg.RetryInterval
+	maxBackoff := c.cfg.RetryMaxInterval
+	var eofAttempt uint64
 	for {
 		select {
 		case <-c.checkRetry:
 			return
-		case <-c.quitChan:
-			if !c.silentQuit {
-				logp.Err("gse client msgSender quit")
+		case <-c.quitCh:
+			if !c.silentQuit.Load() {
+				logp.Err("gse client recvMsgFromAgent quit")
 			}
 			return
 		default:
-			// read head
 			headbufLen := 8 // GseLocalCommandMsg size
 			headbuf := make([]byte, headbufLen)
-			len, err := c.socket.Read(headbuf)
+			gen, n, err := c.readWithConnSnapshot(headbuf)
 
-			// err handle
 			if err == io.EOF {
-				// socket closed by agent
-				if !c.silentQuit {
+				metricGseClientServerClose.Add(1)
+				if c.cfg.ReliableMode {
+					eofAttempt++
+					if !c.silentQuit.Load() {
+						c.logRetryThrottled(eofAttempt, "socket closed by remote (attempt=%d, backoff=%s)", eofAttempt, eofBackoff)
+					}
+					c.onWriteBlockedReliable()
+					reconnErr := c.reconnectWithGen(gen)
+					c.onServerClose()
+					if reconnErr != nil {
+						if errors.Is(reconnErr, ErrClientClosed) || c.isClosed() {
+							return
+						}
+						metricGseClientConnectRetry.Add(1)
+						if !c.sleepWithQuit(c.jitteredBackoff(eofBackoff)) {
+							return
+						}
+						eofBackoff = nextBackoff(eofBackoff, maxBackoff)
+						continue
+					}
+					// 首次 EOF 允许立即重连；连续 EOF 即使重连成功也复用退避，防止 accept-close 循环触发高频重连。
+					if eofAttempt == 1 {
+						continue
+					}
+					if !c.sleepWithQuit(c.jitteredBackoff(eofBackoff)) {
+						return
+					}
+					eofBackoff = nextBackoff(eofBackoff, maxBackoff)
+					continue
+				}
+				if !c.silentQuit.Load() {
 					logp.Err("socket closed by remote")
 				}
-				metricGseClientServerClose.Add(1)
 				c.reconnect()
 				c.onServerClose()
 				continue
 			} else if err != nil {
+				if errors.Is(err, ErrClientClosed) || c.isClosed() {
+					return
+				}
 				metricGseAgentReceiveFailed.Add(1)
-				if !c.silentQuit {
+				if c.cfg.ReliableMode {
+					op := c.getOpErrno(err)
+					if op == ErrIOTimeout {
+						continue
+					}
+					eofAttempt++
+					if !c.silentQuit.Load() {
+						c.logRetryThrottled(eofAttempt, "gse client recv err (attempt=%d, backoff=%s): %v", eofAttempt, eofBackoff, err)
+					}
+					c.onWriteBlockedReliable()
+					if reconnErr := c.reconnectWithGen(gen); errors.Is(reconnErr, ErrClientClosed) || c.isClosed() {
+						return
+					}
+					if !c.sleepWithQuit(c.jitteredBackoff(eofBackoff)) {
+						return
+					}
+					eofBackoff = nextBackoff(eofBackoff, maxBackoff)
+					continue
+				}
+				if !c.silentQuit.Load() {
 					logp.Err("gse client recv err %v", err)
 				}
 				time.Sleep(time.Second)
 				continue
-			} else if len != headbufLen {
+			} else if n != headbufLen {
 				metricGseAgentReceiveFailed.Add(1)
-				if !c.silentQuit {
-					logp.Err("gse client recv only %d bytes", len)
+				if !c.silentQuit.Load() {
+					logp.Err("gse client recv only %d bytes", n)
 				}
 				continue
 			}
 			metricGseAgentReceived.Add(1)
 
-			logp.Debug("gse", "recv len : %d", len)
-			// logp.Debug("gse", "headbuf : %s", headbuf)
+			logp.Debug("gse", "recv len : %d", n)
 
-			// get type and data len
 			var msg GseLocalCommandMsg
 			msg.MsgType = binary.BigEndian.Uint32(headbuf[:4])
 			msg.BodyLen = binary.BigEndian.Uint32(headbuf[4:])
 			logp.Debug("gse", "msg type=%d, len=%d", msg.MsgType, msg.BodyLen)
 
-			// TODO now only has GSE_TYPE_GET_CONF type
 			if msg.MsgType == GSE_TYPE_GET_CONF {
-				// read data
-				databuf := make([]byte, msg.BodyLen)
-				if _, err := c.socket.Read(databuf); nil != err && err != io.EOF {
-					logp.Err("gse client read err, %v", err)
+				if msg.BodyLen > 16*1024*1024 {
+					logp.Err("gse client invalid agent info len %d", msg.BodyLen)
 					continue
 				}
-				c.agentInfoMsgHandler(databuf)
+				databuf := make([]byte, msg.BodyLen)
+				_, bodyN, bodyErr := c.readWithConnSnapshot(databuf)
+				if bodyErr != nil || bodyN != int(msg.BodyLen) {
+					if errors.Is(bodyErr, ErrClientClosed) || c.isClosed() {
+						return
+					}
+					logp.Err("gse client read err, n=%d/%d err=%v", bodyN, msg.BodyLen, bodyErr)
+					continue
+				}
+				if c.agentInfoMsgHandler(databuf) {
+					eofAttempt = 0
+					eofBackoff = c.cfg.RetryInterval
+				}
 			} else {
-				// get other data
+				eofAttempt = 0
+				eofBackoff = c.cfg.RetryInterval
 			}
 		}
 	}
-	logp.Err("gse client recvMsgFromAgent quit")
 }

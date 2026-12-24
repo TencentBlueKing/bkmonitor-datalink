@@ -76,3 +76,28 @@ func TestProgramFactsLoadTheSameStatedOrAbsent(t *testing.T) {
 		t.Fatal("an unknown timezone must still be refused")
 	}
 }
+
+// The Leader's confirmations key is the whole key the deployment renders, read as given; empty, none is written. A
+// key that is not canonical Redis text - a space, a hash tag - is refused.
+func TestTheSaltModeAcksKeyIsReadAsGivenAndRefusedWhereNotCanonical(t *testing.T) {
+	text := strings.Replace(programFactsConfig(false), "    strategy_cache_prefix: alarm-config\n",
+		"    strategy_cache_prefix: alarm-config\n    salt_mode_acks_key: alarm-config.salt_mode_acks\n", 1)
+	loaded, err := LoadWithRoles(writeConfig(t, text), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key := loaded.PhaseTwo.Control.SaltModeAcksKey; key != "alarm-config.salt_mode_acks" {
+		t.Fatalf("salt_mode_acks_key read %q, want alarm-config.salt_mode_acks", key)
+	}
+	absent, err := LoadWithRoles(writeConfig(t, programFactsConfig(false)), nil)
+	if err != nil || absent.PhaseTwo.Control.SaltModeAcksKey != "" {
+		t.Fatalf("no salt_mode_acks_key: %q (%v), want none", absent.PhaseTwo.Control.SaltModeAcksKey, err)
+	}
+	for _, key := range []string{"alarm config.salt_mode_acks", "{alarm-config}.salt_mode_acks"} {
+		text := strings.Replace(programFactsConfig(false), "    strategy_cache_prefix: alarm-config\n",
+			"    strategy_cache_prefix: alarm-config\n    salt_mode_acks_key: \""+key+"\"\n", 1)
+		if _, err := LoadWithRoles(writeConfig(t, text), nil); err == nil {
+			t.Fatalf("salt_mode_acks_key %q accepted, want refused", key)
+		}
+	}
+}

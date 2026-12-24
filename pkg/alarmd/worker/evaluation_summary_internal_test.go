@@ -31,11 +31,13 @@ func TestASlotsSummaryReadsWhatItsMergedResultsSay(t *testing.T) {
 	planA := execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "summary-a"}
 	planB := execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "summary-b"}
 	stream := &streamedExecution{
-		coordinator: &SlotExecutionCoordinator{budget: sideEffectTestBudget("")},
-		header:      execution.InternalExecutionHeader{DuePlans: []execution.DuePlan{{Identity: planA}, {Identity: planB}}},
-		// Only A's no-data end index was read, so only A's series are kept
-		// as present.
-		noDataEnds: map[execution.PlanIdentity]execution.NoDataEndLoaded{planA: {}},
+		slotStream: &slotStream{
+			coordinator: &SlotExecutionCoordinator{budget: sideEffectTestBudget("")},
+			header:      execution.InternalExecutionHeader{DuePlans: []execution.DuePlan{{Identity: planA}, {Identity: planB}}},
+			// Only A's no-data end index was read, so only A's series are kept
+			// as present.
+			noDataEnds: map[execution.PlanIdentity]execution.NoDataEndLoaded{planA: {}},
+		},
 	}
 	defer stream.releaseProvisional()
 	ref := execution.FrozenExecutionContractRef{Slot: execution.SlotIdentity{QueryGroup: "qg"}}
@@ -78,7 +80,7 @@ func TestASlotsSummaryReadsWhatItsMergedResultsSay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	evaluated := stream.evaluated
+	evaluated := stream.withWindow()
 	if len(evaluated.Plans) != 2 || stream.summary.planCount() != 2 {
 		t.Fatalf("results name %d Plans and the summary %d, want both A and B once", len(evaluated.Plans), stream.summary.planCount())
 	}

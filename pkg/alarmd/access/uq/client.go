@@ -115,6 +115,13 @@ type Client struct {
 	// observeAPM hears each response read with the APM application carried
 	// (WithAPMObserver); nil hears nothing.
 	observeAPM func(APMCarriedResponse)
+	// observeDropped hears the points every answer's normalization let go
+	// (WithPointsDroppedObserver); nil hears nothing.
+	observeDropped func(observability.PointDrops)
+	// observeEnd hears, for every request sent, whether its end was asked a
+	// step before the window's and why not (WithRequestEndObserver); nil
+	// hears nothing.
+	observeEnd func(string)
 }
 
 // markReplayable lets the transport send a query again, once, when the
@@ -205,6 +212,9 @@ type queryIdentity struct {
 	NoAppCarry bool
 	// Strategies are the strategy ids the query serves (headerStrategy).
 	Strategies []string
+	// LookbackRead is the kind of the lookback's read a recheck is, named on
+	// the request (lookbackUserAgent); none for a Slot's own read.
+	LookbackRead execution.LookbackRead
 	// NamedOutputs reserves what aligning the named outputs holds
 	// (namedOutputReserver); nil reserves nothing.
 	NamedOutputs execution.RetainedBytesReserver
@@ -237,10 +247,7 @@ func scopeHeaders(facts execution.QueryPlanFacts) map[string]string {
 // global business Plan leaves it empty as well as the header; the body's
 // space alone would scope the query exactly as the header would.
 func bodySpace(facts execution.QueryPlanFacts) string {
-	if facts.GlobalBusiness {
-		return ""
-	}
-	return facts.SpaceScope
+	return facts.RequestSpaceUID()
 }
 
 func buildWireRequest(spec execution.PhysicalQuerySpec) (string, []byte, error) {
@@ -316,6 +323,10 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 	if err != nil {
 		return execution.ProviderCompletion{}, err
 	}
+	if client.observeEnd != nil {
+		_, outcome := requestEnd(attempt.Spec)
+		client.observeEnd(outcome)
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.endpoint+path, bytes.NewReader(encoded))
 	if err != nil {
 		return execution.ProviderCompletion{}, fmt.Errorf("alarmd access uq: build request: %w", err)
@@ -323,6 +334,9 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 	request.Header.Set("Content-Type", "application/json")
 	if attempt.SharedSchema {
 		request.Header.Set("Accept", sharedSchemaAccept)
+	}
+	if agent, ok := lookbackUserAgent(attempt.LookbackRead); ok {
+		request.Header.Set("User-Agent", agent)
 	}
 	request.Header.Set(headerQuerySource, client.querySource)
 	for name, value := range scopeHeaders(attempt.Spec.PlanFacts) {
@@ -355,6 +369,7 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 		}
 		completion := client.unavailableCompletion(attempt, reason, execution.TransportRouteDetail(execution.ClassifyTransportFailure(err)))
 		completion.Stats.QueryMillis = uint64(client.now().Sub(started).Milliseconds())
+		completion.Stats.WaitMillis = completion.Stats.QueryMillis
 		completion.RouteFacts.Attempts[0].Timing = attemptTiming(attempt.Budget, started, client.now(), 0)
 		// Which deadline was on the request, which ran out, and what failed:
 		// a deadline error from the transport names none of them.
@@ -404,6 +419,8 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 		}
 		completion.RouteFacts.Attempts[0].Request = request
 		completion.Stats.QueryMillis = uint64(client.now().Sub(started).Milliseconds())
+		completion.Stats.Answered = true
+		completion.Stats.WaitMillis, completion.Stats.BodyMillis, completion.Stats.BodyMicros = answerPhases(started, answered, client.now())
 		completion.RouteFacts.Attempts[0].Timing = attemptTiming(attempt.Budget, started, client.now(), 0)
 		return completion, nil
 	}
@@ -445,6 +462,8 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 	}
 	completion.Stats.Bytes = counted.bytes
 	completion.Stats.QueryMillis = uint64(client.now().Sub(started).Milliseconds())
+	completion.Stats.Answered = true
+	completion.Stats.WaitMillis, completion.Stats.BodyMillis, completion.Stats.BodyMicros = answerPhases(started, answered, client.now())
 	completion.Stats.ResponseCodec = "legacy_json"
 	if shared {
 		completion.Stats.ResponseCodec = "shared_json_v1"
@@ -566,6 +585,9 @@ func (client *Client) unavailableCompletion(attempt queryIdentity, reason execut
 				AttemptNo: attempt.AttemptNo, Endpoint: client.endpoint,
 				Result: execution.RouteAttemptFailed, ReasonCode: reason, Detail: detail,
 			}},
+			// What the query asked for, from the request sent: the
+			// provider's status names no table.
+			RequestTargets: execution.RequestTargetsOf(attempt.Spec.PlanFacts),
 		},
 	}
 }
@@ -732,7 +754,7 @@ func buildRequestCarrying(spec execution.PhysicalQuerySpec, carryApp bool) (requ
 		})
 	}
 	body := request{TSDBMap: spec.PlanFacts.TSDBMap, QueryList: queries, MetricMerge: spec.PlanFacts.MetricMerge,
-		StartTime: strconv.FormatInt(spec.ProviderRange.Start, 10), EndTime: strconv.FormatInt(spec.ProviderRange.End, 10),
+		StartTime: strconv.FormatInt(spec.ProviderRange.Start, 10), EndTime: strconv.FormatInt(requestEndOf(spec), 10),
 		Step: durationString(spec.PlanFacts.RequestStepMillis()), SpaceUID: bodySpace(spec.PlanFacts),
 		DownSampleRange: string(spec.PlanFacts.DownSampleRange), Timezone: spec.PlanFacts.Timezone,
 		NotTimeAlign: spec.PlanFacts.NotTimeAlign}
@@ -1066,17 +1088,25 @@ var nullDimension = json.RawMessage("null")
 // where None is the value in both cases. Series that carry the field keep
 // their previous identity unchanged.
 func normalizeSeries(spec execution.PhysicalQuerySpec, ref execution.ProviderResultRef, source responseSeries, receivedAt int64) (execution.ProviderSeriesBatch, uint64, error) {
-	batch, nullFields, _, err := normalizeSeriesKeeping(spec, ref, source, receivedAt, false)
-	return batch, nullFields, err
+	batch, facts, _, err := normalizeSeriesKeeping(spec, ref, source, receivedAt, false)
+	return batch, facts.nullIdentityFields, err
+}
+
+// normalizedFacts is what normalizing one series counted beside its batch:
+// the identity fields bound to null, and the points let go.
+type normalizedFacts struct {
+	nullIdentityFields uint64
+	dropped            observability.PointDrops
 }
 
 // normalizeSeriesKeeping is normalizeSeries, and with keepIDs the record ids
 // it derived, in the Dataset's order: a named-outputs query keeps them for
 // its legacy points (noteDelivered) from this derivation, as the Dataset
 // keeps none.
-func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.ProviderResultRef, source responseSeries, receivedAt int64, keepIDs bool) (execution.ProviderSeriesBatch, uint64, []string, error) {
+func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.ProviderResultRef, source responseSeries, receivedAt int64, keepIDs bool) (execution.ProviderSeriesBatch, normalizedFacts, []string, error) {
+	var none normalizedFacts
 	if len(source.Columns) == 0 || len(source.Columns) != len(source.Types) || (spec.PlanFacts.Normalization.Version != "uq-polling-normalization-v1" && len(source.GroupKeys) != len(source.GroupValues)) {
-		return execution.ProviderSeriesBatch{}, 0, nil, errors.New("alarmd access uq: invalid series schema")
+		return execution.ProviderSeriesBatch{}, none, nil, errors.New("alarmd access uq: invalid series schema")
 	}
 	dimensions := make(map[string]json.RawMessage, len(source.GroupKeys))
 	for index, key := range source.GroupKeys {
@@ -1085,7 +1115,7 @@ func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.Prov
 			key = alias
 		}
 		if _, exists := dimensions[key]; exists {
-			return execution.ProviderSeriesBatch{}, 0, nil, errors.New("alarmd access uq: duplicate normalized group key")
+			return execution.ProviderSeriesBatch{}, none, nil, errors.New("alarmd access uq: duplicate normalized group key")
 		}
 		encoded := nullDimension
 		if index < len(source.GroupValues) {
@@ -1093,76 +1123,71 @@ func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.Prov
 		}
 		var scalar any
 		if err := json.Unmarshal(encoded, &scalar); err != nil {
-			return execution.ProviderSeriesBatch{}, 0, nil, err
+			return execution.ProviderSeriesBatch{}, none, nil, err
 		}
 		switch scalar.(type) {
 		case nil, string, float64, bool:
 		default:
-			return execution.ProviderSeriesBatch{}, 0, nil, errors.New("alarmd access uq: nonscalar group value")
+			return execution.ProviderSeriesBatch{}, none, nil, errors.New("alarmd access uq: nonscalar group value")
 		}
 		dimensions[key] = encoded
 	}
-	var nullIdentityFields uint64
-	identityFields := make([]contract.DimensionFieldV2, 0, len(spec.PlanFacts.Normalization.DatasetContract.IdentityFields))
-	names := spec.PlanFacts.Normalization.DatasetContract.IdentityFields
-	if spec.PlanFacts.Normalization.DatasetContract.DynamicDimensions {
-		names = make([]string, 0, len(dimensions))
-		for name := range dimensions {
-			names = append(names, name)
-		}
-	}
-	for _, name := range names {
-		value, ok := dimensions[name]
-		if !ok {
-			value = nullDimension
-			dimensions[name] = value
-			nullIdentityFields++
-		}
-		identityFields = append(identityFields, contract.DimensionFieldV2{Name: name, Value: value})
-	}
-	// Canonical identity requires deterministic field order, independent of UQ column order.
-	for left := 0; left < len(identityFields); left++ {
-		for right := left + 1; right < len(identityFields); right++ {
-			if identityFields[right].Name < identityFields[left].Name {
-				identityFields[left], identityFields[right] = identityFields[right], identityFields[left]
-			}
-		}
-	}
-	// The identity keeps the canonical encoding of its fields: every record
-	// carries the same fields, and the series' delivery digest takes their
-	// encoding from here rather than making it again.
-	identity, err := contract.EncodeDimensionIdentityV2(spec.PlanFacts.TenantID, spec.PlanFacts.BusinessID, identityFields)
+	// The identity is the one every provider of the group derives
+	// (execution.DeriveSeriesIdentity). It keeps the canonical encoding of
+	// its fields: every record carries the same fields, and the series'
+	// delivery digest takes their encoding from here rather than making it
+	// again.
+	seriesIdentity, err := execution.DeriveSeriesIdentity(spec.PlanFacts, dimensions)
 	if err != nil {
-		return execution.ProviderSeriesBatch{}, 0, nil, err
+		return execution.ProviderSeriesBatch{}, none, nil, err
 	}
+	identityFields, identity, nullIdentityFields := seriesIdentity.Fields, seriesIdentity.Encoding, seriesIdentity.NullFields
 	dimensionDigest := identity.Digest
+	var dropped observability.PointDrops
 	records := make([]contract.CanonicalRecordV2, 0, len(source.Values))
 	lastTime := int64(-1)
+	// Once a series (014 next9 ⑤ R, T): which columns are the time and the
+	// value, and the record id deriver of the series - its version and
+	// series hashed once, each point continuing from them with its time, the
+	// ids DeriveRecordIDV2 gives. Each refusal is the one a row would have
+	// met, met at the first row.
+	columns := rowColumnsOf(source.Columns, spec.PlanFacts.QueryList)
+	deriver, deriverErr := contract.NewRecordIDDeriverV2(dimensionDigest)
 	for _, row := range source.Values {
 		if len(row) != len(source.Columns) {
-			return execution.ProviderSeriesBatch{}, 0, nil, errors.New("alarmd access uq: row width differs from columns")
+			return execution.ProviderSeriesBatch{}, none, nil, errors.New("alarmd access uq: row width differs from columns")
 		}
-		timestamp, value, err := rowFacts(source.Columns, row, spec.PlanFacts.QueryList)
+		timestamp, value, err := columns.facts(row)
 		if err != nil {
-			return execution.ProviderSeriesBatch{}, 0, nil, err
+			return execution.ProviderSeriesBatch{}, none, nil, err
 		}
 		sourceTime, err := spec.PlanFacts.Normalization.NormalizeSourceTime(timestamp)
 		if err != nil {
-			return execution.ProviderSeriesBatch{}, 0, nil, err
+			return execution.ProviderSeriesBatch{}, none, nil, err
 		}
 		if sourceTime <= lastTime {
-			return execution.ProviderSeriesBatch{}, 0, nil, errors.New("alarmd access uq: source order contract broken")
+			return execution.ProviderSeriesBatch{}, none, nil, errors.New("alarmd access uq: source order contract broken")
 		}
 		lastTime = sourceTime
-		if sourceTime < spec.AcceptedRange.Start || sourceTime >= spec.AcceptedRange.End {
+		// A point outside the range the query accepts is not this window's:
+		// let go, and counted by the side it fell on - never silently.
+		if sourceTime < spec.AcceptedRange.Start {
+			dropped.OutsideRangeBefore++
+			continue
+		}
+		if sourceTime >= spec.AcceptedRange.End {
+			dropped.OutsideRangeAfter++
 			continue
 		}
 		if spec.PlanFacts.NotTimeAlign && !onRequestGrid(spec, sourceTime) {
-			return execution.ProviderSeriesBatch{}, 0, nil, errOffRequestGrid
+			return execution.ProviderSeriesBatch{}, none, nil, errOffRequestGrid
 		}
-		recordID, err := contract.DeriveRecordIDV2(dimensionDigest, sourceTime)
+		if deriverErr != nil {
+			return execution.ProviderSeriesBatch{}, none, nil, deriverErr
+		}
+		recordID, err := deriver.Derive(sourceTime)
 		if err != nil {
-			return execution.ProviderSeriesBatch{}, 0, nil, err
+			return execution.ProviderSeriesBatch{}, none, nil, err
 		}
 		records = append(records, contract.CanonicalRecordV2{RecordID: recordID, SourceTime: sourceTime,
 			BusinessID:        spec.PlanFacts.BusinessID,
@@ -1176,7 +1201,7 @@ func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.Prov
 	dataset := execution.NewDatasetOfDerivedRecordIDs(records)
 	digest, err := contract.DeriveSeriesRecordsDigestV2("alarmd-provider-series-delivery-v1", records, identity)
 	if err != nil {
-		return execution.ProviderSeriesBatch{}, 0, nil, err
+		return execution.ProviderSeriesBatch{}, none, nil, err
 	}
 	var recordIDs []string
 	if keepIDs {
@@ -1187,10 +1212,18 @@ func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.Prov
 	}
 	return execution.ProviderSeriesBatch{PhysicalQuery: spec.Digest, CompletionRef: ref, Dataset: dataset,
 		Delivery: execution.SeriesDelivery{PhysicalQuery: spec.Digest, QueryRevision: spec.PlanFacts.QueryRevision,
-			Series: 1, Records: uint64(len(records)), Digest: digest}}, nullIdentityFields, recordIDs, nil
+			Series: 1, Records: uint64(len(records)), Digest: digest}}, normalizedFacts{nullIdentityFields: nullIdentityFields, dropped: dropped}, recordIDs, nil
 }
 
-func rowFacts(columns []string, row []json.RawMessage, queries []execution.QueryClause) (int64, json.RawMessage, error) {
+// rowColumns is which of a series' columns are its time and its value, found
+// once for its rows: the last time column, the first value column, else the
+// first column a query names; err when either is missing, a row's refusal.
+type rowColumns struct {
+	timeIndex, valueIndex int
+	err                   error
+}
+
+func rowColumnsOf(columns []string, queries []execution.QueryClause) rowColumns {
 	timeIndex, valueIndex := -1, -1
 	for index, name := range columns {
 		switch name {
@@ -1216,21 +1249,84 @@ func rowFacts(columns []string, row []json.RawMessage, queries []execution.Query
 		}
 	}
 	if timeIndex < 0 || valueIndex < 0 {
-		return 0, nil, errors.New("alarmd access uq: time or result column is missing")
+		return rowColumns{err: errors.New("alarmd access uq: time or result column is missing")}
 	}
-	var timestamp json.Number
-	if err := json.Unmarshal(row[timeIndex], &timestamp); err != nil {
-		return 0, nil, errors.New("alarmd access uq: invalid source time")
+	return rowColumns{timeIndex: timeIndex, valueIndex: valueIndex}
+}
+
+// facts is a row's source time and its value's canonical form.
+func (columns rowColumns) facts(row []json.RawMessage) (int64, json.RawMessage, error) {
+	if columns.err != nil {
+		return 0, nil, columns.err
 	}
-	timeValue, err := timestamp.Int64()
+	timeValue, err := rowSourceTime(row[columns.timeIndex])
 	if err != nil {
-		return 0, nil, errors.New("alarmd access uq: non-integer source time")
+		return 0, nil, err
 	}
-	canonicalValue, err := contract.CanonicalJSONV2(row[valueIndex])
+	canonicalValue, err := contract.CanonicalScalarV2(row[columns.valueIndex])
 	if err != nil {
 		return 0, nil, err
 	}
 	return timeValue, json.RawMessage(canonicalValue), nil
+}
+
+// rowSourceTime is a row's time as a json.Number decoded and read as an
+// int64 gives it, each refusal by the same error. A bare decimal integer
+// token - a minus, then zero or digits not led by zero, JSON whitespace
+// around - is read byte by byte; any other writing is decoded as before: a
+// quoted number, an escape, a fraction, an exponent, null.
+func rowSourceTime(raw json.RawMessage) (int64, error) {
+	if token, ok := bareDecimalToken(raw); ok {
+		value, err := strconv.ParseInt(token, 10, 64)
+		if err != nil {
+			return 0, errors.New("alarmd access uq: non-integer source time")
+		}
+		return value, nil
+	}
+	var timestamp json.Number
+	if err := json.Unmarshal(raw, &timestamp); err != nil {
+		return 0, errors.New("alarmd access uq: invalid source time")
+	}
+	timeValue, err := timestamp.Int64()
+	if err != nil {
+		return 0, errors.New("alarmd access uq: non-integer source time")
+	}
+	return timeValue, nil
+}
+
+// bareDecimalToken is raw's integer token when raw is one and nothing else
+// but JSON whitespace: the JSON grammar's integer, -0 among them.
+func bareDecimalToken(raw []byte) (string, bool) {
+	start, end := 0, len(raw)
+	for start < end && isJSONSpace(raw[start]) {
+		start++
+	}
+	for end > start && isJSONSpace(raw[end-1]) {
+		end--
+	}
+	digits := start
+	if digits < end && raw[digits] == '-' {
+		digits++
+	}
+	if digits == end {
+		return "", false
+	}
+	if raw[digits] == '0' {
+		if digits+1 != end {
+			return "", false
+		}
+		return string(raw[start:end]), true
+	}
+	for index := digits; index < end; index++ {
+		if raw[index] < '0' || raw[index] > '9' {
+			return "", false
+		}
+	}
+	return string(raw[start:end]), true
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 func stripTableSuffix(value string) string {
@@ -1261,4 +1357,11 @@ func onRequestGrid(spec execution.PhysicalQuerySpec, sourceTime int64) bool {
 		return true
 	}
 	return (sourceTime-spec.AcceptedRange.Start)%step == 0
+}
+
+// answerPhases splits a query answered at answered - its response's headers
+// in - into the wait before them, the provider's, and the body after, read
+// and decoded, alarmd's.
+func answerPhases(started, answered, done time.Time) (wait, body, bodyMicros uint64) {
+	return uint64(answered.Sub(started).Milliseconds()), uint64(done.Sub(answered).Milliseconds()), uint64(done.Sub(answered).Microseconds())
 }

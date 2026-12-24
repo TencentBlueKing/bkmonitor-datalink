@@ -18,68 +18,49 @@ import (
 	"testing"
 	"time"
 
-	driver "github.com/go-sql-driver/mysql"
 	"linkd/internal/config"
 	"linkd/internal/dynamicconfig"
 )
 
 func TestSnapshotStoreIntegration(t *testing.T) {
-	for _, backend := range []string{"mysql", "elasticsearch"} {
-		t.Run(backend, func(t *testing.T) {
-			cfg := config.StorageConfig{Repository: backend}
-			key := "dynamic-test-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-			if backend == "mysql" {
-				dsn := os.Getenv("LINKD_TEST_MYSQL_DSN")
-				if dsn == "" {
-					t.Skip("set LINKD_TEST_MYSQL_DSN to run MySQL snapshot integration")
-				}
-				d, err := driver.ParseDSN(dsn)
-				if err != nil {
-					t.Fatal("invalid test MySQL DSN")
-				}
-				cfg.MySQL = &config.MySQLConfig{Address: d.Addr, Database: d.DBName, Username: d.User, Password: d.Passwd}
-			} else {
-				url := os.Getenv("LINKD_TEST_ELASTICSEARCH_URL")
-				if url == "" {
-					t.Skip("set LINKD_TEST_ELASTICSEARCH_URL to run Elasticsearch snapshot integration")
-				}
-				cfg.Elasticsearch = &config.ElasticsearchConfig{Addresses: []string{url}, IndexPrefix: key, APIKey: os.Getenv("LINKD_TEST_ELASTICSEARCH_API_KEY")}
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			s, err := New(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = s.Close() }()
-			defer func() {
-				cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
-				defer stop()
-				if s.db != nil {
-					_, _ = s.db.ExecContext(cleanup, "DELETE FROM "+table+" WHERE id=?", key)
-				} else {
-					_, _, _ = s.request(cleanup, http.MethodDelete, "/"+s.index, nil)
-				}
-			}()
-			r := testRecord()
-			if err = s.Save(ctx, key, "", r); err != nil {
-				t.Fatal(err)
-			}
-			restarted, err := New(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = restarted.Close() }()
-			saved, token, err := restarted.Load(ctx, key)
-			if err != nil || saved.Snapshot.Digest != r.Snapshot.Digest {
-				t.Fatalf("restore failed: %v", err)
-			}
-			if err = restarted.Save(ctx, key, token, r); err != nil {
-				t.Fatal(err)
-			}
-			if err = s.Save(ctx, key, token, r); !errors.Is(err, dynamicconfig.ErrConflict) {
-				t.Fatalf("stale CAS not rejected: %v", err)
-			}
-		})
+	url := os.Getenv("LINKD_TEST_ELASTICSEARCH_URL")
+	if url == "" {
+		t.Skip("set LINKD_TEST_ELASTICSEARCH_URL to run Elasticsearch snapshot integration")
+	}
+	key := "dynamic-test-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	cfg := config.StorageConfig{
+		Repository:    config.RepositoryTypeElasticsearch,
+		Elasticsearch: &config.ElasticsearchConfig{Addresses: []string{url}, IndexPrefix: key, APIKey: os.Getenv("LINKD_TEST_ELASTICSEARCH_API_KEY")},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_, _, _ = s.request(cleanup, http.MethodDelete, "/"+s.index, nil)
+	}()
+	r := testRecord()
+	if err = s.Save(ctx, key, "", r); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restarted.Close() }()
+	saved, token, err := restarted.Load(ctx, key)
+	if err != nil || saved.Snapshot.Digest != r.Snapshot.Digest {
+		t.Fatalf("restore failed: %v", err)
+	}
+	if err = restarted.Save(ctx, key, token, r); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Save(ctx, key, token, r); !errors.Is(err, dynamicconfig.ErrConflict) {
+		t.Fatalf("stale CAS not rejected: %v", err)
 	}
 }

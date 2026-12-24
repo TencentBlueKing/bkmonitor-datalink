@@ -136,6 +136,64 @@ type WorkerRegistration struct {
 	// the timeline as it is until a cutover reads it.
 	UnreadableTimelines      []string `json:"unreadable_timelines,omitempty"`
 	UnreadableTimelinesTotal int      `json:"unreadable_timelines_total,omitempty"`
+	// RealtimeDecodeFailing names the realtime topics this worker reads whose
+	// every message has failed to decode since one last did, past the bounds
+	// (realtimeinput.DecodeFailing, 016 section 5.6): a leader holds each to
+	// polling, REALTIME_DECODE_FAILING, for a hold. One entry at most for each
+	// topic the worker reads. Absent from a binary that does not report, and
+	// ignored by a leader from before it: either way the items are read in
+	// process and their periods PARTIAL, as before.
+	RealtimeDecodeFailing []RealtimeDecodeFailing `json:"realtime_decode_failing,omitempty"`
+	// RealtimeSalt is what this worker read of each realtime topic it reads, for the Leader to split a group by salt
+	// on (016 section 4): the partitions its shared reader lists, and how many rows it read with a salt and without,
+	// counted since it started. Absent from a binary that does not report: a Leader then splits no group by salt.
+	RealtimeSalt []RealtimeSaltReading `json:"realtime_salt,omitempty"`
+	// RealtimeMetricFields is, for each host basic topic this worker reads, the fields every schema its messages were
+	// written by over the last window reads as a metric (016 section 5.6): a Leader polls a strategy whose metric is
+	// not one of them rather than have every message of the topic refused. A topic it has read no message of, or one
+	// left out (RealtimeMetricFieldsOmittedReasons), is not listed; absent from a binary that does not report: either
+	// way the Leader holds no strategy for it.
+	RealtimeMetricFields []RealtimeMetricFields `json:"realtime_metric_fields,omitempty"`
+}
+
+// RealtimeMetricFields is the fields of a host basic topic's rows a strategy's metric may be read from, sorted.
+type RealtimeMetricFields struct {
+	Cluster string   `json:"cluster"`
+	Topic   string   `json:"topic"`
+	Fields  []string `json:"fields"`
+}
+
+// Why a topic's metric fields are left out of a registration, the closed set RealtimeMetricFieldsOmittedReasons lists:
+// too_many_fields, more than the worker reports of one topic; registration_bytes, the registration's room for them
+// spent on the topics before it.
+const (
+	RealtimeMetricFieldsTooMany           = "too_many_fields"
+	RealtimeMetricFieldsRegistrationBytes = "registration_bytes"
+)
+
+// RealtimeMetricFieldsOmittedReasons is the closed set of why a topic's metric fields are left out of a registration.
+func RealtimeMetricFieldsOmittedReasons() []string {
+	return []string{RealtimeMetricFieldsTooMany, RealtimeMetricFieldsRegistrationBytes}
+}
+
+// RealtimeSaltReading is what a worker read of a realtime topic: its cluster and name, the partitions its shared
+// reader lists, and the rows it read with a bk_salt and without, since the worker started.
+type RealtimeSaltReading struct {
+	Cluster    string `json:"cluster"`
+	Topic      string `json:"topic"`
+	Partitions int32  `json:"partitions,omitempty"`
+	Salted     uint64 `json:"salted,omitempty"`
+	Unsalted   uint64 `json:"unsalted,omitempty"`
+}
+
+// RealtimeDecodeFailing is a realtime topic a worker reads failing to decode:
+// its cluster and name, the latest message's reason, and when the first of
+// the messages in a row was read.
+type RealtimeDecodeFailing struct {
+	Cluster string    `json:"cluster"`
+	Topic   string    `json:"topic"`
+	Reason  string    `json:"reason,omitempty"`
+	Since   time.Time `json:"since"`
 }
 
 // DeclinedQueryGroup is one Query Group a worker declines, and the stage its
@@ -194,6 +252,30 @@ type WorkerLoad struct {
 	// section 5.7). Zero from a Worker that does not report it, which the
 	// Leader reads as "not judged", not as "no pool".
 	RetainedPoolBytes uint64 `json:"retained_pool_bytes,omitempty"`
+	// RetainedHigh is this Worker's concurrent retained-byte occupancy as it
+	// measured it (014 C1 section 8): what the Control Leader judges the byte
+	// constraint by in place of the sum of its Query Groups' peaks, which
+	// read four times what was ever held at once. Nil from a Worker that does
+	// not report it, read as "not reported" - and then the whole fleet is
+	// judged by the sum, as before. A reading of zero is a reading.
+	RetainedHigh *RetainedHighReading `json:"retained_high,omitempty"`
+	// RetainedShareBytes is the most one Query Group may hold on this Worker,
+	// as the Worker derived it (its own per-Query-Group share): the Leader
+	// does not place a Query Group whose peak is past it. Zero from a Worker
+	// that does not report it, which is not checked.
+	RetainedShareBytes uint64 `json:"retained_share_bytes,omitempty"`
+}
+
+// RetainedHighReading is a Worker's retained-byte occupancy over the window
+// it covers: Bytes, the most its Slots held reserved at once, taken at every
+// reservation; WindowSeconds, how much of the hour the reading spans - less
+// than an hour after a start; LongPeriodBytes, the peaks of the Query Groups
+// it holds whose period is longer than the window, whose Slots the window
+// may not have seen.
+type RetainedHighReading struct {
+	Bytes           uint64 `json:"bytes"`
+	WindowSeconds   int64  `json:"window_seconds"`
+	LongPeriodBytes uint64 `json:"long_period_bytes"`
 }
 
 func (load *WorkerLoad) validate() error {
@@ -203,6 +285,9 @@ func (load *WorkerLoad) validate() error {
 	if load.OwnedQueryGroups < 0 || load.PermitsHeld < 0 || load.PermitBudget < 0 || load.Waiting < 0 ||
 		load.PermitSeconds < 0 || load.PermitSeconds != load.PermitSeconds {
 		return errors.New("alarmd ownership: invalid worker load")
+	}
+	if load.RetainedHigh != nil && load.RetainedHigh.WindowSeconds < 0 {
+		return errors.New("alarmd ownership: invalid retained high-water window")
 	}
 	return nil
 }
@@ -295,17 +380,12 @@ const CapabilityContentScope = "content-scope.v1"
 // The gate is a runtime fact, not a release discipline.
 const CapabilityShardAware = "shard-aware.v1"
 
-// ShardSplitHeld is the word for a split the Leader was asked for and did not
-// publish because a ready worker does not declare CapabilityShardAware. It
-// names the replica; the count of them on a fleet that asked for no split
-// is zero, which is the reading a rollout is judged by.
-const ShardSplitHeld = "SHARD_SPLIT_HELD"
-
-// ShardSplitGate is the split contract's answer for one ready set.
-type ShardSplitGate struct {
-	// Admitted says every ready worker declares the contract, so a split
-	// may be published. False for an empty set: a split is admitted for a
-	// fleet, not for nobody.
+// CapabilityGate is a fleet contract's answer for one ready set
+// (capabilityGate): the split contract's, the realtime input's.
+type CapabilityGate struct {
+	// Admitted says every ready worker declares the contract, so what it
+	// gates - a split, realtime input - may be published. False for an empty
+	// set: a contract is admitted for a fleet, not for nobody.
 	Admitted bool
 	// Ready is how many workers were asked; Unaware the ids of those that
 	// do not declare the contract, in id order. Unaware is what the page
@@ -314,19 +394,147 @@ type ShardSplitGate struct {
 	Unaware []string
 }
 
+// ShardSplitGate is the split contract's answer for one ready set.
+type ShardSplitGate = CapabilityGate
+
 // ShardSplitAdmission decides the gate for a ready set, the same set the
 // round's placements use; a registration that has expired is not in it, so
 // a replica that is gone does not hold a split.
 func ShardSplitAdmission(workers []WorkerRegistration) ShardSplitGate {
-	gate := ShardSplitGate{Ready: len(workers)}
+	return capabilityGate(workers, CapabilityShardAware)
+}
+
+// capabilityGate is a fleet contract's gate for a ready set: admitted when
+// every ready worker declares the capability, with the ones that do not.
+func capabilityGate(workers []WorkerRegistration, capability string) CapabilityGate {
+	gate := CapabilityGate{Ready: len(workers)}
 	for _, worker := range workers {
-		if !worker.Declares(CapabilityShardAware) {
+		if !worker.Declares(capability) {
 			gate.Unaware = append(gate.Unaware, worker.WorkerID)
 		}
 	}
 	sort.Strings(gate.Unaware)
 	gate.Admitted = len(workers) > 0 && len(gate.Unaware) == 0
 	return gate
+}
+
+// CapabilitySegmentSkip is the stable-segment skip contract (design 014
+// B3, stage 3): a worker that declares it reads a Plan's stable members'
+// State through their segments when a Slot of it leaves their writes out,
+// and follows the Assignment's segment_skip word. A Leader sets that word
+// only while every ready worker declares it, and takes it back when one that
+// does not joins: a worker without it reads every member's own key, which a
+// skipped write left behind.
+const CapabilitySegmentSkip = "segment-skip.v1"
+
+// SegmentSkipHeld is the word for the skip the values asked for and the
+// Leader did not set because a ready worker does not declare
+// CapabilitySegmentSkip. It names the replica; on a fleet that asked for no
+// skip the count of them is zero.
+const SegmentSkipHeld = "SEGMENT_SKIP_HELD"
+
+// SegmentSkipAdmission decides the skip contract's gate for a ready set, the
+// way ShardSplitAdmission decides the split's.
+func SegmentSkipAdmission(workers []WorkerRegistration) ShardSplitGate {
+	return capabilityGate(workers, CapabilitySegmentSkip)
+}
+
+// CapabilitySegmentSkipNoData is the stable-segment skip of the no-data
+// family (design 014 next9 ⑥): a worker that declares it keeps the synthetic
+// series of a Plan's no-data view in segments of their own and reads them
+// through those when a Slot of it leaves their writes out, and follows the
+// Assignment's segment_skip_no_data word. A Leader sets that word only beside
+// the segment_skip word and only while every ready worker declares this, and
+// takes it back with that word, or when one that does not joins: a worker
+// without it reads every synthetic series' own key.
+const CapabilitySegmentSkipNoData = "segment-skip-no-data.v1"
+
+// SegmentSkipNoDataAdmission decides the no-data family's skip gate for a
+// ready set, the way SegmentSkipAdmission decides the skip's.
+func SegmentSkipNoDataAdmission(workers []WorkerRegistration) ShardSplitGate {
+	return capabilityGate(workers, CapabilitySegmentSkipNoData)
+}
+
+// CapabilityMultiDetect is the detection of an item over several inputs
+// (015 F1): a worker that declares it validates and binds a requirement of
+// role MULTI_DETECT_INPUT and compiles MultiDetectThreshold. A worker
+// without it refuses such a requirement in a Slot's header, and with it every
+// Plan of the Query Group the Slot runs - the single-query ones beside it
+// too - so a Leader releases such Plans into the Catalog only while every
+// ready worker declares it. The same word as strategy.MultiDetectCapability,
+// the gate the algorithm's registry capability names.
+const CapabilityMultiDetect = "multi-detect.v1"
+
+// MultiDetectAdmission decides that release for a ready set, the way
+// SegmentSkipAdmission decides the skip's.
+func MultiDetectAdmission(workers []WorkerRegistration) ShardSplitGate {
+	return capabilityGate(workers, CapabilityMultiDetect)
+}
+
+// CapabilityRealtimeInput is the realtime input contract (design 016 A8): a worker that declares it reads a realtime Query
+// Group's points from the channel's inner topic, holds the open periods' buckets and closes each period as that Query
+// Group's Slot. A worker without it would read such a Query Group through the query path, which has nothing to read, so a
+// Leader places realtime Query Groups only while every ready worker declares it.
+const CapabilityRealtimeInput = "realtime-input.v1"
+
+// RealtimeInputHeld is the word a realtime item carries while its Query Group is held because a ready worker does not
+// declare CapabilityRealtimeInput; the page names those workers.
+const RealtimeInputHeld = "REALTIME_INPUT_HELD"
+
+// RealtimeInputAdmission decides the realtime input gate for a ready set, the way MultiDetectAdmission decides its
+// release.
+func RealtimeInputAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilityRealtimeInput)
+}
+
+// CapabilityRealtimeBasereport is reading a host basic table's channel (016 section 5.6): a worker that declares it
+// decodes its wide rows and projects each referenced field to a point. A worker that reads realtime input without it
+// refuses those rows, so a Leader reads such a table's items in process only while every ready worker declares it.
+const CapabilityRealtimeBasereport = "realtime-basereport.v1"
+
+// RealtimeBasereportAdmission decides, for a ready set, whether a host basic table's realtime items may be read in
+// process: every ready worker declares CapabilityRealtimeBasereport.
+func RealtimeBasereportAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilityRealtimeBasereport)
+}
+
+// CapabilityCrossPieceNoData is judging absence across the pieces of a split strategy (016 B9 6.2): a worker that
+// declares it writes each piece's no-data record and judges the groups spanning pieces on piece 0. A Query Group whose
+// Plan is such a piece and detects no-data is placed only on a worker declaring it; a worker that does not skips that
+// Plan's no-data by name (SKIPPED_PIECE_UNSUPPORTED) and judges its thresholds. A worker declares it where it reads
+// realtime input (016 B9 section 11, item 4): the groups split by series hash are realtime groups.
+const CapabilityCrossPieceNoData = "cross-piece-no-data.v1"
+
+// CapabilitySeriesHashPieces is reading a realtime Query Group split by series hash piece by piece (016 B9 section
+// 5): of the points of a piece's input a worker that declares it takes only those whose series falls in its piece,
+// the others counted not_owned. A Leader splits a realtime group further only while every ready worker declares it:
+// a worker without it judges every series of the input in each piece it holds, once a piece. A worker declares it
+// where it reads realtime input (016 B9 section 11, item 4), and refuses a piece's object of contract v6 by name
+// where it does not.
+const CapabilitySeriesHashPieces = "series-hash-pieces.v1"
+
+// SeriesHashPiecesAdmission decides, for a ready set, whether a realtime Query Group may be split into more pieces:
+// every ready worker declares CapabilitySeriesHashPieces.
+func SeriesHashPiecesAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilitySeriesHashPieces)
+}
+
+// CapabilitySaltPieces is reading a realtime Query Group split by salt piece by piece (016 section 4): a worker that
+// declares it claims a piece's points by their rows' salt, reads the partitions its pieces' salts are written to, and
+// carries a piece's state between series hash and salt pieces. A Leader splits a group by salt only while every ready
+// worker declares it.
+const CapabilitySaltPieces = "salt-pieces.v1"
+
+// SaltPiecesAdmission decides, for a ready set, whether a realtime Query Group may be split by salt: every ready
+// worker declares CapabilitySaltPieces.
+func SaltPiecesAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilitySaltPieces)
+}
+
+// CrossPieceNoDataAdmission decides, for a ready set, whether a Query Group a Plan of which detects no-data may be
+// split into more pieces (016 B9 6.2): every ready worker declares CapabilityCrossPieceNoData.
+func CrossPieceNoDataAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilityCrossPieceNoData)
 }
 
 // Declares reports whether the registration names the capability.
@@ -415,6 +623,19 @@ type AssignmentRecord struct {
 	// on a record no leader has written it to yet: a reader treats zero as
 	// "not said", never as revision zero, which no timeline has.
 	TimelineRecordRevision uint64
+	// SegmentSkip, when not zero, is the control epoch of the Leader that
+	// let this Query Group's Slots leave their stable members' writes out
+	// (CapabilitySegmentSkip). A worker follows it only while it equals the
+	// epoch of the view it has installed, the Leader it runs under now: a
+	// word set by an earlier Leader - one a rollback put back, which does
+	// not know the word and so never takes it back - is ignored. Zero is no
+	// skip.
+	SegmentSkip uint64
+	// SegmentSkipNoData is SegmentSkip's word for the no-data family's
+	// synthetic series (CapabilitySegmentSkipNoData), set and followed the
+	// same way, by the same epoch; a worker leaves their writes out only
+	// while it follows both words. Zero is no skip of them.
+	SegmentSkipNoData uint64
 	// ObservedAt is the server instant a fence check read the record at, on
 	// the clock EffectiveAt is on; zero for a record read any other way.
 	ObservedAt time.Time
@@ -459,6 +680,18 @@ type AssignmentDecision struct {
 	// holds. A placement names it so a Query Group's first record carries
 	// the number the cutover would otherwise have been the only writer of.
 	TimelineRecordRevision uint64
+	// SetSegmentSkip writes the record's SegmentSkip as the epoch of the
+	// Leader publishing it - the epoch its fence holds, read by the script,
+	// which is also the epoch of the view that Leader publishes - and
+	// WithdrawSegmentSkip clears it. Neither leaves it as it is. Neither
+	// moves the record's revision: the word is the Leader's to restate, as
+	// the timeline revision is.
+	SetSegmentSkip      bool
+	WithdrawSegmentSkip bool
+	// SetSegmentSkipNoData and WithdrawSegmentSkipNoData are the same for
+	// the record's SegmentSkipNoData.
+	SetSegmentSkipNoData      bool
+	WithdrawSegmentSkipNoData bool
 }
 
 func (decision AssignmentDecision) Validate() error {
@@ -468,6 +701,12 @@ func (decision AssignmentDecision) Validate() error {
 	}
 	if decision.WithdrawContentScope && decision.ContentScope != "" {
 		return errors.New("alarmd ownership: an Assignment decision cannot both name and withdraw a content scope")
+	}
+	if decision.SetSegmentSkip && decision.WithdrawSegmentSkip {
+		return errors.New("alarmd ownership: an Assignment decision cannot both set and withdraw the segment skip")
+	}
+	if decision.SetSegmentSkipNoData && decision.WithdrawSegmentSkipNoData {
+		return errors.New("alarmd ownership: an Assignment decision cannot both set and withdraw the no-data segment skip")
 	}
 	return nil
 }

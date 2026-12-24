@@ -202,7 +202,8 @@ func TestTopologyDirectionValues(t *testing.T) {
 }
 
 // 遍历视图决定读哪些关系：归属关系与动态关系按 direction 只保留一侧视图（子 → 父、调用方 → 被调用方为 out），
-// 其余静态关系不分方向，两侧视图都保留。期望由内置定义的 from/to、category 与 is_belongs_to 推出。
+// 其余静态关系不分方向，两侧视图都保留。期望由内置定义的 from/to、category 与 is_belongs_to 推出；
+// explicit_only 的关系（bcs_cluster_with_node）不在默认关系范围里，没有点名时没有它的视图。
 func TestTopologyRelationViewsFollowDirection(t *testing.T) {
 	model := &Model{schemaProvider: NewStaticSchemaProvider()}
 	view := func(name, source, target string, direction TraversalDirection) string {
@@ -212,6 +213,9 @@ func TestTopologyRelationViewsFollowDirection(t *testing.T) {
 		t.Run(string(direction), func(t *testing.T) {
 			var want []string
 			for _, definition := range relation.DefaultRelationDefinitions() {
+				if definition.ExplicitOnly {
+					continue
+				}
 				outbound := view(definition.Name, definition.FromResource, definition.ToResource, DirectionOutbound)
 				inbound := view(definition.Name, definition.ToResource, definition.FromResource, DirectionInbound)
 				if definition.IsBelongsTo || definition.Category == string(relation.RelationCategoryDynamic) {
@@ -275,11 +279,15 @@ func TestTopologyRelationGroupValues(t *testing.T) {
 func TestTopologyRelationGroups(t *testing.T) {
 	frames := hopFetchFrames()
 	data := defaultSchemaHopFixture(frames)
-	belongTo := builtinRelationNames(func(d *relation.RelationDefinition) bool { return d.IsBelongsTo })
+	// 只在显式点名时使用的关系（bcs_cluster_with_node）不属于按组选出的范围：组不算点名。
+	belongTo := builtinRelationNames(func(d *relation.RelationDefinition) bool { return d.IsBelongsTo && !d.ExplicitOnly })
 	serviceCall := builtinRelationNames(func(d *relation.RelationDefinition) bool {
 		return d.Category == string(relation.RelationCategoryDynamic)
 	})
-	require.Len(t, belongTo, 17)
+	// 内置 19 条 is_belongs_to 的关系，减去只在显式点名时使用的 bcs_cluster_with_node 是 18 条；
+	// 含 pod_with_pod_owner（Pod 的直接 owner，取自 kube_pod_info）。
+	require.Len(t, belongTo, 18)
+	require.NotContains(t, belongTo, "bcs_cluster_with_node")
 	require.Len(t, serviceCall, 6)
 	for _, tc := range []struct {
 		name    string

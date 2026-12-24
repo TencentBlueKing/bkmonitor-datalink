@@ -161,7 +161,7 @@ func (run *acceptRun) read(name, operation string, params map[string]any) (map[s
 	}
 	m, status, err := run.app.channelRequest("invoke", operation, params, run.revision, run.p)
 	if err == nil && status == http.StatusUnauthorized && run.p.RefreshToken != "" {
-		if renewed, renewErr := run.app.ensureSession(run.p.EnvironmentID, true); renewErr == nil {
+		if renewed, renewErr := run.app.ensureSession(run.p.ref(), true); renewErr == nil {
 			run.p = renewed
 			m, status, err = run.app.channelRequest("invoke", operation, params, run.revision, run.p)
 		}
@@ -388,7 +388,7 @@ func (run *acceptRun) checkStore() {
 	}
 	result := objectField(m, "result")
 	servers, _ := result["servers"].([]any)
-	var unread, policy, evicted, full, sizes []string
+	var unread, policy, uncapped, evicted, full, sizes []string
 	for _, raw := range servers {
 		server, _ := raw.(map[string]any)
 		roles := joinAny(server["roles"])
@@ -400,14 +400,21 @@ func (run *acceptRun) checkStore() {
 		if missing := joinAny(server["missing"]); missing != "" {
 			unread = append(unread, roles+" missing "+missing)
 		}
-		if value := stringField(fields, "maxmemory_policy"); value != "noeviction" {
-			policy = append(policy, roles+"="+value)
-		}
 		if value := stringField(fields, "evicted_keys"); value != "0" {
 			evicted = append(evicted, roles+"="+value)
 		}
 		ceiling, ceilingErr := strconv.ParseFloat(stringField(fields, "maxmemory"), 64)
 		used, usedErr := strconv.ParseFloat(stringField(fields, "used_memory"), 64)
+		// A policy evicts only once used memory reaches maxmemory: with no ceiling (maxmemory 0) nothing is ever
+		// evicted whatever the policy says, and the policy is said rather than failed. A ceiling that cannot be read
+		// is held to noeviction, as one that can.
+		if value := stringField(fields, "maxmemory_policy"); value != "noeviction" {
+			if ceilingErr == nil && ceiling == 0 {
+				uncapped = append(uncapped, roles+"="+value)
+			} else {
+				policy = append(policy, roles+"="+value)
+			}
+		}
 		switch {
 		case ceilingErr != nil || usedErr != nil:
 			unread = append(unread, roles+" memory unreadable")
@@ -427,6 +434,9 @@ func (run *acceptRun) checkStore() {
 	}
 	if len(policy)+len(evicted) > 0 {
 		run.add("redis noeviction and nothing evicted", verdictFail, "not noeviction "+listOrNone(policy)+"; evicted "+listOrNone(evicted))
+	} else if len(uncapped) > 0 {
+		run.add("redis noeviction and nothing evicted", verdictInfo, "no ceiling (maxmemory 0) on "+listOrNone(uncapped)+
+			": the policy never applies and nothing was evicted; memory is bounded by the host alone")
 	} else {
 		run.add("redis noeviction and nothing evicted", verdictPass, "every server read is noeviction with evicted_keys=0")
 	}

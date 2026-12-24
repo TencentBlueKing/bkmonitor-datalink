@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	redis "github.com/redis/go-redis/v9"
@@ -20,6 +21,7 @@ import (
 	"linkd/internal/enrich"
 	"linkd/internal/enrich/datasources"
 	"linkd/internal/enrich/description"
+	"linkd/internal/enrich/rules"
 	onemodelassembly "linkd/internal/onemodel/assembly"
 	"linkd/internal/redisclient"
 	"linkd/internal/telemetry"
@@ -27,7 +29,7 @@ import (
 
 // Runtime 持有来源发布所需的只读外部连接。
 type Runtime struct {
-	display       *redis.Client
+	kingeyeCache  *redis.Client
 	dynamicGroups map[string]*redis.Client
 	dataSources   *datasources.Runtime
 	transport     *onemodelassembly.Connections
@@ -40,8 +42,8 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	var result error
-	if r.display != nil {
-		result = errors.Join(result, r.display.Close())
+	if r.kingeyeCache != nil {
+		result = errors.Join(result, r.kingeyeCache.Close())
 	}
 	for _, client := range r.dynamicGroups {
 		result = errors.Join(result, client.Close())
@@ -71,11 +73,11 @@ func Open(
 	}
 	runtime := &Runtime{}
 	sources := enrich.Sources{}
-	if dataSources.MySQL != nil {
-		dataSourceConfig := datasources.Config{MySQL: mysqlDataSourceConfig(dataSources.MySQL)}
+	if dbResource := dataSources.EffectiveDatabase(); dbResource != nil {
+		dataSourceConfig := datasources.Config{Database: databaseDataSourceConfig(dbResource)}
 		dataSourceRuntime, err := datasources.Open(ctx, dataSourceConfig, maxConnections)
 		if err != nil {
-			return nil, fmt.Errorf("open enrich mysql datasources: %w", err)
+			return nil, fmt.Errorf("open enrich database datasources: %w", err)
 		}
 		runtime.dataSources = dataSourceRuntime
 		sources = dataSourceRuntime.Sources()
@@ -98,8 +100,16 @@ func Open(
 		sources.K8s = k8sReader
 		sources.CollectTopology = client
 	}
-	if dataSources.KingeyeDisplay != nil {
-		options := dataSources.KingeyeDisplay.Redis.ClientOptions()
+	kingeyeCache := dataSources.KingeyeDisplay
+	needsAPMApplication := legacyMonitorResource(source) || slices.ContainsFunc(source.Enrich.Processors, func(processor config.EnrichProcessorConfig) bool {
+		return processor.Type == rules.APMProcessor || processor.Type == rules.MonitorResourceProcessor
+	})
+	if needsAPMApplication {
+		// 监控链按事件选择 APM 场景。缺少可选的 Redis 配置时，由实际应用查询报告依赖缺失。
+		kingeyeCache = resources.KingeyeDisplay
+	}
+	if kingeyeCache != nil {
+		options := kingeyeCache.Redis.ClientOptions()
 		options.PoolSize = maxConnections
 		options.ContextTimeoutEnabled = true
 		client, err := redisclient.New(options)
@@ -107,8 +117,13 @@ func Open(
 			_ = runtime.Close()
 			return nil, err
 		}
-		runtime.display = client
-		sources.Display = datasources.NewDisplayClient(client, sources.Model, dataSources.KingeyeDisplay.KeyPrefix)
+		runtime.kingeyeCache = client
+		if dataSources.KingeyeDisplay != nil {
+			sources.Display = datasources.NewDisplayClient(client, sources.Model, dataSources.KingeyeDisplay.KeyPrefix)
+		}
+		if needsAPMApplication {
+			sources.APMApplication = datasources.NewAPMApplicationClient(client)
+		}
 	}
 	if dataSources.DynamicGroup != nil {
 		runtime.dynamicGroups = make(map[string]*redis.Client, len(dataSources.DynamicGroup.Tenants))
@@ -161,12 +176,15 @@ func (r *Runtime) Router(source config.EventSource, telemetryRuntime *telemetry.
 	return NewRouter([]config.EventSource{source}, r.sources, options...)
 }
 
-func mysqlDataSourceConfig(value *config.MySQLResource) *datasources.MySQLConfig {
+func databaseDataSourceConfig(value *config.DatabaseResource) *datasources.DatabaseConfig {
 	if value == nil {
 		return nil
 	}
-	return &datasources.MySQLConfig{
-		Address: value.Address, Database: value.Database,
-		Username: value.Username, Password: value.Password,
+	return &datasources.DatabaseConfig{
+		Driver:   value.EffectiveDriver(),
+		Address:  value.Address,
+		Database: value.Database,
+		Username: value.Username,
+		Password: value.Password,
 	}
 }

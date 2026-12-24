@@ -88,6 +88,7 @@ func NewStaticSchemaProvider(config StaticProviderConfig) *StaticSchemaProvider 
 			Category:      category,
 			IsDirectional: schema.IsDirectional,
 			IsBelongsTo:   schema.IsBelongsTo,
+			ExplicitOnly:  schema.ExplicitOnly,
 			Labels:        make(map[string]string),
 			Spec:          make(map[string]interface{}),
 		}
@@ -106,6 +107,11 @@ func cloneResourceDefinition(rd *ResourceDefinition) *ResourceDefinition {
 	}
 	cloned := *rd
 	cloned.Fields = append([]FieldDefinition(nil), rd.Fields...)
+	for i := range cloned.Fields {
+		if cloned.Fields[i].ExcludeValues != nil {
+			cloned.Fields[i].ExcludeValues = append([]string{}, cloned.Fields[i].ExcludeValues...)
+		}
+	}
 	cloned.Labels = cloneStringMap(rd.Labels)
 	cloned.Spec = cloneAnyMap(rd.Spec)
 	return &cloned

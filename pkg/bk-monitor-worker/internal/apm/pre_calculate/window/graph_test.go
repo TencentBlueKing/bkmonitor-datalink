@@ -10,10 +10,13 @@
 package window
 
 import (
+	"slices"
 	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/apm/pre_calculate/core"
 )
 
 func TestSpanGraph(t *testing.T) {
@@ -79,4 +82,35 @@ func TestSpanGraph(t *testing.T) {
 	assert.Equal(t, "fc931cd577c2b8d4", nodeDegrees[1].Node.SpanId)
 	assert.Equal(t, "2ef9eb548c622d19", nodeDegrees[2].Node.SpanId)
 	assert.Equal(t, "4b477f46b2298b0b", nodeDegrees[3].Node.SpanId)
+}
+
+// The other end of a call is known however many spans lie between, whichever span it is looked up from first.
+func TestSpansWithTheOtherEndFurtherAwayAreNotAlone(t *testing.T) {
+	span := func(id, parent string, kind core.SpanKind) Node {
+		return Node{StandardSpan: StandardSpan{SpanId: id, ParentSpanId: parent, Kind: int(kind)}}
+	}
+	for name, trace := range map[string][]Node{
+		"a client in a client": {
+			span("outer", "", core.KindClient), span("inner", "outer", core.KindClient), span("callee", "inner", core.KindServer),
+		},
+		"a server in a server": {
+			span("caller", "", core.KindClient), span("outer", "caller", core.KindServer),
+			span("between", "outer", core.KindInterval), span("inner", "between", core.KindServer),
+		},
+	} {
+		for _, reversed := range []bool{false, true} {
+			nodes := slices.Clone(trace)
+			if reversed {
+				slices.Reverse(nodes)
+			}
+			graph := NewDiGraph()
+			for _, node := range nodes {
+				graph.AddNode(node)
+			}
+			graph.RefreshEdges()
+			pairs, alone := graph.FindDirectParentChildParisAndAloneNodes(CallerKinds, CalleeKinds)
+			assert.Len(t, pairs, 1, "%s, reversed %v", name, reversed)
+			assert.Empty(t, alone, "%s, reversed %v", name, reversed)
+		}
+	}
 }

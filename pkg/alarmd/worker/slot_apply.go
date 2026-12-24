@@ -19,6 +19,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 )
 
 // slotApply is what one attempt carries across the writes of a Slot: the
@@ -49,6 +50,12 @@ type slotApply struct {
 	forced execution.PlanActivationResult
 
 	retryPendingReason execution.ReasonCode
+	// earlyWritten is the ABNORMAL events each Plan whose output was
+	// written wrote, by record id (noteWrittenAbnormal).
+	earlyWritten map[execution.PlanIdentity]map[string]string
+	// earlyResumed is the Plans that resumed series an earlier attempt
+	// applied (noteResumed).
+	earlyResumed map[execution.PlanIdentity]bool
 	// deterministicTerminalReason is the first deterministic refusal that
 	// ends a Plan by name: a State admission that will not take its writes,
 	// or an output the sink will not write. Either finishes the Slot as
@@ -56,10 +63,9 @@ type slotApply struct {
 	// the rule every terminal completion follows. Neither waits on anything,
 	// so neither is retried.
 	deterministicTerminalReason execution.ReasonCode
-	// frozenRenewals is one reading per Slot rather than per Plan: the
-	// question is how many of this Slot's keys were read and not written,
-	// and a Plan is not a population anyone reads that against.
-	frozenRenewals observability.FrozenStateRenewalFacts
+	// attemptCensus is this attempt's census, shared with the Slot's
+	// census sink (registerSlotApply).
+	*attemptCensus
 	// withheldNoData is the Plans whose output did not all land this
 	// attempt. Their no-data memory is not applied: the memory follows the
 	// output exactly as State does (output acknowledged, then State and
@@ -69,19 +75,132 @@ type slotApply struct {
 	// the next round finds no group and says nothing, and the alert stays
 	// open.
 	withheldNoData map[execution.PlanIdentity]struct{}
-	// written is how many State keys this attempt's applies wrote, for the
-	// census the frozen renewals are read against.
-	written int
+	// gapStated is the Plans that stated a marker of their own this attempt,
+	// written now or by an earlier attempt of the Slot (noteGapStated): what
+	// a Plan that took up a hole from its piece's sources has to have done
+	// before it has consumed them (sourcesFact).
+	gapStated map[execution.PlanIdentity]struct{}
 	// keys is every State key this Slot has asked the store to write or
 	// renew, held for a Slot applied window by window (slotStateKeys); nil
 	// for a Slot applied whole.
 	keys slotStateKeys
+	// shadow is this attempt's shadow of its Plans' stable segments, folded
+	// once its Progress is written; nil for a supplement or a probe.
+	shadow *segmentShadowRound
+}
+
+// attemptCensus is what one attempt's census is reported from, counts only:
+// the Slot's census sink holds it, and nothing else of the attempt.
+type attemptCensus struct {
+	// frozenRenewals is one reading per Slot rather than per Plan: the
+	// question is how many of this Slot's keys were read and not written,
+	// and a Plan is not a population anyone reads that against.
+	frozenRenewals observability.FrozenStateRenewalFacts
+	// written is how many State keys this attempt's applies wrote, for the
+	// census the frozen renewals are read against.
+	written int
+	// censused is set once this attempt's census is reported, by its
+	// completion or, for an attempt that failed, by the Slot's end
+	// (settleSlotCensus): one report per attempt, whichever way it ended.
+	censused bool
+}
+
+// slotCensusSink is the censuses of one Slot execution's attempts, for the
+// Slot's end to report any that did not complete: an attempt that fails
+// returns before its completion, and its census - the series it admitted,
+// and the ones of them it wrote before it failed - would otherwise go
+// unreported.
+//
+// It is on the Slot's context, and holds the counts alone: a context kept
+// past the Slot - a child of it never cancelled stays among its runner's
+// children - keeps what the sink holds, and an attempt's State keys, the
+// identities of every series it wrote, are a Slot's worth of memory. The
+// Slot's end empties it.
+type slotCensusSink struct{ attempts []*attemptCensus }
+
+type slotCensusSinkKey struct{}
+
+func withSlotCensusSink(ctx context.Context) (context.Context, *slotCensusSink) {
+	sink := &slotCensusSink{}
+	return context.WithValue(ctx, slotCensusSinkKey{}, sink), sink
+}
+
+func registerSlotApply(ctx context.Context, apply *slotApply) {
+	if sink, _ := ctx.Value(slotCensusSinkKey{}).(*slotCensusSink); sink != nil {
+		sink.attempts = append(sink.attempts, apply.attemptCensus)
+	}
+}
+
+// settledCensus is the attempt's census as reported: where its series went
+// (census), and the mutations it admitted by class with those of them it did
+// not write. On an attempt that failed (failed), what the named exits leave
+// is the failure's, slot_failed. On one that completed every admitted
+// mutation left by a named exit, and any rest is unaccounted, with a line of
+// its own: the reading then holds, and its gap is named rather than folded
+// into another reason. More counted than admitted, on either, is unaccounted
+// too, by the difference: the reading cannot hold then - the census itself
+// counted wrong - and the line says so.
+func (apply *slotApply) settledCensus(ctx context.Context, census seriesCensus, failed bool) observability.FrozenStateRenewalFacts {
+	return apply.attemptCensus.settled(ctx, apply.coordinator, apply.request.Operation, census, failed)
+}
+
+func (attempt *attemptCensus) settled(ctx context.Context, coordinator *SlotExecutionCoordinator, operation execution.Operation,
+	census seriesCensus, failed bool) observability.FrozenStateRenewalFacts {
+	attempt.censused = true
+	facts := attempt.frozenRenewals
+	facts.CloneSeriesWrites()
+	facts.RecordCensus(census.Due, census.Read, census.Written)
+	rest := facts.Admitted() - int64(census.Written) - facts.NotWrittenTotal()
+	switch {
+	case rest > 0 && failed:
+		facts.RecordNotWritten(observability.StateNotWrittenSlotFailed, int(rest))
+	case rest != 0:
+		facts.RecordNotWritten(observability.StateNotWrittenUnaccounted, int(max(rest, -rest)))
+		coordinator.emitObservation(ctx, observability.Observation{
+			Component: observability.ComponentState, Stage: observability.StageFrozenStateRenewed,
+			Operation: observability.Operation(operation),
+			Err: fmt.Errorf("alarmd worker: State census unaccounted: admitted %d, written %d, not written %d",
+				facts.Admitted(), census.Written, facts.NotWrittenTotal()-max(rest, -rest)),
+		})
+	}
+	return facts
+}
+
+// settleSlotCensus reports the census of every attempt of the Slot that did
+// not reach its completion: what it wrote before it failed counts as written,
+// the rest it admitted as slot_failed.
+func (coordinator *SlotExecutionCoordinator) settleSlotCensus(ctx context.Context, operation execution.Operation,
+	sink *slotCensusSink, census seriesCensus) {
+	attempts := sink.attempts
+	sink.attempts = nil
+	for _, attempt := range attempts {
+		if attempt.censused {
+			continue
+		}
+		failed := census
+		failed.Written += attempt.written
+		coordinator.observeFrozenStateRenewal(ctx, operation, attempt.settled(ctx, coordinator, operation, failed, true))
+	}
+}
+
+// seriesClassLabel and seriesKindLabel are a series' class and kind as the
+// census counts them.
+func seriesClassLabel(class execution.SeriesClass) observability.StateSeriesClass {
+	return observability.StateSeriesClass(class.String())
+}
+
+func seriesKindLabel(noData bool) observability.StateSeriesKind {
+	if noData {
+		return observability.StateSeriesNoData
+	}
+	return observability.StateSeriesReal
 }
 
 // beginSlotApply reads the activation facts the Slot's writes are guarded by
-// and judges its forced Plans with unseen. It returns false when the facts
-// could not be read, which the caller answers with an activation retry before
-// anything is written.
+// and judges its forced Plans with unseen, as the Slot's judging says
+// (firstSeenJudgingFrom). It returns false when the facts could not be read,
+// which the caller answers with an activation retry before anything is
+// written.
 func (coordinator *SlotExecutionCoordinator) beginSlotApply(
 	ctx context.Context,
 	request execution.SlotExecutionRequest,
@@ -93,7 +212,7 @@ func (coordinator *SlotExecutionCoordinator) beginSlotApply(
 	if !read {
 		return nil, false
 	}
-	apply.judgeForced(unseen)
+	apply.judgeForced(unseen, firstSeenJudgingFrom(ctx))
 	return apply, true
 }
 
@@ -113,13 +232,17 @@ func (coordinator *SlotExecutionCoordinator) readSlotActivations(
 		return nil, false
 	}
 	changedPlans, changedActivations := changedDuePlanActivations(header.DuePlans, guardActivations)
-	return &slotApply{
+	apply := &slotApply{
 		coordinator: coordinator, request: request, header: header, loadedGaps: loadedGaps,
 		activationRequest: activationRequest, guardActivations: guardActivations,
 		changedPlans: changedPlans, changedActivations: changedActivations,
 		forced:         unsatisfiedForcedWarmingActivations(guardActivations, loadedGaps, changedPlans),
 		withheldNoData: make(map[execution.PlanIdentity]struct{}),
-	}, true
+		attemptCensus:  &attemptCensus{},
+		shadow:         newSegmentShadowRound(request, segmentsOf(ctx)),
+	}
+	registerSlotApply(ctx, apply)
+	return apply, true
 }
 
 // judgeForced splits the forced Plans into the first-seen ones and the ones
@@ -139,12 +262,30 @@ func (coordinator *SlotExecutionCoordinator) readSlotActivations(
 // written with (classifyActivationChange).
 //
 // A forced Plan the Slot found nothing of from before it never ran under its
-// generation: it is not warmed up (first_seen.go).
-func (apply *slotApply) judgeForced(unseen map[execution.PlanKey]struct{}) {
+// generation: it is not warmed up (first_seen.go). A Slot read in slices
+// judges none first-seen: every forced Plan warms up. judging, when the Slot
+// judges at all, keeps the verdict of each Plan that could be first-seen.
+func (apply *slotApply) judgeForced(unseen map[execution.PlanKey]struct{}, judging *firstSeenJudging) {
+	if judging != nil && judging.sliced {
+		unseen = nil
+	}
 	forced, firstSeen := firstSeenActivations(apply.forced, apply.loadedGaps, unseen)
+	if judging != nil {
+		judging.verdicts = [firstSeenVerdicts]uint64{}
+		for _, candidate := range firstSeenCandidates(apply.forced, apply.loadedGaps) {
+			_, judged := firstSeen[candidate.Key()]
+			switch {
+			case judging.sliced:
+				judging.verdicts[firstSeenSlicedRead]++
+			case judged:
+				judging.verdicts[firstSeenJudged]++
+			default:
+				judging.verdicts[firstSeenRanBefore]++
+			}
+		}
+	}
 	for _, fact := range forced.Facts {
-		// Judged again by a later slice (applySliceHead): a Plan already
-		// forced stays as it was.
+		// A Plan already among the changed ones is not listed twice.
 		if _, already := apply.changedPlans[fact.Key()]; already {
 			continue
 		}
@@ -169,6 +310,23 @@ func (apply *slotApply) planGapsBefore(
 	ctx context.Context, due execution.DuePlan, planResult *execution.PlanEvaluationResult,
 ) (execution.GenerationRetention, error) {
 	coordinator, request := apply.coordinator, apply.request
+	// Whether the Plan states a marker of its own this Slot, asked before the
+	// lists are cut to what is still to write: what an earlier attempt wrote
+	// was stated too. A Plan withheld below writes no clear, and consumes
+	// nothing either way (sourcesFact).
+	stated := len(planResult.GuardBeforeEvents)+len(planResult.GuardAfterState) > 0
+	// The first statement the Plan writes carries every hole it took up from
+	// its piece's sources (openTakenUpScopes): the one before its events, or
+	// its clear where it has none.
+	var err error
+	if len(planResult.GuardBeforeEvents) > 0 {
+		planResult.GuardBeforeEvents, err = apply.openTakenUpScopes(due, planResult.GuardBeforeEvents)
+	} else {
+		planResult.GuardAfterState, err = apply.openTakenUpScopes(due, planResult.GuardAfterState)
+	}
+	if err != nil {
+		return execution.GenerationRetention{}, err
+	}
 	// A first-seen Plan's judgement is recorded before anything of it is
 	// written, so a retry finds it whatever the attempt got to. A Plan
 	// whose evaluation writes a marker of its own this Slot has its
@@ -203,6 +361,9 @@ func (apply *slotApply) planGapsBefore(
 	if err := coordinator.applyGap(ctx, request.Operation, request.Contract, planResult.GuardBeforeEvents, gapRetention, GapSiteBeforeEvents); err != nil {
 		return execution.GenerationRetention{}, err
 	}
+	if stated {
+		apply.noteGapStated(due.Identity)
+	}
 	return gapRetention, nil
 }
 
@@ -223,6 +384,8 @@ func (apply *slotApply) firstSeenMarker(ctx context.Context, due execution.DuePl
 	if err != nil {
 		return err
 	}
+	// Not a statement a Plan has consumed its sources by: the marker it
+	// writes carries no hole it took up (sourcesFact).
 	return apply.coordinator.applyGap(ctx, apply.request.Operation, apply.request.Contract,
 		[]execution.PlanGapMutation{marker}, retention, site)
 }
@@ -281,6 +444,8 @@ func (apply *slotApply) applyPlanState(
 	// only has meaning for mutations that are actually about to be written.
 	var writeReuse observability.StateWriteReuseFacts
 	var alreadyApplied observability.StateAlreadyAppliedFacts
+	var admittedClasses []observability.StateSeriesClassKey
+	shadowedByState := make(map[execution.StateKeyIdentity]shadowed, len(stateResults))
 	for _, stateResult := range stateResults {
 		statePosition, found := stateIndex[stateResult.Mutation.Identity]
 		if !found {
@@ -292,11 +457,21 @@ func (apply *slotApply) applyPlanState(
 		switch classified.Disposition {
 		case execution.StateProceed:
 			writeReuse.Record(
-				observability.StateWriteReuseClass(execution.ClassifyStateWriteReuse(view, stateResult.Mutation)),
+				observability.StateWriteReuseClass(execution.ClassifyStateWriteReuse(view, stateResult.Mutation, stateResult.Class)),
 				storedStateLabel(view.Status),
 			)
+			// Counted where write_reuse counts it, once per mutation
+			// classified for writing - before the round's segments leave
+			// any out and before admission - and both added to the
+			// census below: the census
+			// settles each against how it left, and reports the two on
+			// one observation.
+			admittedClasses = append(admittedClasses, observability.StateSeriesClassKey{
+				Class: seriesClassLabel(stateResult.Class), Series: seriesKindLabel(stateResult.NoData)})
 			coordinator.observe(ctx, observability.ComponentState, observability.StageMutationCompared, request.Operation, started, observability.ResultSuccess, observability.ReasonNone, nil)
 			mutations = append(mutations, stateResult.Mutation)
+			shadowedByState[stateResult.Mutation.Identity] = shadowed{view: view, class: stateResult.Class,
+				eventsSent: len(stateResult.Events) > 0, noData: stateResult.NoData}
 			eventsByState[stateResult.Mutation.Identity] = append([]contract.TriggerEventV1(nil), stateResult.Events...)
 			if len(stateResult.WithoutMessage) != 0 {
 				withoutMessageByState[stateResult.Mutation.Identity] = stateResult.WithoutMessage
@@ -337,15 +512,10 @@ func (apply *slotApply) applyPlanState(
 		}
 	}
 
-	if !writeReuse.Empty() {
-		facts := writeReuse
-		coordinator.emitObservation(ctx, observability.Observation{
-			Component: observability.ComponentState, Stage: observability.StageMutationCompared,
-			Result: observability.ResultSuccess, Operation: observability.Operation(request.Operation),
-			ReasonCode:      observability.ReasonNone,
-			StateWriteReuse: &facts,
-		})
+	for _, admittedClass := range admittedClasses {
+		apply.frozenRenewals.RecordSeriesClass(admittedClass.Class, admittedClass.Series)
 	}
+	apply.frozenRenewals.WriteReuse.Add(writeReuse)
 	if !alreadyApplied.Empty() {
 		coordinator.emitAlreadyApplied(ctx, request.Operation, alreadyApplied)
 	}
@@ -391,7 +561,13 @@ func (apply *slotApply) applyPlanState(
 	// Plan it refused rather than the Query Group alone.
 	planCtx := observability.ContextWithTraceFields(ctx, observability.TraceFields{
 		StrategyID: plan.StrategyID, BusinessID: plan.BusinessID})
-	rejected, encodedBytes, held, err := coordinator.admitState(planCtx, request.Operation, request.Contract, retention, horizon, mutations)
+	// The members the round leaves unwritten (014 B3 3.3 step 2) are decided
+	// before admission (014 n8 (i)): they are written by no one this round,
+	// so they are neither encoded nor reserved nor admitted. A member left
+	// sends no events (an event keeps it written), so the Plan's events are
+	// what they were; its old record was admitted when it was written.
+	decided, writing, leaving := apply.decideLeaving(due, mutations, shadowedByState)
+	rejected, encodedBytes, held, err := coordinator.admitState(planCtx, request.Operation, request.Contract, retention, horizon, writing)
 	if err != nil {
 		return 0, err
 	}
@@ -399,27 +575,32 @@ func (apply *slotApply) applyPlanState(
 	// admission took for them, released when this Plan's write is over or
 	// it stops short of one; deferred as well, for the exits that return.
 	defer held.release()
-	accepted := make([]execution.StateMutation, 0, len(mutations)-len(rejected))
-	acceptedBytes := make([]admittedState, 0, len(mutations)-len(rejected))
-	for index, mutation := range mutations {
+	accepted := make([]execution.StateMutation, 0, len(writing)-len(rejected))
+	acceptedBytes := make([]admittedState, 0, len(writing)-len(rejected))
+	for index, mutation := range writing {
 		if reason, terminal := rejected[mutation.Identity]; terminal {
 			if apply.deterministicTerminalReason == "" {
 				apply.deterministicTerminalReason = reason
 			}
 			// Its series' events are not sent either.
 			apply.withheldNoData[plan] = struct{}{}
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenAdmissionRejected, 1)
 			continue
 		}
 		accepted = append(accepted, mutation)
 		acceptedBytes = append(acceptedBytes, encodedBytes[index])
 	}
 	held.settle(acceptedBytes)
+	// What lands with the Plan's output: the series admitted, the members
+	// left among them in the order they were evaluated, as before admission
+	// left them out.
+	landing := landingOf(mutations, rejected)
 	// A user may have closed one of these absences after the round
 	// read its memory; its alert must not go out (decision-024). The
 	// series' events are taken out where they are kept, so what is
 	// counted as sent below is what went to the sink.
-	eventsByState = coordinator.withoutManuallyClosed(planCtx, request.Operation, plan, accepted, eventsByState)
-	events, withoutMessage := outputsOf(accepted, eventsByState, withoutMessageByState)
+	eventsByState = coordinator.withoutManuallyClosed(planCtx, request.Operation, plan, landing, eventsByState)
+	events, withoutMessage := outputsOf(landing, eventsByState, withoutMessageByState)
 	sortTriggerEvents(events)
 	if err := coordinator.writeEvents(ctx, request.Operation, plan, events, withoutMessage); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
@@ -439,6 +620,7 @@ func (apply *slotApply) applyPlanState(
 				apply.deterministicTerminalReason = reason
 			}
 			apply.withheldNoData[plan] = struct{}{}
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputPartial, len(accepted)-len(kept))
 			accepted, acceptedBytes = kept, keptBytes
 			held.settle(acceptedBytes)
 			output = planOutputPartial
@@ -451,6 +633,7 @@ func (apply *slotApply) applyPlanState(
 				apply.retryPendingReason = reason
 			}
 			apply.withheldNoData[plan] = struct{}{}
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputWithheld, len(accepted)+len(leaving))
 			held.release()
 			return planOutputWithheld, nil
 		} else if reason, rejected := outputRejectionReason(err); rejected {
@@ -466,6 +649,7 @@ func (apply *slotApply) applyPlanState(
 				apply.deterministicTerminalReason = reason
 			}
 			apply.withheldNoData[plan] = struct{}{}
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputWithheld, len(accepted)+len(leaving))
 			held.release()
 			return planOutputWithheld, nil
 		} else {
@@ -479,13 +663,21 @@ func (apply *slotApply) applyPlanState(
 			// continue healthy sibling Plans, but do not apply this Plan's State
 			// or advance Progress until the stable event identity is replayed.
 			apply.withheldNoData[plan] = struct{}{}
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputWithheld, len(accepted)+len(leaving))
 			held.release()
 			return planOutputWithheld, nil
 		}
 	}
+	// The members the round leaves unwritten - after the events, which they
+	// have none of - keep their State as it was, read through the segment;
+	// the census counts them not written.
+	// What this Plan wrote, against the events written early for it.
+	apply.noteWrittenAbnormal(plan, accepted, eventsByState)
+	apply.noteLeftMembers(due, landing, accepted, leaving, decided)
 	if len(accepted) > 0 {
 		rejectedApply, err := coordinator.applyState(ctx, request.Operation, request.Contract, request.OwnerFence, request.ContentScope, retention, horizon, accepted, acceptedBytes)
 		if err != nil {
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenApplyFailed, len(accepted))
 			coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
 			return 0, err
 		}
@@ -494,9 +686,14 @@ func (apply *slotApply) applyPlanState(
 		// life refreshed, and it belongs on the other side of the
 		// census.
 		apply.written += len(accepted) - len(rejectedApply)
+		apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenApplyFailed, len(rejectedApply))
 		for _, mutation := range accepted {
 			reason, terminal := rejectedApply[mutation.Identity]
 			if !terminal {
+				// A no-data series is compared in the no-data family's
+				// book, a real one in the real family's (014 next9 ⑥).
+				written := shadowedByState[mutation.Identity]
+				apply.shadow.observe(due, seriesFamily(written.noData), written.view, mutation, written.class, written.eventsSent)
 				continue
 			}
 			return 0, fmt.Errorf(
@@ -509,6 +706,89 @@ func (apply *slotApply) applyPlanState(
 	// and the deferred release has them.
 	held.release()
 	return output, nil
+}
+
+// shadowed is what the segment shadow compares a written series by: the
+// view it was decided from, its class and whether it sent events.
+type shadowed struct {
+	view       execution.RuntimeStateView
+	class      execution.SeriesClass
+	eventsSent bool
+	noData     bool
+}
+
+// decideLeaving is the round's shadow's decision on each of a Plan's
+// mutations (segmentShadowRound.decideLeave), by identity, and the
+// mutations it writes and those it leaves, each in the order given; nil
+// decisions when the round leaves none. A no-data series is decided in its
+// Plan's no-data family (014 next9 ⑥), by the same rules a real one is in
+// its own: steady and normal at its no-data Level's FULL window, on the
+// grid, its made read the write - which a steady synthetic series is, its
+// write decided decision_stable once its window is full (014 next9 ⑥ R1).
+// The Plan's round is peeked once for all its mutations of each family
+// (peekedPlanRounds).
+func (apply *slotApply) decideLeaving(due execution.DuePlan, mutations []execution.StateMutation,
+	shadowed map[execution.StateKeyIdentity]shadowed) (map[execution.StateKeyIdentity]leaveDecision, []execution.StateMutation, []execution.StateMutation) {
+	if apply.shadow == nil || !apply.shadow.skip {
+		return nil, mutations, nil
+	}
+	decided := make(map[execution.StateKeyIdentity]leaveDecision, len(mutations))
+	writing := make([]execution.StateMutation, 0, len(mutations))
+	var leaving []execution.StateMutation
+	peeked := peekedPlanRounds{}
+	for _, mutation := range mutations {
+		written := shadowed[mutation.Identity]
+		decision := apply.shadow.decideLeave(peeked, due, seriesFamily(written.noData), written.view, mutation, written.class, written.eventsSent)
+		decided[mutation.Identity] = decision
+		if decision.leave {
+			leaving = append(leaving, mutation)
+			continue
+		}
+		writing = append(writing, mutation)
+	}
+	return decided, writing, leaving
+}
+
+// landingOf is the mutations admission did not refuse, in their order: the
+// series a Plan's output lands for, the members left unadmitted among them.
+func landingOf(mutations []execution.StateMutation, rejected map[execution.StateKeyIdentity]execution.ReasonCode) []execution.StateMutation {
+	if len(rejected) == 0 {
+		return mutations
+	}
+	landing := make([]execution.StateMutation, 0, len(mutations)-len(rejected))
+	for _, mutation := range mutations {
+		if _, refused := rejected[mutation.Identity]; !refused {
+			landing = append(landing, mutation)
+		}
+	}
+	return landing
+}
+
+// noteLeftMembers notes on the round's shadow what it decided of a Plan's
+// series once its output has landed (segmentShadowRound.noteLeft), in the
+// order they landed: each member left, counted not written as
+// segment_member_skipped, and each fallback member still written - one a
+// partial output took out is not. Nothing when the round decided none.
+func (apply *slotApply) noteLeftMembers(due execution.DuePlan, landing, accepted, leaving []execution.StateMutation,
+	decided map[execution.StateKeyIdentity]leaveDecision) {
+	if decided == nil {
+		return
+	}
+	written := make(map[execution.StateKeyIdentity]struct{}, len(accepted))
+	for _, mutation := range accepted {
+		written[mutation.Identity] = struct{}{}
+	}
+	for _, mutation := range landing {
+		decision := decided[mutation.Identity]
+		if _, kept := written[mutation.Identity]; decision.leave || decision.fallback && kept {
+			apply.shadow.noteLeft(due, decision.family, mutation, decision)
+		}
+	}
+	apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenSegmentMemberSkipped, len(leaving))
+	// The same members by the family they were left in (015 O1).
+	for _, mutation := range leaving {
+		apply.frozenRenewals.RecordMembersLeft(seriesKindLabel(decided[mutation.Identity].family == segment.FamilyNoData), 1)
+	}
 }
 
 // noteRetryPending keeps the first Plan reason a retry is pending on.
@@ -534,26 +814,43 @@ func (apply *slotApply) complete(
 ) (execution.SlotExecutionResult, error) {
 	coordinator, request, header := apply.coordinator, apply.request, apply.header
 	loadedGaps := apply.loadedGaps
-	frozenRenewals := apply.frozenRenewals
-	frozenRenewals.RecordCensus(census.Due, census.Read, census.Written)
-	coordinator.observeFrozenStateRenewal(ctx, request.Operation, frozenRenewals)
+	coordinator.observeFrozenStateRenewal(ctx, request.Operation, apply.settledCensus(ctx, census, false))
 	// After every Plan's state and gap, inside the same sequenced scope, and
 	// only for the Plans whose output landed. The memory decides which groups
 	// the next round expects and what it says about them, so it follows the
 	// writes that carry this round's decisions rather than racing them.
-	if err := coordinator.applyNoDataMemory(ctx, request, header.DuePlans,
-		withoutWithheldNoData(noDataMemory, apply.withheldNoData)); err != nil {
+	//
+	// A piece of a split Plan writes its hashes' changes before its memory and
+	// its record of the period after it, before Progress (016 B9 6.2, item 2):
+	// a retry after the hashes landed reads the memory before them and writes
+	// the same changes again, and a committed period always has its record.
+	crossPieces := apply.crossPieceWrites(crossPiecesFrom(ctx))
+	if err := coordinator.applyCrossPieceGroups(ctx, crossPieces); err != nil {
 		return execution.SlotExecutionResult{}, err
 	}
+	landedMemory := withoutWithheldNoData(noDataMemory, apply.withheldNoData)
+	stored, err := coordinator.storeNoDataMemory(ctx, request, header.DuePlans, landedMemory)
+	if err != nil {
+		return execution.SlotExecutionResult{}, err
+	}
+	notKeptCrossPieces(crossPieces, landedMemory, stored)
 	if err := coordinator.applyNoDataEnds(ctx, request, header, summary, apply.withheldNoData); err != nil {
 		return execution.SlotExecutionResult{}, err
 	}
+	if err := coordinator.writeCrossPieceRecords(ctx, crossPieces, request.OwnerFence); err != nil {
+		return execution.SlotExecutionResult{}, err
+	}
+	if err := coordinator.writeCrossPieceJudgings(ctx, crossPieces, request.OwnerFence); err != nil {
+		return execution.SlotExecutionResult{}, err
+	}
+	coordinator.observeCrossPieceWatermarks(ctx, request, crossPieces)
 	coordinator.observeSourceHeldUnindexed(ctx, request, header)
 	if apply.retryPendingReason != "" {
 		return execution.SlotExecutionResult{
 			Completed: false, Result: observability.ResultRetrying, ReasonCode: apply.retryPendingReason,
 		}, nil
 	}
+	apply.reportEarlyMismatches(query)
 	primary, err := execution.DeriveStreamingPrimaryInputFact(header, bindings)
 	if err != nil {
 		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: derive PRIMARY input fact: %w", err)
@@ -586,6 +883,11 @@ func (apply *slotApply) complete(
 		completion.Result = evaluatedResult
 		completion.ReasonCode = evaluatedReason
 	}
+	// What the Slot says of its Plans' sources goes with whichever completion
+	// commits: the Plans that consumed theirs did whatever became of the
+	// others (016 B9 6.1).
+	sources := apply.sourcesFact(ctx, crossPiecesFrom(ctx), stored)
+	completion.Sources = sources
 	if apply.deterministicTerminalReason != "" {
 		completion.Kind = execution.CompletionTerminal
 		completion.Result = observability.ResultTerminal
@@ -618,6 +920,7 @@ func (apply *slotApply) complete(
 	if !apply.guardActivations.SameSelections(progressActivations) {
 		driftCompletion, driftAttribution := activationChangeCompletion(request.Contract, &primary,
 			classifyActivationChange(header.DuePlans, progressActivations, loadedGaps, unseenPlansFrom(ctx)), bindings, targets)
+		driftCompletion.Sources = sources
 		changedSelected := changedSelectedActivations(apply.guardActivations, progressActivations)
 		return execution.SlotExecutionResult{}, &activationProtectionRequiredError{
 			activationRequest: apply.activationRequest,
@@ -627,6 +930,23 @@ func (apply *slotApply) complete(
 			completionCause:   driftAttribution,
 			guardReason:       guardReasonFor(header.DuePlans, changedSelected, loadedGaps, unseenPlansFrom(ctx)),
 		}
+	}
+	// The Plans' segments are written before Progress, the round's last
+	// write beside its State (014 B3 3.3): an attempt whose Progress does not
+	// land is retried, and the retry finds its series applied and starts
+	// their Plans over.
+	// A round that left members unwritten waits for its segments: their
+	// write not landing fails the Slot, retryable, and the next attempt
+	// writes every member whole (014 B3 §9.4).
+	// A write the fence refused is the owner's refusal, not a failed write
+	// (014 ⑩ F1): owner_refused, no backoff.
+	failed, refused := coordinator.foldSegmentShadow(ctx, request, apply.shadow, header.DuePlans, apply.withheldNoData)
+	if refused != nil {
+		return execution.SlotExecutionResult{}, refused
+	}
+	if failed {
+		return execution.SlotExecutionResult{Completed: false, Result: observability.ResultRetrying,
+			ReasonCode: execution.ReasonCode(contract.ReasonSegmentWriteFailed)}, nil
 	}
 	// The activation facts are read again before Progress; the owner fence is
 	// not, because the commit's script runs it at the moment of the write
@@ -639,6 +959,7 @@ func (apply *slotApply) complete(
 	result, err := coordinator.commitProgress(ctx, request, completion, attribution)
 	if err == nil && result.Completed {
 		result.QueryAvailability, result.QueryUnavailableReason = query.availability(), query.unavailableReason()
+		result.QueryUnavailableTargets = query.unavailableTargets()
 		result.QueryUnknownReason = query.unknownReason()
 		result.PrimaryQueryClock = query.clock
 	}

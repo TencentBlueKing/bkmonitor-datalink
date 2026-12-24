@@ -15,13 +15,14 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
 
 	elastic "github.com/olivere/elastic/v7"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/function"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 )
@@ -228,7 +229,6 @@ func newRawFormatFactory(
 	fieldMap metadata.FieldsMap,
 ) *FormatFactory {
 	unit := metadata.GetQueryParams(ctx).TimeUnit
-	labelMap := function.LabelMap(ctx, rawQuery)
 	reverseAlias := make(map[string]string, len(rawQuery.FieldAlias))
 	for alias, original := range rawQuery.FieldAlias {
 		reverseAlias[original] = alias
@@ -255,8 +255,7 @@ func newRawFormatFactory(
 		WithIsReference(metadata.GetQueryParams(ctx).IsReference).
 		WithQuery(rawQuery.Field, rawQuery.TimeField, qo.start, qo.end, unit, rawQuery.Size).
 		WithFieldMap(cloneFieldsMap(fieldMap)).
-		WithOrders(append(metadata.Orders(nil), rawQuery.Orders...)).
-		WithIncludeValues(labelMap)
+		WithOrders(append(metadata.Orders(nil), rawQuery.Orders...))
 }
 
 func marshalSearchSource(source *elastic.SearchSource) (string, error) {
@@ -299,7 +298,17 @@ func cloneFieldsMap(source metadata.FieldsMap) metadata.FieldsMap {
 	cloned := make(metadata.FieldsMap, len(source))
 	for name, option := range source {
 		option.TokenizeOnChars = append([]string(nil), option.TokenizeOnChars...)
+		option.WildcardIndexGroups = cloneWildcardGroups(option.WildcardIndexGroups)
+		option.WildcardAnalyzerGroups = cloneWildcardGroups(option.WildcardAnalyzerGroups)
 		cloned[name] = option
+	}
+	return cloned
+}
+
+func cloneWildcardGroups[T ~string](groups map[T][]string) map[T][]string {
+	cloned := maps.Clone(groups)
+	for rule, indexes := range cloned {
+		cloned[rule] = slices.Clone(indexes)
 	}
 	return cloned
 }

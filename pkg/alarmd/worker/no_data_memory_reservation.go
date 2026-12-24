@@ -148,7 +148,7 @@ func (coordinator *SlotExecutionCoordinator) holdNoDataFirstWrites(
 			continue
 		}
 		segment := noDataFirstWriteSegmentBytes(mutation)
-		if owner != nil && share > 0 && owner.retainedTotal()+segment > share {
+		if owner != nil && share > 0 && owner.heldTotal()+segment > share {
 			refused = append(refused, noDataBytesRefusal(mutation.Identity, len(mutation.Set), segment, share))
 			continue
 		}
@@ -192,9 +192,9 @@ func (stream *streamedExecution) reserveNoDataMemory(ctx context.Context) error 
 	if held == 0 {
 		return nil
 	}
-	if err := stream.reserveProvisionalAt(ctx, 0, held, stream.reservationPhase(noDataReservationPhase)); err != nil {
+	if err := stream.reserveProvisionalAt(ctx, 0, held, stream.reservationPhase(noDataReservationPhase), retainPhaseState); err != nil {
 		return err
 	}
-	stream.retainBytes(retainPhaseState, held)
+	stream.retainedCharged(retainPhaseState, held)
 	return nil
 }

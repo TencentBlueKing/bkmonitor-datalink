@@ -26,7 +26,7 @@ func TestScriptTaskConfig(t *testing.T) {
 
 	err := taskConf.Clean()
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Error(err)
 	}
 
 	if taskConf.GetIdent() != conf.Ident {

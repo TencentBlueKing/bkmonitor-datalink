@@ -61,7 +61,7 @@ func (k *KeywordTaskResult) MakeKey() (string, error) {
 
 		if dimensionValue, ok = k.Dimensions[fieldName]; !ok {
 			logger.Errorf("failed to get field->[%s] value", fieldName)
-			return "", errors.Wrapf(DimensionMissingErr, fieldName)
+			return "", errors.Wrapf(DimensionMissingErr, "%s", fieldName)
 		}
 		key.WriteString(dimensionValue)
 		key.WriteString(KeySeparator)

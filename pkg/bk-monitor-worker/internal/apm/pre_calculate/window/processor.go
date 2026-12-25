@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	linq "github.com/ahmetb/go-linq/v3"
@@ -83,8 +84,7 @@ type Processor struct {
 	baseInfo core.BaseInfo
 
 	traceEsOriginIndexName string
-	traceEsIndexName       string
-	nextIndexRefresh       time.Time
+	indexCache             *traceIndexCache
 	shared                 bool
 }
 
@@ -269,20 +269,31 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 	return append(spans, esSpans...)
 }
 
+// Sub-windows copy Processor by value but share one index refresh per application.
+type traceIndexCache struct {
+	mu          sync.Mutex
+	name        string
+	nextRefresh time.Time
+}
+
 func (p *Processor) getQueryIndexName() string {
-	if time.Now().Before(p.nextIndexRefresh) {
-		return p.traceEsIndexName
+	cache := p.indexCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	if time.Now().Before(cache.nextRefresh) {
+		return cache.name
 	}
 	index, err := p.latestTraceIndex()
 	if err != nil {
 		// Keep the last concrete index during transient discovery failures.
-		p.nextIndexRefresh = time.Now().Add(time.Minute)
+		cache.nextRefresh = time.Now().Add(time.Minute)
 		logger.Warnf("Cannot refresh trace index for dataId %s, prefix %s: %v", p.dataId, p.traceEsOriginIndexName, err)
 	} else {
-		p.traceEsIndexName = index
-		p.nextIndexRefresh = time.Now().Add(24 * time.Hour)
+		cache.name = index
+		cache.nextRefresh = time.Now().Add(24 * time.Hour)
 	}
-	return p.traceEsIndexName
+	return cache.name
 }
 
 func (p *Processor) latestTraceIndex() (string, error) {
@@ -663,6 +674,7 @@ func NewProcessor(ctx context.Context, dataId string, baseInfo core.BaseInfo, st
 		metricProcessor:        newMetricProcessor(ctx, dataId, baseInfo, opts),
 		baseInfo:               baseInfo,
 		shared:                 core.GetMetadataCenter().IsShared(dataId),
+		indexCache:             &traceIndexCache{},
 		traceEsOriginIndexName: strings.TrimSuffix(traceEsConfig.IndexName, "*"),
 	}
 }

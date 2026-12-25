@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,8 +166,7 @@ func TestListSpanFromStorageProjectsESSources(t *testing.T) {
 	processor := Processor{
 		proxy:               backend,
 		traceEsQueryLimiter: rate.NewLimiter(rate.Inf, 1),
-		traceEsIndexName:    "example-index",
-		nextIndexRefresh:    time.Now().Add(time.Hour),
+		indexCache:          &traceIndexCache{name: "example-index", nextRefresh: time.Now().Add(time.Hour)},
 	}
 	got := processor.listSpanFromStorage(Event{CollectTrace: CollectTrace{TraceId: "example-trace"}})
 	if len(got) != 1 || got[0].SpanId != "history-1" || got[0].StatusCode != 1 ||
@@ -218,8 +218,7 @@ func TestListSpanFromStorageKeepsPartialCacheOnESFallback(t *testing.T) {
 				proxy:               backend,
 				logger:              logger,
 				traceEsQueryLimiter: limiter,
-				traceEsIndexName:    "example-index",
-				nextIndexRefresh:    time.Now().Add(time.Hour),
+				indexCache:          &traceIndexCache{name: "example-index", nextRefresh: time.Now().Add(time.Hour)},
 			}
 			event := Event{CollectTrace: CollectTrace{TraceId: "example-trace"}}
 			got := processor.listSpanFromStorage(event)
@@ -273,15 +272,16 @@ func TestTraceIndexRefresh(t *testing.T) {
 		logger:                 logger,
 		traceEsQueryLimiter:    rate.NewLimiter(rate.Inf, 1),
 		traceEsOriginIndexName: prefix,
+		indexCache:             &traceIndexCache{},
 		shared:                 true,
 		baseInfo:               core.BaseInfo{BkBizId: "42", AppName: "test-app"},
 	}
 	event := Event{CollectTrace: CollectTrace{TraceId: "trace"}}
 	for i := 0; i < 4; i++ {
-		p.nextIndexRefresh = time.Time{}
+		p.indexCache.nextRefresh = time.Time{}
 		p.listSpanFromStorage(event)
 		p.listSpanFromStorage(event)
-		if delay := time.Until(p.nextIndexRefresh); delay <= 0 || delay > time.Minute {
+		if delay := time.Until(p.indexCache.nextRefresh); delay <= 0 || delay > time.Minute {
 			t.Fatalf("retry delay %v", delay)
 		}
 	}
@@ -301,13 +301,13 @@ func TestTraceIndexRefresh(t *testing.T) {
 		}
 		return nil, nil
 	})
-	p.nextIndexRefresh = time.Time{}
+	p.indexCache.nextRefresh = time.Time{}
 	p.listSpanFromStorage(event)
 	p.listSpanFromStorage(event)
-	if time.Until(p.nextIndexRefresh) < 23*time.Hour {
+	if time.Until(p.indexCache.nextRefresh) < 23*time.Hour {
 		t.Fatal("successful discovery was not cached")
 	}
-	p.nextIndexRefresh = time.Time{}
+	p.indexCache.nextRefresh = time.Time{}
 	p.listSpanFromStorage(event)
 }
 
@@ -325,6 +325,53 @@ func TestLatestTraceIndexName(t *testing.T) {
 			if err != nil || got != want {
 				t.Errorf("got %q, %v; want %q", got, err, want)
 			}
+		}
+	}
+}
+
+func TestConcurrentTraceIndexRefresh(t *testing.T) {
+	const index = "v2_example_20260102_0"
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Elastic-Product", "Elasticsearch")
+		if r.URL.Path == "/" {
+			io.WriteString(w, `{"version":{"number":"7.17.10"}}`)
+			return
+		}
+		if calls.Add(1) == 2 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, `[{"index":"`+index+`"}]`)
+	}))
+	defer server.Close()
+	client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := storage.NewMockBackend(gomock.NewController(t))
+	backend.EXPECT().GetClient(storage.TraceEs).Return(client).AnyTimes()
+	p := Processor{ctx: context.Background(), proxy: backend, traceEsOriginIndexName: "example", indexCache: &traceIndexCache{}}
+	windows := []Processor{p, p}
+	// Concurrent cold start, failed refresh with a cached index, then retry.
+	for round := 1; round <= 3; round++ {
+		p.indexCache.nextRefresh = time.Time{}
+		start := make(chan struct{})
+		results := make(chan string, 16)
+		for i := 0; i < cap(results); i++ {
+			go func(worker *Processor) {
+				<-start
+				results <- worker.getQueryIndexName()
+			}(&windows[i%len(windows)])
+		}
+		close(start)
+		for i := 0; i < cap(results); i++ {
+			if got := <-results; got != index {
+				t.Errorf("round %d: got index %q, want %q", round, got, index)
+			}
+		}
+		if got := calls.Load(); int(got) != round {
+			t.Fatalf("round %d: got %d total CAT requests, want %d", round, got, round)
 		}
 	}
 }

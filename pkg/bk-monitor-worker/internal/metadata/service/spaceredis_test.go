@@ -2992,3 +2992,40 @@ func TestSpacePusher_composeBkciOtherTableIds_AuthorizedDataSource(t *testing.T)
 		})
 	}
 }
+
+func TestVMShortLinkMultipleRules(t *testing.T) {
+	spaces := []space.Space{
+		{BkTenantId: "t", SpaceTypeId: "bkcc", SpaceId: "1"},
+		{BkTenantId: "t", SpaceTypeId: "bkcc", SpaceId: "2"},
+		{BkTenantId: "t", SpaceTypeId: "bkci", SpaceId: "demo"},
+		{BkTenantId: "other", SpaceTypeId: "bkci", SpaceId: "demo"},
+		{BkTenantId: "t", SpaceTypeId: "bksaas", SpaceId: "app"},
+	}
+	record := space.VMShortLinkRecord{
+		BkTenantId: "t",
+		SpaceType:  "bkcc",
+		SpaceId:    "1",
+		TableId:    "metrics",
+		IsGlobal:   true,
+		QueryRouterConfig: `[
+			{"space_type":"bkci","filter_key":"project_code","filter_value":"space_id"},
+			{"space_type":"bkcc","exempt_owner":false},
+			{"space_type":"bkci"}
+		]`,
+	}
+	compose := func() SpaceTableIdValuesBySpace {
+		return NewSpacePusher().ComposeVMShortLinkTableIdValuesBySpace([]space.VMShortLinkRecord{record}, spaces)
+	}
+	route := func(key, value string) SpaceTableIdValues {
+		return SpaceTableIdValues{"metrics.__default__": map[string]any{"filters": []map[string]any{{key: value}}}}
+	}
+	assert.Equal(t, SpaceTableIdValuesBySpace{
+		"bkcc__1|t":    route("bk_biz_id", "1"),
+		"bkcc__2|t":    route("bk_biz_id", "2"),
+		"bkci__demo|t": route("project_code", "demo"),
+	}, compose())
+	for _, raw := range []string{`[]`, `[{},null]`, `[{},{"space_type":"invalid"}]`} {
+		record.QueryRouterConfig = raw
+		assert.Empty(t, compose())
+	}
+}

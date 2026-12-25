@@ -25,14 +25,15 @@ import (
 
 // Rules live on the source RT. Only the target's own space route supplies storage coordinates.
 type rollupRule struct {
-	Target        string   `json:"target_table_id"`
-	Metrics       []string `json:"metrics"`
-	Exclude       []string `json:"exclude_dimensions"`
-	Window        string   `json:"window"`
-	Delay         string   `json:"data_delay"`
-	AvailableFrom int64    `json:"available_from"`
-	RetentionDays int      `json:"retention_days"`
-	Rewrite       struct {
+	Target          string   `json:"target_table_id"`
+	Metrics         []string `json:"metrics"`
+	Exclude         []string `json:"exclude_dimensions"`
+	Window          string   `json:"window"`
+	WindowAlignment string   `json:"window_alignment"`
+	Delay           string   `json:"data_delay"`
+	AvailableFrom   int64    `json:"available_from"`
+	RetentionDays   int      `json:"retention_days"`
+	Rewrite         struct {
 		Metrics    map[string]rollupMetric `json:"metrics"`
 		Dimensions struct {
 			Mapping map[string]string        `json:"mapping"`
@@ -302,6 +303,10 @@ func (r rollupRule) matchTime(q *Query, qp *metadata.QueryParams) (time.Duration
 		}
 	}
 	if end.After(now.Add(-delay)) {
+		return 0, false
+	}
+	// 起点汇总对应原查询的 -step+1ms 偏移，仅在步长等于窗口时等价。
+	if r.WindowAlignment == "start" && (!q.AlignInfluxdbResult || shift != 0 || qp.Step != q.windowDuration(q.TimeAggregation.Window)) {
 		return 0, false
 	}
 	if r.Window != "" {

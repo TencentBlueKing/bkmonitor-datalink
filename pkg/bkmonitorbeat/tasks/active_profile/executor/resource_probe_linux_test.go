@@ -218,6 +218,32 @@ func TestProcessMemoryRoom(t *testing.T) {
 
 // cgroup v2 的根节点没有 memory.max，未启用 memory 控制器的子树同样没有。这表示
 // 该层不设限制，必须降级为宿主 MemAvailable 且不报错，否则会丢掉其他层级的真实限制。
+func TestCgroupLevelMemoryCountsTheFileCacheAsAvailable(t *testing.T) {
+	for version, files := range map[int]map[string]string{
+		// v1 取含下级 cgroup 的 total_ 统计，与 usage 的口径一致。
+		1: {
+			"memory.limit_in_bytes": "1000",
+			"memory.usage_in_bytes": "900",
+			"memory.stat":           "inactive_file 1\nactive_file 2\ntotal_inactive_file 100\ntotal_active_file 500\n",
+		},
+		2: {
+			"memory.max":     "1000",
+			"memory.current": "900",
+			"memory.stat":    "anon 200\nfile 600\ninactive_file 100\nactive_file 500\n",
+		},
+	} {
+		dir := t.TempDir()
+		for name, value := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if available, limited, err := readCgroupLevelMemory(version, dir); err != nil || !limited || available != 700 {
+			t.Errorf("readCgroupLevelMemory(v%d) = %d, %t, %v, want 700 with only 300 not reclaimable", version, available, limited, err)
+		}
+	}
+}
+
 func TestCgroupLevelWithoutLimitFileIsUnlimited(t *testing.T) {
 	t.Run("v2", func(t *testing.T) {
 		_, limited, err := readCgroupLevelMemory(2, t.TempDir())

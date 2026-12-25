@@ -14,12 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/internal/executortest"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/procfs"
 )
 
 func TestRunPerfCPUExecutesPerfDirectly(t *testing.T) {
@@ -237,6 +240,122 @@ func TestPerfCommandsUseConfiguredStackUnwind(t *testing.T) {
 
 // TestPreflightDropsUnavailablePIDs 覆盖"解析之后进程退出"的预期结果：只要还有一个
 // 目标可用就继续采集，收敛后的目标进入 CollectedPIDs。
+// victimProcess 是一个可以随时杀掉的目标；杀掉之后不回收，和业务父进程还没 wait 的 worker 一样是僵尸进程。
+func victimProcess(t *testing.T) (pid int32, kill func()) {
+	t.Helper()
+	pid = int32(executortest.StartProcess(t, nil, "sleep", "60").Process.Pid)
+	return pid, func() {
+		_ = syscall.Kill(int(pid), syscall.SIGKILL)
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if _, err := procfs.Inspect(pid); errors.Is(err, procfs.ErrExited) {
+				return
+			}
+		}
+		t.Errorf("pid %d is still alive after SIGKILL", pid)
+	}
+}
+
+// perf 启动期间有目标退出时整个启动失败：剔除后重试，最多 3 次，仍失败时写明退出了哪些进程。其他失败不重试。
+func TestRecordLiveTargets(t *testing.T) {
+	self := int32(os.Getpid())
+	failure := errors.New("exit status 129")
+	run := func(t *testing.T, victims int, record func(call int, kill []func()) error) ([]int32, []int32, int, error) {
+		t.Helper()
+		targets, kill := []int32{self}, make([]func(), victims)
+		for i := range kill {
+			var pid int32
+			pid, kill[i] = victimProcess(t)
+			targets = append(targets, pid)
+		}
+		calls := 0
+		live, _, err := recordLiveTargets(context.Background(), validPerfConfig(), targets, func([]int32) (string, error) {
+			calls++
+			return "", record(calls, kill)
+		})
+		return targets, live, calls, err
+	}
+
+	t.Run("retries without the exited targets", func(t *testing.T) {
+		_, live, calls, err := run(t, 3, func(call int, kill []func()) error {
+			if call <= len(kill) {
+				kill[call-1]()
+				return failure
+			}
+			return nil
+		})
+		if err != nil || calls != 4 || !slices.Equal(live, []int32{self}) {
+			t.Fatalf("live = %v after %d calls, %v, want only the surviving target", live, calls, err)
+		}
+	})
+	t.Run("gives up and names the exited targets", func(t *testing.T) {
+		targets, _, calls, err := run(t, 7, func(call int, kill []func()) error {
+			kill[2*(call-1)%7]()
+			kill[(2*(call-1)+1)%7]()
+			return failure
+		})
+		want := fmt.Sprintf("(pid %d, %d, %d, %d, %d and 2 more), gave up after 3 retries", targets[1], targets[2], targets[3], targets[4], targets[5])
+		if calls != 4 || !errors.Is(err, failure) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("error after %d calls = %v, want %q", calls, err, want)
+		}
+	})
+	t.Run("does not retry other failures", func(t *testing.T) {
+		if _, _, calls, err := run(t, 1, func(int, []func()) error { return failure }); calls != 1 || !errors.Is(err, failure) {
+			t.Fatalf("error after %d calls = %v, want the original failure at once", calls, err)
+		}
+	})
+	t.Run("does not retry once sampling has started", func(t *testing.T) {
+		original := recordStartupLimit
+		recordStartupLimit = 0
+		t.Cleanup(func() { recordStartupLimit = original })
+		_, _, calls, err := run(t, 1, func(_ int, kill []func()) error { kill[0](); return failure })
+		if calls != 1 || !errors.Is(err, failure) {
+			t.Fatalf("error after %d calls = %v, want the original failure at once", calls, err)
+		}
+	})
+	t.Run("fails when no target is left", func(t *testing.T) {
+		pid, kill := victimProcess(t)
+		_, _, err := recordLiveTargets(context.Background(), validPerfConfig(), []int32{pid}, func([]int32) (string, error) {
+			kill()
+			return "", failure
+		})
+		if !errors.Is(err, executor.ErrNoTargetProcess) {
+			t.Fatalf("error = %v, want ErrNoTargetProcess", err)
+		}
+	})
+}
+
+// 探测与录制各遇到一个目标在 perf 启动时退出：照常产出，终态按实际交给 perf 的目标计算。
+func TestExecutePerfSurvivesTargetsExitingDuringStartup(t *testing.T) {
+	first, _ := victimProcess(t)
+	second, _ := victimProcess(t)
+	self := int32(os.Getpid())
+	fake := writeFakePerf(t)
+	perfPath := filepath.Join(t.TempDir(), "perf")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  record*sleep\ 0.05) victim=%d ;;
+  record*) victim=%d ;;
+  *) exec %q "$@" ;;
+esac
+case ",$(echo "$*" | sed -n 's/.* -p \([0-9,]*\) .*/\1/p')," in
+  *,$victim,*) kill -9 $victim; sleep 0.1; echo "No such process" >&2; exit 129 ;;
+esac
+exec %q "$@"
+`, first, second, fake, fake)
+	if err := os.WriteFile(perfPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	conf := validPerfConfig()
+	conf.PerfPath = perfPath
+	conf.OutputDir = t.TempDir()
+	conf.PIDs = []int32{self, first, second}
+	conf.InlineSymbolization = inlineSymbolizationOff
+	result, err := executePerf(context.Background(), conf)
+	if err != nil || !result.Success || !slices.Equal(result.CollectedPIDs, []int32{self}) {
+		t.Fatalf("executePerf() = %+v, %v, want a profile of the surviving target", result, err)
+	}
+}
+
 func TestPreflightDropsUnavailablePIDs(t *testing.T) {
 	conf := validPerfConfig()
 	conf.PIDs = []int32{int32(os.Getpid()), 1 << 30}

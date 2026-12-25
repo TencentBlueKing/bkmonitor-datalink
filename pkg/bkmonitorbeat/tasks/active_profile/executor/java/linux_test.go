@@ -92,10 +92,11 @@ func TestOtherAsyncProfiler(t *testing.T) {
 		want        string
 		wantInode   uint64
 		wantDeleted bool
+		wantOwn     bool
 	}{
 		{name: "none loaded", maps: "7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/jvm/lib/server/libjvm.so\n"},
-		{name: "own library in a container", maps: "7f00-7f01 r-xp 00000000 08:01 2 " + own + "\n"},
-		{name: "own library under a chroot, deleted by tmpwatch", maps: "7f00-7f01 r-xp 00000000 08:01 2 /data/chroot" + own + " (deleted)\n"},
+		{name: "own library in a container", maps: "7f00-7f01 r-xp 00000000 08:01 2 " + own + "\n", wantOwn: true},
+		{name: "own library under a chroot, deleted by tmpwatch", maps: "7f00-7f01 r-xp 00000000 08:01 2 /data/chroot" + own + " (deleted)\n", wantOwn: true},
 		{
 			name:      "a continuous profiling agent",
 			maps:      "7f00-7f01 r-xp 00000000 08:01 3 /tmp/pyroscope-1/libasyncProfiler-linux-x64-17b9.so\n",
@@ -121,6 +122,9 @@ func TestOtherAsyncProfiler(t *testing.T) {
 			if maps.other != test.want || maps.otherInode != test.wantInode || maps.otherDeleted != test.wantDeleted {
 				t.Fatalf("other async-profiler = %q, %d, %t, want %q, %d, %t",
 					maps.other, maps.otherInode, maps.otherDeleted, test.want, test.wantInode, test.wantDeleted)
+			}
+			if maps.ownLoaded != test.wantOwn {
+				t.Fatalf("ownLoaded = %t, want %t", maps.ownLoaded, test.wantOwn)
 			}
 		})
 	}
@@ -186,7 +190,7 @@ func TestAttachMechanismDisabledPrecedence(t *testing.T) {
 
 func TestCheckJavaAttachSafety(t *testing.T) {
 	own := "/tmp/bkmonitorbeat-asprof-0123456789ab/libasyncProfiler.so"
-	check := func(t *testing.T, cmd *exec.Cmd) (string, error) {
+	check := func(t *testing.T, cmd *exec.Cmd) (string, bool, error) {
 		t.Helper()
 		pid := int32(cmd.Process.Pid)
 		identity, err := procfs.Inspect(pid)
@@ -198,7 +202,7 @@ func TestCheckJavaAttachSafety(t *testing.T) {
 
 	// PID 已被复用成捕获 SIGQUIT 的非 JVM 进程（如 Go 程序，收到 SIGQUIT 会退出）：在同一次
 	// 身份检查里确认 libjvm.so，按已退出处理。
-	if _, err := check(t, quitTrappingShell(t, nil)); !errors.Is(err, procfs.ErrExited) || !strings.Contains(err.Error(), "libjvm.so") {
+	if _, _, err := check(t, quitTrappingShell(t, nil)); !errors.Is(err, procfs.ErrExited) || !strings.Contains(err.Error(), "libjvm.so") {
 		t.Fatalf("a process that is not a JVM must be treated as the target having exited, got %v", err)
 	}
 	// 不捕获 SIGQUIT 时即使 attach socket 存在也跳过：jattach 找 socket 的规则与 Beat 不同，
@@ -209,33 +213,33 @@ func TestCheckJavaAttachSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	if _, err := check(t, sleeper); err == nil || !strings.Contains(err.Error(), "SIGQUIT") {
+	if _, _, err := check(t, sleeper); err == nil || !strings.Contains(err.Error(), "SIGQUIT") {
 		t.Fatalf("a process without a SIGQUIT handler must be skipped even with an attach socket, got %v", err)
 	}
-	if library, err := check(t, quitTrappingJVM(t, nil)); err != nil || library != "" {
-		t.Fatalf("a process handling SIGQUIT must pass with the bundled library, got %q, %v", library, err)
+	if library, loaded, err := check(t, quitTrappingJVM(t, nil)); err != nil || library != "" || loaded {
+		t.Fatalf("a process handling SIGQUIT must pass with the bundled library, got %q, %t, %v", library, loaded, err)
 	}
 	disabled := quitTrappingJVM(t, nil, "-XX:+DisableAttachMechanism")
-	if _, err := check(t, disabled); err == nil || !strings.Contains(err.Error(), "DisableAttachMechanism") {
+	if _, _, err := check(t, disabled); err == nil || !strings.Contains(err.Error(), "DisableAttachMechanism") {
 		t.Fatalf("a JVM with attach disabled must be skipped, got %v", err)
 	}
 
 	// 已加载别的 async-profiler 时交给它；它的库文件被替换后按路径 load 可能装进第二份，只能跳过。
-	target, loaded := loadedAsyncProfilerJVM(t)
-	if library, err := check(t, target); err != nil || library != loaded {
-		t.Fatalf("checkJavaAttachSafety() = %q, %v, want the loaded library %s", library, err, loaded)
+	target, path := loadedAsyncProfilerJVM(t)
+	if library, loaded, err := check(t, target); err != nil || library != path || !loaded {
+		t.Fatalf("checkJavaAttachSafety() = %q, %t, %v, want the loaded library %s", library, loaded, err, path)
 	}
-	content, err := os.ReadFile(loaded)
+	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(loaded+".new", content, 0o644); err != nil {
+	if err := os.WriteFile(path+".new", content, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(loaded+".new", loaded); err != nil {
+	if err := os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := check(t, target); err == nil || !strings.Contains(err.Error(), "deleted or replaced") {
+	if _, _, err := check(t, target); err == nil || !strings.Contains(err.Error(), "deleted or replaced") {
 		t.Fatalf("a replaced library must not be reused, got %v", err)
 	}
 }
@@ -705,6 +709,8 @@ func TestRunJavaStopsARecordingThatOutgrowsItsBudget(t *testing.T) {
 	t.Cleanup(func() { javaRecordingCheckInterval = interval })
 	// 10 秒的录制按 16 MiB 预留，假 JFR 一启动就比它大。
 	f := newJavaRunFixture(t, make([]byte, estimateRecordingBytes(10)+1), 10)
+	f.conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
+	useTargetMemory(t, 1<<30)
 	started := time.Now()
 	_, err := RunJava(context.Background(), f.conf, f.req)
 	if !errors.Is(err, executor.ErrJavaAttach) || !strings.Contains(err.Error(), "stopped early") {
@@ -721,6 +727,26 @@ func TestRunJavaStopsARecordingThatOutgrowsItsBudget(t *testing.T) {
 }
 
 // finish 按逐 JVM 的结果收敛主机结果，对应 README 的终态表。
+// 单个 JFR 的体积上限只在开启资源保护时生效。
+func TestFetchLimitsTheRecordingOnlyWithTheGuardOn(t *testing.T) {
+	dir := t.TempDir()
+	const name = "large.jfr"
+	if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, name), maxJavaRecordingBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	session := &javaSession{conf: configs.NewActiveProfileTaskConfig(), req: executor.Request{RunDir: t.TempDir()}}
+	for _, protected := range []bool{true, false} {
+		session.conf.ResourceGuardConfig.AutoStopOnResourcePressure = protected
+		_, err := session.fetch(1, procfs.Identity{EUID: uint32(os.Geteuid())}, executortest.OpenDirFD(t, dir), name)
+		if protected != (err != nil && strings.Contains(err.Error(), "larger than the 256 MB limit")) || (!protected && err != nil) {
+			t.Errorf("fetch() of an oversized recording with the guard on=%t: %v", protected, err)
+		}
+	}
+}
+
 func TestJavaSessionFinishConvergesOutcomes(t *testing.T) {
 	conf := configs.NewActiveProfileTaskConfig()
 	conf.CollectorConfig.DurationSec = 30

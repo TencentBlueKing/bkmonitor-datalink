@@ -120,13 +120,25 @@ func TestProfileBuilderStopsAtLimits(t *testing.T) {
 	}
 }
 
-// 超长的行必然越过帧数或字符串上限，按转换上限整次失败，不能悄悄丢掉后报成功。
+// 超长的行按转换上限整次失败，不能悄悄丢掉后报成功；关闭"资源不足时停止"时不设上限，只截短过长的名字。
 func TestProfileBuilderRejectsOverlongLines(t *testing.T) {
 	builder := testBuilder(configs.ActiveProfileTypePythonCPU)
-	long := "a (/" + strings.Repeat("x", maxRawLineBytes) + ".py:1) 1"
+	long := "a (/" + strings.Repeat("x", builder.limits.MaxLineBytes) + ".py:1) 1"
 	path := writeRaw(t, "main (/m.py:1) 4\n"+long+"\nmain (/m.py:1) 4\n")
 	_, err := builder.addFile(context.Background(), path, executor.PythonProcess{PID: 1, Comm: "python"})
 	if !executor.IsProfileConversionLimitError(err) || !strings.Contains(err.Error(), "raw_line_bytes") {
 		t.Fatalf("addFile() error = %v, want the raw_line_bytes conversion limit", err)
+	}
+
+	builder = testBuilder(configs.ActiveProfileTypePythonCPU)
+	builder.limits = executor.UnlimitedProfileBuildLimits()
+	stats, err := builder.addFile(context.Background(), path, executor.PythonProcess{PID: 1, Comm: "python"})
+	if err != nil || stats.samples != 9 {
+		t.Fatalf("addFile() without limits = %+v, %v, want all 9 samples", stats, err)
+	}
+	for key := range builder.functions {
+		if len(key.file) > builder.limits.MaxStringBytes {
+			t.Fatalf("file name is %d bytes, want it truncated to %d", len(key.file), builder.limits.MaxStringBytes)
+		}
 	}
 }

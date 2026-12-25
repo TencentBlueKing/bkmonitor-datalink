@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"sync"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/elffile"
@@ -51,10 +52,19 @@ var openTargetMemory = func(pid int32) (memoryReader, error) { return executor.N
 // reserveTargetMemory 在 attach 之前确认目标 JVM 放得下 async-profiler，并预留这部分内存；放不下时跳过该
 // JVM，不发任何信号。返回的 memoryReader 供录制期间复查，释放函数在录制结束后调用。读不到余量时
 // 同样跳过：无法确认不会把业务推到 OOM。
-func reserveTargetMemory(pid int32) (memoryReader, func(), error) {
-	symbols, err := nativeSymbolBytes(pid)
+//
+// loaded 表示 JVM 里已经有一份 async-profiler：它占的内存停止后不归还，已经不在余量里，不再要求一遍，否则余量
+// 不大的 JVM 采过一次之后就再也采不了。它还可能涨到上限（最多约 42 MB），由给业务留的内存与录制期间的复查承担。
+// 这时只要求上次录制之后新加载的本地库：符号会在开始录制的瞬间全部读入，录制期间的复查来不及。
+func reserveTargetMemory(pid int32, identity procfs.Identity, loaded bool) (memoryReader, func(), error) {
+	need, err := nativeSymbolBytes(pid)
 	if err != nil {
 		return nil, nil, err
+	}
+	if loaded {
+		need -= min(need, symbolsRead.of(pid, identity))
+	} else {
+		need = executor.SaturatingAdd(need, javaAgentBytes)
 	}
 	memory, err := openTargetMemory(pid)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -67,7 +77,6 @@ func reserveTargetMemory(pid int32) (memoryReader, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot tell how much memory the JVM has left: %w", err)
 	}
-	need := executor.SaturatingAdd(javaAgentBytes, symbols)
 	release, err := targetMemory.reserve(room.Cgroup, need, func(reserved uint64) error {
 		return targetMemoryError(room, reserved, need)
 	})
@@ -91,9 +100,42 @@ func targetMemoryError(room executor.MemoryRoom, reserved, need uint64) error {
 	if reserved > 0 {
 		where += fmt.Sprintf(" (%d MB of it reserved by other recordings)", reserved>>20)
 	}
+	if need == 0 {
+		return fmt.Errorf("%s, less than the %d MB kept for the application; profiling it could get it OOM-killed",
+			where, javaMemoryReserveBytes>>20)
+	}
 	return fmt.Errorf("%s, less than the %d MB profiling needs: up to %d MB used by async-profiler inside the JVM "+
 		"plus %d MB kept for the application; profiling it could get it OOM-killed",
 		where, total>>20, need>>20, javaMemoryReserveBytes>>20)
+}
+
+// symbolsRead 记录 Beat 采过的 JVM 在最近一次录制结束时已经读入的本地库符号量，按 PID 记、用启动时间核对。没有记录
+// （Beat 重启过、由轻量 CLI 或别的工具加载）时分不出哪些库是新的，按全部库算。
+var symbolsRead = symbolRecords{jvms: make(map[int32]symbolRecord)}
+
+type symbolRecord struct {
+	starttime string
+	bytes     uint64
+}
+
+type symbolRecords struct {
+	mu   sync.Mutex
+	jvms map[int32]symbolRecord
+}
+
+func (r *symbolRecords) of(pid int32, identity procfs.Identity) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if record := r.jvms[pid]; record.starttime == identity.Starttime {
+		return record.bytes
+	}
+	return 0
+}
+
+func (r *symbolRecords) set(pid int32, identity procfs.Identity, bytes uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.jvms[pid] = symbolRecord{starttime: identity.Starttime, bytes: bytes}
 }
 
 // checkTargetMemory 在录制期间复查目标的余量：业务自己的内存可能在窗口内上涨。读不到时不作判断。
@@ -109,8 +151,7 @@ func checkTargetMemory(memory memoryReader) error {
 // nativeSymbolBytes 估算 async-profiler 读入目标 JVM 全部本地库的符号要占多少内存。第一次开始录制时它把
 // 每个本地库的符号都复制进 JVM，memlimit 管不到这部分：加载了大型 C++ 引擎的 JVM 会一下子多占几百 MB。
 // 实测每个符号占 65~105 字节，另加名字，按字符串表加 4 倍符号表项计。剥离过的库，它改读 debuginfo 文件
-// 里的符号，取两者中较大的。之前采过的 JVM 里大部分符号已经读入，但它可能又加载了新的库，仍按全部库
-// 计。打不开或不是 ELF 的映射文件 async-profiler 同样读不到符号，不计。
+// 里的符号，取两者中较大的。打不开或不是 ELF 的映射文件 async-profiler 同样读不到符号，不计。
 func nativeSymbolBytes(pid int32) (uint64, error) {
 	files, err := procfs.ReadMappedFiles(pid, procfs.NewMappingBudget(javaMappingBudgetBytes))
 	if err != nil {

@@ -469,6 +469,27 @@ func TestRunGoPprofSkipsGuardWhenDisabled(t *testing.T) {
 	}
 }
 
+// 响应体积上限只在开关打开时生效，关闭表示无条件采集。
+func TestRunGoPprofLimitsTheResponseOnlyWithTheGuardOn(t *testing.T) {
+	payload := newTestGoProfilePayload(t, int64(10*time.Millisecond))
+	host, port := newTestGoPprofServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	})
+	withStubbedResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 1024 * executor.BytesPerMB})
+	original := goPprofResponseLimit
+	goPprofResponseLimit = int64(len(payload)) - 1
+	t.Cleanup(func() { goPprofResponseLimit = original })
+
+	conf := newTestGoTaskConfig(t, configs.ActiveProfileTypeGoHeap, host, port)
+	for _, protected := range []bool{true, false} {
+		conf.ResourceGuardConfig.AutoStopOnResourcePressure = protected
+		_, err := RunGoPprof(context.Background(), conf, executor.Request{RunDir: t.TempDir()})
+		if protected != (err != nil && strings.Contains(err.Error(), "byte limit")) || (!protected && err != nil) {
+			t.Errorf("RunGoPprof() of an oversized response with the guard on=%t: %v", protected, err)
+		}
+	}
+}
+
 // 开关打开时，解压后放不进剩余内存的 pprof 在解析前以 memory_limit 拒绝；压缩体积很小的
 // 响应同样按解压后的体积判断。
 func TestRunGoPprofRejectsProfileBeyondMemoryBudget(t *testing.T) {

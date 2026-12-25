@@ -406,25 +406,25 @@ func readCgroupLevelMemory(version int, path string) (uint64, bool, error) {
 		if err != nil {
 			return 0, false, err
 		}
-		inactive := readMemoryStatValue(filepath.Join(path, "memory.stat"), "inactive_file")
-		return availableFromLimit(maximum, current, inactive), true, nil
+		return availableFromLimit(maximum, current, readFileCache(path, "")), true, nil
 	}
 
 	current, err := readUintFile(filepath.Join(path, "memory.usage_in_bytes"))
 	if err != nil {
 		return 0, false, err
 	}
-	inactive := readMemoryStatValue(filepath.Join(path, "memory.stat"), "total_inactive_file")
-	if inactive == 0 {
-		inactive = readMemoryStatValue(filepath.Join(path, "memory.stat"), "inactive_file")
+	// total_ 前缀的统计含下级 cgroup，与 usage 的口径一致。
+	cache := readFileCache(path, "total_")
+	if cache == 0 {
+		cache = readFileCache(path, "")
 	}
-	return availableFromLimit(maximum, current, inactive), true, nil
+	return availableFromLimit(maximum, current, cache), true, nil
 }
 
-func availableFromLimit(limit, usage, inactiveFile uint64) uint64 {
+func availableFromLimit(limit, usage, fileCache uint64) uint64 {
 	workingSet := usage
-	if inactiveFile < workingSet {
-		workingSet -= inactiveFile
+	if fileCache < workingSet {
+		workingSet -= fileCache
 	} else {
 		workingSet = 0
 	}
@@ -434,22 +434,26 @@ func availableFromLimit(limit, usage, inactiveFile uint64) uint64 {
 	return limit - workingSet
 }
 
-func readMemoryStatValue(path, key string) uint64 {
-	file, err := os.Open(path)
+// readFileCache 返回一层 cgroup 的文件页缓存。碰到内存上限时内核会先回收它们，所以 inactive_file 与 active_file 都算
+// 可用，与内核估算 MemAvailable 的口径一致；只算 inactive_file 时，反复读过的文件会被当成已占用，内存充足也会拒绝采集。
+// 两项从同一次读取里取，页面在两个链表之间移动时不会重复计入。
+func readFileCache(path, prefix string) uint64 {
+	file, err := os.Open(filepath.Join(path, "memory.stat"))
 	if err != nil {
 		return 0
 	}
 	defer file.Close()
+	var cache uint64
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) != 2 || fields[0] != key {
+		if len(fields) != 2 || (fields[0] != prefix+"inactive_file" && fields[0] != prefix+"active_file") {
 			continue
 		}
 		value, _ := strconv.ParseUint(fields[1], 10, 64)
-		return value
+		cache = SaturatingAdd(cache, value)
 	}
-	return 0
+	return cache
 }
 
 func readUintFile(path string) (uint64, error) {

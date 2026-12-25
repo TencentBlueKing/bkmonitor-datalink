@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,9 +32,9 @@ const (
 	goPprofCPUPath  = "/debug/pprof/profile"
 	goPprofHeapPath = "/debug/pprof/heap"
 
-	// goPprofResponseLimit 限制单次响应体积。Go 的 pprof 产物远小于该上限，设界
-	// 只为防止异常 endpoint 返回无界响应体。
-	goPprofResponseLimit = 64 << 20
+	// defaultGoPprofResponseLimit 限制单次响应体积，关闭资源保护时不限。Go 的 pprof 产物远小于该上限，
+	// 设界只为防止异常 endpoint 返回无界响应体。
+	defaultGoPprofResponseLimit = 64 << 20
 
 	// goPprofUncompressedLimit 限制开启内存保护时的未压缩静态上限，防止未设置
 	// cgroup 上限的大内存主机遇到异常 gzip 炸弹时按宿主余量解压出数 GB 数据。
@@ -64,6 +65,7 @@ var (
 	goPprofClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 
 	goPprofUncompressedLimit uint64 = defaultGoPprofUncompressedLimit
+	goPprofResponseLimit     int64  = defaultGoPprofResponseLimit
 )
 
 // RunGoPprof 从目标进程的 net/http/pprof endpoint 取一次 pprof 产物。响应本身已经
@@ -114,7 +116,11 @@ func RunGoPprof(
 	logger.Infof("[active_profile] fetch go pprof url=%s timeout=%s", endpoint, timeout)
 	fetchCtx, cancelFetch := context.WithTimeout(guardedCtx, timeout)
 	defer cancelFetch()
-	payload, err := fetchGoPprof(fetchCtx, endpoint)
+	limit := goPprofResponseLimit
+	if !conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+		limit = math.MaxInt64 - 1
+	}
+	payload, err := fetchGoPprof(fetchCtx, endpoint, limit)
 	if err != nil {
 		return result, executor.MarkError(executor.ErrGoEndpoint, err)
 	}
@@ -189,7 +195,7 @@ func goPprofEndpoint(conf *configs.ActiveProfileTaskConfig) (string, time.Durati
 	}
 }
 
-func fetchGoPprof(ctx context.Context, endpoint string) ([]byte, error) {
+func fetchGoPprof(ctx context.Context, endpoint string, limit int64) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create go pprof request for %s: %w", endpoint, err)
@@ -208,18 +214,15 @@ func fetchGoPprof(ctx context.Context, endpoint string) ([]byte, error) {
 		)
 	}
 	// 多读一个字节用于区分"正好等于上限"和"超过上限"。
-	payload, err := io.ReadAll(io.LimitReader(response.Body, goPprofResponseLimit+1))
+	payload, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read go pprof response from %s: %w", endpoint, err)
 	}
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("go pprof endpoint %s returned no data: %w", endpoint, executor.ErrEmptyProfile)
 	}
-	if len(payload) > goPprofResponseLimit {
-		return nil, fmt.Errorf(
-			"go pprof response from %s exceeds the %d byte limit",
-			endpoint, goPprofResponseLimit,
-		)
+	if int64(len(payload)) > limit {
+		return nil, fmt.Errorf("go pprof response from %s exceeds the %d byte limit", endpoint, limit)
 	}
 	return payload, nil
 }

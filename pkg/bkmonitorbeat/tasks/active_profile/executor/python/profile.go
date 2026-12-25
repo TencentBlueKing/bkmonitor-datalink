@@ -29,9 +29,6 @@ const (
 	// pythonMaxFramesPerSample 是每个样本的栈深上限。Python 默认递归上限是 1000 层，深递归的
 	// 业务实测出现过 600 层，perf 的 1024 层上限太紧，与 Java 一样放宽到 4096。
 	pythonMaxFramesPerSample = 4_096
-	// maxRawLineBytes 限制 raw 输出单行的长度。每栈帧数与字符串都有上限，超过它的行必然已经越过
-	// 其中之一，按转换上限处理，与 perf、Java 一样整次失败、不输出部分产物。
-	maxRawLineBytes = 4 << 20
 	// linesPerContextCheck 控制转换时多久检查一次取消与内存。
 	linesPerContextCheck = 1024
 )
@@ -119,12 +116,12 @@ func (b *profileBuilder) addFile(ctx context.Context, path string, process execu
 	var frames []rawFrame
 	var lines int
 	for {
-		line, size, err := readRawLine(reader)
+		line, size, err := readRawLine(reader, b.limits.MaxLineBytes)
 		if errors.Is(err, io.EOF) {
 			return stats, nil
 		}
 		if errors.Is(err, errRawLineTooLong) {
-			return stats, executor.NewProfileConversionLimitError("raw_line_bytes", maxRawLineBytes, size)
+			return stats, executor.NewProfileConversionLimitError("raw_line_bytes", b.limits.MaxLineBytes, size)
 		}
 		if err != nil {
 			return stats, err
@@ -162,9 +159,8 @@ func (b *profileBuilder) addFile(ctx context.Context, path string, process execu
 
 var errRawLineTooLong = errors.New("py-spy raw line is too long")
 
-// readRawLine 读一行，不含换行符，同时返回这一行的字节数。超过 maxRawLineBytes 的行读完后返回
-// errRawLineTooLong。
-func readRawLine(reader *bufio.Reader) (string, int, error) {
+// readRawLine 读一行，不含换行符，同时返回这一行的字节数。超过 limit 字节的行读完后返回 errRawLineTooLong。
+func readRawLine(reader *bufio.Reader, limit int) (string, int, error) {
 	var line []byte
 	size := 0
 	tooLong := false
@@ -172,7 +168,7 @@ func readRawLine(reader *bufio.Reader) (string, int, error) {
 		chunk, err := reader.ReadSlice('\n')
 		size += len(chunk)
 		if !tooLong {
-			if len(line)+len(chunk) > maxRawLineBytes {
+			if len(line)+len(chunk) > limit {
 				tooLong, line = true, nil
 			} else {
 				line = append(line, chunk...)
@@ -242,13 +238,11 @@ func (b *profileBuilder) add(process executor.PythonProcess, labels map[string][
 }
 
 func (b *profileBuilder) location(frame rawFrame) (*pprofprofile.Location, error) {
+	frame.Name = executor.TruncateName(frame.Name, b.limits.MaxStringBytes)
+	frame.File = executor.TruncateName(frame.File, b.limits.MaxStringBytes)
 	key := locationKey{name: frame.Name, file: frame.File, line: frame.Line}
 	if location, ok := b.locations[key]; ok {
 		return location, nil
-	}
-	if len(frame.Name) > b.limits.MaxStringBytes || len(frame.File) > b.limits.MaxStringBytes {
-		return nil, executor.NewProfileConversionLimitError("function_string_bytes", b.limits.MaxStringBytes,
-			max(len(frame.Name), len(frame.File)))
 	}
 	if len(b.locations) >= b.limits.MaxLocations {
 		return nil, executor.NewProfileConversionLimitError("locations", b.limits.MaxLocations, len(b.locations)+1)

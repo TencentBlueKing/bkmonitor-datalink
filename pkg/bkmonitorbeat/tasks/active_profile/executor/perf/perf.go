@@ -99,6 +99,10 @@ func RunCPU(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req exec
 }
 
 func newPerfConfig(conf *configs.ActiveProfileTaskConfig, req executor.Request) perfConfig {
+	limits := executor.DefaultProfileBuildLimits()
+	if !conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+		limits = executor.UnlimitedProfileBuildLimits()
+	}
 	return perfConfig{
 		DurationSec:         conf.CollectorConfig.DurationSec,
 		FrequencyHz:         conf.CollectorConfig.FrequencyHz,
@@ -119,6 +123,6 @@ func newPerfConfig(conf *configs.ActiveProfileTaskConfig, req executor.Request) 
 		},
 		ResourceGuard:       executor.DefaultResourceGuard,
 		ResourceGuardPolicy: executor.ResourceGuardPolicyFromConfig(conf, req.RunDir),
-		ProfileBuildLimits:  executor.DefaultProfileBuildLimits(),
+		ProfileBuildLimits:  limits,
 	}
 }

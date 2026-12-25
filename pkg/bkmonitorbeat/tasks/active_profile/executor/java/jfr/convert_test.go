@@ -272,6 +272,39 @@ func TestConvertJavaWithoutSamplesWritesNoProfile(t *testing.T) {
 	}
 }
 
+// 内存预算为 0 表示任务关闭了"资源不足时停止"，产物规模也不设上限。
+func TestJavaConversionLimitsFollowTheBudget(t *testing.T) {
+	request := newJFRConvertRequest(t, "java_cpu")
+	if got := newJFRProfileBuilder(request).limits; got != executor.UnlimitedProfileBuildLimits() {
+		t.Fatalf("limits without a budget = %+v", got)
+	}
+	request.MemoryBudget = 512 << 20
+	want := executor.DefaultProfileBuildLimits()
+	want.MaxFramesPerSample = javaMaxFramesPerSample
+	if got := newJFRProfileBuilder(request).limits; got != want {
+		t.Fatalf("limits with a budget = %+v, want %+v", got, want)
+	}
+}
+
+func TestLongFrameNamesAreTruncated(t *testing.T) {
+	builder := newJFRProfileBuilder(newJFRConvertRequest(t, "java_cpu"))
+	builder.limits.MaxStringBytes = 20
+	samples, _, err := builder.addFile(Input{Path: writeJFRFile(t, loadJFRFixture(t)), PID: 1, Comm: "java"})
+	if err != nil || samples == 0 {
+		t.Fatalf("addFile() = %d samples, %v, want long names truncated instead of failing", samples, err)
+	}
+	var truncated bool
+	for name := range builder.functions {
+		if len(name) > builder.limits.MaxStringBytes {
+			t.Fatalf("function name %q is longer than %d bytes", name, builder.limits.MaxStringBytes)
+		}
+		truncated = truncated || strings.HasSuffix(name, "...[truncated]")
+	}
+	if !truncated {
+		t.Fatal("the fixture has no name long enough to be truncated")
+	}
+}
+
 func TestJavaConversionStopsAtLimits(t *testing.T) {
 	builder := newJFRProfileBuilder(newJFRConvertRequest(t, "java_cpu"))
 	builder.limits.MaxUniqueSamples = 1

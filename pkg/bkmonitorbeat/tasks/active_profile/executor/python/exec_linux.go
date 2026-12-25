@@ -38,7 +38,19 @@ const (
 	// maxRawFileBytes 是单个进程 raw 输出的体积上限，超限该进程失败、不截断。raw 已按调用栈
 	// 聚合，正常只有 KB 到 MB 级。
 	maxRawFileBytes = 256 << 20
+	// cpuTargetHeadroomBytes 是 python_cpu 每个目标额外要求的启动余量。它只记持有 GIL 的那个线程，内存比
+	// python_wall 少得多：Python 3.6/3.11/3.12 上 10~40 个进程、最长 300 秒实测，扣掉整次执行固定的 32 MB 之后
+	// 每个不到 4 MB。
+	cpuTargetHeadroomBytes = 4 * executor.BytesPerMB
 )
+
+// targetHeadroomBytes 是每个目标额外要求的启动余量。
+func targetHeadroomBytes(collectionType string) uint64 {
+	if collectionType == configs.ActiveProfileTypePythonCPU {
+		return cpuTargetHeadroomBytes
+	}
+	return executor.PythonTargetHeadroomBytes
+}
 
 // RunPython 对每个目标进程起一个 py-spy 录制，再在 Beat 进程内把各自的 raw 输出合成一份 pprof。
 // 它不上报 Event、不发指标，也不区分常驻 Beat 与轻量 CLI。
@@ -62,7 +74,7 @@ func RunPython(ctx context.Context, conf *configs.ActiveProfileTaskConfig, req e
 	policy := executor.ResourceGuardPolicyFromConfig(conf, req.RunDir)
 	if policy.StartHeadroomBytes > 0 {
 		policy.StartHeadroomBytes = executor.SaturatingAdd(policy.StartHeadroomBytes,
-			uint64(len(req.PythonProcesses))*executor.PythonTargetHeadroomBytes)
+			uint64(len(req.PythonProcesses))*targetHeadroomBytes(conf.CollectionType))
 	}
 	unregister, err := executor.DefaultResourceGuard.Register(req.RunDir, time.Now(), policy, cancelGuard)
 	if err != nil {
@@ -122,7 +134,7 @@ func ensurePySpy(outputDir string) (string, error) {
 }
 
 // outputLimit 是 py-spy 写 raw 时单个文件的大小上限，启动后用 RLIMIT_FSIZE 设给它：超出时内核
-// 拒绝写入并以 SIGXFSZ 结束 py-spy，不会先写满共享的文件系统再发现。
+// 拒绝写入并以 SIGXFSZ 结束 py-spy，不会先写满共享的文件系统再发现。关闭资源保护时不设上限。
 type outputLimit struct {
 	bytes uint64
 	// quota 表示上限是剩余的磁盘配额（比单文件上限小）：单个文件写到它，整次执行必然超额，
@@ -137,7 +149,10 @@ type outputLimit struct {
 // 同时写盘时总量可能短暂超出配额，由写出后的同步检查按实际用量收敛。读不到占用时只用单文件
 // 上限，同样交给写出后的检查与定时复查。
 func rawOutputLimit(conf *configs.ActiveProfileTaskConfig, req executor.Request) outputLimit {
-	limit := outputLimit{bytes: maxRawFileBytes, required: conf.ResourceGuardConfig.AutoStopOnResourcePressure}
+	if !conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+		return outputLimit{bytes: unix.RLIM_INFINITY}
+	}
+	limit := outputLimit{bytes: maxRawFileBytes, required: true}
 	remaining, limited, err := executor.DefaultResourceGuard.DiskQuotaRemaining(req.RunDir)
 	if err != nil || !limited {
 		return limit
@@ -300,9 +315,10 @@ func recordTarget(
 	if err := unix.Setpriority(unix.PRIO_PROCESS, pid, spyNice); err != nil {
 		logger.Warnf("[active_profile] py-spy pid=%d keeps its scheduling priority: %v", pid, err)
 	}
-	applied, err := setOutputLimit(pid, limit.bytes)
-	if err != nil {
-		if limit.required {
+	var applied uint64
+	if limit.required {
+		applied, err = setOutputLimit(pid, limit.bytes)
+		if err != nil {
 			// 资源保护开着，不能让 py-spy 在没有写入上限的情况下继续采：停掉它，按设置失败如实上报。
 			_ = executor.SignalProcessGroup(pid, syscall.SIGKILL)
 			_ = cmd.Wait()
@@ -313,8 +329,6 @@ func recordTarget(
 				limit.bytes>>20, err)
 			return outcome
 		}
-		// 资源保护关闭时只记告警，写出后仍检查单文件上限。
-		logger.Warnf("[active_profile] py-spy pid=%d runs without the %d byte output limit: %v", pid, limit.bytes, err)
 	}
 
 	// stdout 只有提示与汇总，逐行解析；读完 stdout 之后才能 Wait。
@@ -403,7 +417,7 @@ wait:
 		if checkCPU && usageErr == nil {
 			outcome.usage = usageSince(process.PID, identity, usageBefore)
 		}
-		checkOutput(&outcome, runDir)
+		checkOutput(&outcome, runDir, limit)
 	case strings.Contains(diagnostics, notPythonMessage), strings.Contains(diagnostics, processGoneMessage),
 		!procfs.Same(process.PID, identity):
 		// 解析之后 PID 被回收或换成了非 Python 进程，都按采集开始前已退出处理。
@@ -442,6 +456,9 @@ func convert(
 		BKHostID:    conf.BKHostID,
 		IP:          req.IP,
 	}, windowStart, time.Duration(conf.CollectorConfig.DurationSec)*time.Second)
+	if !conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+		builder.limits = executor.UnlimitedProfileBuildLimits()
+	}
 	if executor.ResourceGuardPolicyFromConfig(conf, req.RunDir).MemoryEnabled() {
 		runID := req.RunDir
 		builder.checkMemory = func() error { return executor.DefaultResourceGuard.CheckMemory(runID) }
@@ -502,8 +519,11 @@ func convert(
 
 // checkOutput 在 py-spy 写出 raw 之后、转换之前检查体积。py-spy 在结束时一次性写出，资源保护
 // 每秒一次的巡检可能错过，所以这里同步检查磁盘配额：超额时资源保护取消整次执行，以 disk_limit
-// 收敛、不上报产物。单个文件超过上限时该进程失败、不截断。
-func checkOutput(outcome *targetOutcome, runDir string) {
+// 收敛、不上报产物。单个文件超过上限时该进程失败、不截断；关闭资源保护时都不检查。
+func checkOutput(outcome *targetOutcome, runDir string, limit outputLimit) {
+	if !limit.required {
+		return
+	}
 	info, err := os.Stat(outcome.output)
 	if err != nil {
 		return

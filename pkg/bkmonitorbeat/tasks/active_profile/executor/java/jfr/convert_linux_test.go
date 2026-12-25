@@ -29,6 +29,15 @@ func TestConverterAddressSpaceLimit(t *testing.T) {
 	if !strings.Contains(string(output), "oom_score_adj=1000\n") {
 		t.Fatalf("the converter must raise its own oom_score_adj to 1000, got %q", output)
 	}
+	const unlimited = "Max address space unlimited unlimited"
+	if strings.Contains(string(output), unlimited) {
+		t.Fatalf("the budget must limit the address space, got %q", output)
+	}
+	// 预算为 0（关闭资源保护）时不限制内存，仍然先于业务进程被选中。
+	output, err = probe(0, 64<<20)
+	if err != nil || !strings.Contains(string(output), unlimited) || !strings.Contains(string(output), "oom_score_adj=1000\n") {
+		t.Fatalf("a zero budget must leave the address space unlimited, got %v: %s", err, output)
+	}
 	output, err = probe(512<<20, 3<<29)
 	if err == nil || !strings.Contains(string(output), "out of memory") {
 		t.Fatalf("allocating beyond the budget must kill only the child, got %v: %s", err, output)

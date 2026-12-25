@@ -461,6 +461,22 @@ func TestPythonPartialOutcomeErrorType(t *testing.T) {
 	}
 }
 
+// 部分成功时写明是哪些进程在采集前退出了，太多时只列前几个。
+func TestProcessesExitedOutcomeNamesTheProcesses(t *testing.T) {
+	processes := make([]ProcessResult, 8)
+	for i := range processes {
+		processes[i] = ProcessResult{PID: int32(100 + i), ProcessName: "worker"}
+	}
+	outcome := processesExitedOutcome(processes[2:], processes)
+	want := "2 of 8 matched processes were no longer available when profiling started: pid 100 (worker), pid 101 (worker)"
+	if outcome.Status != StatusPartialSucceed || outcome.ErrorType != ErrorTypeProcessesExited || outcome.ErrorMessage != want {
+		t.Fatalf("outcome = %+v, want %q", outcome, want)
+	}
+	if got := processesExitedOutcome(processes[:1], processes).ErrorMessage; !strings.HasSuffix(got, "pid 105 (worker) and 2 more") {
+		t.Fatalf("message = %q, want only the first 5 exited processes listed", got)
+	}
+}
+
 // Python 的 Event 配置快照与 Java 一样只有 duration_sec。
 func TestPythonCollectorContentHasOnlyDuration(t *testing.T) {
 	conf := newTestTaskConfig(t)

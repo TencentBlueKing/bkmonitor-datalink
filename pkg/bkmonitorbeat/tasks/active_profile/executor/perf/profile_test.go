@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -544,8 +545,30 @@ func TestDefaultProfileBuildLimits(t *testing.T) {
 		limits.MaxLocations != 1_000_000 ||
 		limits.MaxFunctions != 1_000_000 ||
 		limits.MaxUniqueSamples != 500_000 ||
-		limits.MaxUniqueSampleFrameRefs != 8_000_000 {
+		limits.MaxUniqueSampleFrameRefs != 8_000_000 ||
+		limits.MaxLineBytes != 4<<20 {
 		t.Fatalf("unexpected default profile build limits: %+v", limits)
+	}
+}
+
+func TestTruncateName(t *testing.T) {
+	const limit = 20
+	for _, test := range []struct {
+		name, input, want string
+	}{
+		{name: "fits", input: strings.Repeat("a", limit), want: strings.Repeat("a", limit)},
+		{name: "too long", input: strings.Repeat("a", limit+1), want: "aaaaaa...[truncated]"},
+		{name: "never splits a character", input: "aaaa中文" + strings.Repeat("a", limit), want: "aaaa...[truncated]"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := executor.TruncateName(test.input, limit)
+			if got != test.want || len(got) > limit {
+				t.Fatalf("TruncateName() = %q, want %q within %d bytes", got, test.want, limit)
+			}
+			if again := executor.TruncateName(got, limit); again != got {
+				t.Fatalf("truncating twice changed the name to %q", again)
+			}
+		})
 	}
 }
 
@@ -565,33 +588,6 @@ func TestProfileConversionLimitsFailBeforeAggregateInsertion(t *testing.T) {
 `,
 			limits:   executor.ProfileBuildLimits{MaxFramesPerSample: 1},
 			resource: "sample_stack_depth",
-		},
-		{
-			name: "comm string",
-			script: `long-command 1 1.000: 10 cpu-clock:
-  1 first (/tmp/a)
-
-`,
-			limits:   executor.ProfileBuildLimits{MaxStringBytes: 4},
-			resource: "comm_string_bytes",
-		},
-		{
-			name: "dso string",
-			script: `cpu 1 1.000: 10 cpu-clock:
-  1 first (/tmp/long-dso)
-
-`,
-			limits:   executor.ProfileBuildLimits{MaxStringBytes: 4},
-			resource: "dso_string_bytes",
-		},
-		{
-			name: "symbol string",
-			script: `cpu 1 1.000: 10 cpu-clock:
-  1 long-symbol (/a)
-
-`,
-			limits:   executor.ProfileBuildLimits{MaxStringBytes: 4},
-			resource: "symbol_string_bytes",
 		},
 		{
 			name: "mappings",
@@ -744,53 +740,69 @@ func TestDuplicateStackOnlyAddsWeightNotFrameReferences(t *testing.T) {
 	}
 }
 
-func TestSymbolizedProfileStringLimits(t *testing.T) {
-	tests := []struct {
-		name     string
-		frame    symbolizedFrame
-		resource string
-	}{
-		{
-			name:     "function name",
-			frame:    symbolizedFrame{Function: "function-too-long", File: "/a"},
-			resource: "function_string_bytes",
-		},
-		{
-			name:     "file name",
-			frame:    symbolizedFrame{Function: "fn", File: "/file-too-long"},
-			resource: "file_string_bytes",
-		},
+// 模板展开很深的 C++ 函数名会超过上限：截短后照常产出，不能让整次采集失败，其余函数不受影响。
+func TestLongNamesAreTruncated(t *testing.T) {
+	limit := executor.DefaultProfileBuildLimits().MaxStringBytes
+	long := strings.Repeat("n", 2*limit)
+	want := []string{executor.TruncateName(long, limit), "short"}
+	functions := func(profile *pprofprofile.Profile) []string {
+		var names []string
+		for _, function := range profile.Function {
+			names = append(names, function.Name)
+		}
+		return names
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			conf := validPerfConfig()
-			conf.ProfileBuildLimits = executor.ProfileBuildLimits{MaxStringBytes: 4}
-			builder := newProfileBuilderWithSymbolizer(
-				conf,
-				&fakeInlineSymbolizer{frames: []symbolizedFrame{test.frame}},
-			)
-			defer builder.close()
-			builder.resolveAddress = func(perfFrame) (uint64, bool) { return 1, true }
+	conf := validPerfConfig()
+	conf.InlineSymbolization = inlineSymbolizationOff
+	outputPath := filepath.Join(t.TempDir(), "profile.pprof")
+	script := "cpu 1 1.000: 10 cpu-clock:\n  1 " + long + " (/tmp/a)\n  2 short (/tmp/a)\n\n"
+	if _, err := convertPerfScriptReaderSafely(strings.NewReader(script), outputPath, conf); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	profile, err := pprofprofile.Parse(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := functions(profile); !slices.Equal(got, want) {
+		t.Fatalf("functions from perf script = %.40q, want the long one truncated", got)
+	}
 
-			err := builder.addSample(perfSample{
-				Period: 10,
-				Comm:   "cpu",
-				PID:    123,
-				Frames: []perfFrame{{IP: 1, DSO: "/a", Symbol: "fn"}},
-			})
-			var limitErr *executor.ProfileConversionLimitError
-			if !errors.As(err, &limitErr) || limitErr.Resource != test.resource {
-				t.Fatalf("addSample() error = %v, want resource %q", err, test.resource)
-			}
-			if len(builder.profile.Function) != 0 || len(builder.profile.Location) != 0 {
-				t.Fatalf(
-					"limited symbolized frame was inserted: functions=%d locations=%d",
-					len(builder.profile.Function),
-					len(builder.profile.Location),
-				)
-			}
-		})
+	// 外部符号化工具给出的名字同样截短，丢掉的话这一帧会变成未知。
+	builder := newProfileBuilderWithSymbolizer(validPerfConfig(), &fakeInlineSymbolizer{
+		frames: normalizeSymbolizedFrames([]symbolizedFrame{{Function: long, File: "/a.cc"}, {Function: "short", File: "/" + long}}),
+	})
+	defer builder.close()
+	builder.resolveAddress = func(perfFrame) (uint64, bool) { return 1, true }
+	if err := builder.addSample(perfSample{Period: 10, Comm: "cpu", PID: 123, Frames: []perfFrame{{IP: 1, DSO: "/a", Symbol: "fn"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := functions(builder.profile); !slices.Equal(got, want) {
+		t.Fatalf("symbolized functions = %.40q, want the long one truncated", got)
+	}
+	if file := builder.profile.Function[1].Filename; len(file) != limit {
+		t.Fatalf("file name is %d bytes, want it truncated to %d", len(file), limit)
+	}
+}
+
+// 关闭"资源不足时停止"表示无条件采集：转换不因数量过多而失败。
+func TestConversionLimitsOnlyApplyWithTheGuardOn(t *testing.T) {
+	depth := executor.DefaultProfileBuildLimits().MaxFramesPerSample + 1
+	script := "cpu 1 1.000: 10 cpu-clock:\n" + strings.Repeat("  1 recurse (/tmp/a)\n", depth) + "\n"
+	conf := executortest.NewTaskConfig(t, 1)
+	conf.InlineSymbolization = inlineSymbolizationOff
+	for _, protected := range []bool{true, false} {
+		conf.ResourceGuardConfig.AutoStopOnResourcePressure = protected
+		perfConf := newPerfConfig(conf, executor.Request{RunDir: t.TempDir()})
+		_, err := convertPerfScriptReaderSafely(strings.NewReader(script), filepath.Join(perfConf.OutputDir, "profile.pprof"), perfConf)
+		if executor.IsProfileConversionLimitError(err) != protected || (!protected && err != nil) {
+			t.Errorf("conversion of a %d frame stack with the guard on=%t: %v", depth, protected, err)
+		}
 	}
 }
 

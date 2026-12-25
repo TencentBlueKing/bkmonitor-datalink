@@ -20,7 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
 )
 
-// limitConverterMemory 在转换子进程开始解析之前限制它的地址空间。
+// limitConverterMemory 在转换子进程开始解析之前限制它的地址空间，budget 为 0 时不限制。
 //
 // RLIMIT_AS 限的是整个虚拟地址空间而不是 RSS：Go runtime 进入 main 之前已经用 PROT_NONE
 // 保留了数百 MiB，加上 heap arena、二进制映射与线程栈，起步就可能接近 1 GiB。所以上限按
@@ -33,6 +33,9 @@ import (
 func limitConverterMemory(budget uint64) error {
 	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("1000"), 0o644)
 	runtime.GOMAXPROCS(2)
+	if budget == 0 {
+		return nil
+	}
 	raw, err := os.ReadFile("/proc/self/statm")
 	if err != nil {
 		return err

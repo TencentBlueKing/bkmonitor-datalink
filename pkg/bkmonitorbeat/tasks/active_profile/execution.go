@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
@@ -253,18 +255,30 @@ func errorTypeFor(err error) string {
 	}
 }
 
+// maxListedProcesses 是终态信息里逐个列出的进程数，其余只给个数。
+const maxListedProcesses = 5
+
 // processesExitedOutcome 收敛 perf 与 golang 的部分成功：单次 perf record 覆盖全部目标
 // 进程，无法逐进程判定成败；能观察到的失败是解析之后、采集之前退出的进程。至少一个进程
 // 被采集就保留合并产物。
 func processesExitedOutcome(collected, processes []ProcessResult) ExecutionOutcome {
+	var exited []string
+	for _, process := range processes {
+		if !slices.ContainsFunc(collected, func(c ProcessResult) bool { return c.PID == process.PID }) {
+			exited = append(exited, fmt.Sprintf("pid %d (%s)", process.PID, process.ProcessName))
+		}
+	}
+	listed := strings.Join(exited[:min(len(exited), maxListedProcesses)], ", ")
+	if more := len(exited) - maxListedProcesses; more > 0 {
+		listed += fmt.Sprintf(" and %d more", more)
+	}
 	return ExecutionOutcome{
 		Status:    StatusPartialSucceed,
 		Processes: collected,
 		ErrorType: ErrorTypeProcessesExited,
 		ErrorMessage: fmt.Sprintf(
-			"%d of %d matched processes were no longer available when profiling started",
-			len(processes)-len(collected),
-			len(processes),
+			"%d of %d matched processes were no longer available when profiling started: %s",
+			len(exited), len(processes), listed,
 		),
 	}
 }

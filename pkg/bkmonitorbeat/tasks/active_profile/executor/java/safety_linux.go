@@ -33,43 +33,43 @@ const (
 // 的非 JVM 进程（如 Go 程序，收到 SIGQUIT 会退出），所以在这里再确认一次；之后每条命令的复核
 // 只认这个确认过是 JVM 的身份。ownLibrarySuffix 是本版本内嵌库在目标侧路径的后缀。JVM 里
 // 已经加载了别的 async-profiler（持续 Profiling agent、旧版本 Beat 等）时返回它在 JVM 里的
-// 路径：命令都交给它，同一个 JVM 里始终只有一份 agent。
-func checkJavaAttachSafety(pid int32, identity procfs.Identity, ownLibrarySuffix string) (string, error) {
+// 路径：命令都交给它，同一个 JVM 里始终只有一份 agent。loaded 表示 JVM 里已经有一份 async-profiler，
+// 不论是哪个版本。
+func checkJavaAttachSafety(pid int32, identity procfs.Identity, ownLibrarySuffix string) (library string, loaded bool, err error) {
 	maps := jvmMaps{own: ownLibrarySuffix}
 	truncated, err := procfs.ScanMaps(pid, maxProcMapsBytes, maps.add)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if maps.lines == 0 {
-		return "", fmt.Errorf("pid %d: %w", pid, procfs.ErrExited)
+		return "", false, fmt.Errorf("pid %d: %w", pid, procfs.ErrExited)
 	}
 	if truncated {
-		return "", fmt.Errorf("the memory map is larger than %d MB, cannot verify which profilers are loaded", maxProcMapsBytes>>20)
+		return "", false, fmt.Errorf("the memory map is larger than %d MB, cannot verify which profilers are loaded", maxProcMapsBytes>>20)
 	}
 	if !maps.jvm {
-		return "", fmt.Errorf("pid %d no longer maps libjvm.so, the PID was reused: %w", pid, procfs.ErrExited)
+		return "", false, fmt.Errorf("pid %d no longer maps libjvm.so, the PID was reused: %w", pid, procfs.ErrExited)
 	}
 	// 按路径再 load 一次时，JVM 先按路径字符串、再按 inode 认出已加载的库。文件已被删除或
 	// 替换时可能装进第二份，只能跳过。
-	loaded := maps.other
-	if loaded != "" {
+	if maps.other != "" {
 		var stat unix.Stat_t
-		if maps.otherDeleted || unix.Stat(procfs.Path(pid, "root")+loaded, &stat) != nil || stat.Ino != maps.otherInode {
-			return "", fmt.Errorf("the async-profiler loaded in the JVM (%s) was deleted or replaced on disk and cannot be reused; "+
-				"restart the JVM to profile it", loaded)
+		if maps.otherDeleted || unix.Stat(procfs.Path(pid, "root")+maps.other, &stat) != nil || stat.Ino != maps.otherInode {
+			return "", false, fmt.Errorf("the async-profiler loaded in the JVM (%s) was deleted or replaced on disk and cannot be reused; "+
+				"restart the JVM to profile it", maps.other)
 		}
 	}
-	if loaded == "" && maps.bundledLibraryWouldDuplicate() {
-		return "", fmt.Errorf("the bundled async-profiler loaded in this musl-based JVM was deleted from /tmp and cannot be loaded " +
+	if maps.other == "" && maps.bundledLibraryWouldDuplicate() {
+		return "", false, fmt.Errorf("the bundled async-profiler loaded in this musl-based JVM was deleted from /tmp and cannot be loaded " +
 			"again safely; restart the JVM to profile it")
 	}
 	if err := checkSignalSafety(pid, identity); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if attachMechanismDisabled(pid) {
-		return "", fmt.Errorf("the JVM disables dynamic attach with -XX:+DisableAttachMechanism")
+		return "", false, fmt.Errorf("the JVM disables dynamic attach with -XX:+DisableAttachMechanism")
 	}
-	return loaded, nil
+	return maps.other, maps.other != "" || maps.ownLoaded, nil
 }
 
 // checkSignalSafety 确认此刻让 jattach 发命令不会杀掉进程：pid 仍是预检时那个进程，并且它
@@ -112,8 +112,10 @@ type jvmMaps struct {
 	other        string
 	otherInode   uint64
 	otherDeleted bool
-	ownDeleted   bool
-	musl         bool
+	// ownLoaded 表示已加载本版本内嵌库，ownDeleted 表示它在磁盘上的文件已被清理。
+	ownLoaded  bool
+	ownDeleted bool
+	musl       bool
 }
 
 // add 汇总一行 maps，总是返回 true：每一行都要看到。
@@ -134,6 +136,7 @@ func (m *jvmMaps) add(line []byte) bool {
 	}
 	path, deleted := strings.CutSuffix(strings.Join(fields[5:], " "), " (deleted)")
 	if strings.HasSuffix(path, m.own) {
+		m.ownLoaded = true
 		m.ownDeleted = m.ownDeleted || deleted
 		return true
 	}

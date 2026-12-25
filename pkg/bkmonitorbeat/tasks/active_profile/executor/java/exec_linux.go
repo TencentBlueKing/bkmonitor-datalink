@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -189,6 +190,12 @@ func (s *javaSession) collect() []javaTargetOutcome {
 	return outcomes
 }
 
+// protected 表示任务开着“资源不足时停止”。关闭表示无条件采集：目标的内存与 /tmp 余量、/tmp 是否在内存里、JFR 的
+// 体积都不看，转换子进程也不限制内存，可能因此把业务推到 OOM。
+func (s *javaSession) protected() bool {
+	return s.conf.ResourceGuardConfig.AutoStopOnResourcePressure
+}
+
 func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome {
 	outcome := javaTargetOutcome{process: process}
 	identity, err := procfs.Inspect(process.PID)
@@ -200,26 +207,25 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 		return failedBeforeStart(outcome, err)
 	}
 	defer unix.Close(tmp)
-	library, err := checkJavaAttachSafety(process.PID, identity, javaLibraryPath(s.bundle))
+	library, loaded, err := checkJavaAttachSafety(process.PID, identity, javaLibraryPath(s.bundle))
 	if err != nil {
 		return failedBeforeStart(outcome, err)
 	}
-	// 关闭"资源不足时停止"表示无条件采集，不看目标还剩多少内存。
 	var memory memoryReader
-	if s.conf.ResourceGuardConfig.AutoStopOnResourcePressure {
-		reader, release, err := reserveTargetMemory(process.PID)
+	if s.protected() {
+		reader, release, err := reserveTargetMemory(process.PID, identity, loaded)
 		if err != nil {
 			return failedBeforeStart(outcome, err)
 		}
 		defer release()
 		memory = reader
+		releaseTmpSpace, err := reserveTargetTmpSpace(tmp, s.conf.CollectorConfig.DurationSec)
+		if err != nil {
+			return failedBeforeStart(outcome, err)
+		}
+		// 先于下面删除 JFR 的 defer 注册，因此在 JFR 从目标 /tmp 删除之后才释放预留。
+		defer releaseTmpSpace()
 	}
-	releaseTmpSpace, err := reserveTargetTmpSpace(tmp, s.conf.CollectorConfig.DurationSec)
-	if err != nil {
-		return failedBeforeStart(outcome, err)
-	}
-	// 先于下面删除 JFR 的 defer 注册，因此在 JFR 从目标 /tmp 删除之后才释放预留。
-	defer releaseTmpSpace()
 	if library == "" {
 		if err := placeAsyncProfilerLibrary(tmp, s.bundle); err != nil {
 			return failedBeforeStart(outcome, err)
@@ -286,26 +292,27 @@ func (s *javaSession) runTarget(process executor.JavaProcess) javaTargetOutcome 
 
 // waitWindow 等待本 JVM 的采集时长，期间每隔 javaRecordingCheckInterval 复查本轮 JFR、目标 /tmp 与
 // 目标内存：预检只按估算放行，JFR 的实际增长与业务自己的内存取决于负载。JFR 超出为它预留的体积、
-// /tmp 或内存余量见底时返回错误，调用方提前 stop，本轮 JFR 随后删除，把空间还给业务。memory 为 nil 时
-// 不看目标内存。取消时返回取消原因。
+// /tmp 或内存余量见底时返回错误，调用方提前 stop，本轮 JFR 随后删除，把空间还给业务。关闭资源保护时
+// （memory 为 nil）不复查，录满整个时长。取消时返回取消原因。
 func (s *javaSession) waitWindow(tmp int, recording string, memory memoryReader) error {
 	budget := estimateRecordingBytes(s.conf.CollectorConfig.DurationSec)
 	timer := time.NewTimer(time.Duration(s.conf.CollectorConfig.DurationSec) * time.Second)
 	defer timer.Stop()
-	check := time.NewTicker(javaRecordingCheckInterval)
-	defer check.Stop()
+	var check <-chan time.Time
+	if memory != nil {
+		ticker := time.NewTicker(javaRecordingCheckInterval)
+		defer ticker.Stop()
+		check = ticker.C
+	}
 	for {
 		select {
 		case <-timer.C:
 			return nil
 		case <-s.ctx.Done():
 			return executor.ContextCause(s.ctx)
-		case <-check.C:
+		case <-check:
 			if err := checkRecordingGrowth(tmp, recording, budget); err != nil {
 				return err
-			}
-			if memory == nil {
-				continue
 			}
 			if err := checkTargetMemory(memory); err != nil {
 				return err
@@ -366,7 +373,7 @@ func (s *javaSession) startOptions(recording string) string {
 	}
 	timeout := s.conf.CollectorConfig.DurationSec + int(javaSessionGrace/time.Second)
 	options := fmt.Sprintf("start,%s,jfr,file=/tmp/%s,timeout=%d", event, recording, timeout)
-	if s.conf.ResourceGuardConfig.AutoStopOnResourcePressure {
+	if s.protected() {
 		options += fmt.Sprintf(",memlimit=%dm", javaCallTraceLimitMB)
 	}
 	return options
@@ -379,7 +386,15 @@ func (s *javaSession) stop(pid int32, identity procfs.Identity, tmp int, library
 	if !procfs.Same(pid, identity) {
 		return fmt.Errorf("pid %d: %w", pid, procfs.ErrExited)
 	}
-	return s.load(context.WithoutCancel(s.ctx), pid, identity, tmp, library, "stop,jfr,file=/tmp/"+recording)
+	// 录制期间加载的库会被立即读入符号，停止之后加载的不会，所以在停止之前统计。
+	symbols, symbolsErr := nativeSymbolBytes(pid)
+	if err := s.load(context.WithoutCancel(s.ctx), pid, identity, tmp, library, "stop,jfr,file=/tmp/"+recording); err != nil {
+		return err
+	}
+	if symbolsErr == nil {
+		symbolsRead.set(pid, identity, symbols)
+	}
+	return nil
 }
 
 // load 用内嵌 asprof 的 load 子命令把 agent 选项直接交给内嵌的 jattach，绕过 asprof 自己
@@ -428,16 +443,20 @@ func (s *javaSession) load(parent context.Context, pid int32, identity procfs.Id
 	return fmt.Errorf("%w: %s", err, strings.Join(details, " | "))
 }
 
-// fetch 把目标侧的 JFR 复制到运行目录。体积超限时该 JVM 失败；超过磁盘配额时由资源保护
-// 广播取消，让其他在途流水线也立即停下。
+// fetch 把目标侧的 JFR 复制到运行目录。体积超限时该 JVM 失败，关闭资源保护时不限体积；超过磁盘配额时
+// 由资源保护广播取消，让其他在途流水线也立即停下。
 func (s *javaSession) fetch(pid int32, identity procfs.Identity, tmp int, recording string) (string, error) {
 	file, size, err := procfs.OpenOwnedFile(tmp, recording, identity.EUID)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	if size > maxJavaRecordingBytes {
-		return "", fmt.Errorf("the JFR recording is %d MB, larger than the %d MB limit", size>>20, maxJavaRecordingBytes>>20)
+	limit := int64(maxJavaRecordingBytes)
+	if !s.protected() {
+		limit = math.MaxInt64 - 1
+	}
+	if size > limit {
+		return "", fmt.Errorf("the JFR recording is %d MB, larger than the %d MB limit", size>>20, limit>>20)
 	}
 
 	s.fetchMu.Lock()
@@ -450,10 +469,10 @@ func (s *javaSession) fetch(pid int32, identity procfs.Identity, tmp int, record
 	if err != nil {
 		return "", fmt.Errorf("create %s: %w", path, err)
 	}
-	written, err := io.Copy(out, io.LimitReader(file, maxJavaRecordingBytes+1))
+	written, err := io.Copy(out, io.LimitReader(file, limit+1))
 	closeErr := out.Close()
-	if err == nil && written > maxJavaRecordingBytes {
-		err = fmt.Errorf("the JFR recording grew beyond the %d MB limit while being fetched", maxJavaRecordingBytes>>20)
+	if err == nil && written > limit {
+		err = fmt.Errorf("the JFR recording grew beyond the %d MB limit while being fetched", limit>>20)
 	}
 	if err == nil {
 		err = closeErr
@@ -484,6 +503,10 @@ func (s *javaSession) convert(outcomes []javaTargetOutcome, windowStart time.Tim
 	if len(inputs) == 0 {
 		return nil
 	}
+	var budget uint64
+	if s.protected() {
+		budget = javaConvertBudget(total)
+	}
 	profilePath := filepath.Join(s.req.RunDir, "profile.pprof")
 	payload, err := json.Marshal(jfr.Request{
 		CollectionType: s.conf.CollectionType,
@@ -498,7 +521,7 @@ func (s *javaSession) convert(outcomes []javaTargetOutcome, windowStart time.Tim
 		OutputPath:    profilePath,
 		TimeNanos:     windowStart.UnixNano(),
 		DurationNanos: int64(time.Duration(s.conf.CollectorConfig.DurationSec) * time.Second),
-		MemoryBudget:  javaConvertBudget(total),
+		MemoryBudget:  budget,
 		RemoveInputs:  !s.conf.KeepArtifacts,
 	})
 	if err != nil {

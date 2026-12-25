@@ -67,7 +67,8 @@ type Request struct {
 	OutputPath     string                `json:"output_path"`
 	TimeNanos      int64                 `json:"time_nanos"`
 	DurationNanos  int64                 `json:"duration_nanos"`
-	// MemoryBudget 是子进程在启动时已映射的虚拟内存之上还允许使用的字节数。
+	// MemoryBudget 是子进程在启动时已映射的虚拟内存之上还允许使用的字节数。0 表示任务关闭了“资源不足时停止”，
+	// 内存与产物规模都不设上限。
 	MemoryBudget uint64 `json:"memory_budget"`
 	// RemoveInputs 表示读完一个 JFR 就删除它，降低多 JVM 时运行目录的磁盘峰值。
 	RemoveInputs bool `json:"remove_inputs"`
@@ -97,7 +98,7 @@ type FileResult struct {
 	Reason          string `json:"reason,omitempty"`
 }
 
-// Run 是转换子进程的入口：先限制自身的地址空间，再按 stdin 的参数解析 JFR、
+// Run 是转换子进程的入口：先限制自身的内存，再按 stdin 的参数解析 JFR、
 // 写出合并的 pprof，最后把摘要写到 stdout。返回错误时退出码非 0，父进程把已取回的 JVM
 // 记为 attach 失败。
 func Run(stdin io.Reader, stdout io.Writer) error {
@@ -203,6 +204,9 @@ type jfrProfileBuilder struct {
 func newJFRProfileBuilder(request Request) *jfrProfileBuilder {
 	limits := executor.DefaultProfileBuildLimits()
 	limits.MaxFramesPerSample = javaMaxFramesPerSample
+	if request.MemoryBudget == 0 {
+		limits = executor.UnlimitedProfileBuildLimits()
+	}
 	return &jfrProfileBuilder{
 		cpu:           request.CollectionType == configs.ActiveProfileTypeJavaCPU,
 		timeNanos:     request.TimeNanos,
@@ -380,10 +384,7 @@ func (b *jfrProfileBuilder) stackFrames(
 	for _, frame := range stacktrace.Frames {
 		id, ok := methodIDs[frame.Method]
 		if !ok {
-			name := b.methodName(p, frame.Method)
-			if len(name) > b.limits.MaxStringBytes {
-				return nil, executor.NewProfileConversionLimitError("function_string_bytes", b.limits.MaxStringBytes, len(name))
-			}
+			name := executor.TruncateName(b.methodName(p, frame.Method), b.limits.MaxStringBytes)
 			id = -1
 			if name != "" {
 				id = frames.id(name)

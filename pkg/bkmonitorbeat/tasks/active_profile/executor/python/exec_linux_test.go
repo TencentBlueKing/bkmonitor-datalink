@@ -494,7 +494,7 @@ func TestRecordTargetStopsAtTheOutputLimit(t *testing.T) {
 	}
 	defer unregister()
 
-	outcome := recordTarget(ctx, conf, req.RunDir, spy, req.PythonProcesses[0], outputLimit{bytes: 16})
+	outcome := recordTarget(ctx, conf, req.RunDir, spy, req.PythonProcesses[0], outputLimit{bytes: 16, required: true})
 	if outcome.state != stateAttachFailed || !strings.Contains(outcome.reason, "per-process limit") || ctx.Err() != nil {
 		t.Fatalf("outcome = %+v, ctx = %v; want only this process failed at the file size limit", outcome, ctx.Err())
 	}
@@ -502,7 +502,7 @@ func TestRecordTargetStopsAtTheOutputLimit(t *testing.T) {
 		t.Fatalf("the truncated raw output must be removed: %v", err)
 	}
 
-	outcome = recordTarget(ctx, conf, req.RunDir, spy, req.PythonProcesses[0], outputLimit{bytes: 16, quota: true})
+	outcome = recordTarget(ctx, conf, req.RunDir, spy, req.PythonProcesses[0], outputLimit{bytes: 16, quota: true, required: true})
 	if outcome.state != stateCancelled || !errors.Is(context.Cause(ctx), executor.ErrDiskLimit) {
 		t.Fatalf("outcome = %+v, cause = %v; want the run stopped by the disk quota", outcome, context.Cause(ctx))
 	}
@@ -511,15 +511,15 @@ func TestRecordTargetStopsAtTheOutputLimit(t *testing.T) {
 	}
 }
 
-// 有磁盘配额时，每个 py-spy 的写入上限是剩余配额，不按目标数均分，且不超过单文件上限。资源
-// 保护开启时上限是必须装上的。
+// 有磁盘配额时，每个 py-spy 的写入上限是剩余配额，不按目标数均分，且不超过单文件上限。上限只在资源保护
+// 开启时有，并且必须装上。
 func TestRawOutputLimitFollowsTheRemainingQuota(t *testing.T) {
 	useResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 1 << 40, DiskUsage: 1 << 20})
 	conf := configs.NewActiveProfileTaskConfig()
 	conf.ResourceGuardConfig.AutoStopOnResourcePressure = false
 	req := executor.Request{RunDir: t.TempDir(), PythonProcesses: make([]executor.PythonProcess, 4)}
-	if got := rawOutputLimit(conf, req); got != (outputLimit{bytes: maxRawFileBytes}) {
-		t.Fatalf("rawOutputLimit() without a registered run = %+v, want the per-file cap", got)
+	if got := rawOutputLimit(conf, req); got != (outputLimit{bytes: unix.RLIM_INFINITY}) {
+		t.Fatalf("rawOutputLimit() with the guard off = %+v, want no limit", got)
 	}
 
 	register := func(runDir string, quota uint64) {
@@ -566,8 +566,7 @@ func TestLowerLimitKeepsAStricterInheritedLimit(t *testing.T) {
 	}
 }
 
-// 写入上限装不上时：资源保护开着就停掉 py-spy，按设置失败上报，不报成磁盘超额；保护关着
-// 只记告警、照常采集。
+// 写入上限装不上时停掉 py-spy，按设置失败上报，不报成磁盘超额；资源保护关着时不设上限，照常采集。
 func TestRecordTargetStopsWhenTheOutputLimitCannotBeApplied(t *testing.T) {
 	pid := startWorkload(t)
 	spy, err := ensurePySpy(t.TempDir())
@@ -589,9 +588,47 @@ func TestRecordTargetStopsWhenTheOutputLimitCannotBeApplied(t *testing.T) {
 		t.Fatalf("a stopped py-spy must leave no raw output: %v", err)
 	}
 
-	outcome = recordTarget(context.Background(), conf, req.RunDir, spy, req.PythonProcesses[0],
-		outputLimit{bytes: maxRawFileBytes})
+	outcome = recordTarget(context.Background(), conf, req.RunDir, spy, req.PythonProcesses[0], rawOutputLimit(conf, req))
 	if outcome.state != stateRecorded {
 		t.Fatalf("outcome = %+v; without resource protection the run goes on", outcome)
+	}
+}
+
+func TestCheckOutputLimitsTheFileOnlyWithTheGuardOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "py-spy.txt")
+	for _, protected := range []bool{false, true} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, maxRawFileBytes+1); err != nil {
+			t.Fatal(err)
+		}
+		outcome := targetOutcome{state: stateRecorded, output: path}
+		checkOutput(&outcome, filepath.Dir(path), outputLimit{bytes: maxRawFileBytes, required: protected})
+		if (outcome.state == stateAttachFailed) != protected {
+			t.Errorf("checkOutput() of an oversized file with the guard on=%t: %+v", protected, outcome)
+		}
+	}
+}
+
+// python_cpu 每个目标只要 4 MB 启动余量，预派生几十个进程的服务在默认配额下也采得到；python_wall 仍按 16 MB。
+func TestStartHeadroomDependsOnTheCollectionType(t *testing.T) {
+	// 低水位 64 MB、固定余量 32 MB，20 个目标各要 4 MB 时合计 176 MB，各要 16 MB 时合计 416 MB。
+	useResourceGuard(t, &executortest.FakeResourceProbe{MemoryAvailable: 200 << 20})
+	pids := make([]int32, 20)
+	for i := range pids {
+		// 超出 pid_max，采集开始前就按已退出处理。
+		pids[i] = 1<<23 + int32(i)
+	}
+	for collectionType, admitted := range map[string]bool{
+		configs.ActiveProfileTypePythonCPU:  true,
+		configs.ActiveProfileTypePythonWall: false,
+	} {
+		conf, req := newRunFixture(t, collectionType, 1, pids...)
+		conf.ResourceGuardConfig = configs.ActiveProfileResourceGuardConfig{AutoStopOnResourcePressure: true}
+		_, err := RunPython(context.Background(), conf, req)
+		if errors.Is(err, executor.ErrMemoryLimit) == admitted {
+			t.Errorf("RunPython(%s) with 20 targets and 200 MB = %v, want admitted=%t", collectionType, err, admitted)
+		}
 	}
 }

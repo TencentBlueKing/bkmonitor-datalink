@@ -231,7 +231,7 @@ func parsePerfScriptReaderContext(
 	}
 
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), limits.MaxLineBytes)
 	for scanner.Scan() {
 		lines++
 		// A context check on every perf-script line is measurable on large
@@ -254,16 +254,9 @@ func parsePerfScriptReaderContext(
 				return stats, err
 			}
 			comm, pid := parseSampleIdentity(line)
-			if len(comm) > limits.MaxStringBytes {
-				return stats, executor.NewProfileConversionLimitError(
-					"comm_string_bytes",
-					limits.MaxStringBytes,
-					len(comm),
-				)
-			}
 			current = perfSample{
 				Period: parseSamplePeriod(line, eventToken, defaultPeriod),
-				Comm:   comm,
+				Comm:   executor.TruncateName(comm, limits.MaxStringBytes),
 				PID:    pid,
 				Frames: current.Frames[:0],
 			}
@@ -275,20 +268,8 @@ func parsePerfScriptReaderContext(
 		}
 		frame, ok := parseFrame(line, conf.OffsetMode)
 		if ok {
-			if len(frame.DSO) > limits.MaxStringBytes {
-				return stats, executor.NewProfileConversionLimitError(
-					"dso_string_bytes",
-					limits.MaxStringBytes,
-					len(frame.DSO),
-				)
-			}
-			if len(frame.Symbol) > limits.MaxStringBytes {
-				return stats, executor.NewProfileConversionLimitError(
-					"symbol_string_bytes",
-					limits.MaxStringBytes,
-					len(frame.Symbol),
-				)
-			}
+			frame.DSO = executor.TruncateName(frame.DSO, limits.MaxStringBytes)
+			frame.Symbol = executor.TruncateName(frame.Symbol, limits.MaxStringBytes)
 			if len(current.Frames) >= limits.MaxFramesPerSample {
 				return stats, executor.NewProfileConversionLimitError(
 					"sample_stack_depth",
@@ -808,21 +789,10 @@ func (b *profileBuilder) location(frame perfFrame) (*pprofprofile.Location, bool
 	}
 	frames := b.locationFrames(frame)
 	newFunctions := make(map[string]struct{}, len(frames))
-	for _, frameLine := range frames {
-		if len(frameLine.Function) > b.limits.MaxStringBytes {
-			return nil, false, executor.NewProfileConversionLimitError(
-				"function_string_bytes",
-				b.limits.MaxStringBytes,
-				len(frameLine.Function),
-			)
-		}
-		if len(frameLine.File) > b.limits.MaxStringBytes {
-			return nil, false, executor.NewProfileConversionLimitError(
-				"file_string_bytes",
-				b.limits.MaxStringBytes,
-				len(frameLine.File),
-			)
-		}
+	for i := range frames {
+		frameLine := &frames[i]
+		frameLine.Function = executor.TruncateName(frameLine.Function, b.limits.MaxStringBytes)
+		frameLine.File = executor.TruncateName(frameLine.File, b.limits.MaxStringBytes)
 		if frameLine.Function == "" {
 			continue
 		}

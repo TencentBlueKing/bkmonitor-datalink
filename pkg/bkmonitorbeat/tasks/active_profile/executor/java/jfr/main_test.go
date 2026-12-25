@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -53,6 +54,13 @@ func runRLIMITProbe(args []string) int {
 	}
 	if adj, err := os.ReadFile("/proc/self/oom_score_adj"); err == nil {
 		fmt.Printf("oom_score_adj=%s", adj)
+	}
+	if limits, err := os.ReadFile("/proc/self/limits"); err == nil {
+		for _, line := range strings.Split(string(limits), "\n") {
+			if strings.HasPrefix(line, "Max address space") {
+				fmt.Println(strings.Join(strings.Fields(line), " "))
+			}
+		}
 	}
 	data := make([]byte, size)
 	for i := 0; i < len(data); i += 4096 {

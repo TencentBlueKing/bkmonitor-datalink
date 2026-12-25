@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -99,22 +100,24 @@ func executePerf(ctx context.Context, conf perfConfig) (result executor.Result, 
 	profilePath := filepath.Join(conf.OutputDir, "profile.pprof")
 	result.PerfDataPath = perfDataPath
 	result.ProfilePath = profilePath
-	result.CollectedPIDs = preflight.AlivePIDs
 
 	// 容器里的进程看到的 DSO 路径在宿主上未必是同一个文件。目标的 mount namespace 必须在录制
 	// 之前记下：采样窗口内退出的目标，录制结束后就读不到了。
 	conf.DSOLocator = newMountNamespaceLocator(preflight.AlivePIDs)
-	recordArgs := buildRecordArgs(conf, preflight.AlivePIDs, perfDataPath)
 	// 采样前后各读一次目标进程的 CPU 时间，只用于没有样本时说明原因。
 	cpuBefore := readTargetCPUTimes(preflight.AlivePIDs)
-	recordStarted := time.Now()
-	stopWatchingTargets := watchTargetsExit(preflight.AlivePIDs)
-	recordStderr, err := executor.RunCommandEnv(ctx, preflight.PerfPath, recordArgs, recordEnv, io.Discard)
-	targetsExitedAt := stopWatchingTargets()
+	var recordStarted, targetsExitedAt time.Time
+	targets, recordStderr, err := recordLiveTargets(ctx, conf, preflight.AlivePIDs, func(pids []int32) (string, error) {
+		recordStarted = time.Now()
+		stopWatchingTargets := watchTargetsExit(pids)
+		defer func() { targetsExitedAt = stopWatchingTargets() }()
+		return executor.RunCommandEnv(ctx, preflight.PerfPath, buildRecordArgs(conf, pids, perfDataPath), recordEnv, io.Discard)
+	})
 	removePollFix()
-	cpuAfter := readTargetCPUTimes(preflight.AlivePIDs)
+	cpuAfter := readTargetCPUTimes(targets)
+	result.CollectedPIDs = targets
 	result.RecordStderr = recordStderr
-	if err != nil && targetsExitedEarly(ctx, err, preflight.AlivePIDs) {
+	if err != nil && targetsExitedEarly(ctx, err, targets) {
 		conf.RecordDuration = targetsExitedAt.Sub(recordStarted)
 		result.Notice = fmt.Sprintf(
 			"all target processes exited about %s into the %ds sampling window; "+
@@ -236,23 +239,6 @@ func runPreflight(ctx context.Context, conf perfConfig, pollFixEnv []string) (ex
 	}
 	readProcessSecurityStatus(&result)
 
-	if !conf.SystemWide {
-		alive := make([]int32, 0, len(conf.PIDs))
-		var lastErr error
-		for _, pid := range conf.PIDs {
-			if err := checkTargetProcess(pid); err != nil {
-				lastErr = err
-				continue
-			}
-			alive = append(alive, pid)
-		}
-		if len(alive) == 0 {
-			return result, executor.MarkError(executor.ErrNoTargetProcess, fmt.Errorf("no target process is available: %w", lastErr))
-		}
-		result.AlivePIDs = alive
-		result.ReadableTargetPIDs = len(alive)
-	}
-
 	probeFile, err := os.CreateTemp(conf.OutputDir, ".perf-preflight-*.data")
 	if err != nil {
 		return result, fmt.Errorf("create preflight output in %s: %w", conf.OutputDir, err)
@@ -267,17 +253,24 @@ func runPreflight(ctx context.Context, conf perfConfig, pollFixEnv []string) (ex
 	// 再次录到同一个输出时，perf 会把已有内容改名为 .old。
 	defer os.Remove(probePath + ".old")
 
-	probeArgs := buildProbeArgs(conf, result.AlivePIDs, probePath)
-	probeStderr, probeErr := probeEvent(ctx, resolved, probeArgs, pollFixEnv)
+	probe := func(env []string) ([]int32, string, error) {
+		return recordLiveTargets(ctx, conf, conf.PIDs, func(pids []int32) (string, error) {
+			return probeEvent(ctx, resolved, buildProbeArgs(conf, pids, probePath), env)
+		})
+	}
+	alive, probeStderr, probeErr := probe(pollFixEnv)
 	if probeErr == nil {
 		result.PollFix = len(pollFixEnv) > 0
-	} else if len(pollFixEnv) > 0 && ctx.Err() == nil {
+	} else if len(pollFixEnv) > 0 && ctx.Err() == nil && !failedForExitedTargets(probeErr) {
 		// 垫片是对 perf 自身缺陷的补救，不能让它成为新的失败点：非 glibc 的 perf 加载不了它，
 		// 其他未知环境也可能出问题。带垫片的探测不通过就去掉垫片再探测一次，通过则本次按原样
 		// 录制，与没有垫片时完全一致，只是目标线程退出后 perf 仍会空转。
 		logger.Warnf("[active_profile] perf probe with the poll fix failed, recording without it: %s",
 			executor.ErrWithOutput(probeErr, probeStderr))
-		probeStderr, probeErr = probeEvent(ctx, resolved, probeArgs, nil)
+		alive, probeStderr, probeErr = probe(nil)
+	}
+	if failedForExitedTargets(probeErr) {
+		return result, probeErr
 	}
 	if probeErr != nil {
 		return result, executor.MarkError(
@@ -286,6 +279,7 @@ func runPreflight(ctx context.Context, conf perfConfig, pollFixEnv []string) (ex
 		)
 	}
 	result.EventProbe = true
+	result.AlivePIDs, result.ReadableTargetPIDs = alive, len(alive)
 
 	// 在采样之前确定 perf script 的字段集。dsoff 自 Linux 6.4 才引入，低版本 perf 会
 	// 在解析选项阶段直接拒绝；不先探测的话，失败要等到整个采样窗口跑完之后才暴露。
@@ -419,9 +413,91 @@ func watchTargetsExit(targets []int32) (stop func() time.Time) {
 	}
 }
 
+const (
+	// maxRecordRetries 是目标在 perf 启动期间退出时最多重试几次。
+	maxRecordRetries = 3
+	// maxListedPIDs 是错误信息里逐个列出的 PID 数，其余只给个数。
+	maxListedPIDs = 5
+)
+
+var errTargetsKeptExiting = errors.New("target processes kept exiting while perf was starting")
+
+// failedForExitedTargets 判断 perf 没能启动是不是因为目标退出，与 perf 本身能不能用无关。
+func failedForExitedTargets(err error) bool {
+	return errors.Is(err, executor.ErrNoTargetProcess) || errors.Is(err, errTargetsKeptExiting)
+}
+
+// recordStartupLimit 之后才失败的 perf record 已经在采样，不是启动问题，不重试；测试里调小。
+var recordStartupLimit = 10 * time.Second
+
+// recordLiveTargets 对仍然存活的目标启动 perf record，返回实际交给它的目标。perf 启动时要逐个读取线程、打开事件、整理
+// 进程信息，期间只要有一个目标退出就可能整个失败，而会回收 worker 的服务随时有进程退出，所以启动前先剔除已退出的
+// 目标，因此失败时剔除后重试。开始采样之后退出的目标不影响 perf。
+func recordLiveTargets(
+	ctx context.Context, conf perfConfig, targets []int32, record func(pids []int32) (string, error),
+) ([]int32, string, error) {
+	if conf.SystemWide {
+		stderr, err := record(nil)
+		return nil, stderr, err
+	}
+	live, err := liveTargets(targets)
+	if err != nil {
+		return nil, "", err
+	}
+	for retries := 0; ; retries++ {
+		started := time.Now()
+		stderr, recordErr := record(live)
+		if recordErr == nil || ctx.Err() != nil || time.Since(started) > recordStartupLimit || targetsExitedEarly(ctx, recordErr, live) {
+			return live, stderr, recordErr
+		}
+		remaining, err := liveTargets(live)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(remaining) == len(live) {
+			return live, stderr, recordErr
+		}
+		if retries == maxRecordRetries {
+			exited := slices.DeleteFunc(slices.Clone(targets), func(pid int32) bool { return slices.Contains(remaining, pid) })
+			return live, stderr, fmt.Errorf("%w (%s), gave up after %d retries: %w",
+				errTargetsKeptExiting, listPIDs(exited), maxRecordRetries, recordErr)
+		}
+		live = remaining
+	}
+}
+
+// liveTargets 返回 pids 里仍然可采集的进程，一个都没有时返回错误。
+func liveTargets(pids []int32) ([]int32, error) {
+	live := make([]int32, 0, len(pids))
+	var lastErr error
+	for _, pid := range pids {
+		if err := checkTargetProcess(pid); err != nil {
+			lastErr = err
+			continue
+		}
+		live = append(live, pid)
+	}
+	if len(live) == 0 {
+		return nil, executor.MarkError(executor.ErrNoTargetProcess, fmt.Errorf("no target process is available: %w", lastErr))
+	}
+	return live, nil
+}
+
+func listPIDs(pids []int32) string {
+	listed := "pid " + strings.ReplaceAll(joinPIDs(pids[:min(len(pids), maxListedPIDs)]), ",", ", ")
+	if more := len(pids) - maxListedPIDs; more > 0 {
+		listed += fmt.Sprintf(" and %d more", more)
+	}
+	return listed
+}
+
 func checkTargetProcess(pid int32) error {
 	procDir := filepath.Join("/proc", strconv.FormatInt(int64(pid), 10))
 	if _, err := os.Stat(procDir); err != nil {
+		return fmt.Errorf("target pid %d is unavailable: %w", pid, err)
+	}
+	// 僵尸进程的 /proc 目录还在，perf 已经打不开它。
+	if _, err := procfs.Inspect(pid); errors.Is(err, procfs.ErrExited) {
 		return fmt.Errorf("target pid %d is unavailable: %w", pid, err)
 	}
 	maps, err := os.Open(filepath.Join(procDir, "maps"))

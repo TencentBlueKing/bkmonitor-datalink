@@ -489,10 +489,10 @@ func appendBoundedSymbolizedFrame(frames []symbolizedFrame, frame symbolizedFram
 
 func sanitizeSymbolizerString(value string) string {
 	value = strings.TrimSpace(value)
-	if len(value) > maxSymbolizerStringBytes || strings.ContainsAny(value, "\x00\r\n") {
+	if strings.ContainsAny(value, "\x00\r\n") {
 		return ""
 	}
-	return value
+	return executor.TruncateName(value, maxSymbolizerStringBytes)
 }
 
 func safeSymbolizerPath(value string) bool {

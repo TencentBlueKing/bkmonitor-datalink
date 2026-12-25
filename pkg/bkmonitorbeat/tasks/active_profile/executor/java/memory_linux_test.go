@@ -8,6 +8,7 @@
 package java
 
 import (
+	"bytes"
 	"context"
 	"debug/elf"
 	"encoding/binary"
@@ -105,7 +106,12 @@ func assertMappedSymbolBytes(t *testing.T, path string) {
 }
 
 func TestReserveTargetMemory(t *testing.T) {
-	memory, release, err := reserveTargetMemory(int32(os.Getpid()))
+	pid := int32(os.Getpid())
+	identity, err := procfs.Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memory, release, err := reserveTargetMemory(pid, identity, false)
 	if err != nil {
 		t.Skipf("not enough memory here to admit a target: %v", err)
 	}
@@ -125,8 +131,58 @@ func TestReserveTargetMemory(t *testing.T) {
 	exited := executortest.StartProcess(t, nil, "sleep", "60")
 	_ = exited.Process.Kill()
 	_, _ = exited.Process.Wait()
-	if _, _, err := reserveTargetMemory(int32(exited.Process.Pid)); !errors.Is(err, procfs.ErrExited) {
+	if _, _, err := reserveTargetMemory(int32(exited.Process.Pid), procfs.Identity{}, false); !errors.Is(err, procfs.ErrExited) {
 		t.Fatalf("reserveTargetMemory() = %v for an exited process, want ErrExited", err)
+	}
+}
+
+// 采过一次之后才加载的库要重新估算：开始录制的瞬间就会读入它的全部符号，录制期间的复查来不及。
+func TestReserveTargetMemoryCountsLibrariesLoadedSinceTheLastRecording(t *testing.T) {
+	useTargetMemory(t, 1<<30)
+	pid := int32(os.Getpid())
+	identity, err := procfs.Inspect(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved := func(identity procfs.Identity) uint64 {
+		t.Helper()
+		_, release, err := reserveTargetMemory(pid, identity, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		return reservedOn(targetMemory, "/sys/fs/cgroup/pod")
+	}
+	before, err := nativeSymbolBytes(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	symbolsRead.set(pid, identity, before)
+	if got := reserved(identity); got != 0 {
+		t.Fatalf("reserved %d bytes with no new library, want 0", got)
+	}
+
+	library, err := os.Open(executortest.WriteELF(t, executortest.ELFFunction("engine_run", 0x401100, 0x10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer library.Close()
+	mapping, err := unix.Mmap(int(library.Fd()), 0, 4096, unix.PROT_READ|unix.PROT_EXEC, unix.MAP_PRIVATE)
+	if err != nil {
+		t.Skipf("executable mappings are not allowed here: %v", err)
+	}
+	defer unix.Munmap(mapping)
+	after, err := nativeSymbolBytes(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reserved(identity); after == before || got != after-before {
+		t.Fatalf("reserved %d bytes, want the %d bytes of the new library", got, after-before)
+	}
+	// PID 被复用成另一个 JVM 时记录作废。
+	identity.Starttime += "0"
+	if got := reserved(identity); got != after {
+		t.Fatalf("reserved %d bytes for another process, want all %d bytes", got, after)
 	}
 }
 
@@ -170,16 +226,53 @@ func TestRunJavaSkipsAJVMNearItsMemoryLimit(t *testing.T) {
 	assertNoTargetLeftovers(t)
 }
 
-// 关闭"资源不足时停止"表示无条件采集：不看目标还剩多少内存，也不限制 async-profiler 占用的内存。
-func TestRunJavaIgnoresTheMemoryHeadroomWithTheGuardOff(t *testing.T) {
+// 采过一次的 JVM 再采时只要求给业务留的那部分内存：async-profiler 与已经读入的符号都不在余量里了，再要求一遍的话，
+// 余量不大的 JVM 采过一次之后就再也采不了。没有采过的记录时分不出哪些库是新的，按全部库算。
+func TestRunJavaNeedsLessHeadroomOnceProfiled(t *testing.T) {
+	f := newJavaRunFixture(t, loadJFRFixture(t), 1)
+	f.conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
+	target, _ := loadedAsyncProfilerJVM(t)
+	f.req.JavaProcesses = []executor.JavaProcess{{PID: int32(target.Process.Pid), Comm: "sh"}}
+	run := func(room uint64) error {
+		useTargetMemory(t, room)
+		_, err := RunJava(context.Background(), f.conf, f.req)
+		return err
+	}
+
+	if err := run(javaMemoryReserveBytes); err == nil || !strings.Contains(err.Error(), "used by async-profiler inside the JVM") {
+		t.Fatalf("first run with 64 MB left = %v, want it refused because the symbols already read are unknown", err)
+	}
+	if err := run(1 << 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(javaMemoryReserveBytes); err != nil {
+		t.Fatalf("next run with 64 MB left = %v, want it admitted", err)
+	}
+	if err := run(javaMemoryReserveBytes - 1); err == nil ||
+		!strings.Contains(err.Error(), "the JVM has 63 MB of memory left under its 1024 MB cgroup limit, less than the 64 MB kept for the application") {
+		t.Fatalf("next run with 63 MB left = %v, want it refused", err)
+	}
+	if len(targetMemory.reserved) != 0 {
+		t.Fatalf("reservations left behind: %v", targetMemory.reserved)
+	}
+	assertNoTargetLeftovers(t)
+}
+
+// 关闭"资源不足时停止"表示无条件采集：不看目标还剩多少内存，不限制 async-profiler 占用的内存，JFR 超出估算的体积也
+// 录满整个时长。
+func TestRunJavaIsUnconditionalWithTheGuardOff(t *testing.T) {
 	interval := javaRecordingCheckInterval
 	javaRecordingCheckInterval = 100 * time.Millisecond
 	t.Cleanup(func() { javaRecordingCheckInterval = interval })
-	f := newJavaRunFixture(t, loadJFRFixture(t), 1)
+	chunk := loadJFRFixture(t)
+	f := newJavaRunFixture(t, bytes.Repeat(chunk, int(estimateRecordingBytes(1))/len(chunk)+1), 1)
 	useTargetMemory(t, 0)
 	result, err := RunJava(context.Background(), f.conf, f.req)
 	if err != nil || !result.Success {
-		t.Fatalf("RunJava() = %+v, %v, want the JVM profiled regardless of its memory headroom", result, err)
+		t.Fatalf("RunJava() = %+v, %v, want the JVM profiled regardless of its headroom and the recording size", result, err)
+	}
+	if len(targetTmpSpace.reserved) != 0 {
+		t.Fatalf("/tmp space reserved with the guard off: %v", targetTmpSpace.reserved)
 	}
 	raw, _ := os.ReadFile(f.calls)
 	if strings.Contains(string(raw), "memlimit") {

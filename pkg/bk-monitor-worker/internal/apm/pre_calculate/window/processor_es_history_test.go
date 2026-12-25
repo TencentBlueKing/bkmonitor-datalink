@@ -10,13 +10,17 @@
 package window
 
 import (
+	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/elastic/go-elasticsearch/v7"
 	"github.com/golang/mock/gomock"
 	"golang.org/x/time/rate"
 
@@ -162,7 +166,7 @@ func TestListSpanFromStorageProjectsESSources(t *testing.T) {
 		proxy:               backend,
 		traceEsQueryLimiter: rate.NewLimiter(rate.Inf, 1),
 		traceEsIndexName:    "example-index",
-		indexNameLastUpdate: time.Now(),
+		nextIndexRefresh:    time.Now().Add(time.Hour),
 	}
 	got := processor.listSpanFromStorage(Event{CollectTrace: CollectTrace{TraceId: "example-trace"}})
 	if len(got) != 1 || got[0].SpanId != "history-1" || got[0].StatusCode != 1 ||
@@ -215,7 +219,7 @@ func TestListSpanFromStorageKeepsPartialCacheOnESFallback(t *testing.T) {
 				logger:              logger,
 				traceEsQueryLimiter: limiter,
 				traceEsIndexName:    "example-index",
-				indexNameLastUpdate: time.Now(),
+				nextIndexRefresh:    time.Now().Add(time.Hour),
 			}
 			event := Event{CollectTrace: CollectTrace{TraceId: "example-trace"}}
 			got := processor.listSpanFromStorage(event)
@@ -228,5 +232,99 @@ func TestListSpanFromStorageKeepsPartialCacheOnESFallback(t *testing.T) {
 				t.Fatalf("unexpected recovered Trace graph: %+v", event.Graph.Nodes)
 			}
 		})
+	}
+}
+
+func TestTraceIndexRefresh(t *testing.T) {
+	const prefix = "apm_global_shared_trace_0001"
+	const latest = "v2_" + prefix + "_20260102_10"
+	responses := []string{"", "{", "[]", `[{"index":"other_20260103_0"}]`,
+		`[{"index":"v2_apm_global_shared_trace_0001_20260102_10"},
+		{"index":"v2_apm_global_shared_trace_0001_20260102_2"},
+		{"index":"apm_global_shared_trace_0001_20260101_12"},
+		{"index":"v2_apm_global_shared_trace_0001_extra_20260103_0"}]`, "[]"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Elastic-Product", "Elasticsearch")
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			io.WriteString(w, `{"version":{"number":"7.17.10"}}`)
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/_cat/indices/"+prefix+"_*_*,v2_"+prefix+"_*_*" {
+			t.Errorf("unexpected request %s %s", r.Method, r.RequestURI)
+		}
+		body := responses[0]
+		responses = responses[1:]
+		if body == "" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		io.WriteString(w, body)
+	}))
+	defer server.Close()
+	client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := storage.NewMockBackend(gomock.NewController(t))
+	backend.EXPECT().GetClient(storage.TraceEs).Return(client).Times(len(responses))
+	p := Processor{
+		ctx:                    context.Background(),
+		proxy:                  backend,
+		logger:                 logger,
+		traceEsQueryLimiter:    rate.NewLimiter(rate.Inf, 1),
+		traceEsOriginIndexName: prefix,
+		shared:                 true,
+		baseInfo:               core.BaseInfo{BkBizId: "42", AppName: "test-app"},
+	}
+	event := Event{CollectTrace: CollectTrace{TraceId: "trace"}}
+	for i := 0; i < 4; i++ {
+		p.nextIndexRefresh = time.Time{}
+		p.listSpanFromStorage(event)
+		p.listSpanFromStorage(event)
+		if delay := time.Until(p.nextIndexRefresh); delay <= 0 || delay > time.Minute {
+			t.Fatalf("retry delay %v", delay)
+		}
+	}
+	backend.EXPECT().Query(gomock.Any()).Times(3).DoAndReturn(func(q storage.QueryRequest) (any, error) {
+		data := q.Data.(storage.EsQueryData)
+		if data.IndexName != latest {
+			t.Fatalf("unexpected index %q", data.IndexName)
+		}
+		must := data.Body["query"].(map[string]any)["bool"].(map[string]any)["must"]
+		want := []map[string]any{
+			{"term": map[string]string{"trace_id": "trace"}},
+			{"term": map[string]string{"bk_biz_id": "42"}},
+			{"term": map[string]string{"app_name": "test-app"}},
+		}
+		if !reflect.DeepEqual(must, want) {
+			t.Fatalf("unexpected shared query %v", must)
+		}
+		return nil, nil
+	})
+	p.nextIndexRefresh = time.Time{}
+	p.listSpanFromStorage(event)
+	p.listSpanFromStorage(event)
+	if time.Until(p.nextIndexRefresh) < 23*time.Hour {
+		t.Fatal("successful discovery was not cached")
+	}
+	p.nextIndexRefresh = time.Time{}
+	p.listSpanFromStorage(event)
+}
+
+func TestLatestTraceIndexName(t *testing.T) {
+	for _, prefix := range []string{"42_bkapm_trace_test_app", "bkapm_-42_trace_test_app"} {
+		for _, version := range []string{"", "v2_"} {
+			base := version + prefix
+			want := base + "_20260102_0"
+			got, err := latestTraceIndexName(prefix, []IndexResponse{
+				{Index: base + "_20260101_9"},
+				{Index: want},
+				{Index: base + "_20260230_0"},
+				{Index: base + "_other_20260103_1"},
+			})
+			if err != nil || got != want {
+				t.Errorf("got %q, %v; want %q", got, err, want)
+			}
+		}
 	}
 }

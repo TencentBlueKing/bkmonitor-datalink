@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	linq "github.com/ahmetb/go-linq/v3"
@@ -83,7 +84,8 @@ type Processor struct {
 
 	traceEsOriginIndexName string
 	traceEsIndexName       string
-	indexNameLastUpdate    time.Time
+	nextIndexRefresh       time.Time
+	shared                 bool
 }
 
 type IndexResponse struct {
@@ -214,22 +216,24 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 		return spans
 	}
 
+	index := p.getQueryIndexName()
+	if index == "" {
+		metrics.RecordApmPreCalcOperateStorageFailedTotal(p.dataId, metrics.QueryEsFailed)
+		return spans
+	}
+	must := []map[string]any{{"term": map[string]string{"trace_id": event.TraceId}}}
+	if p.shared {
+		must = append(must,
+			map[string]any{"term": map[string]string{"bk_biz_id": p.baseInfo.BkBizId}},
+			map[string]any{"term": map[string]string{"app_name": p.baseInfo.AppName}},
+		)
+	}
 	historySpans, err := p.proxy.Query(storage.QueryRequest{
 		Target: storage.TraceEs,
 		Data: storage.EsQueryData{
-			IndexName: p.getQueryIndexName(),
+			IndexName: index,
 			Body: map[string]any{
-				"query": map[string]any{
-					"bool": map[string]any{
-						"must": []map[string]any{
-							{
-								"term": map[string]string{
-									"trace_id": event.TraceId,
-								},
-							},
-						},
-					},
-				},
+				"query":   map[string]any{"bool": map[string]any{"must": must}},
 				"size":    core.SpanMaxSize,
 				"_source": historySpanSourceFields,
 			},
@@ -266,80 +270,69 @@ func (p *Processor) listSpanFromStorage(event Event) []*StandardSpan {
 }
 
 func (p *Processor) getQueryIndexName() string {
-	obtainLastlyIndexName := func() (string, error) {
-		client := p.proxy.GetClient(storage.TraceEs).(*elasticsearch.Client)
-		response, err := client.Cat.Indices(
-			client.Cat.Indices.WithIndex(fmt.Sprintf("%s_*_*", p.traceEsOriginIndexName)),
-			client.Cat.Indices.WithFormat("json"),
-			client.Cat.Indices.WithContext(p.ctx),
-		)
-		if err != nil {
-			return "", err
-		}
-		defer response.Body.Close()
-		if response.IsError() {
-			return "", nil
-		}
-		var indices []IndexResponse
-		if err := jsonx.Decode(response.Body, &indices); err != nil {
-			return "", nil
-		}
-		indexNames := p.filterAndSortValidIndexNames(indices)
-		if len(indexNames) == 0 {
-			return "", nil
-		}
-		// 只查询最新索引的数据
-		return indexNames[0], nil
+	if time.Now().Before(p.nextIndexRefresh) {
+		return p.traceEsIndexName
 	}
-
-	if time.Since(p.indexNameLastUpdate) >= 24*time.Hour {
-		// calculate lastly index name
-		n, err := obtainLastlyIndexName()
-		if err != nil {
-			logger.Warnf("Obtain lastly index name failed, error: %s", err)
-		} else {
-			p.traceEsIndexName = n
-		}
-		p.indexNameLastUpdate = time.Now()
+	index, err := p.latestTraceIndex()
+	if err != nil {
+		// Keep the last concrete index during transient discovery failures.
+		p.nextIndexRefresh = time.Now().Add(time.Minute)
+		logger.Warnf("Cannot refresh trace index for dataId %s, prefix %s: %v", p.dataId, p.traceEsOriginIndexName, err)
+	} else {
+		p.traceEsIndexName = index
+		p.nextIndexRefresh = time.Now().Add(24 * time.Hour)
 	}
-
 	return p.traceEsIndexName
 }
 
-func (p *Processor) filterAndSortValidIndexNames(indices []IndexResponse) []string {
-	var dateIndexPairs []struct {
-		date time.Time
-		name string
+func (p *Processor) latestTraceIndex() (string, error) {
+	prefix := p.traceEsOriginIndexName
+	if prefix == "" {
+		return "", errors.New("missing trace index prefix")
 	}
+	client := p.proxy.GetClient(storage.TraceEs).(*elasticsearch.Client)
+	pattern := prefix + "_*_*"
+	response, err := client.Cat.Indices(
+		client.Cat.Indices.WithIndex(pattern, "v2_"+pattern),
+		client.Cat.Indices.WithFormat("json"),
+		client.Cat.Indices.WithContext(p.ctx),
+	)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	if response.IsError() {
+		return "", fmt.Errorf("cat indices returned HTTP %d", response.StatusCode)
+	}
+	var indices []IndexResponse
+	if err := jsonx.Decode(response.Body, &indices); err != nil {
+		return "", err
+	}
+	return latestTraceIndexName(prefix, indices)
+}
 
-	pattern := regexp.MustCompile(fmt.Sprintf(".*_bkapm_trace_%s_(\\d{8})_\\d+$", regexp.QuoteMeta(p.baseInfo.AppName)))
-
+func latestTraceIndexName(prefix string, indices []IndexResponse) (string, error) {
+	// Physical indices follow the configured result table, including for shared applications.
+	re := regexp.MustCompile(`^(?:v2_)?` + regexp.QuoteMeta(prefix) + `_(\d{8})_(\d+)$`)
+	var latest, date string
+	var sequence int
 	for _, info := range indices {
-		name := info.Index
-		matches := pattern.FindStringSubmatch(name)
-		if len(matches) > 1 {
-			dateStr := matches[1]
-			date, err := time.Parse("20060102", dateStr)
-			if err == nil {
-				dateIndexPairs = append(dateIndexPairs, struct {
-					date time.Time
-					name string
-				}{date: date, name: name})
-			}
+		m := re.FindStringSubmatch(info.Index)
+		if m == nil {
+			continue
+		}
+		if _, err := time.Parse("20060102", m[1]); err != nil {
+			continue
+		}
+		n, err := strconv.Atoi(m[2])
+		if err == nil && (m[1] > date || (m[1] == date && n > sequence)) {
+			latest, date, sequence = info.Index, m[1], n
 		}
 	}
-
-	// Sort by time
-	sort.Slice(dateIndexPairs, func(i, j int) bool {
-		return dateIndexPairs[i].date.After(dateIndexPairs[j].date)
-	})
-
-	validIndexNames := make([]string, len(dateIndexPairs))
-	for i, pair := range dateIndexPairs {
-		validIndexNames[i] = pair.name
+	if latest == "" {
+		return "", fmt.Errorf("no matching trace index among %d candidates", len(indices))
 	}
-
-	return validIndexNames
+	return latest, nil
 }
 
 func (p *Processor) ToTraceInfo(receiver chan<- storage.SaveRequest, event Event) {
@@ -669,8 +662,7 @@ func NewProcessor(ctx context.Context, dataId string, baseInfo core.BaseInfo, st
 		),
 		metricProcessor:        newMetricProcessor(ctx, dataId, baseInfo, opts),
 		baseInfo:               baseInfo,
-		indexNameLastUpdate:    time.Now().Add(-24 * time.Hour),
-		traceEsOriginIndexName: traceEsConfig.IndexName,
-		traceEsIndexName:       fmt.Sprintf("%s*", traceEsConfig.IndexName),
+		shared:                 core.GetMetadataCenter().IsShared(dataId),
+		traceEsOriginIndexName: strings.TrimSuffix(traceEsConfig.IndexName, "*"),
 	}
 }

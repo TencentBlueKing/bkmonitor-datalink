@@ -225,3 +225,21 @@ func TestRollupRetention(t *testing.T) {
 	_, ok = rule.matchTime(q, params)
 	require.True(t, ok)
 }
+
+func TestRollupStartWindow(t *testing.T) {
+	start := time.Unix(600, 0)
+	params := &metadata.QueryParams{AlignStart: start, End: start.Add(10 * time.Minute), Step: time.Minute}
+	q := &Query{TimeAggregation: TimeAggregation{Function: SumOT, Window: "1m"}}
+	rule := rollupRule{Window: "1m", WindowAlignment: "start"}
+	_, ok := rule.matchTime(q, params)
+	require.False(t, ok)
+	q.AlignInfluxdbResult = true
+	_, ok = rule.matchTime(q, params)
+	require.True(t, ok)
+	params.Step = 2 * time.Minute
+	_, ok = rule.matchTime(q, params)
+	require.False(t, ok)
+	rule.WindowAlignment = ""
+	_, ok = rule.matchTime(q, params)
+	require.True(t, ok)
+}

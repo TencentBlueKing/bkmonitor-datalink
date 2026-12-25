@@ -225,6 +225,66 @@ func TestGoHeapChildConfigNeedsNoSamplingWindow(t *testing.T) {
 	}
 }
 
+// javaChildConfig 是模板对 Java 任务渲染出的形态：带 process_selector，collector_config
+// 只有 duration_sec。
+const javaChildConfig = `
+type: active_profile
+name: active_profile
+version: "1"
+
+dataid: 0
+min_period: 1m
+
+tasks:
+  - task_id: 1401
+    bk_tenant_id: system
+    bk_biz_id: 11
+    bk_host_id: 456
+    name: java-alloc-demo
+    creator: "admin"
+    collection_method: java
+    collection_type: java_allocation
+
+    schedule:
+      type: cron
+      timezone: UTC
+      cron_expression: "*/5 * * * *"
+
+    process_selector:
+      type: command
+      match_pattern: "java -jar app.jar"
+      enable_dynamic_collection: true
+
+    collector_config:
+      duration_sec: 60
+
+    target_hosts: [{"bk_host_id": 456, "ip": "10.0.0.1"}]
+
+    event_data_id: 527804
+    profile_data_id: 524588
+    profile_app_name: builtin_profile_app
+    profile_service_name: builtin_profile_app
+`
+
+func TestJavaChildConfigSchedulesWithOnlyDuration(t *testing.T) {
+	task := unpackSingleChildConfig(t, []byte(javaChildConfig))
+	if !task.IsJava() || task.CollectionType != configs.ActiveProfileTypeJavaAllocation || task.Rejection() != nil {
+		t.Fatalf("collection = %s/%s rejection = %v", task.CollectionMethod, task.CollectionType, task.Rejection())
+	}
+	if task.CollectorConfig.DurationSec != 60 || task.CollectorConfig.FrequencyHz != 0 || task.CollectorConfig.StackUnwind != "" {
+		t.Errorf("collector_config = %+v, want only duration_sec", task.CollectorConfig)
+	}
+	if task.ProcessSelector.Type != configs.ActiveProfileSelectorCommand || task.ProcessSelector.MatchPattern != "java -jar app.jar" {
+		t.Errorf("process_selector = %+v", task.ProcessSelector)
+	}
+	if want := 60*time.Second + configs.ActiveProfilePostProcessAllowance; task.ExecutionTimeout() != want {
+		t.Errorf("ExecutionTimeout() = %s, want %s", task.ExecutionTimeout(), want)
+	}
+	if _, ok := task.InitialRunTime(time.Now()); !ok {
+		t.Error("the java task must be schedulable")
+	}
+}
+
 func unpackChildConfig(t *testing.T, raw []byte) []*configs.ActiveProfileTaskConfig {
 	t.Helper()
 	cfg, err := yaml.NewConfig(raw)
@@ -291,16 +351,16 @@ const newerProtocolTask = `  - task_id: 1207
     bk_tenant_id: system
     bk_biz_id: 11
     bk_host_id: 456
-    name: java-from-a-newer-saas
-    collection_method: java
-    collection_type: java_cpu
+    name: ruby-from-a-newer-saas
+    collection_method: ruby
+    collection_type: ruby_cpu
     schedule:
       type: cron
       cron_expression: "*/5 * * * *"
       timezone: UTC
     process_selector:
       type: command
-      match_pattern: java
+      match_pattern: ruby
       enable_dynamic_collection: true
     collector_config:
       duration_sec: 30
@@ -316,17 +376,17 @@ const newerProtocolTask = `  - task_id: 1207
 func TestChildConfigKeepsTasksBesideNewerProtocolTask(t *testing.T) {
 	tasks := unpackChildConfig(t, []byte(runbookChildConfig+newerProtocolTask))
 	if len(tasks) != 2 {
-		t.Fatalf("tasks = %d, want the perf task and the java task", len(tasks))
+		t.Fatalf("tasks = %d, want the perf task and the newer task", len(tasks))
 	}
-	perf, java := tasks[0], tasks[1]
+	perf, newer := tasks[0], tasks[1]
 	if perf.TaskID != 1201 || perf.Rejection() != nil {
 		t.Fatalf("perf task_id=%d rejection=%v, want it untouched", perf.TaskID, perf.Rejection())
 	}
-	if java.TaskID != 1207 || !errors.Is(java.Rejection(), configs.ErrActiveProfileUnsupported) {
-		t.Fatalf("java task_id=%d rejection=%v, want ErrActiveProfileUnsupported", java.TaskID, java.Rejection())
+	if newer.TaskID != 1207 || !errors.Is(newer.Rejection(), configs.ErrActiveProfileUnsupported) {
+		t.Fatalf("newer task_id=%d rejection=%v, want ErrActiveProfileUnsupported", newer.TaskID, newer.Rejection())
 	}
-	if _, ok := java.InitialRunTime(time.Now()); !ok {
-		t.Fatal("the java task must stay schedulable so each occurrence reports why it cannot run")
+	if _, ok := newer.InitialRunTime(time.Now()); !ok {
+		t.Fatal("the newer task must stay schedulable so each occurrence reports why it cannot run")
 	}
 }
 

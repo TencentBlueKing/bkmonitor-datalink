@@ -8,6 +8,8 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"math"
+	"unicode/utf8"
 )
 
 const (
@@ -18,14 +20,14 @@ const (
 	defaultMaxProfileFunctions      = 1_000_000
 	defaultMaxUniqueProfileSamples  = 500_000
 	defaultMaxUniqueSampleFrameRefs = 8_000_000
+	defaultMaxProfileLineBytes      = 4 << 20
+
+	truncatedNameSuffix = "...[truncated]"
 )
 
-// uniqueSamplesPerMemoryCheck 是 perf 转换两次同步复查内存之间新增的唯一样本数。新的
-// Location 必然带来新的唯一样本，转换内存随唯一样本增长，实测每个约 4 KB，两次复查之间
-// 最多增长约 4 MB。
-const uniqueSamplesPerMemoryCheck = 1_024
-
-type profileBuildLimits struct {
+// ProfileBuildLimits 是合成 pprof 时的上限。名字过长只影响显示，按 MaxStringBytes 截短；其余各项触达时整次转换
+// 失败，不输出部分产物。
+type ProfileBuildLimits struct {
 	MaxFramesPerSample       int
 	MaxStringBytes           int
 	MaxMappings              int
@@ -33,10 +35,12 @@ type profileBuildLimits struct {
 	MaxFunctions             int
 	MaxUniqueSamples         int
 	MaxUniqueSampleFrameRefs int
+	// MaxLineBytes 限制采集工具文本输出的单行长度。
+	MaxLineBytes int
 }
 
-func defaultProfileBuildLimits() profileBuildLimits {
-	return profileBuildLimits{
+func DefaultProfileBuildLimits() ProfileBuildLimits {
+	return ProfileBuildLimits{
 		MaxFramesPerSample:       defaultMaxFramesPerSample,
 		MaxStringBytes:           defaultMaxProfileStringBytes,
 		MaxMappings:              defaultMaxProfileMappings,
@@ -44,11 +48,27 @@ func defaultProfileBuildLimits() profileBuildLimits {
 		MaxFunctions:             defaultMaxProfileFunctions,
 		MaxUniqueSamples:         defaultMaxUniqueProfileSamples,
 		MaxUniqueSampleFrameRefs: defaultMaxUniqueSampleFrameRefs,
+		MaxLineBytes:             defaultMaxProfileLineBytes,
 	}
 }
 
-func (l profileBuildLimits) normalized() profileBuildLimits {
-	defaults := defaultProfileBuildLimits()
+// UnlimitedProfileBuildLimits 用于关闭“资源不足时停止”的任务：用户选择无条件采集，转换不因数量过多而失败，
+// 只截短过长的名字。
+func UnlimitedProfileBuildLimits() ProfileBuildLimits {
+	return ProfileBuildLimits{
+		MaxFramesPerSample:       math.MaxInt,
+		MaxStringBytes:           defaultMaxProfileStringBytes,
+		MaxMappings:              math.MaxInt,
+		MaxLocations:             math.MaxInt,
+		MaxFunctions:             math.MaxInt,
+		MaxUniqueSamples:         math.MaxInt,
+		MaxUniqueSampleFrameRefs: math.MaxInt,
+		MaxLineBytes:             math.MaxInt,
+	}
+}
+
+func (l ProfileBuildLimits) Normalized() ProfileBuildLimits {
+	defaults := DefaultProfileBuildLimits()
 	if l.MaxFramesPerSample <= 0 {
 		l.MaxFramesPerSample = defaults.MaxFramesPerSample
 	}
@@ -70,16 +90,32 @@ func (l profileBuildLimits) normalized() profileBuildLimits {
 	if l.MaxUniqueSampleFrameRefs <= 0 {
 		l.MaxUniqueSampleFrameRefs = defaults.MaxUniqueSampleFrameRefs
 	}
+	if l.MaxLineBytes <= 0 {
+		l.MaxLineBytes = defaults.MaxLineBytes
+	}
 	return l
 }
 
-type profileConversionLimitError struct {
+// TruncateName 把超过 limit 字节的函数名、文件名截短并标出。模板展开很深的 C++ 函数名能到 8 KB 以上，不值得为它
+// 让整次采集失败。结果不超过 limit，重复截短不再变化。
+func TruncateName(name string, limit int) string {
+	if len(name) <= limit {
+		return name
+	}
+	end := max(limit-len(truncatedNameSuffix), 0)
+	for end > 0 && !utf8.RuneStart(name[end]) {
+		end--
+	}
+	return name[:end] + truncatedNameSuffix
+}
+
+type ProfileConversionLimitError struct {
 	Resource  string
 	Limit     int
 	Attempted int
 }
 
-func (e *profileConversionLimitError) Error() string {
+func (e *ProfileConversionLimitError) Error() string {
 	if e == nil {
 		return "pprof conversion limit reached"
 	}
@@ -91,11 +127,11 @@ func (e *profileConversionLimitError) Error() string {
 	)
 }
 
-func newProfileConversionLimitError(resource string, limit, attempted int) error {
-	return &profileConversionLimitError{Resource: resource, Limit: limit, Attempted: attempted}
+func NewProfileConversionLimitError(resource string, limit, attempted int) error {
+	return &ProfileConversionLimitError{Resource: resource, Limit: limit, Attempted: attempted}
 }
 
-func isProfileConversionLimitError(err error) bool {
-	var limitErr *profileConversionLimitError
+func IsProfileConversionLimitError(err error) bool {
+	var limitErr *ProfileConversionLimitError
 	return errors.As(err, &limitErr)
 }

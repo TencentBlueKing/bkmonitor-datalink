@@ -18,6 +18,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/java/jfr"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/logger"
 )
 
@@ -176,6 +177,15 @@ func MatchCLI(reader io.Reader, writer io.Writer) error {
 		return fmt.Errorf("write active profile match result: %w", err)
 	}
 	return nil
+}
+
+// JFRConvertFlag 是 Java 采集拉起转换子进程时使用的命令行标志。
+const JFRConvertFlag = jfr.ConvertFlag
+
+// JFRConvertCLI 是转换子进程的入口：参数从 stdin 读入，摘要写到 stdout。它由 Java 采集
+// 经 /proc/self/exe 拉起，不供平台直接调用；stdout 只能有摘要 JSON，调用方要先丢弃日志。
+func JFRConvertCLI(reader io.Reader, writer io.Writer) error {
+	return jfr.Run(reader, writer)
 }
 
 // WriteMatchFailure 输出匹配预览的失败原因，stdout 在失败时同样只有一个 JSON 对象。

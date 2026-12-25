@@ -2042,23 +2042,26 @@ func (s *SpacePusher) ComposeVMShortLinkTableIdValuesBySpace(shortLinkRecords []
 
 	for _, record := range shortLinkRecords {
 		if record.IsGlobal {
-			routerConfig, err := parseQueryRouterConfig(record.QueryRouterConfig, record.SpaceType, false)
+			rules, err := parseVMShortLinkRules(record.QueryRouterConfig, record.SpaceType)
 			if err != nil {
 				logger.Warnf("skip invalid short link query_router_config, tenant [%s], table [%s]: %v", record.BkTenantId, record.TableId, err)
 				continue
 			}
-			targetSpaces := s.getVMShortLinkTargetSpaces(routerConfig, record.BkTenantId, spacesByTypeAndTenant, spacesByTenant)
-			// 共享范围可以与归属空间类型不同，归属空间始终参与短链路路由。
-			if routerConfig.SpaceType != models.SpaceTypeAll && routerConfig.SpaceType != record.SpaceType {
+			// 归属空间未匹配任何规则时，沿用首条规则的豁免设置。
+			first := rules[0]
+			if first.SpaceType != models.SpaceTypeAll && first.SpaceType != record.SpaceType {
 				if i, ok := spaceIndex[SpaceRouteKeyWithTenant(record.BkTenantId, record.SpaceType, record.SpaceId)]; ok {
-					filters := routerConfig.filters(spaceList[i], true, true)
+					filters := first.filters(spaceList[i], true, true)
 					s.addTableRoute(valuesBySpace, record.BkTenantId, record.SpaceType, record.SpaceId, record.TableId, filters)
 				}
 			}
-			for _, sp := range targetSpaces {
-				isOwner := sp.SpaceTypeId == record.SpaceType && sp.SpaceId == record.SpaceId
-				filters := routerConfig.filters(sp, isOwner, true)
-				s.addTableRoute(valuesBySpace, sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, record.TableId, filters)
+			// 同一空间的同一表后写覆盖前写，逆序生成使第一条匹配规则优先。
+			for i := len(rules) - 1; i >= 0; i-- {
+				rule := rules[i]
+				for _, sp := range s.getVMShortLinkTargetSpaces(rule, record.BkTenantId, spacesByTypeAndTenant, spacesByTenant) {
+					isOwner := sp.SpaceTypeId == record.SpaceType && sp.SpaceId == record.SpaceId
+					s.addTableRoute(valuesBySpace, sp.BkTenantId, sp.SpaceTypeId, sp.SpaceId, record.TableId, rule.filters(sp, isOwner, true))
+				}
 			}
 			continue
 		}
@@ -2207,6 +2210,28 @@ func defaultQueryRouterConfig(defaultSpaceType string) queryRouterConfig {
 		FilterKey:   vmShortLinkFilterKeyBkBizID,
 		FilterValue: vmShortLinkFilterValueBkBizID,
 	}
+}
+
+// parseVMShortLinkRules 兼容单对象和有序规则数组，完整解析后再生成路由。
+func parseVMShortLinkRules(raw, defaultSpaceType string) ([]queryRouterConfig, error) {
+	items := []json.RawMessage{json.RawMessage(raw)}
+	if strings.HasPrefix(strings.TrimSpace(raw), "[") {
+		if err := jsonx.UnmarshalString(raw, &items); err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			return nil, errors.New("empty query_router_config list")
+		}
+	}
+	rules := make([]queryRouterConfig, 0, len(items))
+	for _, item := range items {
+		rule, err := parseQueryRouterConfig(string(item), defaultSpaceType, false)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
 }
 
 // parseQueryRouterConfig 与 metadata 的通用 query_router_config 解析保持一致：

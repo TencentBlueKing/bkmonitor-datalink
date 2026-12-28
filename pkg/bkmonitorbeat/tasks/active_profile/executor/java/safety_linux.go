@@ -66,8 +66,7 @@ func checkJavaAttachSafety(pid int32, identity procfs.Identity, ownLibrarySuffix
 	if err := checkSignalSafety(pid, identity); err != nil {
 		return "", false, err
 	}
-	// 参数只按常见写法解析，不展开 @argfile，也不处理环境变量里的引号，所以认定禁用之后再问一次 JVM，以它为准。
-	if attachMechanismDisabled(pid, maps.jdk8) && !attachAllowedByJVM(pid, maps.perfData) {
+	if attachMechanismDisabled(pid, &maps) {
 		return "", false, fmt.Errorf("the JVM disables dynamic attach with -XX:+DisableAttachMechanism")
 	}
 	return maps.other, maps.other != "" || maps.ownLoaded, nil
@@ -164,10 +163,14 @@ func (m *jvmMaps) bundledLibraryWouldDuplicate() bool {
 	return m.ownDeleted && m.musl
 }
 
-// attachMechanismDisabled 判断 JVM 是否以 -XX:+DisableAttachMechanism 启动。它不负责保住进程：看漏时捕获了 SIGQUIT 的
-// JVM 只在标准输出打一份线程栈，attach 随后超时失败；看错则会让能采的 JVM 一直采不了，关闭资源保护也绕不过。所以
-// 只看 JVM 真正会读的来源，读不到时按未禁用处理，后续 attach 会给出真实结果。
-func attachMechanismDisabled(pid int32, jdk8 bool) bool {
+// attachMechanismDisabled 判断 JVM 是否以 -XX:+DisableAttachMechanism 启动，以 JVM 自己公布的开关为准，读不到时才按命令行与
+// 环境变量判断。后者只认常见写法，不展开 @argfile，也不处理引号；读不到时按未禁用处理，后续 attach 会给出真实结果。
+// 这项检查不负责保住进程：看漏时捕获了 SIGQUIT 的 JVM 只在标准输出打一份线程栈，attach 随后超时失败；看错则会让能采的
+// JVM 一直采不了，关闭资源保护也绕不过。
+func attachMechanismDisabled(pid int32, maps *jvmMaps) bool {
+	if allowed, known := publishedAttachSwitch(pid, maps.perfData); known {
+		return !allowed
+	}
 	env := make(map[string]string, 3)
 	if raw, _, err := procfs.ReadBounded(pid, "environ", maxProcArgsBytes); err == nil {
 		for _, entry := range strings.Split(string(raw), "\x00") {
@@ -185,22 +188,28 @@ func attachMechanismDisabled(pid int32, jdk8 bool) bool {
 	if raw, _, err := procfs.ReadBounded(pid, "cmdline", maxProcArgsBytes); err == nil {
 		args = strings.Split(string(raw), "\x00")
 	}
-	return attachDisabledByOptions(env, args, jdk8)
+	return attachDisabledByOptions(env, args, maps.jdk8)
 }
 
-// attachAllowedByJVM 读 JVM 自己公布的 attach 开关：hsperfdata 里 sun.rt.jvmCapabilities 的第一个字符，1 表示允许，值紧跟在
-// 名字后面。JDK 的 attach API 也以它为准（MonitoredVmUtil.isAttachable）。JVM 关闭了 hsperfdata（-XX:-UsePerfData、
-// -XX:+PerfDisableSharedMem）或内核没有 map_files 时读不到，返回 false。
-func attachAllowedByJVM(pid int32, perfData string) bool {
+// publishedAttachSwitch 读 JVM 自己公布的 attach 开关：hsperfdata 里 sun.rt.jvmCapabilities 的第一个字符，1 表示允许，0 表示
+// 禁用，值紧跟在名字后面。JDK 的 attach API 也以它为准（MonitoredVmUtil.isAttachable）。JVM 关闭了 hsperfdata
+// （-XX:-UsePerfData、-XX:+PerfDisableSharedMem）或内核没有 map_files 时读不到，known 为 false。
+func publishedAttachSwitch(pid int32, perfData string) (allowed, known bool) {
 	if perfData == "" {
-		return false
+		return false, false
 	}
 	raw, _, err := procfs.ReadBounded(pid, "map_files/"+perfData, maxProcArgsBytes)
 	if err != nil {
-		return false
+		return false, false
 	}
 	_, capabilities, _ := bytes.Cut(raw, []byte("sun.rt.jvmCapabilities\x00"))
-	return bytes.HasPrefix(capabilities, []byte("1"))
+	switch {
+	case bytes.HasPrefix(capabilities, []byte("1")):
+		return true, true
+	case bytes.HasPrefix(capabilities, []byte("0")):
+		return false, true
+	}
+	return false, false
 }
 
 // attachDisabledByOptions 按 HotSpot 的生效顺序检查 -XX:[+-]DisableAttachMechanism：JAVA_TOOL_OPTIONS、

@@ -251,11 +251,12 @@ func TestJVMMapsRecognizesTheJDK8Layout(t *testing.T) {
 	}
 }
 
-// 参数看起来禁用了 attach 时以 JVM 自己公布的开关为准，读不到时才只按参数判断。
-func TestDisabledAttachIsConfirmedWithTheJVM(t *testing.T) {
+// 以 JVM 自己公布的开关为准，读不到时才按参数判断。
+func TestAttachSwitchPublishedByTheJVM(t *testing.T) {
 	executortest.RequireRoot(t) // 打开 map_files 需要 CAP_SYS_ADMIN
 	const disable = "-XX:+DisableAttachMechanism"
 	quoted := `JAVA_TOOL_OPTIONS=-Dqa.desc="alpha ` + disable + ` omega"`
+	quotedSwitch := `JAVA_TOOL_OPTIONS="` + disable + `"`
 	for _, test := range []struct {
 		name string
 		// perfData 是映射方式，capabilities 是文件里 sun.rt.jvmCapabilities 的值。
@@ -264,11 +265,18 @@ func TestDisabledAttachIsConfirmedWithTheJVM(t *testing.T) {
 		args                   []string
 		rejected               bool
 	}{
-		{name: "quoted property value", perfData: "own", capabilities: "1100", env: quoted, args: []string{"Main"}},
-		{name: "main class in an argument file", perfData: "own", capabilities: "1100", args: []string{"@start.args", disable}},
-		{name: "really disabled", perfData: "own", capabilities: "0100", args: []string{disable, "Main"}, rejected: true},
-		{name: "perf data of another JVM", perfData: "attached", capabilities: "1100", args: []string{disable, "Main"}, rejected: true},
-		{name: "no perf data", env: quoted, args: []string{"Main"}, rejected: true},
+		{name: "allowed", perfData: "own", capabilities: "1100", args: []string{"Main"}},
+		{name: "allowed, quoted property value", perfData: "own", capabilities: "1100", env: quoted, args: []string{"Main"}},
+		{name: "allowed, main class in an argument file", perfData: "own", capabilities: "1100", args: []string{"@start.args", disable}},
+		{name: "disabled", perfData: "own", capabilities: "0100", args: []string{disable, "Main"}, rejected: true},
+		{name: "disabled by a quoted option", perfData: "own", capabilities: "0100", env: quotedSwitch, args: []string{"Main"}, rejected: true},
+		{name: "disabled in an argument file", perfData: "own", capabilities: "0100", args: []string{"@jvm.args", "Main"}, rejected: true},
+
+		// 读不到或认不出时按参数判断。
+		{name: "unknown value", perfData: "own", capabilities: "?", args: []string{disable, "Main"}, rejected: true},
+		{name: "no perf data", args: []string{disable, "Main"}, rejected: true},
+		{name: "another JVM allows attach", perfData: "attached", capabilities: "1100", args: []string{disable, "Main"}, rejected: true},
+		{name: "another JVM disables attach", perfData: "attached", capabilities: "0100", args: []string{"Main"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			env := []string{test.env}

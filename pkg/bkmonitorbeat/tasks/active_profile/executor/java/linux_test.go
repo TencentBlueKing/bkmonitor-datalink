@@ -62,6 +62,28 @@ func fakeJava(t *testing.T, libjvm string, env []string, args ...string) *exec.C
 	return executortest.StartProcessAs(t, env, copyAsLibJVM(t, "/proc/self/exe", libjvm), "java", args...)
 }
 
+// perfDataEnv 让冒充 JVM 的进程映射一份 hsperfdata，值为 "own:<路径>"（像 JVM 对自己的文件那样可写）或
+// "attached:<路径>"（像 jstat 读别的 JVM 那样只读）。
+const perfDataEnv = "FAKE_JVM_PERF_DATA"
+
+func init() {
+	kind, path, ok := strings.Cut(os.Getenv(perfDataEnv), ":")
+	if os.Args[0] != "java" || !ok {
+		return
+	}
+	prot := unix.PROT_READ
+	if kind == "own" {
+		prot |= unix.PROT_WRITE
+	}
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err == nil {
+		_, err = unix.Mmap(int(file.Fd()), 0, os.Getpagesize(), prot, unix.MAP_SHARED)
+	}
+	if err != nil {
+		panic(err)
+	}
+}
+
 // copyAsLibJVM 把可执行文件 program 复制到临时目录下的 relative，返回复制后的路径。
 func copyAsLibJVM(t *testing.T, program, relative string) string {
 	t.Helper()
@@ -226,6 +248,58 @@ func TestJVMMapsRecognizesTheJDK8Layout(t *testing.T) {
 		if maps := scanJVMMaps("7f00-7f01 r-xp 00000000 08:01 1 "+path+"\n", ""); !maps.jvm || maps.jdk8 != want {
 			t.Errorf("%s: jvm = %t, jdk8 = %t, want true, %t", path, maps.jvm, maps.jdk8, want)
 		}
+	}
+}
+
+// 参数看起来禁用了 attach 时以 JVM 自己公布的开关为准，读不到时才只按参数判断。
+func TestDisabledAttachIsConfirmedWithTheJVM(t *testing.T) {
+	executortest.RequireRoot(t) // 打开 map_files 需要 CAP_SYS_ADMIN
+	const disable = "-XX:+DisableAttachMechanism"
+	quoted := `JAVA_TOOL_OPTIONS=-Dqa.desc="alpha ` + disable + ` omega"`
+	for _, test := range []struct {
+		name string
+		// perfData 是映射方式，capabilities 是文件里 sun.rt.jvmCapabilities 的值。
+		perfData, capabilities string
+		env                    string
+		args                   []string
+		rejected               bool
+	}{
+		{name: "quoted property value", perfData: "own", capabilities: "1100", env: quoted, args: []string{"Main"}},
+		{name: "main class in an argument file", perfData: "own", capabilities: "1100", args: []string{"@start.args", disable}},
+		{name: "really disabled", perfData: "own", capabilities: "0100", args: []string{disable, "Main"}, rejected: true},
+		{name: "perf data of another JVM", perfData: "attached", capabilities: "1100", args: []string{disable, "Main"}, rejected: true},
+		{name: "no perf data", env: quoted, args: []string{"Main"}, rejected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env := []string{test.env}
+			if test.perfData != "" {
+				path := filepath.Join(t.TempDir(), "hsperfdata_root", "1")
+				content := make([]byte, os.Getpagesize())
+				copy(content[100:], "sun.rt.jvmCapabilities\x00"+test.capabilities+"\x00")
+				if err := os.Mkdir(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				env = append(env, perfDataEnv+"="+test.perfData+":"+path)
+			}
+			pid := int32(fakeJava(t, "lib/server/libjvm.so", env, test.args...).Process.Pid)
+			// 等目标映射好 hsperfdata。
+			for deadline := time.Now().Add(5 * time.Second); test.perfData != "" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+				if maps, _ := os.ReadFile(procfs.Path(pid, "maps")); strings.Contains(string(maps), "/hsperfdata_") {
+					break
+				}
+			}
+			identity, err := procfs.Inspect(pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = checkJavaAttachSafety(pid, identity, "/libasyncProfiler.so")
+			if rejected := err != nil && strings.Contains(err.Error(), "DisableAttachMechanism"); rejected != test.rejected || err != nil && !rejected {
+				t.Fatalf("checkJavaAttachSafety() = %v, want rejected = %t", err, test.rejected)
+			}
+		})
 	}
 }
 

@@ -23,7 +23,7 @@ const (
 	// maxProcMapsBytes 限制读取 /proc/<pid>/maps 的大小，JVM 的映射表通常只有几 MB。读取是
 	// 逐行流式的，所有 JVM 同时预检时 Beat 的内存也不随映射表大小增长。
 	maxProcMapsBytes = 64 << 20
-	// maxProcArgsBytes 限制读取命令行与环境变量的大小，只用于识别 attach 是否被禁用。
+	// maxProcArgsBytes 限制读取命令行、环境变量与 hsperfdata 的大小，只用于识别 attach 是否被禁用。
 	maxProcArgsBytes = 1 << 20
 )
 
@@ -66,7 +66,8 @@ func checkJavaAttachSafety(pid int32, identity procfs.Identity, ownLibrarySuffix
 	if err := checkSignalSafety(pid, identity); err != nil {
 		return "", false, err
 	}
-	if attachMechanismDisabled(pid, maps.jdk8) {
+	// 参数只按常见写法解析，不展开 @argfile，也不处理环境变量里的引号，所以认定禁用之后再问一次 JVM，以它为准。
+	if attachMechanismDisabled(pid, maps.jdk8) && !attachAllowedByJVM(pid, maps.perfData) {
 		return "", false, fmt.Errorf("the JVM disables dynamic attach with -XX:+DisableAttachMechanism")
 	}
 	return maps.other, maps.other != "" || maps.ownLoaded, nil
@@ -106,6 +107,8 @@ type jvmMaps struct {
 	// jvm 表示映射了 libjvm.so，jdk8 表示它在 JDK 8 及更早的目录布局里。
 	jvm  bool
 	jdk8 bool
+	// perfData 是这个 JVM 自己的 hsperfdata 的映射地址，没有时为空。
+	perfData string
 	// other 是第一个不属于本版本内嵌库的 libasyncProfiler 映射：路径、inode，以及文件是否已被
 	// 删除或替换。本版本的判定按后缀：去掉 " (deleted)" 后以
 	// /tmp/bkmonitorbeat-asprof-<sha12>/libasyncProfiler.so 结尾，覆盖容器私有 mount namespace、
@@ -126,6 +129,11 @@ func (m *jvmMaps) add(line []byte) bool {
 		m.jvm = true
 		// JDK 8 及更早的 libjvm.so 在 <JAVA_HOME>/jre/lib/<arch>/server/ 下，JDK 9 起去掉了 <arch> 这一层。
 		m.jdk8 = bytes.Contains(line, []byte("/lib/amd64/server/")) || bytes.Contains(line, []byte("/lib/aarch64/server/"))
+	}
+	// JVM 对自己的 hsperfdata 是可写共享映射；jstat 一类工具读别的 JVM 时是只读映射，不能认错。
+	if m.perfData == "" && bytes.Contains(line, []byte("/hsperfdata_")) && bytes.Contains(line, []byte(" rw-s ")) {
+		address, _, _ := bytes.Cut(line, []byte{' '})
+		m.perfData = string(address)
 	}
 	if bytes.Contains(line, []byte("/ld-musl-")) {
 		m.musl = true
@@ -178,6 +186,21 @@ func attachMechanismDisabled(pid int32, jdk8 bool) bool {
 		args = strings.Split(string(raw), "\x00")
 	}
 	return attachDisabledByOptions(env, args, jdk8)
+}
+
+// attachAllowedByJVM 读 JVM 自己公布的 attach 开关：hsperfdata 里 sun.rt.jvmCapabilities 的第一个字符，1 表示允许，值紧跟在
+// 名字后面。JDK 的 attach API 也以它为准（MonitoredVmUtil.isAttachable）。JVM 关闭了 hsperfdata（-XX:-UsePerfData、
+// -XX:+PerfDisableSharedMem）或内核没有 map_files 时读不到，返回 false。
+func attachAllowedByJVM(pid int32, perfData string) bool {
+	if perfData == "" {
+		return false
+	}
+	raw, _, err := procfs.ReadBounded(pid, "map_files/"+perfData, maxProcArgsBytes)
+	if err != nil {
+		return false
+	}
+	_, capabilities, _ := bytes.Cut(raw, []byte("sun.rt.jvmCapabilities\x00"))
+	return bytes.HasPrefix(capabilities, []byte("1"))
 }
 
 // attachDisabledByOptions 按 HotSpot 的生效顺序检查 -XX:[+-]DisableAttachMechanism：JAVA_TOOL_OPTIONS、

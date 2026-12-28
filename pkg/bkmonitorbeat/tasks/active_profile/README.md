@@ -405,7 +405,10 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
    - 按 `JAVA_TOOL_OPTIONS`、`JDK_JAVA_OPTIONS`、命令行、`_JAVA_OPTIONS` 的生效顺序识别
      `-XX:[+-]DisableAttachMechanism`，以最后一次出现为准，逐项完整比对。命令行只看主类（或 `-jar` 的文件、
      `-m` 的模块）之前的部分，之后的是应用自己的参数；`JDK_JAVA_OPTIONS` 由 JDK 9 起的 `java` 启动器读取，
-     JDK 8（`libjvm.so` 在 `lib/<arch>/server/` 下）不看它。
+     JDK 8（`libjvm.so` 在 `lib/<arch>/server/` 下）不看它。参数只按常见写法解析，不展开 `@argfile`，也不处理
+     环境变量里的引号，所以这样认定禁用之后再看 JVM 自己公布的开关，允许就照常采集：它在 JVM 映射的
+     hsperfdata 里（`sun.rt.jvmCapabilities` 的第一位，JDK 的 attach API 也以它为准），经 `map_files` 读取。JVM
+     关闭了 hsperfdata（`-XX:-UsePerfData`、`-XX:+PerfDisableSharedMem`）或内核没有 `map_files` 时只按参数判断。
    - maps 里已有不属于本版本的 `libasyncProfiler`（持续 Profiling agent、旧版本 Beat 等）时
      复用它：同一个 JVM 里不能有两份 agent，两份同时录制会争用信号处理器，JDK 8 上的分配采集
      还会同时改写 libjvm 的函数入口。按它在 JVM 里的路径再 load 一次，JVM 会先按路径字符串、

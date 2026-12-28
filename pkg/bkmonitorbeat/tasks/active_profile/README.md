@@ -403,7 +403,9 @@ Apache-2.0 许可发布，tarball 原样入库，其中自带 `LICENSE`。
      启动 asprof 之前，而不是 jattach 发信号的那一刻，中间隔着 asprof 启动的几毫秒，这期间 PID
      被复用要求 PID 空间绕完一整圈；彻底消除要靠 pidfd（5.3+），3.x 内核上没有。
    - 按 `JAVA_TOOL_OPTIONS`、`JDK_JAVA_OPTIONS`、命令行、`_JAVA_OPTIONS` 的生效顺序识别
-     `-XX:[+-]DisableAttachMechanism`，以最后一次出现为准，逐项完整比对。
+     `-XX:[+-]DisableAttachMechanism`，以最后一次出现为准，逐项完整比对。命令行只看主类（或 `-jar` 的文件、
+     `-m` 的模块）之前的部分，之后的是应用自己的参数；`JDK_JAVA_OPTIONS` 由 JDK 9 起的 `java` 启动器读取，
+     JDK 8（`libjvm.so` 在 `lib/<arch>/server/` 下）不看它。
    - maps 里已有不属于本版本的 `libasyncProfiler`（持续 Profiling agent、旧版本 Beat 等）时
      复用它：同一个 JVM 里不能有两份 agent，两份同时录制会争用信号处理器，JDK 8 上的分配采集
      还会同时改写 libjvm 的函数入口。按它在 JVM 里的路径再 load 一次，JVM 会先按路径字符串、

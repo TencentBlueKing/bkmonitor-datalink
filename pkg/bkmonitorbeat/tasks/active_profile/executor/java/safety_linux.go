@@ -66,7 +66,7 @@ func checkJavaAttachSafety(pid int32, identity procfs.Identity, ownLibrarySuffix
 	if err := checkSignalSafety(pid, identity); err != nil {
 		return "", false, err
 	}
-	if attachMechanismDisabled(pid) {
+	if attachMechanismDisabled(pid, maps.jdk8) {
 		return "", false, fmt.Errorf("the JVM disables dynamic attach with -XX:+DisableAttachMechanism")
 	}
 	return maps.other, maps.other != "" || maps.ownLoaded, nil
@@ -103,8 +103,9 @@ func checkSignalSafety(pid int32, identity procfs.Identity) error {
 type jvmMaps struct {
 	own   string
 	lines int
-	// jvm 表示映射了 libjvm.so。
-	jvm bool
+	// jvm 表示映射了 libjvm.so，jdk8 表示它在 JDK 8 及更早的目录布局里。
+	jvm  bool
+	jdk8 bool
 	// other 是第一个不属于本版本内嵌库的 libasyncProfiler 映射：路径、inode，以及文件是否已被
 	// 删除或替换。本版本的判定按后缀：去掉 " (deleted)" 后以
 	// /tmp/bkmonitorbeat-asprof-<sha12>/libasyncProfiler.so 结尾，覆盖容器私有 mount namespace、
@@ -123,6 +124,8 @@ func (m *jvmMaps) add(line []byte) bool {
 	m.lines++
 	if !m.jvm && bytes.Contains(line, []byte("/libjvm.so")) && executor.IsLibJVMMapping(string(line)) {
 		m.jvm = true
+		// JDK 8 及更早的 libjvm.so 在 <JAVA_HOME>/jre/lib/<arch>/server/ 下，JDK 9 起去掉了 <arch> 这一层。
+		m.jdk8 = bytes.Contains(line, []byte("/lib/amd64/server/")) || bytes.Contains(line, []byte("/lib/aarch64/server/"))
 	}
 	if bytes.Contains(line, []byte("/ld-musl-")) {
 		m.musl = true
@@ -153,11 +156,10 @@ func (m *jvmMaps) bundledLibraryWouldDuplicate() bool {
 	return m.ownDeleted && m.musl
 }
 
-// attachMechanismDisabled 按 HotSpot 的生效顺序检查 -XX:[+-]DisableAttachMechanism：
-// JAVA_TOOL_OPTIONS、JDK_JAVA_OPTIONS、命令行、_JAVA_OPTIONS，最后一次出现的为准。逐项
-// 完整比对，不做子串匹配；万一业务参数碰巧相同，也只是跳过这个 JVM。读不到时按未禁用处理，
-// 后续 attach 会给出真实结果。
-func attachMechanismDisabled(pid int32) bool {
+// attachMechanismDisabled 判断 JVM 是否以 -XX:+DisableAttachMechanism 启动。它不负责保住进程：看漏时捕获了 SIGQUIT 的
+// JVM 只在标准输出打一份线程栈，attach 随后超时失败；看错则会让能采的 JVM 一直采不了，关闭资源保护也绕不过。所以
+// 只看 JVM 真正会读的来源，读不到时按未禁用处理，后续 attach 会给出真实结果。
+func attachMechanismDisabled(pid int32, jdk8 bool) bool {
 	env := make(map[string]string, 3)
 	if raw, _, err := procfs.ReadBounded(pid, "environ", maxProcArgsBytes); err == nil {
 		for _, entry := range strings.Split(string(raw), "\x00") {
@@ -175,9 +177,18 @@ func attachMechanismDisabled(pid int32) bool {
 	if raw, _, err := procfs.ReadBounded(pid, "cmdline", maxProcArgsBytes); err == nil {
 		args = strings.Split(string(raw), "\x00")
 	}
+	return attachDisabledByOptions(env, args, jdk8)
+}
+
+// attachDisabledByOptions 按 HotSpot 的生效顺序检查 -XX:[+-]DisableAttachMechanism：JAVA_TOOL_OPTIONS、
+// JDK_JAVA_OPTIONS、命令行、_JAVA_OPTIONS，最后一次出现的为准。逐项完整比对，不做子串匹配。
+// JDK_JAVA_OPTIONS 由 JDK 9 起的 java 启动器读取，JDK 8 忽略它。
+func attachDisabledByOptions(env map[string]string, args []string, jdk8 bool) bool {
 	tokens := strings.Fields(env["JAVA_TOOL_OPTIONS"])
-	tokens = append(tokens, strings.Fields(env["JDK_JAVA_OPTIONS"])...)
-	tokens = append(tokens, args...)
+	if !jdk8 {
+		tokens = append(tokens, strings.Fields(env["JDK_JAVA_OPTIONS"])...)
+	}
+	tokens = append(tokens, launcherOptions(args)...)
 	tokens = append(tokens, strings.Fields(env["_JAVA_OPTIONS"])...)
 
 	disabled := false
@@ -190,4 +201,31 @@ func attachMechanismDisabled(pid int32) bool {
 		}
 	}
 	return disabled
+}
+
+// launcherOptions 返回 java 命令行里主类（或 -jar 的文件、-m 的模块）之前的部分，之后的是应用自己的参数，JVM 不读。
+// 判定与 OpenJDK 启动器相同（libjli/args.c 的 checkArg）：第一个不以 - 开头、又不是上一个选项取值的参数就是主类。
+// @argfile 里的选项不展开，它后面的参数仍按选项看。
+func launcherOptions(args []string) []string {
+	for i := 1; i < len(args); i++ {
+		switch {
+		case strings.HasPrefix(args[i], "--module="):
+			return args[:i]
+		case strings.HasPrefix(args[i], "-"), strings.HasPrefix(args[i], "@"), optionTakesValue(args[i-1]):
+		default:
+			return args[:i]
+		}
+	}
+	return args
+}
+
+// optionTakesValue 判断 java 启动器的选项是否把下一个参数当作取值（libjli/java.c 的 IsWhiteSpaceOption）。
+// -m 与 --module 的取值就是主模块，不算在内。
+func optionTakesValue(option string) bool {
+	switch option {
+	case "-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path", "--add-modules",
+		"--limit-modules", "--add-exports", "--add-opens", "--add-reads", "--patch-module", "--enable-native-access", "--source":
+		return true
+	}
+	return false
 }

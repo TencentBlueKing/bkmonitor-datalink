@@ -52,15 +52,31 @@ func fakeJVM(t *testing.T, env []string, program string, args ...string) *exec.C
 	if err != nil {
 		t.Fatal(err)
 	}
-	content, err := os.ReadFile(path)
+	return executortest.StartProcessAs(t, env, copyAsLibJVM(t, path, "libjvm.so"), program, args...)
+}
+
+// fakeJava 启动一个命令行与真实 java 进程相同的目标：测试二进制以 java 为 argv[0] 运行（见 TestMain），libjvm 是它
+// 冒充的 libjvm.so 在 JDK 目录里的位置。Go 程序捕获 SIGQUIT，能通过信号检查。
+func fakeJava(t *testing.T, libjvm string, env []string, args ...string) *exec.Cmd {
+	t.Helper()
+	return executortest.StartProcessAs(t, env, copyAsLibJVM(t, "/proc/self/exe", libjvm), "java", args...)
+}
+
+// copyAsLibJVM 把可执行文件 program 复制到临时目录下的 relative，返回复制后的路径。
+func copyAsLibJVM(t *testing.T, program, relative string) string {
+	t.Helper()
+	content, err := os.ReadFile(program)
 	if err != nil {
 		t.Fatal(err)
 	}
-	jvm := filepath.Join(t.TempDir(), "libjvm.so")
-	if err := os.WriteFile(jvm, content, 0o755); err != nil {
+	path := filepath.Join(t.TempDir(), relative)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return executortest.StartProcessAs(t, env, jvm, program, args...)
+	if err := os.WriteFile(path, content, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // quitTrappingJVM 是一个像 JVM 一样捕获 SIGQUIT 的目标，attach 安全检查据此放行。
@@ -162,29 +178,54 @@ func TestBundledLibraryWouldDuplicate(t *testing.T) {
 	}
 }
 
-func TestAttachMechanismDisabledPrecedence(t *testing.T) {
+func TestAttachDisabledByOptions(t *testing.T) {
+	const on, off = "-XX:+DisableAttachMechanism", "-XX:-DisableAttachMechanism"
 	for _, test := range []struct {
 		name string
-		env  []string
+		env  map[string]string
 		args []string
+		jdk8 bool
 		want bool
 	}{
-		{name: "command line", args: []string{"-XX:+DisableAttachMechanism"}, want: true},
-		{name: "command line overrides JAVA_TOOL_OPTIONS", env: []string{"JAVA_TOOL_OPTIONS=-XX:+DisableAttachMechanism"},
-			args: []string{"-XX:-DisableAttachMechanism"}},
-		{name: "_JAVA_OPTIONS overrides the command line", env: []string{"_JAVA_OPTIONS=-XX:-DisableAttachMechanism"},
-			args: []string{"-XX:+DisableAttachMechanism"}},
-		{name: "JDK_JAVA_OPTIONS", env: []string{"JDK_JAVA_OPTIONS=-Xmx1g -XX:+DisableAttachMechanism"}, want: true},
-		{name: "only whole tokens count", args: []string{"-XX:+DisableAttachMechanismX"}},
+		{name: "command line", args: []string{"java", "-Xmx1g", on, "Main"}, want: true},
+		{name: "command line overrides JAVA_TOOL_OPTIONS", env: map[string]string{"JAVA_TOOL_OPTIONS": on}, args: []string{"java", off, "Main"}},
+		{name: "_JAVA_OPTIONS overrides the command line", env: map[string]string{"_JAVA_OPTIONS": off}, args: []string{"java", on, "Main"}},
+		{name: "JDK_JAVA_OPTIONS", env: map[string]string{"JDK_JAVA_OPTIONS": "-Xmx1g " + on}, args: []string{"java", "Main"}, want: true},
+		{name: "JDK 8 ignores JDK_JAVA_OPTIONS", env: map[string]string{"JDK_JAVA_OPTIONS": on}, args: []string{"java", "Main"}, jdk8: true},
+		{name: "JDK 8 reads JAVA_TOOL_OPTIONS", env: map[string]string{"JAVA_TOOL_OPTIONS": on}, args: []string{"java", "Main"}, jdk8: true, want: true},
+		{name: "only whole tokens count", args: []string{"java", on + "X", "Main"}},
+
+		// 主类之后是应用自己的参数。
+		{name: "after the main class", args: []string{"java", "-cp", "app.jar", "Main", on}},
+		{name: "after the main class, JVM option before it", args: []string{"java", on, "Main", off}, want: true},
+		{name: "after the -jar file", args: []string{"java", "-jar", "app.jar", on}},
+		{name: "between -jar and its file", args: []string{"java", "-jar", on, "app.jar"}, want: true},
+		{name: "after the main module", args: []string{"java", "-p", "mods", "-m", "app/Main", on}},
+		{name: "after --module=", args: []string{"java", "--module=app/Main", on}},
+		{name: "after a source file", args: []string{"java", "--source", "17", "Main.java", on}},
+		{name: "an option value is not the main class",
+			args: []string{"java", "-cp", "a.jar:b.jar", "--add-opens", "java.base/java.lang=ALL-UNNAMED", on, "Main"}, want: true},
+		{name: "after an argument file", args: []string{"java", "@jvm.options", on, "Main"}, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// 用循环而不是单条命令：sh 是 bash 时 `-c "sleep 30"` 会直接 exec 成 sleep，命令行里
-			// 就没有这些参数了。
-			cmd := executortest.StartProcess(t, test.env, "sh", append([]string{"-c", "while :; do sleep 1; done", "sh"}, test.args...)...)
-			if got := attachMechanismDisabled(int32(cmd.Process.Pid)); got != test.want {
-				t.Fatalf("attachMechanismDisabled() = %t, want %t", got, test.want)
+			if got := attachDisabledByOptions(test.env, test.args, test.jdk8); got != test.want {
+				t.Fatalf("attachDisabledByOptions() = %t, want %t", got, test.want)
 			}
 		})
+	}
+}
+
+func TestJVMMapsRecognizesTheJDK8Layout(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/usr/lib/jvm/java-8-openjdk-amd64/jre/lib/amd64/server/libjvm.so":            true,
+		"/usr/lib/jvm/java-1.8.0/jre/lib/aarch64/server/libjvm.so;5f0c1d2e (deleted)": true,
+		"/opt/jre8/lib/amd64/server/libjvm.so (deleted)":                              true,
+		"/usr/lib/jvm/java-17-openjdk-amd64/lib/server/libjvm.so":                     false,
+		"/usr/lib/aarch64-linux-gnu/jvm/java-11-openjdk-arm64/lib/server/libjvm.so":   false,
+	} {
+		if maps := scanJVMMaps("7f00-7f01 r-xp 00000000 08:01 1 "+path+"\n", ""); !maps.jvm || maps.jdk8 != want {
+			t.Errorf("%s: jvm = %t, jdk8 = %t, want true, %t", path, maps.jvm, maps.jdk8, want)
+		}
 	}
 }
 
@@ -219,9 +260,24 @@ func TestCheckJavaAttachSafety(t *testing.T) {
 	if library, loaded, err := check(t, quitTrappingJVM(t, nil)); err != nil || library != "" || loaded {
 		t.Fatalf("a process handling SIGQUIT must pass with the bundled library, got %q, %t, %v", library, loaded, err)
 	}
-	disabled := quitTrappingJVM(t, nil, "-XX:+DisableAttachMechanism")
-	if _, _, err := check(t, disabled); err == nil || !strings.Contains(err.Error(), "DisableAttachMechanism") {
-		t.Fatalf("a JVM with attach disabled must be skipped, got %v", err)
+	// 命令行与环境变量都从目标的 /proc 读：真正禁用了 attach 的跳过，JVM 不读的地方出现同样的字样不影响采集。
+	const jdk8, jdk17 = "jre/lib/amd64/server/libjvm.so", "lib/server/libjvm.so"
+	const disable = "-XX:+DisableAttachMechanism"
+	for _, disabled := range []*exec.Cmd{
+		fakeJava(t, jdk8, nil, disable, "-cp", "app.jar", "Main"),
+		fakeJava(t, jdk17, []string{"JDK_JAVA_OPTIONS=" + disable}, "-cp", "app.jar", "Main"),
+	} {
+		if _, _, err := check(t, disabled); err == nil || !strings.Contains(err.Error(), "DisableAttachMechanism") {
+			t.Fatalf("a JVM with attach disabled must be skipped, got %v", err)
+		}
+	}
+	for _, enabled := range []*exec.Cmd{
+		fakeJava(t, jdk17, nil, "-cp", "app.jar", "Main", disable),
+		fakeJava(t, jdk8, []string{"JDK_JAVA_OPTIONS=" + disable}, "-cp", "app.jar", "Main"),
+	} {
+		if _, _, err := check(t, enabled); err != nil {
+			t.Fatalf("a JVM that allows attach must pass, got %v", err)
+		}
 	}
 
 	// 已加载别的 async-profiler 时交给它；它的库文件被替换后按路径 load 可能装进第二份，只能跳过。

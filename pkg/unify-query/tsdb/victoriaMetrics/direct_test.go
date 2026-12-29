@@ -51,6 +51,7 @@ func loadVMDirect(t *testing.T, configs ...string) {
 }
 
 func TestVMDirectRouting(t *testing.T) {
+	t.Setenv("VM_HISTORY_START_THRESHOLD", "")
 	loadVMDirect(t,
 		`{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"t","storage_name":"x","bk_biz_id":2}}`,
 		`{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"t","storage_name":"y","bk_biz_id":100}}`,
@@ -73,6 +74,21 @@ func TestVMDirectRouting(t *testing.T) {
 	require.Equal(t, "c", d.host(q, "", 90000))
 	q.CommonSelectHost = ""
 	require.Equal(t, "s", d.host(q, "", 90000))
+}
+
+func TestVMDirectHistoryThreshold(t *testing.T) {
+	q := &redis.VMQuery{CommonSelectHost: "common", StrategySelectHost: "strategy", HistorySelectHost: "history"}
+	d := vmDSL{Params: map[string]any{"start": float64(1000)}}
+	for _, tc := range []struct {
+		value   string
+		seconds int64
+	}{{"", 86400}, {"invalid", 86400}, {"7200", 7200}, {"0", 0}} {
+		t.Setenv("VM_HISTORY_START_THRESHOLD", tc.value)
+		boundary := 1000 + tc.seconds
+		require.Equal(t, "common", d.host(q, "", boundary))
+		require.Equal(t, "strategy", d.host(q, "STRATEGY:x", boundary))
+		require.Equal(t, "history", d.host(q, "strategy:x", boundary+1))
+	}
 }
 
 func TestVMDirectRewrite(t *testing.T) {
@@ -123,6 +139,9 @@ func TestVMDirectComparison(t *testing.T) {
 			switch mode.Load() {
 			case 1:
 				http.Error(w, "-search.maxSamplesPerQuery", 422)
+				return
+			case 3:
+				fmt.Fprint(w, `{"status":"success","isPartial":false,"data":{"resultType":"vector","result":[]}}`)
 				return
 			case 2:
 				fmt.Fprint(w, `{"status":"error","error":"failed"}`)
@@ -184,6 +203,7 @@ func TestVMDirectComparison(t *testing.T) {
 	enabled := true
 	ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{VMDirectQuery: &enabled})
 	require.Equal(t, want, run(ctx))
+	require.Empty(t, metadata.GetStorageCoverageReasons(ctx))
 	require.EqualValues(t, 7, native.Load())
 	mode.Store(1)
 	_, err := i.QueryLabelValues(ctx, q, "pod", start, end)
@@ -195,8 +215,15 @@ func TestVMDirectComparison(t *testing.T) {
 	_, err = i.DirectQuery(metadata.WithBackendResponseLimit(ctx, 2), "a", end)
 	require.ErrorAs(t, err, new(*curl.ResponseBodyLimitError))
 	require.EqualValues(t, 7, gateway.Load())
-	loadVMDirect(t, `{"type":"victoria_metrics"}`)
-	_, err = i.DirectQuery(ctx, "a", end)
+	mode.Store(3)
+	_, partial, err := i.DirectQueryWithPartial(ctx, "a", end)
 	require.NoError(t, err)
+	require.False(t, partial)
+	require.Empty(t, metadata.GetStorageCoverageReasons(ctx))
+	require.EqualValues(t, 11, native.Load())
+	loadVMDirect(t, `{"type":"victoria_metrics"}`)
+	_, partial, err = i.DirectQueryWithPartial(ctx, "a", end)
+	require.NoError(t, err)
+	require.True(t, partial)
 	require.EqualValues(t, 8, gateway.Load())
 }

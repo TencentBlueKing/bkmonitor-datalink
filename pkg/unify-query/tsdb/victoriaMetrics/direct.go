@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,6 +75,15 @@ func (d vmDSL) storage(tenant string, expand *metadata.VmExpand) *redis.Storage 
 	return selected
 }
 
+// 与 BKBase V4 使用相同的秒数阈值，未配置或解析失败时沿用其默认值。
+func vmHistoryStartThreshold() int64 {
+	seconds, err := strconv.ParseInt(os.Getenv("VM_HISTORY_START_THRESHOLD"), 10, 64)
+	if err != nil {
+		return 86400
+	}
+	return seconds
+}
+
 func (d vmDSL) host(q *redis.VMQuery, source string, now int64) string {
 	host := q.CommonSelectHost
 	if host == "" || d.Cluster != "" {
@@ -82,7 +92,7 @@ func (d vmDSL) host(q *redis.VMQuery, source string, now int64) string {
 	if q.StrategySelectHost != "" && strings.Contains(strings.ToLower(source), "strategy:") {
 		host = q.StrategySelectHost
 	}
-	if start, ok := d.Params["start"].(float64); ok && now-int64(start) > 86400 && q.HistorySelectHost != "" {
+	if start, ok := d.Params["start"].(float64); ok && q.HistorySelectHost != "" && now-int64(start) > vmHistoryStartThreshold() {
 		host = q.HistorySelectHost
 	}
 	return host

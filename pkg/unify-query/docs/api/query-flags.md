@@ -22,7 +22,11 @@ query:
 
 `query.flags.vm_direct_query` 是总开关。仅在服务开启且请求携带 `X-Bk-Query-Flags: {"vm_direct_query":true}` 时尝试直查。服务关闭、请求未指定或为 false 时均走 BKBase。滚动会话按有效开关隔离。
 
-范围、瞬时、series、labels 和 label values 复用已有 RT 与过滤条件。根据租户和集群名读取 Redis storage 的 `vm_query`。显式集群优先，否则优先请求业务，再按业务 ID 字符串升序，同业务或均无业务时使用首个 RT。显式集群使用 select_host，其余优先 common_select_host。策略来源可覆盖为 strategy_select_host，start 距当前超过 86400 秒时 history_select_host 优先级最高。一次查询只发送到一个入口。
+范围、瞬时、series、labels 和 label values 复用已有 RT 与过滤条件。根据租户和集群名读取 Redis storage 的 `vm_query`。显式集群优先，否则优先请求业务，再按业务 ID 字符串升序，同业务或均无业务时使用首个 RT。显式集群使用 select_host，其余优先 common_select_host。策略来源可覆盖为 strategy_select_host，仅当请求带有 start 且距当前时间严格超过历史阈值时，非空的 history_select_host 才覆盖上述选择。一次查询只发送到一个入口。
+
+灰度前将 unify-query 的 `VM_HISTORY_START_THRESHOLD` 与 BKBase QueryEngine 的实际部署值对齐。单位为秒，未设置或无法解析为有符号 64 位整数时使用 86400。QueryEngine Helm 默认通过 `vmHistoryStartThreshold` 注入 7200，使用该值时，恰好 7200 秒仍按常规或策略入口查询，7201 秒才切换至历史入口。
+
+直查沿用监控侧的数据访问范围与 RT 过滤条件，保留 VM 原生 `isPartial`。VM 不提供 BKBase 的逐 RT 错误和存储集群覆盖列表，覆盖未知时不会标记为缺失。依赖这些诊断的 v1beta3 TimeGraph 关系与拓扑查询（含范围查询和代理入口）仍走 BKBase。其他请求需要逐 RT 诊断时请省略直查标记。
 
 缺失路由、入口或不能展开为限定 RT 的选择器时，记录 vm-fallback 并走 BKBase。原生 VM 请求发出后直接返回结果或错误。
 

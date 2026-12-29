@@ -6,16 +6,25 @@
 X-Bk-Query-Flags: {"metric_rollup_query":true,"doris_direct_query":false}
 ```
 
-两个字段均为可选布尔值。未传 Header、空 Header、空对象或未传该字段时使用服务默认配置；显式 `true/false` 覆盖默认值。未知字段忽略，非法 JSON、非对象或已知字段类型错误返回 HTTP 400。字段值为 `null` 与未传相同。
+所有字段均为可选布尔值。`metric_rollup_query` 和 `doris_direct_query` 的规则如下。未传 Header、空 Header、空对象或未传该字段时使用服务默认配置；显式 `true/false` 覆盖默认值。未知字段忽略，非法 JSON、非对象或已知字段类型错误返回 HTTP 400。字段值为 `null` 与未传相同。
 
 ```yaml
 query:
   flags:
+    vm_direct_query: false
     doris_direct_query: false
     metric_rollup_query: false
 ```
 
-两个开关默认均为 `false`。有效值在公共 middleware 中固定，派生 context 和子查询继承，不受请求中途配置变化影响。内部调用可以使用 `metadata.WithQueryFlags` 固定有效值。
+三个开关默认均为 `false`。有效值在公共 middleware 中固定，派生 context 和子查询继承，不受请求中途配置变化影响。内部调用可以使用 `metadata.WithQueryFlags` 固定有效值。
+
+## VM 直查
+
+`query.flags.vm_direct_query` 是总开关。仅在服务开启且请求携带 `X-Bk-Query-Flags: {"vm_direct_query":true}` 时尝试直查。服务关闭、请求未指定或为 false 时均走 BKBase。滚动会话按有效开关隔离。
+
+范围、瞬时、series、labels 和 label values 复用已有 RT 与过滤条件。根据租户和集群名读取 Redis storage 的 `vm_query`。显式集群优先，否则优先请求业务，再按业务 ID 字符串升序，同业务或均无业务时使用首个 RT。显式集群使用 select_host，其余优先 common_select_host。策略来源可覆盖为 strategy_select_host，start 距当前超过 86400 秒时 history_select_host 优先级最高。一次查询只发送到一个入口。
+
+缺失路由、入口或不能展开为限定 RT 的选择器时，记录 vm-fallback 并走 BKBase。原生 VM 请求发出后直接返回结果或错误。
 
 ## 指标汇总自动选表
 

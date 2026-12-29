@@ -31,6 +31,7 @@ var (
 
 // setDefaultConfig
 func setDefaultConfig() {
+	viper.SetDefault(VMDirectQueryConfigPath, false)
 	viper.SetDefault(DorisDirectQueryConfigPath, false)
 	viper.SetDefault(MetricRollupQueryConfigPath, false)
 	viper.SetDefault(DefaultExpirationPath, time.Minute*1)

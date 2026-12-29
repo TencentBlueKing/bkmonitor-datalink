@@ -22,17 +22,21 @@ import (
 
 const QueryFlagsHeader = "X-Bk-Query-Flags"
 
+const VMDirectQueryConfigPath = "query.flags.vm_direct_query"
+
 const DorisDirectQueryConfigPath = "query.flags.doris_direct_query"
 
 const MetricRollupQueryConfigPath = "query.flags.metric_rollup_query"
 
 // QueryFlags 是请求偏好；nil 表示使用服务默认配置。
 type QueryFlags struct {
+	VMDirectQuery     *bool `json:"vm_direct_query,omitempty"`
 	MetricRollupQuery *bool `json:"metric_rollup_query,omitempty"`
 	DorisDirectQuery  *bool `json:"doris_direct_query,omitempty"`
 }
 
 type EffectiveQueryFlags struct {
+	VMDirectQuery     bool
 	MetricRollupQuery bool
 	DorisDirectQuery  bool
 }
@@ -63,6 +67,7 @@ func defaultQueryFlags() EffectiveQueryFlags {
 // WithQueryFlags 在请求入口固定有效值，派生 context 会自动继承。
 func WithQueryFlags(ctx context.Context, flags QueryFlags) context.Context {
 	effective := defaultQueryFlags()
+	effective.VMDirectQuery = flags.VMDirectQuery != nil && *flags.VMDirectQuery && viper.GetBool(VMDirectQueryConfigPath)
 	if flags.DorisDirectQuery != nil {
 		effective.DorisDirectQuery = *flags.DorisDirectQuery
 	}

@@ -13,8 +13,15 @@ import (
 
 // 保持已发布版本的会话键，升级和回滚后仍能读取同一次下载的最新游标。
 // query 是 JSON 对象，会话与锁的首个 Redis hash tag 相同。
-func scrollSessionKey(user *metadata.User, query string) string {
-	return fmt.Sprintf("%s:%s", user.Name, query)
+func scrollSessionKey(user *metadata.User, query string, flags metadata.EffectiveQueryFlags) string {
+	key := fmt.Sprintf("%s:%s", user.Name, query)
+	if flags.DorisDirectQuery {
+		key += ":doris_direct_query=true"
+	}
+	if flags.VMDirectQuery {
+		key += ":vm_direct_query=true"
+	}
+	return key
 }
 
 // 普通路由保留旧版分支键；只有同表、同 StorageID 同时访问两种 ES 来源时才区分游标。

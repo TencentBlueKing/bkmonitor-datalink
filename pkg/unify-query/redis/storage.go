@@ -36,12 +36,25 @@ const (
 	storageSubscribeTimeout = 5 * time.Second
 )
 
+// VMQuery 指定查询入口，Storage.Address 仍为写入地址。
+type VMQuery struct {
+	TenantID           string `json:"bk_tenant_id"`
+	StorageName        string `json:"storage_name"`
+	BizID              *int64 `json:"bk_biz_id"`
+	SelectHost         string `json:"select_host"`
+	CommonSelectHost   string `json:"common_select_host"`
+	StrategySelectHost string `json:"strategy_select_host"`
+	HistorySelectHost  string `json:"history_select_host"`
+	SelectPort         int    `json:"select_port"`
+}
+
 // Storage 存储配置结构体
 type Storage struct {
-	Address  string `json:"address"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Type     string `json:"type"`
+	VMQuery  *VMQuery `json:"vm_query,omitempty"`
+	Address  string   `json:"address"`
+	Username string   `json:"username"`
+	Password string   `json:"password"`
+	Type     string   `json:"type"`
 }
 
 // StorageClient 处理存储配置相关的 Redis 操作

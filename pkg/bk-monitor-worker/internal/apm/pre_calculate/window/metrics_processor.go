@@ -971,9 +971,6 @@ func (s *splitCalls) pending(child StandardSpan) {
 }
 
 func (s *splitCalls) claim(parent, child StandardSpan) bool {
-	if !parent.IsFromHistory() && !child.IsFromHistory() {
-		return true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := [3]string{child.TraceId, parent.SpanId, child.SpanId}
@@ -985,7 +982,11 @@ func (s *splitCalls) claim(parent, child StandardSpan) bool {
 	if counted || (!known && parent.IsFromHistory() && child.IsFromHistory()) {
 		return false
 	}
-	s.remember(key, true)
+	// A redelivered callee can arrive with its parent. Close its pending entry
+	// even when neither end came from history, but don't cache ordinary complete calls.
+	if known || parent.IsFromHistory() || child.IsFromHistory() {
+		s.remember(key, true)
+	}
 	return true
 }
 

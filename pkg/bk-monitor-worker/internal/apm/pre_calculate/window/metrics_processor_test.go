@@ -324,6 +324,18 @@ func TestCallsCountedOnceInTheMinuteTheyStarted(t *testing.T) {
 		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
 		assert.Zero(t, edge([]StandardSpan{next}, []StandardSpan{caller, callee}))
 	})
+	t.Run("both ends redelivered after an unmatched callee", func(t *testing.T) {
+		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+		assert.Zero(t, edge([]StandardSpan{callee}, nil))
+		assert.Equal(t, 1, edge([]StandardSpan{caller, callee}, nil))
+		assert.Zero(t, edge([]StandardSpan{next}, []StandardSpan{caller, callee}))
+		assert.Zero(t, edge([]StandardSpan{caller, callee}, nil))
+	})
+	t.Run("ordinary complete calls use no cross-batch state", func(t *testing.T) {
+		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+		assert.Equal(t, 1, edge([]StandardSpan{caller, callee}, nil))
+		assert.Nil(t, processor.splitCalls.pairs)
+	})
 }
 
 func TestSplitCalls(t *testing.T) {

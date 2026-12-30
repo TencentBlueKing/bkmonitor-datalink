@@ -124,7 +124,7 @@ func mayMatchApplication(rt *routerInfluxdb.ResultTableDetail, metricName string
 	default:
 		return true, nil
 	}
-	applicationName := rt.Labels[ApmApplicationName]
+	applicationName := rt.Labels[ApmApplicationName].Scalar
 	if applicationName == "" {
 		return true, nil
 	}
@@ -140,11 +140,7 @@ func (s *SpaceFilter) NewTsDBs(spaceTable *routerInfluxdb.SpaceResultTable, fiel
 	}
 	// 仅在全空间候选路径下传入非空 tableIDConditions（见 DataList）；此处按结果表 Labels 过滤。
 	if len(tableIDConditions) > 0 {
-		labels := rtDetail.Labels
-		if labels == nil {
-			labels = make(map[string]string)
-		}
-		ok, err := tableIDConditions.MatchResultTableLabels(labels)
+		ok, err := tableIDConditions.matchTableLabels(rtDetail.Labels)
 		if err != nil {
 			return nil, err
 		}
@@ -465,7 +461,7 @@ func (s *SpaceFilter) DataList(opt *TsDBOption) ([]*query.TsDBV2, error) {
 		}
 		if !anyLabelMatched {
 			if rt := s.router.GetResultTable(s.ctx, tID, false); rt != nil {
-				if tableIDCondsForFilter.MatchesResultTableLabels(rt.Labels) {
+				if matched, _ := tableIDCondsForFilter.matchTableLabels(rt.Labels); matched {
 					anyLabelMatched = true
 				}
 			}

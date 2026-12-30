@@ -1301,7 +1301,7 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 				return
 			}
 			if z.Labels == nil {
-				z.Labels = make(map[string]string, zb0007)
+				z.Labels = make(map[string]LabelValue, zb0007)
 			} else if len(z.Labels) > 0 {
 				for key := range z.Labels {
 					delete(z.Labels, key)
@@ -1310,13 +1310,13 @@ func (z *ResultTableDetail) DecodeMsg(dc *msgp.Reader) (err error) {
 			for zb0007 > 0 {
 				zb0007--
 				var za0008 string
-				var za0009 string
+				var za0009 LabelValue
 				za0008, err = dc.ReadString()
 				if err != nil {
 					err = msgp.WrapError(err, "Labels")
 					return
 				}
-				za0009, err = dc.ReadString()
+				err = za0009.DecodeMsg(dc)
 				if err != nil {
 					err = msgp.WrapError(err, "Labels", za0008)
 					return
@@ -1687,7 +1687,7 @@ func (z *ResultTableDetail) EncodeMsg(en *msgp.Writer) (err error) {
 			err = msgp.WrapError(err, "Labels")
 			return
 		}
-		err = en.WriteString(za0009)
+		err = za0009.EncodeMsg(en)
 		if err != nil {
 			err = msgp.WrapError(err, "Labels", za0008)
 			return
@@ -1866,7 +1866,11 @@ func (z *ResultTableDetail) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.AppendMapHeader(o, uint32(len(z.Labels)))
 	for za0008, za0009 := range z.Labels {
 		o = msgp.AppendString(o, za0008)
-		o = msgp.AppendString(o, za0009)
+		o, err = za0009.MarshalMsg(o)
+		if err != nil {
+			err = msgp.WrapError(err, "Labels", za0008)
+			return
+		}
 	}
 	// string "SaltSwitchovers"
 	o = append(o, 0xaf, 0x53, 0x61, 0x6c, 0x74, 0x53, 0x77, 0x69, 0x74, 0x63, 0x68, 0x6f, 0x76, 0x65, 0x72, 0x73)
@@ -2129,7 +2133,7 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				return
 			}
 			if z.Labels == nil {
-				z.Labels = make(map[string]string, zb0007)
+				z.Labels = make(map[string]LabelValue, zb0007)
 			} else if len(z.Labels) > 0 {
 				for key := range z.Labels {
 					delete(z.Labels, key)
@@ -2137,14 +2141,14 @@ func (z *ResultTableDetail) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			}
 			for zb0007 > 0 {
 				var za0008 string
-				var za0009 string
+				var za0009 LabelValue
 				zb0007--
 				za0008, bts, err = msgp.ReadStringBytes(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "Labels")
 					return
 				}
-				za0009, bts, err = msgp.ReadStringBytes(bts)
+				bts, err = za0009.UnmarshalMsg(bts)
 				if err != nil {
 					err = msgp.WrapError(err, "Labels", za0008)
 					return
@@ -2294,7 +2298,7 @@ func (z *ResultTableDetail) Msgsize() (s int) {
 	if z.Labels != nil {
 		for za0008, za0009 := range z.Labels {
 			_ = za0009
-			s += msgp.StringPrefixSize + len(za0008) + msgp.StringPrefixSize + len(za0009)
+			s += msgp.StringPrefixSize + len(za0008) + za0009.Msgsize()
 		}
 	}
 	s += 16 + msgp.ArrayHeaderSize

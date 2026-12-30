@@ -129,15 +129,15 @@ func setupApplicationRouting(t *testing.T, legacy bool) (context.Context, *Space
 		require.NoError(t, router.Add(ctx, ir.ResultTableDetailKey, table.id, &ir.ResultTableDetail{
 			TableId: table.id, StorageId: table.storageID, StorageType: metadata.VictoriaMetricsStorageType,
 			MeasurementType: redis.BkSplitMeasurement, BcsClusterID: table.cluster,
-			Fields: applicationRoutingFields, Labels: map[string]string{ApmApplicationName: table.app, "scene": "apm"},
+			Fields: applicationRoutingFields, Labels: map[string]ir.LabelValue{ApmApplicationName: {Scalar: table.app}, "scene": {Scalar: "apm"}},
 		}))
 		space[table.id] = &ir.SpaceResultTable{TableId: table.id}
 		tableIDs = append(tableIDs, table.id)
 	}
 	if legacy {
-		for id, label := range map[string]map[string]string{
+		for id, label := range map[string]map[string]ir.LabelValue{
 			"application.legacy": nil,
-			"application.empty":  {ApmApplicationName: ""},
+			"application.empty":  {ApmApplicationName: {Scalar: ""}},
 		} {
 			require.NoError(t, router.Add(ctx, ir.ResultTableDetailKey, id, &ir.ResultTableDetail{
 				TableId: id, StorageId: 13, StorageType: metadata.VictoriaMetricsStorageType,
@@ -271,14 +271,14 @@ func TestSpaceFilter_ApplicationRoutingSeparateMetric(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, router.Delete(ctx, ir.ResultTableDetailKey, separateID)) })
 	for _, tc := range []struct {
 		name       string
-		labels     map[string]string
+		labels     map[string]ir.LabelValue
 		queryApp   string
 		storageIDs []string
 	}{
-		{"unrelated_application_excluded", map[string]string{ApmApplicationName: "beta"}, "alpha", []string{"11"}},
-		{"same_application_kept", map[string]string{ApmApplicationName: "alpha"}, "alpha", []string{"11", "14"}},
+		{"unrelated_application_excluded", map[string]ir.LabelValue{ApmApplicationName: {Scalar: "beta"}}, "alpha", []string{"11"}},
+		{"same_application_kept", map[string]ir.LabelValue{ApmApplicationName: {Scalar: "alpha"}}, "alpha", []string{"11", "14"}},
 		{"unknown_application_kept", nil, "alpha", []string{"11", "14"}},
-		{"parent_excluded_separate_application_kept", map[string]string{ApmApplicationName: "beta"}, "beta", []string{"14"}},
+		{"parent_excluded_separate_application_kept", map[string]ir.LabelValue{ApmApplicationName: {Scalar: "beta"}}, "beta", []string{"14"}},
 		{"parent_excluded_separate_unknown_kept", nil, "beta", []string{"14"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

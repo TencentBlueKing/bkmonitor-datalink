@@ -577,3 +577,27 @@ func (s *TestSuite) TestResultTableLookupForUnauthenticatedRequests() {
 	s.NotNil(router.GetResultTableIfPresent(s.ctx, table))
 	s.True(cached(table), "a table the router has is cached")
 }
+
+func (s *TestSuite) TestResultTableLabelRefresh() {
+	const table = "demo.logs"
+	const key = "bkmonitorv3:spaces:result_table_detail"
+	s.Require().NoError(s.client.HSet(s.ctx, key, table, `{"labels":{"old":null,"cluster_id":"A"}}`).Err())
+	s.Require().True(s.router.loadRouter(s.ctx, routerInfluxdb.ResultTableDetailKey, false))
+	check := func(cluster routerInfluxdb.LabelValue) {
+		detail := s.router.GetResultTable(s.ctx, table, false)
+		s.Require().NotNil(detail)
+		s.Equal(map[string]routerInfluxdb.LabelValue{"old": {}, "cluster_id": cluster}, detail.Labels)
+	}
+	check(routerInfluxdb.LabelValue{Scalar: "A"})
+	for _, tc := range []struct {
+		data string
+		want routerInfluxdb.LabelValue
+	}{
+		{`{"labels":{"old":null,"cluster_id":["A","B"]}}`, routerInfluxdb.LabelValue{Values: []string{"A", "B"}}},
+		{`{"labels":{"old":null,"cluster_id":"B"}}`, routerInfluxdb.LabelValue{Scalar: "B"}},
+	} {
+		s.Require().NoError(s.client.HSet(s.ctx, key, table, tc.data).Err())
+		s.Require().NoError(s.router.ReloadByChannel(s.ctx, routerInfluxdb.ResultTableDetailChannelKey, table))
+		check(tc.want)
+	}
+}

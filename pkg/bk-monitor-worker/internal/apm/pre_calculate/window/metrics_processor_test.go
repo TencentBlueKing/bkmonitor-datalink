@@ -11,6 +11,7 @@ package window
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -290,6 +291,88 @@ func TestCallsCountedOnceInTheMinuteTheyStarted(t *testing.T) {
 		"job-kafka>job":             {60: 1},
 	}, counted(first, nil))
 	assert.Equal(t, map[string]map[int64]int{"api>job": {180: 1}, "api>stock": {60: 1}}, counted(later, append(append([]StandardSpan(nil), first...), later...)))
+
+	// Each subtest is a separate trace history. ES can see a span before its batch reaches the worker.
+	x, caller, callee, next := first[0], first[1], first[2], first[3]
+	edge := func(arrived, stored []StandardSpan) int {
+		return counted(arrived, stored)["web>api"][0]
+	}
+	for _, tc := range []struct {
+		name      string
+		firstRead []StandardSpan
+	}{
+		{"ordinary late parent", []StandardSpan{x, callee}},
+		{"parent already in ES", []StandardSpan{x, caller, callee}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+			edge([]StandardSpan{x}, nil)
+			n := edge([]StandardSpan{callee}, tc.firstRead)
+			n += edge([]StandardSpan{caller}, []StandardSpan{x, caller, callee})
+			assert.Equal(t, 1, n)
+			assert.Zero(t, edge([]StandardSpan{next}, []StandardSpan{caller, callee}))
+		})
+	}
+	t.Run("lookup throttled then restored", func(t *testing.T) {
+		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+		assert.Zero(t, edge([]StandardSpan{caller}, nil))
+		assert.Zero(t, edge([]StandardSpan{callee}, nil))
+		assert.Equal(t, 1, edge([]StandardSpan{next}, []StandardSpan{caller, callee, next}))
+		assert.Zero(t, edge([]StandardSpan{x}, []StandardSpan{caller, callee}))
+	})
+	t.Run("history alone cannot prove a missed pair", func(t *testing.T) {
+		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+		assert.Zero(t, edge([]StandardSpan{next}, []StandardSpan{caller, callee}))
+	})
+	t.Run("both ends redelivered after an unmatched callee", func(t *testing.T) {
+		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+		assert.Zero(t, edge([]StandardSpan{callee}, nil))
+		assert.Equal(t, 1, edge([]StandardSpan{caller, callee}, nil))
+		assert.Zero(t, edge([]StandardSpan{next}, []StandardSpan{caller, callee}))
+		assert.Zero(t, edge([]StandardSpan{caller, callee}, nil))
+	})
+	t.Run("ordinary complete calls use no cross-batch state", func(t *testing.T) {
+		processor = MetricProcessor{customServiceDiscoverType: MatchFromSpan}
+		assert.Equal(t, 1, edge([]StandardSpan{caller, callee}, nil))
+		assert.Nil(t, processor.splitCalls.pairs)
+	})
+}
+
+func TestSplitCalls(t *testing.T) {
+	parent := StandardSpan{TraceId: "a", SpanId: "client", fromHistory: true}
+	child := StandardSpan{TraceId: "a", SpanId: "server", ParentSpanId: "client"}
+	var calls splitCalls
+	claimed := make(chan bool, 16)
+	for i := 0; i < cap(claimed); i++ {
+		go func() { claimed <- calls.claim(parent, child) }()
+	}
+	n := 0
+	for i := 0; i < cap(claimed); i++ {
+		if <-claimed {
+			n++
+		}
+	}
+	assert.Equal(t, 1, n)
+	calls.pending(child) // an overlapping batch cannot revert a counted pair
+	assert.False(t, calls.claim(parent, child))
+	child.SpanId = "server2"
+	assert.True(t, calls.claim(parent, child))
+	child.TraceId, parent.TraceId = "b", "b"
+	assert.True(t, calls.claim(parent, child))
+
+	child.SpanId = "missing"
+	calls.pending(child)
+	for i := 0; i < core.SpanMaxSize; i++ {
+		other := child
+		other.SpanId = strconv.Itoa(i)
+		calls.pending(other)
+	}
+	assert.Equal(t, core.SpanMaxSize, calls.pairs.Len())
+	child.fromHistory = true
+	assert.False(t, calls.claim(parent, child))
+	// After eviction a fresh end with a historical peer is indistinguishable from first delivery.
+	child.SpanId, child.fromHistory = "server2", false
+	assert.True(t, calls.claim(parent, child))
 }
 
 func runMetricCase(p Processor, traceFileName string) []storage.SaveRequest {

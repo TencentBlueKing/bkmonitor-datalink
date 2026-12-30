@@ -15,8 +15,10 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/simplelru"
 	"golang.org/x/exp/slices"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bk-monitor-worker/internal/apm/pre_calculate/core"
@@ -55,6 +57,7 @@ type MetricProcessor struct {
 
 	customServiceDiscoverType string
 	customServiceRules        []models.CustomServiceRule
+	splitCalls                splitCalls
 }
 
 func (m *MetricProcessor) ToMetrics(receiver chan<- storage.SaveRequest, fullTreeGraph DiGraph) {
@@ -232,7 +235,11 @@ func (m *MetricProcessor) findParentChildAndAloneFlowMetric(
 				",",
 			)
 			m.addToStats(labelKey, duration, metricRecordMapping)
-			calls.add(metricRecordMapping[labelKey], pairs[0].StandardSpan, pairs[1].StandardSpan)
+			key := [2]string{pairs[0].SpanId, pairs[1].SpanId}
+			if _, seen := calls[key]; !seen && m.splitCalls.claim(pairs[0].StandardSpan, pairs[1].StandardSpan) {
+				calls[key] = struct{}{}
+				countCall(metricRecordMapping[labelKey], pairs[0].StartTime)
+			}
 			metricCount[storage.ApmServiceFlow]++
 		}
 
@@ -459,6 +466,9 @@ func (m *MetricProcessor) findParentChildAndAloneFlowMetric(
 	}
 
 	for _, aloneNode := range aloneNodes {
+		if !aloneNode.IsFromHistory() && aloneNode.ParentSpanId != "" && slices.Contains(CalleeKinds, aloneNode.Kind) {
+			m.splitCalls.pending(aloneNode.StandardSpan)
+		}
 		if slices.Contains(ignoreSpanIds, aloneNode.SpanId) {
 			continue
 		}
@@ -917,25 +927,67 @@ func (m *MetricProcessor) addToStats(labelKey string, duration int, metricRecord
 // unknown service at that end first, then with the service it is.
 type countedCalls map[[2]string]struct{}
 
-// add counts the call that these spans, the caller first, are the two ends or the only known end of, in the minute it
-// started. It does not if neither arrived since the last time.
-func (c countedCalls) add(stats *storage.FlowMetricRecordStats, spans ...StandardSpan) {
-	var key [2]string
-	arrived := false
-	for i := range spans {
-		key[i] = spans[i].SpanId
-		arrived = arrived || !spans[i].IsFromHistory()
-	}
-	if _, ok := c[key]; ok || !arrived {
+// Single-ended calls keep their own identity, independent of a later real pair.
+func (c countedCalls) add(stats *storage.FlowMetricRecordStats, span StandardSpan) {
+	key := [2]string{span.SpanId, ""}
+	if _, ok := c[key]; ok || span.IsFromHistory() {
 		return
 	}
 	c[key] = struct{}{}
+	countCall(stats, span.StartTime)
+}
 
+func countCall(stats *storage.FlowMetricRecordStats, startTime int) {
 	if stats.CallCounts == nil {
 		stats.CallCounts = make(map[int64]int)
 	}
 	// unit: μs
-	stats.CallCounts[int64(spans[0].StartTime)/6e7*60]++
+	stats.CallCounts[int64(startTime)/6e7*60]++
+}
+
+// ES can see either end before its batch arrives, or neither when a lookup is throttled.
+// Only split calls need state across batches. Keep at most one full lookup's worth of
+// identities per processor. After eviction or restart, never recount an unknown historical pair.
+type splitCalls struct {
+	mu    sync.Mutex
+	pairs *simplelru.LRU // [trace, caller, callee] -> whether already counted
+}
+
+// Called with mu held. Applications without split calls need no cache.
+func (s *splitCalls) remember(key [3]string, counted bool) {
+	if s.pairs == nil {
+		s.pairs, _ = simplelru.NewLRU(core.SpanMaxSize, nil)
+	}
+	s.pairs.Add(key, counted)
+}
+
+func (s *splitCalls) pending(child StandardSpan) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := [3]string{child.TraceId, child.ParentSpanId, child.SpanId}
+	if s.pairs == nil || !s.pairs.Contains(key) {
+		s.remember(key, false)
+	}
+}
+
+func (s *splitCalls) claim(parent, child StandardSpan) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := [3]string{child.TraceId, parent.SpanId, child.SpanId}
+	var counted, known bool
+	if s.pairs != nil {
+		value, ok := s.pairs.Peek(key)
+		counted, known = value == true, ok
+	}
+	if counted || (!known && parent.IsFromHistory() && child.IsFromHistory()) {
+		return false
+	}
+	// A redelivered callee can arrive with its parent. Close its pending entry
+	// even when neither end came from history, but don't cache ordinary complete calls.
+	if known || parent.IsFromHistory() || child.IsFromHistory() {
+		s.remember(key, true)
+	}
+	return true
 }
 
 // refreshCustomService refresh custom service config from db, expire in 10min.

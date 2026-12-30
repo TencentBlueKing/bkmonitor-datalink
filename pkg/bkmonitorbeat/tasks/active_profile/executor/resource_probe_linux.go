@@ -44,7 +44,7 @@ type linuxResourceProbe struct {
 	cgroupWarnOnce sync.Once
 }
 
-func newHostResourceProbe() resourceProbe {
+func newHostResourceProbe() ResourceProbe {
 	return &linuxResourceProbe{
 		meminfoPath:    "/proc/meminfo",
 		selfCgroupPath: "/proc/self/cgroup",
@@ -116,9 +116,9 @@ func readHostMemoryAvailable(path string) (uint64, error) {
 	if !freeOK || !buffersOK || !cachedOK {
 		return 0, errors.New("/proc/meminfo has neither MemAvailable nor fallback fields")
 	}
-	available := saturatingAdd(memFree, buffers)
-	available = saturatingAdd(available, cached)
-	available = saturatingAdd(available, values["SReclaimable"])
+	available := SaturatingAdd(memFree, buffers)
+	available = SaturatingAdd(available, cached)
+	available = SaturatingAdd(available, values["SReclaimable"])
 	shmem := values["Shmem"]
 	if shmem >= available {
 		available = 0
@@ -172,29 +172,34 @@ func discoverCgroupMemoryLocation(cgroupPath string) (*cgroupMemoryLocation, err
 	if err != nil {
 		return nil, fmt.Errorf("read mountinfo: %w", err)
 	}
-	if v2Path != "" {
-		for _, mount := range mounts {
-			if mount.FSType != "cgroup2" {
-				continue
-			}
-			resolved, ok := resolveCgroupMountPath(mount, v2Path)
-			if ok {
-				return &cgroupMemoryLocation{version: 2, mountpoint: mount.Mountpoint, path: resolved}, nil
-			}
-		}
+	location := locateCgroupMemory(mounts, v2Path, v1Path)
+	if location == nil && (v1Path != "" || v2Path != "") {
+		return nil, fmt.Errorf("the memory cgroup in %s is not visible here", cgroupPath)
 	}
+	return location, nil
+}
+
+// locateCgroupMemory 找到内存上限所在的 cgroup 目录，找不到时返回 nil。memory 控制器只能挂在 v1 或 v2 的
+// 一边：hybrid 模式下进程在两边都有路径，v1 有 memory 这一行就说明上限在 v1，v2 那边读不到
+// memory.max，看 v2 会误判成没有上限。
+func locateCgroupMemory(mounts []*mountinfo.Info, v2Path, v1Path string) *cgroupMemoryLocation {
+	version, path := 2, v2Path
 	if v1Path != "" {
-		for _, mount := range mounts {
-			if mount.FSType != "cgroup" || !commaListContains(mount.VFSOptions, "memory") {
-				continue
-			}
-			resolved, ok := resolveCgroupMountPath(mount, v1Path)
-			if ok {
-				return &cgroupMemoryLocation{version: 1, mountpoint: mount.Mountpoint, path: resolved}, nil
-			}
+		version, path = 1, v1Path
+	}
+	if path == "" {
+		return nil
+	}
+	for _, mount := range mounts {
+		if version == 2 && mount.FSType != "cgroup2" ||
+			version == 1 && (mount.FSType != "cgroup" || !commaListContains(mount.VFSOptions, "memory")) {
+			continue
+		}
+		if resolved, ok := resolveCgroupMountPath(mount, path); ok {
+			return &cgroupMemoryLocation{version: version, mountpoint: mount.Mountpoint, path: resolved}
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func parseSelfCgroup(raw string) (v2Path, v1MemoryPath string) {
@@ -223,6 +228,10 @@ func commaListContains(raw, expected string) bool {
 }
 
 func resolveCgroupMountPath(mount *mountinfo.Info, cgroupPath string) (string, bool) {
+	// 以 /.. 开头表示那个 cgroup 在本进程的 cgroup 命名空间之外。
+	if cgroupPath == "/.." || strings.HasPrefix(cgroupPath, "/../") {
+		return "", false
+	}
 	cgroupPath = filepath.Clean("/" + strings.TrimPrefix(cgroupPath, "/"))
 	root := filepath.Clean("/" + strings.TrimPrefix(mount.Root, "/"))
 	var relative string
@@ -245,25 +254,74 @@ func resolveCgroupMountPath(mount *mountinfo.Info, cgroupPath string) (string, b
 }
 
 func readCgroupMemoryAvailable(location cgroupMemoryLocation) (uint64, bool, error) {
-	limited := false
-	available := uint64(math.MaxUint64)
-	err := walkCgroupLevels(location, func(path string) error {
+	room, limited, err := readCgroupMemoryRoom(location)
+	return room.Available, limited, err
+}
+
+// readCgroupMemoryRoom 返回 cgroup 链路上余量最小的一层，各层都没有上限时 limited 为 false。
+func readCgroupMemoryRoom(location cgroupMemoryLocation) (room MemoryRoom, limited bool, err error) {
+	room.Available = math.MaxUint64
+	err = walkCgroupLevels(location, func(path string) error {
 		value, finite, err := readCgroupLevelMemory(location.version, path)
 		if err != nil {
 			return err
 		}
 		if finite {
 			limited = true
-			if value < available {
-				available = value
+			if value < room.Available {
+				room.Available, room.Cgroup = value, path
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, false, err
+		return MemoryRoom{}, false, err
 	}
-	return available, limited, nil
+	return room, limited, nil
+}
+
+// MemoryRoom 是某一刻还能增长的内存。
+type MemoryRoom struct {
+	Available uint64
+	// Cgroup 是余量最小的那层 cgroup 的目录，由宿主可用内存决定时为空。
+	Cgroup string
+	// Limit 是 Cgroup 的内存上限。
+	Limit uint64
+}
+
+// ProcessMemory 读取一个进程还能增长多少内存，供会在目标进程里占用内存的采集方式判断会不会把它推到
+// OOM。进程所在的 cgroup 只在创建时查一次。
+type ProcessMemory struct {
+	meminfoPath string
+	location    *cgroupMemoryLocation
+}
+
+func NewProcessMemory(pid int32) (*ProcessMemory, error) {
+	location, err := discoverCgroupMemoryLocation(filepath.Join("/proc", strconv.FormatInt(int64(pid), 10), "cgroup"))
+	if err != nil {
+		return nil, err
+	}
+	return &ProcessMemory{meminfoPath: "/proc/meminfo", location: location}, nil
+}
+
+// Room 取宿主可用内存与 cgroup 各层余量中最小的一个，页缓存的扣除方式与资源保护相同。
+func (m *ProcessMemory) Room() (MemoryRoom, error) {
+	host, err := readHostMemoryAvailable(m.meminfoPath)
+	if err != nil {
+		return MemoryRoom{}, err
+	}
+	if m.location == nil {
+		return MemoryRoom{Available: host}, nil
+	}
+	room, limited, err := readCgroupMemoryRoom(*m.location)
+	if err != nil {
+		return MemoryRoom{}, err
+	}
+	if !limited || host < room.Available {
+		return MemoryRoom{Available: host}, nil
+	}
+	room.Limit, _, err = readCgroupLevelLimit(m.location.version, room.Cgroup)
+	return room, err
 }
 
 // readCgroupMemoryLimit 返回 cgroup 链路上最小的有限内存上限，没有上限时为 0。
@@ -348,25 +406,25 @@ func readCgroupLevelMemory(version int, path string) (uint64, bool, error) {
 		if err != nil {
 			return 0, false, err
 		}
-		inactive := readMemoryStatValue(filepath.Join(path, "memory.stat"), "inactive_file")
-		return availableFromLimit(maximum, current, inactive), true, nil
+		return availableFromLimit(maximum, current, readFileCache(path, "")), true, nil
 	}
 
 	current, err := readUintFile(filepath.Join(path, "memory.usage_in_bytes"))
 	if err != nil {
 		return 0, false, err
 	}
-	inactive := readMemoryStatValue(filepath.Join(path, "memory.stat"), "total_inactive_file")
-	if inactive == 0 {
-		inactive = readMemoryStatValue(filepath.Join(path, "memory.stat"), "inactive_file")
+	// total_ 前缀的统计含下级 cgroup，与 usage 的口径一致。
+	cache := readFileCache(path, "total_")
+	if cache == 0 {
+		cache = readFileCache(path, "")
 	}
-	return availableFromLimit(maximum, current, inactive), true, nil
+	return availableFromLimit(maximum, current, cache), true, nil
 }
 
-func availableFromLimit(limit, usage, inactiveFile uint64) uint64 {
+func availableFromLimit(limit, usage, fileCache uint64) uint64 {
 	workingSet := usage
-	if inactiveFile < workingSet {
-		workingSet -= inactiveFile
+	if fileCache < workingSet {
+		workingSet -= fileCache
 	} else {
 		workingSet = 0
 	}
@@ -376,22 +434,26 @@ func availableFromLimit(limit, usage, inactiveFile uint64) uint64 {
 	return limit - workingSet
 }
 
-func readMemoryStatValue(path, key string) uint64 {
-	file, err := os.Open(path)
+// readFileCache 返回一层 cgroup 的文件页缓存。碰到内存上限时内核会先回收它们，所以 inactive_file 与 active_file 都算
+// 可用，与内核估算 MemAvailable 的口径一致；只算 inactive_file 时，反复读过的文件会被当成已占用，内存充足也会拒绝采集。
+// 两项从同一次读取里取，页面在两个链表之间移动时不会重复计入。
+func readFileCache(path, prefix string) uint64 {
+	file, err := os.Open(filepath.Join(path, "memory.stat"))
 	if err != nil {
 		return 0
 	}
 	defer file.Close()
+	var cache uint64
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) != 2 || fields[0] != key {
+		if len(fields) != 2 || (fields[0] != prefix+"inactive_file" && fields[0] != prefix+"active_file") {
 			continue
 		}
 		value, _ := strconv.ParseUint(fields[1], 10, 64)
-		return value
+		cache = SaturatingAdd(cache, value)
 	}
-	return 0
+	return cache
 }
 
 func readUintFile(path string) (uint64, error) {

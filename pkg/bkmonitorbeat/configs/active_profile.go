@@ -24,14 +24,20 @@ import (
 const (
 	ConfigTypeActiveProfile = define.ModuleActiveProfile
 
-	// 一期接受 perf / native_cpu 与 golang / go_cpu、go_heap。Java 采集方式协议已
-	// 定义，实现待后续阶段补齐。
+	// 接受 perf / native_cpu、golang / go_cpu、go_heap、java / java_cpu、java_allocation 与
+	// python / python_cpu、python_wall。
 	ActiveProfileMethodPerf   = "perf"
 	ActiveProfileMethodGolang = "golang"
+	ActiveProfileMethodJava   = "java"
+	ActiveProfileMethodPython = "python"
 
-	ActiveProfileTypeNativeCPU = "native_cpu"
-	ActiveProfileTypeGoCPU     = "go_cpu"
-	ActiveProfileTypeGoHeap    = "go_heap"
+	ActiveProfileTypeNativeCPU      = "native_cpu"
+	ActiveProfileTypeGoCPU          = "go_cpu"
+	ActiveProfileTypeGoHeap         = "go_heap"
+	ActiveProfileTypeJavaCPU        = "java_cpu"
+	ActiveProfileTypeJavaAllocation = "java_allocation"
+	ActiveProfileTypePythonCPU      = "python_cpu"
+	ActiveProfileTypePythonWall     = "python_wall"
 
 	ActiveProfileScheduleImmediate = "immediate"
 	ActiveProfileScheduleOnceAt    = "once_at"
@@ -135,7 +141,8 @@ func (s *ActiveProfileProcessSelector) TargetPIDs() []int32 {
 
 // ActiveProfileCollectorConfig 只描述采集器自身参数，不含目标、进程选择、调度与资源保护。
 // 协议按 collection_method + collection_type 选择字段子集：perf 使用 duration_sec、
-// frequency_hz 与 stack_unwind；golang 使用 ip_address、port，go_cpu 再加 duration_sec。
+// frequency_hz 与 stack_unwind；golang 使用 ip_address、port，go_cpu 再加 duration_sec；
+// java 与 python 只使用 duration_sec。
 type ActiveProfileCollectorConfig struct {
 	DurationSec int    `config:"duration_sec" json:"duration_sec"`
 	FrequencyHz int    `config:"frequency_hz" json:"frequency_hz"`
@@ -195,7 +202,7 @@ type ActiveProfileTaskConfig struct {
 	// 不需要填。保留覆盖能力是因为 perf 并不总在 PATH 里：Debian/Ubuntu 的
 	// /usr/bin/perf 是个按内核版本分发的 wrapper，缺对应 linux-tools 包时会直接失败，
 	// 真正可用的二进制在 /usr/lib/linux-tools/<uname -r>/perf 这类带版本的路径下；
-	// 也有镜像把它放在 /usr/libexec/perf。Golang 采集不使用该字段。
+	// 也有镜像把它放在 /usr/libexec/perf。Golang、Java 与 Python 采集不使用该字段。
 	PerfPath            string `config:"perf_path"`
 	KeepArtifacts       bool   `config:"keep_artifacts"`
 	InlineSymbolization string `config:"inline_symbolization"`
@@ -356,6 +363,10 @@ func (c *ActiveProfileTaskConfig) cleanCollection() error {
 	case c.CollectionMethod == ActiveProfileMethodPerf && c.CollectionType == ActiveProfileTypeNativeCPU:
 	case c.CollectionMethod == ActiveProfileMethodGolang &&
 		(c.CollectionType == ActiveProfileTypeGoCPU || c.CollectionType == ActiveProfileTypeGoHeap):
+	case c.CollectionMethod == ActiveProfileMethodJava &&
+		(c.CollectionType == ActiveProfileTypeJavaCPU || c.CollectionType == ActiveProfileTypeJavaAllocation):
+	case c.CollectionMethod == ActiveProfileMethodPython &&
+		(c.CollectionType == ActiveProfileTypePythonCPU || c.CollectionType == ActiveProfileTypePythonWall):
 	default:
 		return fmt.Errorf(
 			"active_profile collection_method=%q collection_type=%q: %w",
@@ -370,6 +381,16 @@ func (c *ActiveProfileTaskConfig) cleanCollection() error {
 // IsGolang 表示本次采集读取目标进程的 net/http/pprof endpoint，而不是拉起 perf。
 func (c *ActiveProfileTaskConfig) IsGolang() bool {
 	return c.CollectionMethod == ActiveProfileMethodGolang
+}
+
+// IsJava 表示本次采集 attach 目标 JVM，由内嵌的 async-profiler 录制 JFR。
+func (c *ActiveProfileTaskConfig) IsJava() bool {
+	return c.CollectionMethod == ActiveProfileMethodJava
+}
+
+// IsPython 表示本次采集由内嵌的 py-spy 从进程外读取目标 Python 解释器的调用栈。
+func (c *ActiveProfileTaskConfig) IsPython() bool {
+	return c.CollectionMethod == ActiveProfileMethodPython
 }
 
 // cleanTaskID 校验 task_id。这组约束必须与取消入口的 cliCancelRequest.executionKey
@@ -396,7 +417,26 @@ func (c *ActiveProfileTaskConfig) cleanCollectorConfig() error {
 	if c.IsGolang() {
 		return c.cleanGolangCollectorConfig()
 	}
+	if c.IsJava() || c.IsPython() {
+		return c.cleanDurationOnlyCollectorConfig()
+	}
 	return c.cleanPerfCollectorConfig()
+}
+
+// cleanDurationOnlyCollectorConfig 校验 Java 与 Python 的采集参数，协议只有 duration_sec，
+// 采样频率由采集端固定。frequency_hz 与 stack_unwind 属于 perf，构造函数按 perf 预置了默认值，
+// 这里清零，做法与 golang 相同。
+func (c *ActiveProfileTaskConfig) cleanDurationOnlyCollectorConfig() error {
+	collector := &c.CollectorConfig
+	collector.FrequencyHz = 0
+	collector.StackUnwind = ""
+	if collector.DurationSec <= 0 {
+		collector.DurationSec = ActiveProfileDefaultDurationSec
+	}
+	if collector.DurationSec > ActiveProfileMaxDurationSec {
+		return fmt.Errorf("collector_config.duration_sec must not exceed %d", ActiveProfileMaxDurationSec)
+	}
+	return nil
 }
 
 // cleanGolangCollectorConfig 校验 pprof endpoint 参数。frequency_hz 与 stack_unwind
@@ -490,6 +530,11 @@ func (c *ActiveProfileTaskConfig) cleanProcessSelector() error {
 	}
 	if err := c.ProcessSelector.Clean(); err != nil {
 		return err
+	}
+	// system 是 perf 的本地调试能力；Java 与 Python 逐个进程采集，没有整机采集的语义。
+	if (c.IsJava() || c.IsPython()) && c.ProcessSelector.Type == ActiveProfileSelectorSystem {
+		return fmt.Errorf("process_selector.type %q is not supported when collection_method=%s",
+			ActiveProfileSelectorSystem, c.CollectionMethod)
 	}
 	c.ProcessSelector.bindHost(c.BKHostID)
 	return nil

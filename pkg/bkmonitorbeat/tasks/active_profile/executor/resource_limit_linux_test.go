@@ -73,14 +73,14 @@ func TestPreferChildOOMKill(t *testing.T) {
 		want string
 	}{
 		{name: "switch on", ctx: context.Background(), want: "1000"},
-		{name: "switch off", ctx: withOutsideResourceLimit(context.Background()), want: inherited},
+		{name: "switch off", ctx: WithOutsideResourceLimit(context.Background()), want: inherited},
 	}
 	for _, c := range cases {
 		cmd := exec.Command("sleep", "30")
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		preferChildOOMKill(c.ctx, cmd.Process.Pid)
+		PreferChildOOMKill(c.ctx, cmd.Process.Pid)
 		got := readOOMScoreAdj(t, cmd.Process.Pid)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()

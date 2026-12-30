@@ -54,6 +54,19 @@ func newTestTaskConfig(t *testing.T) *configs.ActiveProfileTaskConfig {
 	return conf
 }
 
+// newTestJavaTaskConfig 构造一个已通过校验的 Java 采集配置，进程选择器沿用 PID 模式。
+func newTestJavaTaskConfig(t *testing.T, collectionType string) *configs.ActiveProfileTaskConfig {
+	t.Helper()
+	conf := newTestTaskConfig(t)
+	conf.CollectionMethod = configs.ActiveProfileMethodJava
+	conf.CollectionType = collectionType
+	conf.Name = "java-" + collectionType + "-demo"
+	if err := conf.Clean(); err != nil {
+		t.Fatal(err)
+	}
+	return conf
+}
+
 // newTestGoTaskConfig 构造一个已通过校验的 Golang 采集配置。Go 不使用
 // process_selector，目标由 pprof endpoint 的 IP 与端口决定。
 func newTestGoTaskConfig(t *testing.T, collectionType string) *configs.ActiveProfileTaskConfig {

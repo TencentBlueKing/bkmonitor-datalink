@@ -10,50 +10,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/configs"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/bkmonitorbeat/tasks/active_profile/executor/internal/executortest"
 )
-
-type fakeResourceProbe struct {
-	mu              sync.Mutex
-	memoryAvailable uint64
-	memoryLimit     uint64
-	diskUsage       uint64
-	memoryErr       error
-	diskErr         error
-	memoryCalls     int
-	diskCalls       int
-}
-
-func (p *fakeResourceProbe) MemoryAvailableBytes() (uint64, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.memoryCalls++
-	return p.memoryAvailable, p.memoryErr
-}
-
-func (p *fakeResourceProbe) MemoryLimitBytes() uint64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.memoryLimit
-}
-
-func (p *fakeResourceProbe) DirectoryUsageBytes(string) (uint64, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.diskCalls++
-	return p.diskUsage, p.diskErr
-}
-
-func (p *fakeResourceProbe) set(memoryAvailable, diskUsage uint64) {
-	p.mu.Lock()
-	p.memoryAvailable = memoryAvailable
-	p.diskUsage = diskUsage
-	p.mu.Unlock()
-}
 
 func testGuardPolicy(t *testing.T) ResourceGuardPolicy {
 	t.Helper()
@@ -65,8 +27,8 @@ func testGuardPolicy(t *testing.T) ResourceGuardPolicy {
 }
 
 func TestResourceGuardDisabledDoesNotProbe(t *testing.T) {
-	probe := &fakeResourceProbe{}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 
 	unregister, err := guard.Register("disabled", time.Now(), ResourceGuardPolicy{}, func(error) {})
@@ -74,8 +36,8 @@ func TestResourceGuardDisabledDoesNotProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	unregister()
-	if probe.memoryCalls != 0 || probe.diskCalls != 0 {
-		t.Fatalf("disabled guard probed resources: memory=%d disk=%d", probe.memoryCalls, probe.diskCalls)
+	if probe.MemoryCalls != 0 || probe.DiskCalls != 0 {
+		t.Fatalf("disabled guard probed resources: memory=%d disk=%d", probe.MemoryCalls, probe.DiskCalls)
 	}
 }
 
@@ -83,8 +45,8 @@ func TestResourceGuardDisabledDoesNotProbe(t *testing.T) {
 // 另一项不参与判断，也不会因为对方缺省而整体失效。
 func TestResourceGuardThresholdsAreIndependent(t *testing.T) {
 	t.Run("only disk quota", func(t *testing.T) {
-		probe := &fakeResourceProbe{memoryAvailable: 1, diskUsage: 0}
-		guard := newResourceGuard(probe, time.Hour)
+		probe := &executortest.FakeResourceProbe{MemoryAvailable: 1, DiskUsage: 0}
+		guard := NewResourceGuardWithProbe(probe, time.Hour)
 		defer guard.Close()
 		unregister, err := guard.Register("disk-only", time.Now(), ResourceGuardPolicy{
 			RunDir:            t.TempDir(),
@@ -94,14 +56,14 @@ func TestResourceGuardThresholdsAreIndependent(t *testing.T) {
 			t.Fatalf("disk-only admission must not read host memory: %v", err)
 		}
 		defer unregister()
-		if probe.memoryCalls != 0 {
-			t.Fatalf("disk-only policy read host memory %d times", probe.memoryCalls)
+		if probe.MemoryCalls != 0 {
+			t.Fatalf("disk-only policy read host memory %d times", probe.MemoryCalls)
 		}
 	})
 
 	t.Run("only memory watermark", func(t *testing.T) {
-		probe := &fakeResourceProbe{memoryAvailable: 4096, diskUsage: 1 << 30}
-		guard := newResourceGuard(probe, time.Hour)
+		probe := &executortest.FakeResourceProbe{MemoryAvailable: 4096, DiskUsage: 1 << 30}
+		guard := NewResourceGuardWithProbe(probe, time.Hour)
 		defer guard.Close()
 		ctx, cancel := context.WithCancelCause(context.Background())
 		defer cancel(nil)
@@ -123,8 +85,8 @@ func TestResourceGuardThresholdsAreIndependent(t *testing.T) {
 }
 
 func TestResourceGuardAdmissionRejectsEqualLowWatermark(t *testing.T) {
-	probe := &fakeResourceProbe{memoryAvailable: 512}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 512}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 
 	policy := testGuardPolicy(t)
@@ -139,8 +101,8 @@ func TestResourceGuardAdmissionRejectsEqualLowWatermark(t *testing.T) {
 // TestResourceGuardCancelsOnDiskQuota 覆盖新的磁盘语义：限制的是本次采集临时文件
 // 的占用，而不是宿主剩余空间。
 func TestResourceGuardCancelsOnDiskQuota(t *testing.T) {
-	probe := &fakeResourceProbe{memoryAvailable: 1 << 30, diskUsage: 0}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1 << 30, DiskUsage: 0}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -157,14 +119,14 @@ func TestResourceGuardCancelsOnDiskQuota(t *testing.T) {
 	default:
 	}
 
-	probe.set(1<<30, 4096)
+	probe.Set(1<<30, 4096)
 	guard.checkRunning()
 	assertGuardCause(t, ctx, resourceDisk, guardKindQuota)
 }
 
 func TestResourceGuardCancelsNewestRunThenRechecks(t *testing.T) {
-	probe := &fakeResourceProbe{memoryAvailable: 4096}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 4096}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	policy := testGuardPolicy(t)
 
@@ -183,7 +145,7 @@ func TestResourceGuardCancelsNewestRunThenRechecks(t *testing.T) {
 	}
 	defer unregisterNew()
 
-	probe.set(512, 0)
+	probe.Set(512, 0)
 	guard.checkRunning()
 	assertGuardCause(t, newCtx, resourceMemory, guardKindPressure)
 	select {
@@ -197,8 +159,8 @@ func TestResourceGuardCancelsNewestRunThenRechecks(t *testing.T) {
 }
 
 func TestResourceGuardUnregisterPreventsCancellation(t *testing.T) {
-	probe := &fakeResourceProbe{memoryAvailable: 4096}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 4096}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -208,7 +170,7 @@ func TestResourceGuardUnregisterPreventsCancellation(t *testing.T) {
 	}
 	unregister()
 	unregister()
-	probe.set(512, 1<<30)
+	probe.Set(512, 1<<30)
 	guard.checkRunning()
 	select {
 	case <-ctx.Done():
@@ -219,8 +181,8 @@ func TestResourceGuardUnregisterPreventsCancellation(t *testing.T) {
 
 func TestResourceGuardCancelAndUnregisterAreAtomic(t *testing.T) {
 	for i := 0; i < 100; i++ {
-		probe := &fakeResourceProbe{memoryAvailable: 4096}
-		guard := newResourceGuard(probe, time.Hour)
+		probe := &executortest.FakeResourceProbe{MemoryAvailable: 4096}
+		guard := NewResourceGuardWithProbe(probe, time.Hour)
 		ctx, cancel := context.WithCancelCause(context.Background())
 		unregister, err := guard.Register("race", time.Now(), testGuardPolicy(t), cancel)
 		if err != nil {
@@ -291,7 +253,7 @@ func assertGuardCause(t *testing.T, ctx context.Context, resource, kind string) 
 	t.Helper()
 	select {
 	case <-ctx.Done():
-		guardErr := resourceGuardError(context.Cause(ctx))
+		guardErr := AsResourceGuardError(context.Cause(ctx))
 		if guardErr == nil || guardErr.Resource != resource || guardErr.Kind != kind {
 			t.Fatalf("context cause = %#v, want %s/%s", context.Cause(ctx), resource, kind)
 		}
@@ -318,7 +280,7 @@ func TestResourceGuardErrorMatchesLimitKind(t *testing.T) {
 
 // 开关打开时内存低水位不低于 Beat 的保留余量 max(64MB, 上限的 20%)，min_mem_level 更高时以它为准。
 func TestResourceGuardProtectBeatRaisesWatermark(t *testing.T) {
-	const mb = bytesPerMB
+	const mb = BytesPerMB
 	tests := []struct {
 		name       string
 		limit      uint64
@@ -332,8 +294,8 @@ func TestResourceGuardProtectBeatRaisesWatermark(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			probe := &fakeResourceProbe{memoryAvailable: 4096 * mb, memoryLimit: test.limit}
-			guard := newResourceGuard(probe, time.Hour)
+			probe := &executortest.FakeResourceProbe{MemoryAvailable: 4096 * mb, MemoryLimit: test.limit}
+			guard := NewResourceGuardWithProbe(probe, time.Hour)
 			defer guard.Close()
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
@@ -346,12 +308,12 @@ func TestResourceGuardProtectBeatRaisesWatermark(t *testing.T) {
 			}
 			defer unregister()
 
-			probe.set(test.want+1, 0)
+			probe.Set(test.want+1, 0)
 			guard.checkRunning()
 			if ctx.Err() != nil {
 				t.Fatalf("run above the watermark was cancelled: %v", context.Cause(ctx))
 			}
-			probe.set(test.want, 0)
+			probe.Set(test.want, 0)
 			guard.checkRunning()
 			assertGuardCause(t, ctx, resourceMemory, guardKindPressure)
 		})
@@ -359,10 +321,10 @@ func TestResourceGuardProtectBeatRaisesWatermark(t *testing.T) {
 }
 
 func TestResourceGuardAdmissionRequiresStartHeadroom(t *testing.T) {
-	const mb = bytesPerMB
+	const mb = BytesPerMB
 	policy := ResourceGuardPolicy{ProtectBeat: true, StartHeadroomBytes: perfStartHeadroomBytes}
-	probe := &fakeResourceProbe{memoryAvailable: 64*mb + perfStartHeadroomBytes}
-	guard := newResourceGuard(probe, time.Hour)
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 64*mb + perfStartHeadroomBytes}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 
 	_, err := guard.Register("tight", time.Now(), policy, func(error) {})
@@ -372,7 +334,7 @@ func TestResourceGuardAdmissionRequiresStartHeadroom(t *testing.T) {
 		t.Fatalf("Register() error = %#v, want a pressure error at reserve + start headroom", err)
 	}
 
-	probe.set(64*mb+perfStartHeadroomBytes+1, 0)
+	probe.Set(64*mb+perfStartHeadroomBytes+1, 0)
 	unregister, err := guard.Register("enough", time.Now(), policy, func(error) {})
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
@@ -382,9 +344,9 @@ func TestResourceGuardAdmissionRequiresStartHeadroom(t *testing.T) {
 
 // checkMemory 与定时复查走同一条取消路径：触发时取消本次执行并返回同一个原因。
 func TestResourceGuardCheckMemoryCancelsRun(t *testing.T) {
-	const mb = bytesPerMB
-	probe := &fakeResourceProbe{memoryAvailable: 1024 * mb}
-	guard := newResourceGuard(probe, time.Hour)
+	const mb = BytesPerMB
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1024 * mb}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -394,25 +356,25 @@ func TestResourceGuardCheckMemoryCancelsRun(t *testing.T) {
 	}
 	defer unregister()
 
-	if err := guard.checkMemory("convert"); err != nil {
+	if err := guard.CheckMemory("convert"); err != nil {
 		t.Fatalf("checkMemory() error = %v", err)
 	}
-	probe.set(64*mb, 0)
-	err = guard.checkMemory("convert")
+	probe.Set(64*mb, 0)
+	err = guard.CheckMemory("convert")
 	if !errors.Is(err, ErrMemoryLimit) {
 		t.Fatalf("checkMemory() error = %v, want ErrMemoryLimit", err)
 	}
 	assertGuardCause(t, ctx, resourceMemory, guardKindPressure)
-	if err := guard.checkMemory("unregistered"); err != nil {
+	if err := guard.CheckMemory("unregistered"); err != nil {
 		t.Fatalf("checkMemory() on an unregistered run = %v", err)
 	}
 }
 
 // 进程内并发的一次性分配按账本累计：前一份占住的估算没有释放时，后一份按剩余部分判断。
 func TestResourceGuardReserveMemoryAccountsConcurrentRuns(t *testing.T) {
-	const mb = bytesPerMB
-	probe := &fakeResourceProbe{memoryAvailable: 1000 * mb}
-	guard := newResourceGuard(probe, time.Hour)
+	const mb = BytesPerMB
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1000 * mb}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
 	defer guard.Close()
 	for _, id := range []string{"first", "second"} {
 		unregister, err := guard.Register(id, time.Now(), ResourceGuardPolicy{ProtectBeat: true}, func(error) {})
@@ -422,20 +384,20 @@ func TestResourceGuardReserveMemoryAccountsConcurrentRuns(t *testing.T) {
 		defer unregister()
 	}
 
-	releaseFirst, err := guard.reserveMemory("first", 500*mb)
+	releaseFirst, err := guard.ReserveMemory("first", 500*mb)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if headroom, protected, err := guard.memoryHeadroom("second"); err != nil || !protected ||
+	if headroom, protected, err := guard.MemoryHeadroom("second"); err != nil || !protected ||
 		headroom != 1000*mb-64*mb-500*mb {
 		t.Fatalf("memoryHeadroom() = %d, %t, %v", headroom, protected, err)
 	}
-	if _, err := guard.reserveMemory("second", 500*mb); !errors.Is(err, ErrMemoryLimit) {
+	if _, err := guard.ReserveMemory("second", 500*mb); !errors.Is(err, ErrMemoryLimit) {
 		t.Fatalf("reserveMemory() error = %v, want ErrMemoryLimit while the first estimate is held", err)
 	}
 	releaseFirst()
 	releaseFirst()
-	releaseSecond, err := guard.reserveMemory("second", 500*mb)
+	releaseSecond, err := guard.ReserveMemory("second", 500*mb)
 	if err != nil {
 		t.Fatalf("reserveMemory() after release error = %v", err)
 	}
@@ -448,16 +410,75 @@ func TestResourceGuardReserveMemoryAccountsConcurrentRuns(t *testing.T) {
 func TestResourceGuardPolicyFromConfigProtectsBeat(t *testing.T) {
 	conf := configs.NewActiveProfileTaskConfig()
 	conf.CollectionMethod = configs.ActiveProfileMethodPerf
-	if policy := resourceGuardPolicyFromConfig(conf, "/run"); policy.enabled() {
+	if policy := ResourceGuardPolicyFromConfig(conf, "/run"); policy.Enabled() {
 		t.Fatalf("switch off must disable the guard: %+v", policy)
 	}
 	conf.ResourceGuardConfig.AutoStopOnResourcePressure = true
-	policy := resourceGuardPolicyFromConfig(conf, "/run")
-	if !policy.ProtectBeat || !policy.memoryEnabled() || policy.StartHeadroomBytes != perfStartHeadroomBytes {
+	policy := ResourceGuardPolicyFromConfig(conf, "/run")
+	if !policy.ProtectBeat || !policy.MemoryEnabled() || policy.StartHeadroomBytes != perfStartHeadroomBytes {
 		t.Fatalf("perf policy = %+v", policy)
 	}
 	conf.CollectionMethod = configs.ActiveProfileMethodGolang
-	if policy := resourceGuardPolicyFromConfig(conf, "/run"); policy.StartHeadroomBytes != goStartHeadroomBytes {
+	if policy := ResourceGuardPolicyFromConfig(conf, "/run"); policy.StartHeadroomBytes != goStartHeadroomBytes {
 		t.Fatalf("golang policy = %+v", policy)
+	}
+	conf.CollectionMethod = configs.ActiveProfileMethodJava
+	if policy := ResourceGuardPolicyFromConfig(conf, "/run"); policy.StartHeadroomBytes != javaStartHeadroomBytes {
+		t.Fatalf("java policy = %+v", policy)
+	}
+}
+
+// CheckAdmission 与 Register 的准入判据相同，但不登记执行；未开启内存保护时不读内存。
+func TestResourceGuardCheckAdmissionWithoutRegistering(t *testing.T) {
+	const mb = BytesPerMB
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 64*mb + 8*mb}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
+	defer guard.Close()
+
+	if err := guard.CheckAdmission(ResourceGuardPolicy{}); err != nil || probe.MemoryCalls != 0 {
+		t.Fatalf("CheckAdmission() of a disabled policy = %v after %d probes", err, probe.MemoryCalls)
+	}
+	policy := ResourceGuardPolicy{ProtectBeat: true, StartHeadroomBytes: 8 * mb}
+	if err := guard.CheckAdmission(policy); !errors.Is(err, ErrMemoryLimit) {
+		t.Fatalf("CheckAdmission() = %v, want memory_limit at reserve + headroom", err)
+	}
+	probe.Set(64*mb+8*mb+1, 0)
+	if err := guard.CheckAdmission(policy); err != nil {
+		t.Fatalf("CheckAdmission() = %v", err)
+	}
+	if len(guard.runs) != 0 {
+		t.Fatalf("CheckAdmission() registered %d runs", len(guard.runs))
+	}
+}
+
+// 子进程写盘前按剩余配额限住文件大小；触达时与定时复查一样以磁盘配额取消执行。
+func TestResourceGuardDiskQuotaRemainingAndStop(t *testing.T) {
+	probe := &executortest.FakeResourceProbe{MemoryAvailable: 1 << 40, DiskUsage: 1000}
+	guard := NewResourceGuardWithProbe(probe, time.Hour)
+	defer guard.Close()
+
+	if _, limited, err := guard.DiskQuotaRemaining("unknown"); limited || err != nil {
+		t.Fatalf("DiskQuotaRemaining() of an unregistered run = %t, %v", limited, err)
+	}
+	if err := guard.StopOnDiskQuota("unknown"); err != nil {
+		t.Fatalf("StopOnDiskQuota() of an unregistered run = %v", err)
+	}
+
+	var cause error
+	policy := testGuardPolicy(t)
+	unregister, err := guard.Register(policy.RunDir, time.Now(), policy, func(err error) { cause = err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregister()
+	if remaining, limited, err := guard.DiskQuotaRemaining(policy.RunDir); remaining != 3096 || !limited || err != nil {
+		t.Fatalf("DiskQuotaRemaining() = %d, %t, %v; want 3096 bytes left", remaining, limited, err)
+	}
+	probe.Set(1<<40, 5000)
+	if remaining, limited, err := guard.DiskQuotaRemaining(policy.RunDir); remaining != 0 || !limited || err != nil {
+		t.Fatalf("DiskQuotaRemaining() over quota = %d, %t, %v; want nothing left", remaining, limited, err)
+	}
+	if err := guard.StopOnDiskQuota(policy.RunDir); !errors.Is(err, ErrDiskLimit) || !errors.Is(cause, ErrDiskLimit) {
+		t.Fatalf("StopOnDiskQuota() = %v, cancel cause = %v; want disk_limit for both", err, cause)
 	}
 }

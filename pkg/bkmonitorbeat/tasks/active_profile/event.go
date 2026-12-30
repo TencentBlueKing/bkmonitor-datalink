@@ -45,6 +45,8 @@ const (
 	ErrorTypeEmptyProfile       = "empty_profile"
 	ErrorTypePerfUnavailable    = "perf_unavailable"
 	ErrorTypeGoEndpointFailed   = "go_endpoint_failed"
+	ErrorTypeJavaAttachFailed   = "java_attach_failed"
+	ErrorTypePythonAttachFailed = "python_attach_failed"
 	ErrorTypeMemoryLimit        = "memory_limit"
 	ErrorTypeDiskLimit          = "disk_limit"
 	ErrorTypeReportFailed       = "report_failed"
@@ -66,6 +68,9 @@ const (
 type ProcessResult struct {
 	PID         int32  `json:"pid"`
 	ProcessName string `json:"process_name"`
+	// starttime 只用于 Python 采集：选中时读到的进程身份，执行器启动 py-spy 前据此复核 PID
+	// 是否被复用，不进入 Event。
+	starttime string
 }
 
 // ExecutionOutcome 是一次主机执行收敛后的终态事实，同时供 finished Event 与终态
@@ -416,6 +421,8 @@ func newCollectorContent(conf *configs.ActiveProfileTaskConfig) collectorContent
 			FrequencyHz: collector.FrequencyHz,
 			StackUnwind: collector.StackUnwind,
 		}
+	case configs.ActiveProfileMethodJava, configs.ActiveProfileMethodPython:
+		return collectorContent{DurationSec: collector.DurationSec}
 	default:
 		// 本 Beat 不认识的采集方式不知道其参数 Schema，不能用 perf 字段冒充。
 		return collectorContent{}

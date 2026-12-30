@@ -84,16 +84,6 @@ func GetQueryFlags(ctx context.Context) EffectiveQueryFlags {
 	return defaultQueryFlags()
 }
 
-// WithoutVMDirectQuery 保留请求已固定的其他选项，供依赖 BKBase 覆盖信息的查询使用。
-func WithoutVMDirectQuery(ctx context.Context) context.Context {
-	flags := GetQueryFlags(ctx)
-	if !flags.VMDirectQuery {
-		return ctx
-	}
-	flags.VMDirectQuery = false
-	return context.WithValue(ctx, queryFlagsContextKey{}, flags)
-}
-
 // SelectDorisQueryBackend 只依据偏好和目标配置选路，不因执行失败切换后端。
 func SelectDorisQueryBackend(flags EffectiveQueryFlags, hasPhysicalTable, hasBKBaseTable bool) (string, error) {
 	if hasPhysicalTable && (flags.DorisDirectQuery || !hasBKBaseTable) {

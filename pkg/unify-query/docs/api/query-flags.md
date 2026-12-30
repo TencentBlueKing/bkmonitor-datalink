@@ -26,7 +26,11 @@ query:
 
 灰度前将 unify-query 的 `VM_HISTORY_START_THRESHOLD` 与 BKBase QueryEngine 的实际部署值对齐。单位为秒，未设置或无法解析为有符号 64 位整数时使用 86400。QueryEngine Helm 默认通过 `vmHistoryStartThreshold` 注入 7200，使用该值时，恰好 7200 秒仍按常规或策略入口查询，7201 秒才切换至历史入口。
 
-直查沿用监控侧的数据访问范围与 RT 过滤条件，保留 VM 原生 `isPartial`。VM 不提供 BKBase 的逐 RT 错误和存储集群覆盖列表，覆盖未知时不会标记为缺失。依赖这些诊断的 v1beta3 TimeGraph 关系与拓扑查询（含范围查询和代理入口）仍走 BKBase。其他请求需要逐 RT 诊断时请省略直查标记。
+v1beta3 TimeGraph 关系和拓扑查询（含瞬时、范围及代理入口）沿用上述双开关。监控侧控制访问权限，直查保留 RT 过滤条件和 VM 原生 `isPartial`。VM 不提供 BKBase 的逐 RT 错误，需要该诊断时请省略直查标记。
+
+Metadata 可在同租户的 storage 快照中提供 `vm_query.coverage_by_host`，例如 `{"read.example.com":["s1","s2"],"history.example.com":["s1"]}`。同租户同域的存储列表由 Metadata 合并。直查仅按本次选中的 host 精确读取本地列表。如果请求涉及 s1 和 s2，选中 history.example.com 时会记录 `vm_storage_coverage_mismatch:s2`，TimeGraph 将其计入 partial，普通查询的 partial 仍取决于 VM 原生结果。
+
+旧快照缺少覆盖字段、同步获取失败未提供列表、覆盖字段解析失败、host 未命中或列表为空时，按覆盖未知处理，不报告缺失。覆盖信息仅用于诊断，不额外访问远端，不改变选路，也不触发 BKBase 回退。旧快照若连 `vm_query` 都没有，仍按原逻辑走 BKBase。
 
 缺失路由、入口或不能展开为限定 RT 的选择器时，记录 vm-fallback 并走 BKBase。原生 VM 请求发出后直接返回结果或错误。
 

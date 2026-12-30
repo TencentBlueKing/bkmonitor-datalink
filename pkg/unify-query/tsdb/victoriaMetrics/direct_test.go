@@ -227,3 +227,69 @@ func TestVMDirectComparison(t *testing.T) {
 	require.True(t, partial)
 	require.EqualValues(t, 8, gateway.Load())
 }
+
+func TestVMDirectCoverageByHost(t *testing.T) {
+	t.Setenv("VM_HISTORY_START_THRESHOLD", "7200")
+	original := viper.GetBool(metadata.VMDirectQueryConfigPath)
+	t.Cleanup(func() { viper.Set(metadata.VMDirectQueryConfigPath, original) })
+	viper.Set(metadata.VMDirectQueryConfigPath, true)
+	var calls atomic.Int32
+	var nativePartial atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		resultType := "vector"
+		if strings.HasSuffix(r.URL.Path, "/query_range") {
+			resultType = "matrix"
+		}
+		fmt.Fprintf(w, `{"status":"success","isPartial":%t,"data":{"resultType":%q,"result":[]}}`, nativePartial.Load(), resultType)
+	}))
+	defer server.Close()
+	old := directClient.Transport
+	directClient.Transport = server.Client().Transport
+	t.Cleanup(func() { directClient.Transport = old })
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	i := &Instance{useNativeOr: true, timeout: time.Second}
+	enabled := true
+	for _, tc := range []struct {
+		name, coverage   string
+		partial, missing bool
+	}{
+		{"complete", `{"127.0.0.1":["x","y"]}`, false, false},
+		{"missing", `{"127.0.0.1":["y"]}`, false, true},
+		{"partial-and-missing", `{"127.0.0.1":["y"]}`, true, true},
+		{"other-host", `{"unused":["y"]}`, false, false},
+		{"empty", `{"127.0.0.1":[]}`, false, false},
+		{"unknown-partial", `null`, true, false},
+		{"decode-failure", `{"127.0.0.1":["y",42]}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loadVMDirect(t, fmt.Sprintf(`{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"t","storage_name":"x","select_host":"unused","strategy_select_host":"127.0.0.1","history_select_host":"127.0.0.1","select_port":%d,"coverage_by_host":%s}}`, port, tc.coverage),
+				`{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"other","storage_name":"x","coverage_by_host":{"127.0.0.1":["other"]}}}`)
+			nativePartial.Store(tc.partial)
+			q := &metadata.Query{VmRt: "rt", StorageName: "x", VmCondition: `result_table_id="rt",__name__="cpu"`}
+			for _, instant := range []bool{true, false} {
+				ctx := metadata.WithQueryFlags(metadata.InitHashID(context.Background()), metadata.QueryFlags{VMDirectQuery: &enabled})
+				metadata.SetUser(ctx, &metadata.User{TenantID: "t", Key: "strategy:test"})
+				metadata.SetExpand(ctx, q.VMExpand())
+				end := time.Unix(1700000000, 0)
+				var partial bool
+				var err error
+				before := calls.Load()
+				if instant {
+					_, partial, err = i.DirectQueryWithPartial(ctx, "a", end)
+				} else {
+					_, partial, err = i.DirectQueryRange(ctx, "a", end.Add(-time.Minute), end, time.Minute)
+				}
+				require.NoError(t, err)
+				require.Equal(t, before+1, calls.Load())
+				require.Equal(t, tc.partial, partial)
+				require.Nil(t, metadata.GetStatus(ctx))
+				if tc.missing {
+					require.Equal(t, []string{"vm_storage_coverage_mismatch:x"}, metadata.GetStorageCoverageReasons(ctx))
+				} else {
+					require.Empty(t, metadata.GetStorageCoverageReasons(ctx))
+				}
+			}
+		})
+	}
+}

@@ -9,24 +9,14 @@
 
 package api
 
-import (
-	"github.com/gin-gonic/gin"
-
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
-)
+import "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
 
 func RegisterRelation(registerHandler *endpoint.RegisterHandler) {
 	registerHandler.Register("POST", RelationMultiResource, HandlerAPIRelationMultiResource)
 	registerHandler.Register("POST", RelationMultiResourceRange, HandlerAPIRelationMultiResourceRange)
 
-	registerHandler.Register("POST", RelationV1Beta3MultiResource, requireStorageCoverage, HandlerAPIRelationV1Beta3MultiResource)
-	registerHandler.Register("POST", RelationV1Beta3MultiResourceRange, requireStorageCoverage, HandlerAPIRelationV1Beta3MultiResourceRange)
-	registerHandler.Register("POST", RelationV1Beta3Topology, requireStorageCoverage, HandlerAPIRelationV1Beta3Topology)
-	registerHandler.Register("POST", RelationV1Beta3TopologyRange, requireStorageCoverage, HandlerAPIRelationV1Beta3TopologyRange)
-}
-
-// TimeGraph 依赖 BKBase 的存储覆盖信息判定 partial。注册在具体路由上，代理调用也会执行。
-func requireStorageCoverage(c *gin.Context) {
-	c.Request = c.Request.WithContext(metadata.WithoutVMDirectQuery(c.Request.Context()))
+	registerHandler.Register("POST", RelationV1Beta3MultiResource, HandlerAPIRelationV1Beta3MultiResource)
+	registerHandler.Register("POST", RelationV1Beta3MultiResourceRange, HandlerAPIRelationV1Beta3MultiResourceRange)
+	registerHandler.Register("POST", RelationV1Beta3Topology, HandlerAPIRelationV1Beta3Topology)
+	registerHandler.Register("POST", RelationV1Beta3TopologyRange, HandlerAPIRelationV1Beta3TopologyRange)
 }

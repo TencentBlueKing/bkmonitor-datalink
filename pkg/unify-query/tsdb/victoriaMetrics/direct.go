@@ -161,6 +161,7 @@ type directRequest struct {
 	address string
 	form    url.Values
 	storage *redis.Storage
+	cluster *metadata.VmQueryCluster
 }
 
 func prepareDirect(ctx context.Context, sql, tenant, source string) (*directRequest, string) {
@@ -201,7 +202,11 @@ func prepareDirect(ctx context.Context, sql, tenant, source string) (*directRequ
 	}
 	form.Set(key, query)
 	address := "http://" + net.JoinHostPort(host, strconv.Itoa(s.VMQuery.SelectPort)) + "/select/0/prometheus/api/v1/" + path
-	return &directRequest{address, form, s}, ""
+	req := &directRequest{address: address, form: form, storage: s}
+	if covered := s.VMQuery.CoverageByHost[host]; len(covered) > 0 {
+		req.cluster = &metadata.VmQueryCluster{QueryCluster: host, StorageClusterList: covered}
+	}
+	return req, ""
 }
 
 var directClient = http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -255,12 +260,15 @@ func (r *directRequest) execute(ctx context.Context, answer vmAnswer, span *trac
 	switch a := answer.(type) {
 	case *VmResponse:
 		a.Data.List, err = decodeNative[Data](body)
+		a.Data.VmQueryCluster = r.cluster
 		a.Result, a.Code = err == nil, OK
 	case *VmSeriesResponse:
 		a.Data.List, err = decodeNative[[]map[string]string](body)
+		a.Data.VmQueryCluster = r.cluster
 		a.Result, a.Code = err == nil, OK
 	case *VmLableValuesResponse:
 		a.Data.List, err = decodeNative[[]string](body)
+		a.Data.VmQueryCluster = r.cluster
 		a.Result, a.Code = err == nil, OK
 	}
 	return err

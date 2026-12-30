@@ -13,20 +13,24 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/log"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/middleware"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/proxy"
 )
 
 func TestVMDirectTimeGraphRoutes(t *testing.T) {
+	log.InitTestLogger()
 	old := viper.GetBool(metadata.VMDirectQueryConfigPath)
-	viper.Set(metadata.VMDirectQueryConfigPath, true)
 	t.Cleanup(func() { viper.Set(metadata.VMDirectQueryConfigPath, old) })
 	paths := []*string{&RelationMultiResource, &RelationMultiResourceRange, &RelationV1Beta3MultiResource, &RelationV1Beta3MultiResourceRange, &RelationV1Beta3Topology, &RelationV1Beta3TopologyRange}
 	before := make(map[string]int)
@@ -38,24 +42,41 @@ func TestVMDirectTimeGraphRoutes(t *testing.T) {
 		before[*path] = len(existing)
 	}
 	RegisterRelation(endpoint.NewRegisterHandler(context.Background(), gin.New().Group("/")))
-	for i, path := range paths {
+	engine := gin.New()
+	engine.Use(middleware.QueryFlags())
+	engine.POST("/proxy", proxy.HandleProxy)
+	for _, path := range paths {
 		handlers, ok := metadata.GetHandler(*path)
 		require.True(t, ok)
-		engine := gin.New()
-		engine.Use(middleware.QueryFlags())
-		// 与代理共用注册的处理链，仅把末尾的业务处理函数替换为状态观察。
+		// 保留实际注册的中间件，在测试路径上观察直连和代理传给业务处理函数的开关。
 		chain := append([]gin.HandlerFunc{}, handlers[before[*path]:len(handlers)-1]...)
-		engine.POST(*path, append(chain, func(c *gin.Context) {
+		chain = append(chain, func(c *gin.Context) {
 			flags := metadata.GetQueryFlags(metadata.WithQueryMetadata(c.Request.Context()))
-			require.Equal(t, i < 2, flags.VMDirectQuery, *path)
-			require.True(t, flags.DorisDirectQuery)
-			require.True(t, flags.MetricRollupQuery)
-			c.Status(http.StatusNoContent)
-		})...)
-		request := httptest.NewRequest(http.MethodPost, *path, nil)
-		request.Header.Set(metadata.QueryFlagsHeader, `{"vm_direct_query":true,"metric_rollup_query":true,"doris_direct_query":true}`)
-		recorder := httptest.NewRecorder()
-		engine.ServeHTTP(recorder, request)
-		require.Equal(t, http.StatusNoContent, recorder.Code)
+			c.Header("VM-Direct", strconv.FormatBool(flags.VMDirectQuery))
+			c.Header("Doris-Direct", strconv.FormatBool(flags.DorisDirectQuery))
+			c.Header("Metric-Rollup", strconv.FormatBool(flags.MetricRollupQuery))
+		})
+		engine.POST(*path, chain...)
+		proxyPath := "/flags" + *path
+		if _, exists := metadata.GetHandler(proxyPath); !exists {
+			metadata.AddHandler(proxyPath, chain...)
+		}
+		for _, tc := range []struct {
+			enabled bool
+			request string
+			want    string
+		}{{true, "true", "true"}, {true, "false", "false"}, {false, "true", "false"}} {
+			viper.Set(metadata.VMDirectQueryConfigPath, tc.enabled)
+			for _, route := range []string{*path, "/proxy"} {
+				request := httptest.NewRequest(http.MethodPost, route, strings.NewReader(`{"path":"`+proxyPath+`","data":{}}`))
+				request.Header.Set(metadata.QueryFlagsHeader, `{"vm_direct_query":`+tc.request+`,"metric_rollup_query":true,"doris_direct_query":true}`)
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, request)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				require.Equal(t, tc.want, recorder.Header().Get("VM-Direct"), "%s via %s", *path, route)
+				require.Equal(t, "true", recorder.Header().Get("Doris-Direct"))
+				require.Equal(t, "true", recorder.Header().Get("Metric-Rollup"))
+			}
+		}
 	}
 }

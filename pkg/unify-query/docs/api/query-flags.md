@@ -24,6 +24,10 @@ query:
 
 范围、瞬时、series、labels 和 label values 复用已有 RT 与过滤条件。根据租户和集群名读取 Redis storage 的 `vm_query`。显式集群优先，否则优先请求业务，再按业务 ID 字符串升序，同业务或均无业务时使用首个 RT。显式集群使用 select_host，其余优先 common_select_host。策略来源可覆盖为 strategy_select_host，仅当请求带有 start 且距当前时间严格超过历史阈值时，非空的 history_select_host 才覆盖上述选择。一次查询只发送到一个入口。
 
+灰度前请确认 `storage.source` 已设为 `redis`，且目标租户和集群的存储快照包含 `vm_query`。默认的 `consul` 来源不加载该字段，查询会继续走 BKBase。
+
+当前直查通过 HTTP 访问 VM，使用存储配置中的用户名和密码进行 BasicAuth 认证。开启前请确认链路可信，且查询入口接受这组凭据。若入口仅支持 HTTPS，请勿开启直查。
+
 灰度前将 unify-query 的 `VM_HISTORY_START_THRESHOLD` 与 BKBase QueryEngine 的实际部署值对齐。单位为秒，未设置或无法解析为有符号 64 位整数时使用 86400。QueryEngine Helm 默认通过 `vmHistoryStartThreshold` 注入 7200，使用该值时，恰好 7200 秒仍按常规或策略入口查询，7201 秒才切换至历史入口。
 
 v1beta3 TimeGraph 关系和拓扑查询（含瞬时、范围及代理入口）沿用上述双开关。监控侧控制访问权限，直查保留 RT 过滤条件和 VM 原生 `isPartial`。VM 不提供 BKBase 的逐 RT 错误，需要该诊断时请省略直查标记。

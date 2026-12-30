@@ -30,6 +30,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/redis"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/trace"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/tsdb"
 )
 
@@ -126,7 +127,7 @@ func TestVMDirectComparison(t *testing.T) {
 			assert.True(t, basic)
 			assert.NoError(t, r.ParseForm())
 			api = strings.TrimPrefix(r.URL.Path, "/select/0/prometheus/api/v1/")
-			if api == "label/pod/values" {
+			if api == "label/pod/values" || strings.HasSuffix(r.URL.EscapedPath(), "/label/pod%2Fname/values") {
 				api = APILabelValues
 			}
 			expr := r.FormValue("query") + r.FormValue("match[]")
@@ -221,11 +222,43 @@ func TestVMDirectComparison(t *testing.T) {
 	require.False(t, partial)
 	require.Empty(t, metadata.GetStorageCoverageReasons(ctx))
 	require.EqualValues(t, 11, native.Load())
+	mode.Store(0)
+	for _, tc := range []struct {
+		name   string
+		label  any
+		direct bool
+	}{
+		{"missing", nil, false},
+		{"empty", "", false},
+		{"number", 42, false},
+		{"escaped", "pod/name", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"match[]": `{result_table_id="rt",pod="p"}`}
+			if tc.label != nil {
+				params["label"] = tc.label
+			}
+			sql, err := json.Marshal(vmDSL{API: APILabelValues, Cluster: "x", Tables: []string{"rt"}, Params: params})
+			require.NoError(t, err)
+			beforeVM, beforeBK := native.Load(), gateway.Load()
+			ctx, span := trace.NewSpan(ctx, "label-values")
+			err = i.vmQuery(ctx, string(sql), &VmLableValuesResponse{}, span)
+			span.End(&err)
+			require.NoError(t, err)
+			if tc.direct {
+				require.Equal(t, beforeVM+1, native.Load())
+				require.Equal(t, beforeBK, gateway.Load())
+			} else {
+				require.Equal(t, beforeVM, native.Load())
+				require.Equal(t, beforeBK+1, gateway.Load())
+			}
+		})
+	}
 	loadVMDirect(t, `{"type":"victoria_metrics"}`)
 	_, partial, err = i.DirectQueryWithPartial(ctx, "a", end)
 	require.NoError(t, err)
 	require.True(t, partial)
-	require.EqualValues(t, 8, gateway.Load())
+	require.EqualValues(t, 11, gateway.Load())
 }
 
 func TestVMDirectCoverageByHost(t *testing.T) {

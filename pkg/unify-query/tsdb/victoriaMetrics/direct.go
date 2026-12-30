@@ -182,7 +182,11 @@ func prepareDirect(ctx context.Context, sql, tenant, source string) (*directRequ
 	case APIQuery, APIQueryRange:
 		key = "query"
 	case APILabelValues:
-		path = "label/" + url.PathEscape(fmt.Sprint(d.Params["label"])) + "/values"
+		label, _ := d.Params["label"].(string)
+		if label == "" {
+			return nil, "missing_label"
+		}
+		path = "label/" + url.PathEscape(label) + "/values"
 	case APISeries, APILabelNames:
 	default:
 		return nil, "unsupported_api"

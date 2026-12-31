@@ -33,7 +33,10 @@ func TestSetScrollTarget(testContext *testing.T) {
 
 func TestScrollSessionKey(testContext *testing.T) {
 	user := metadata.User{Name: "reader", TenantID: "tenant-a", SpaceUID: "space-a"}
-	key := scrollSessionKey(&user, "query")
+	flags := metadata.EffectiveQueryFlags{}
+	key := scrollSessionKey(&user, "query", flags)
+	require.NotEqual(testContext, key, scrollSessionKey(&user, "query", metadata.EffectiveQueryFlags{VMDirectQuery: true}))
+	require.Equal(testContext, key+":doris_direct_query=true", scrollSessionKey(&user, "query", metadata.EffectiveQueryFlags{DorisDirectQuery: true}))
 	for _, testCase := range []struct {
 		name  string
 		user  metadata.User
@@ -46,8 +49,8 @@ func TestScrollSessionKey(testContext *testing.T) {
 		{name: "different_query", user: user, query: "other-query"},
 	} {
 		testContext.Run(testCase.name, func(testContext *testing.T) {
-			require.Equal(testContext, testCase.same, key == scrollSessionKey(&testCase.user, testCase.query))
-			require.Equal(testContext, testCase.user.Name+":"+testCase.query, scrollSessionKey(&testCase.user, testCase.query))
+			require.Equal(testContext, testCase.same, key == scrollSessionKey(&testCase.user, testCase.query, flags))
+			require.Equal(testContext, testCase.user.Name+":"+testCase.query, scrollSessionKey(&testCase.user, testCase.query, flags))
 		})
 	}
 }

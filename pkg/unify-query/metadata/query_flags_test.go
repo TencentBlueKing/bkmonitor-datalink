@@ -122,3 +122,21 @@ func TestQueryFlagsPreserveOptionalBooleanValues(t *testing.T) {
 		})
 	}
 }
+
+func TestVMDirectFlags(t *testing.T) {
+	original := viper.GetBool(VMDirectQueryConfigPath)
+	t.Cleanup(func() { viper.Set(VMDirectQueryConfigPath, original) })
+	for _, enabled := range []bool{false, true} {
+		for _, header := range []string{"", "{}", `{"vm_direct_query":null}`, `{"vm_direct_query":false}`, `{"vm_direct_query":true}`} {
+			viper.Set(VMDirectQueryConfigPath, enabled)
+			require.False(t, GetQueryFlags(context.Background()).VMDirectQuery)
+			flags, err := ParseQueryFlags(header)
+			require.NoError(t, err)
+			ctx := WithQueryFlags(context.Background(), flags)
+			viper.Set(VMDirectQueryConfigPath, !enabled)
+			require.Equal(t, enabled && header == `{"vm_direct_query":true}`, GetQueryFlags(context.WithoutCancel(ctx)).VMDirectQuery)
+		}
+	}
+	_, err := ParseQueryFlags(`{"vm_direct_query":"true"}`)
+	require.Error(t, err)
+}

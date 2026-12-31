@@ -9,9 +9,7 @@
 
 package api
 
-import (
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
-)
+import "github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/service/http/endpoint"
 
 func RegisterRelation(registerHandler *endpoint.RegisterHandler) {
 	registerHandler.Register("POST", RelationMultiResource, HandlerAPIRelationMultiResource)

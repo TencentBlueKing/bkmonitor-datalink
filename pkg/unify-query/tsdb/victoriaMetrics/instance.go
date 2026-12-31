@@ -623,6 +623,21 @@ func (i *Instance) vmQuery(
 	if err != nil {
 		return err
 	}
+	if metadata.GetQueryFlags(ctx).VMDirectQuery {
+		tenant := bkapi.QueryHeadersForUser(user, nil)[metadata.TenantIDHeader]
+		req, reason := prepareDirect(ctx, sql, tenant, user.Key)
+		if req != nil {
+			span.Set("vm-backend", "direct")
+			if resp, ok := data.(*VmResponse); ok {
+				resp.direct = true
+			}
+			return req.execute(ctx, data, span)
+		}
+		span.Set("vm-fallback", reason)
+	} else {
+		span.Set("vm-fallback", "disabled_or_not_requested")
+	}
+	span.Set("vm-backend", "bkbase")
 	for k, v := range auth {
 		params[k] = v
 	}
@@ -1117,7 +1132,8 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 		err = i.vmQuery(ctx, string(sql), resp, span)
 		if err == nil {
 			// count(...) by (name): the only label is the requested one, the system label included when asked for.
-			series, _, err := i.matrixFormat(ctx, resp, span, true, false)
+			var series promql.Matrix
+			series, _, err = i.matrixFormat(ctx, resp, span, true, false)
 			if err == nil {
 				lbsMap := set.New[string]()
 				for _, s := range series {
@@ -1130,6 +1146,9 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 
 				return lbsMap.ToArray(), nil
 			}
+		}
+		if resp.direct {
+			return nil, err
 		}
 	}
 
@@ -1149,11 +1168,14 @@ func (i *Instance) QueryLabelValues(ctx context.Context, query *metadata.Query, 
 }
 
 func (i *Instance) DirectLabelNames(ctx context.Context, start, end time.Time, matchers ...*labels.Matcher) ([]string, error) {
-	// TODO implement me
-	panic("implement me")
+	return i.directLabels(ctx, APILabelNames, "", start, end, 0, matchers...)
 }
 
 func (i *Instance) DirectLabelValues(ctx context.Context, name string, start, end time.Time, limit int, matchers ...*labels.Matcher) (list []string, err error) {
+	return i.directLabels(ctx, APILabelValues, name, start, end, limit, matchers...)
+}
+
+func (i *Instance) directLabels(ctx context.Context, api, name string, start, end time.Time, limit int, matchers ...*labels.Matcher) (list []string, err error) {
 	var (
 		vmExpand *metadata.VmExpand
 		resp     = &VmLableValuesResponse{}
@@ -1187,9 +1209,9 @@ func (i *Instance) DirectLabelValues(ctx context.Context, name string, start, en
 	paramsQuery := &ParamsLabelValues{
 		BkBizID:          metadata.GetBkBizID(ctx),
 		InfluxCompatible: i.influxCompatible,
-		APIType:          APILabelValues,
+		APIType:          api,
 		APIParams: struct {
-			Label string `json:"label"`
+			Label string `json:"label,omitempty"`
 			Match string `json:"match[]"`
 			Start int64  `json:"start"`
 			End   int64  `json:"end"`
@@ -1235,6 +1257,9 @@ func (i *Instance) DirectLabelValues(ctx context.Context, name string, start, en
 		responseVMClusterList = resp.Data.VmQueryCluster.StorageClusterList
 	}
 	spanSetStorageListDiff(span, vmExpand.RtDetailList, responseVMClusterList)
+	if api == APILabelNames && systemlabel.Enabled() && len(vmExpand.SaltSwitchovers) > 0 {
+		result = systemlabel.WithoutSalt(result)
+	}
 
 	return result, err
 }

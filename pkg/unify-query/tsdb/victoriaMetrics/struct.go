@@ -86,7 +86,7 @@ type ParamsLabelValues struct {
 	APIType          string `json:"api_type"`
 	ClusterName      string `json:"cluster_name"`
 	APIParams        struct {
-		Label string `json:"label"`
+		Label string `json:"label,omitempty"`
 		Match string `json:"match[]"`
 		Start int64  `json:"start"`
 		End   int64  `json:"end"`
@@ -130,21 +130,25 @@ type Data struct {
 	ResultType string   `json:"resultType,omitempty"`
 }
 
+type vmResult[T any] struct {
+	Data      T      `json:"data,omitempty"`
+	IsPartial bool   `json:"isPartial,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 // VmResponse 查询返回结构体
 type VmResponse struct {
+	direct  bool
 	Result  bool   `json:"result"`
 	Message string `json:"message"`
 	Code    string `json:"code"`
 	Data    struct {
-		ResultTableScanRange any     `json:"result_table_scan_range"`
-		Cluster              string  `json:"cluster"`
-		TotalRecords         int     `json:"totalRecords"`
-		Timetaken            float64 `json:"timetaken"`
-		List                 []struct {
-			Data      Data   `json:"data,omitempty"`
-			IsPartial bool   `json:"isPartial,omitempty"`
-			Status    string `json:"status,omitempty"`
-		} `json:"list,omitempty"`
+		ResultTableScanRange any                      `json:"result_table_scan_range"`
+		Cluster              string                   `json:"cluster"`
+		TotalRecords         int                      `json:"totalRecords"`
+		Timetaken            float64                  `json:"timetaken"`
+		List                 []vmResult[Data]         `json:"list,omitempty"`
 		BkBizIDs             []any                    `json:"bk_biz_ids,omitempty"`
 		BksqlCallElapsedTime int                      `json:"bksql_call_elapsed_time"`
 		Device               string                   `json:"device"`
@@ -166,15 +170,11 @@ type VmLableValuesResponse struct {
 	Message string `json:"message"`
 	Code    string `json:"code"`
 	Data    struct {
-		ResultTableScanRange any     `json:"result_table_scan_range"`
-		Cluster              string  `json:"cluster"`
-		TotalRecords         int     `json:"totalRecords"`
-		Timetaken            float64 `json:"timetaken"`
-		List                 []struct {
-			Data      []string `json:"data,omitempty"`
-			IsPartial bool     `json:"isPartial,omitempty"`
-			Status    string   `json:"status,omitempty"`
-		} `json:"list,omitempty"`
+		ResultTableScanRange any                      `json:"result_table_scan_range"`
+		Cluster              string                   `json:"cluster"`
+		TotalRecords         int                      `json:"totalRecords"`
+		Timetaken            float64                  `json:"timetaken"`
+		List                 []vmResult[[]string]     `json:"list,omitempty"`
 		BkBizIDs             []string                 `json:"bk_biz_ids,omitempty"`
 		BksqlCallElapsedTime int                      `json:"bksql_call_elapsed_time"`
 		Device               string                   `json:"device"`
@@ -195,22 +195,18 @@ type VmSeriesResponse struct {
 	Message string `json:"message"`
 	Code    string `json:"code"`
 	Data    struct {
-		ResultTableScanRange any     `json:"result_table_scan_range"`
-		Cluster              string  `json:"cluster"`
-		TotalRecords         int     `json:"totalRecords"`
-		Timetaken            float64 `json:"timetaken"`
-		List                 []struct {
-			Data      []map[string]string `json:"data,omitempty"`
-			IsPartial bool                `json:"isPartial,omitempty"`
-			Status    string              `json:"status,omitempty"`
-		} `json:"list,omitempty"`
-		BkBizIDs             []string                 `json:"bk_biz_ids,omitempty"`
-		BksqlCallElapsedTime int                      `json:"bksql_call_elapsed_time"`
-		Device               string                   `json:"device"`
-		ResultTableIds       []string                 `json:"result_table_ids"`
-		SelectFieldsOrder    []any                    `json:"select_fields_order"`
-		SQL                  string                   `json:"sql"`
-		VmQueryCluster       *metadata.VmQueryCluster `json:"vm_query_cluster,omitempty"`
+		ResultTableScanRange any                             `json:"result_table_scan_range"`
+		Cluster              string                          `json:"cluster"`
+		TotalRecords         int                             `json:"totalRecords"`
+		Timetaken            float64                         `json:"timetaken"`
+		List                 []vmResult[[]map[string]string] `json:"list,omitempty"`
+		BkBizIDs             []string                        `json:"bk_biz_ids,omitempty"`
+		BksqlCallElapsedTime int                             `json:"bksql_call_elapsed_time"`
+		Device               string                          `json:"device"`
+		ResultTableIds       []string                        `json:"result_table_ids"`
+		SelectFieldsOrder    []any                           `json:"select_fields_order"`
+		SQL                  string                          `json:"sql"`
+		VmQueryCluster       *metadata.VmQueryCluster        `json:"vm_query_cluster,omitempty"`
 	} `json:"data,omitempty"`
 	Errors struct {
 		Error   string `json:"error"`

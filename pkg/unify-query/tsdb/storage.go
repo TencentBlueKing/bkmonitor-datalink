@@ -26,6 +26,7 @@ import (
 )
 
 var (
+	vmStorage      map[[2]string]*redis.Storage
 	storageMap     = make(map[string]*Storage)
 	storageMapHash string
 	storageLock    = new(sync.RWMutex)
@@ -50,6 +51,13 @@ func getStorageFields(storage any) (storageType, address, username, password str
 	}
 }
 
+// VMStorages 返回当前只读快照，按租户和集群名查找。
+func VMStorages() map[[2]string]*redis.Storage {
+	storageLock.RLock()
+	defer storageLock.RUnlock()
+	return vmStorage
+}
+
 // ReloadTsDBStorage 重新加载存储实例到内存里面
 // 支持 consul.Storage 和 redis.Storage
 func ReloadTsDBStorage(ctx context.Context, tsDBs map[string]any, opt *Options) error {
@@ -59,7 +67,8 @@ func ReloadTsDBStorage(ctx context.Context, tsDBs map[string]any, opt *Options) 
 
 	hash := StorageConfigHash(tsDBs, opt)
 	newStorageMap := make(map[string]*Storage, len(tsDBs))
-	oldHash := storageMapHash
+	newVM := make(map[[2]string]*redis.Storage)
+	oldHash := StorageMapHash()
 
 	for storageID, tsDB := range tsDBs {
 		storageType, address, username, password := getStorageFields(tsDB)
@@ -72,6 +81,10 @@ func ReloadTsDBStorage(ctx context.Context, tsDBs map[string]any, opt *Options) 
 		}
 
 		switch storageType {
+		case metadata.VictoriaMetricsStorageType:
+			if s, ok := tsDB.(*redis.Storage); ok && s.VMQuery != nil && s.VMQuery.StorageName != "" && s.VMQuery.TenantID != "" {
+				newVM[[2]string{s.VMQuery.TenantID, s.VMQuery.StorageName}] = s
+			}
 		case metadata.ElasticsearchStorageType:
 			storage.Timeout = opt.Es.Timeout
 			storage.MaxRouting = opt.Es.MaxRouting
@@ -108,6 +121,7 @@ func ReloadTsDBStorage(ctx context.Context, tsDBs map[string]any, opt *Options) 
 	storageLock.Lock()
 	defer storageLock.Unlock()
 
+	vmStorage = newVM
 	storageMap = newStorageMap
 	storageMapHash = hash
 

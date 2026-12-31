@@ -200,9 +200,9 @@ func TestVMDirectComparison(t *testing.T) {
 		require.Equal(t, n, names)
 		return []any{v, m, s, n, l, b, names}
 	}
-	want := run(ctx)
-	enabled := true
-	ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{VMDirectQuery: &enabled})
+	disabled := false
+	want := run(metadata.WithQueryFlags(ctx, metadata.QueryFlags{VMDirectQuery: &disabled}))
+	ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{})
 	require.Equal(t, want, run(ctx))
 	require.Empty(t, metadata.GetStorageCoverageReasons(ctx))
 	require.EqualValues(t, 7, native.Load())

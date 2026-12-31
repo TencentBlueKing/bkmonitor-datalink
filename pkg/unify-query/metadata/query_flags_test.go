@@ -127,14 +127,20 @@ func TestVMDirectFlags(t *testing.T) {
 	original := viper.GetBool(VMDirectQueryConfigPath)
 	t.Cleanup(func() { viper.Set(VMDirectQueryConfigPath, original) })
 	for _, enabled := range []bool{false, true} {
-		for _, header := range []string{"", "{}", `{"vm_direct_query":null}`, `{"vm_direct_query":false}`, `{"vm_direct_query":true}`} {
+		for header, want := range map[string]bool{
+			"":                          enabled,
+			"{}":                        enabled,
+			`{"vm_direct_query":null}`:  enabled,
+			`{"vm_direct_query":false}`: false,
+			`{"vm_direct_query":true}`:  true,
+		} {
 			viper.Set(VMDirectQueryConfigPath, enabled)
-			require.False(t, GetQueryFlags(context.Background()).VMDirectQuery)
+			require.Equal(t, enabled, GetQueryFlags(context.Background()).VMDirectQuery)
 			flags, err := ParseQueryFlags(header)
 			require.NoError(t, err)
 			ctx := WithQueryFlags(context.Background(), flags)
 			viper.Set(VMDirectQueryConfigPath, !enabled)
-			require.Equal(t, enabled && header == `{"vm_direct_query":true}`, GetQueryFlags(context.WithoutCancel(ctx)).VMDirectQuery)
+			require.Equal(t, want, GetQueryFlags(context.WithoutCancel(ctx)).VMDirectQuery, "default=%t header=%q", enabled, header)
 		}
 	}
 	_, err := ParseQueryFlags(`{"vm_direct_query":"true"}`)

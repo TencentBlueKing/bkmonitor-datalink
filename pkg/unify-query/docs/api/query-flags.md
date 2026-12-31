@@ -6,7 +6,7 @@
 X-Bk-Query-Flags: {"metric_rollup_query":true,"doris_direct_query":false}
 ```
 
-所有字段均为可选布尔值。`metric_rollup_query` 和 `doris_direct_query` 的规则如下。未传 Header、空 Header、空对象或未传该字段时使用服务默认配置；显式 `true/false` 覆盖默认值。未知字段忽略，非法 JSON、非对象或已知字段类型错误返回 HTTP 400。字段值为 `null` 与未传相同。
+所有字段均为可选布尔值。未传 Header、空 Header、空对象或未传该字段时使用服务默认配置。显式 `true/false` 覆盖默认值。未知字段忽略，非法 JSON、非对象或已知字段类型错误返回 HTTP 400。字段值为 `null` 与未传相同。
 
 ```yaml
 query:
@@ -20,7 +20,7 @@ query:
 
 ## VM 直查
 
-`query.flags.vm_direct_query` 是总开关。仅在服务开启且请求携带 `X-Bk-Query-Flags: {"vm_direct_query":true}` 时尝试直查。服务关闭、请求未指定或为 false 时均走 BKBase。滚动会话按有效开关隔离。
+`query.flags.vm_direct_query` 决定请求未指定该字段时的默认行为。实例默认关闭时，可用 `X-Bk-Query-Flags: {"vm_direct_query":true}` 单次尝试直查。实例开启后，未指定该字段的请求默认尝试直查，显式传入 `X-Bk-Query-Flags: {"vm_direct_query":false}` 可让本次查询走 BKBase。滚动会话按有效开关隔离。
 
 范围、瞬时、series、labels 和 label values 复用已有 RT 与过滤条件。根据租户和集群名读取 Redis storage 的 `vm_query`。显式集群优先，否则优先请求业务，再按业务 ID 字符串升序，同业务或均无业务时使用首个 RT。显式集群使用 select_host，其余优先 common_select_host。策略来源可覆盖为 strategy_select_host，仅当请求带有 start 且距当前时间严格超过历史阈值时，非空的 history_select_host 才覆盖上述选择。一次查询只发送到一个入口。
 
@@ -30,7 +30,7 @@ query:
 
 灰度前将 unify-query 的 `VM_HISTORY_START_THRESHOLD` 与 BKBase QueryEngine 的实际部署值对齐。单位为秒，未设置或无法解析为有符号 64 位整数时使用 86400。QueryEngine Helm 默认通过 `vmHistoryStartThreshold` 注入 7200，使用该值时，恰好 7200 秒仍按常规或策略入口查询，7201 秒才切换至历史入口。
 
-v1beta3 TimeGraph 关系和拓扑查询（含瞬时、范围及代理入口）沿用上述双开关。监控侧控制访问权限，直查保留 RT 过滤条件和 VM 原生 `isPartial`。VM 不提供 BKBase 的逐 RT 错误，需要该诊断时请省略直查标记。
+v1beta3 TimeGraph 关系和拓扑查询（含瞬时、范围及代理入口）沿用上述规则。监控侧控制访问权限，直查保留 RT 过滤条件和 VM 原生 `isPartial`。VM 不提供 BKBase 的逐 RT 错误，需要该诊断时请显式设置 `vm_direct_query` 为 `false`。
 
 Metadata 可在同租户的 storage 快照中提供 `vm_query.coverage_by_host`，例如 `{"read.example.com":["s1","s2"],"history.example.com":["s1"]}`。同租户同域的存储列表由 Metadata 合并。直查仅按本次选中的 host 精确读取本地列表。如果请求涉及 s1 和 s2，选中 history.example.com 时会记录 `vm_storage_coverage_mismatch:s2`，TimeGraph 将其计入 partial，普通查询的 partial 仍取决于 VM 原生结果。
 

@@ -65,7 +65,14 @@ func TestVMDirectTimeGraphRoutes(t *testing.T) {
 			enabled bool
 			request string
 			want    string
-		}{{true, "true", "true"}, {true, "false", "false"}, {false, "true", "false"}} {
+		}{
+			{true, "null", "true"},
+			{true, "true", "true"},
+			{true, "false", "false"},
+			{false, "null", "false"},
+			{false, "true", "true"},
+			{false, "false", "false"},
+		} {
 			viper.Set(metadata.VMDirectQueryConfigPath, tc.enabled)
 			for _, route := range []string{*path, "/proxy"} {
 				request := httptest.NewRequest(http.MethodPost, route, strings.NewReader(`{"path":"`+proxyPath+`","data":{}}`))

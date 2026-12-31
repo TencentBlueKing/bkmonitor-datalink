@@ -39,13 +39,13 @@ func StorageMapHash() string {
 	return storageMapHash
 }
 
-// getStorageFields 从存储结构体中提取字段，支持 consul.Storage 和 redis.Storage
-func getStorageFields(storage any) (storageType, address, username, password string) {
+// storageConfig 将两种来源的配置统一为查询使用的结构。
+func storageConfig(storage any) *redis.Storage {
 	switch s := storage.(type) {
 	case *consul.Storage:
-		return s.Type, s.Address, s.Username, s.Password
+		return (*redis.Storage)(s)
 	case *redis.Storage:
-		return s.Type, s.Address, s.Username, s.Password
+		return s
 	default:
 		panic(fmt.Sprintf("unsupported storage type: %T", storage))
 	}
@@ -71,18 +71,18 @@ func ReloadTsDBStorage(ctx context.Context, tsDBs map[string]any, opt *Options) 
 	oldHash := StorageMapHash()
 
 	for storageID, tsDB := range tsDBs {
-		storageType, address, username, password := getStorageFields(tsDB)
+		s := storageConfig(tsDB)
 
 		storage := &Storage{
-			Type:     storageType,
-			Address:  address,
-			Username: username,
-			Password: password,
+			Type:     s.Type,
+			Address:  s.Address,
+			Username: s.Username,
+			Password: s.Password,
 		}
 
-		switch storageType {
+		switch s.Type {
 		case metadata.VictoriaMetricsStorageType:
-			if s, ok := tsDB.(*redis.Storage); ok && s.VMQuery != nil && s.VMQuery.StorageName != "" && s.VMQuery.TenantID != "" {
+			if s.VMQuery != nil && s.VMQuery.StorageName != "" && s.VMQuery.TenantID != "" {
 				newVM[[2]string{s.VMQuery.TenantID, s.VMQuery.StorageName}] = s
 			}
 		case metadata.ElasticsearchStorageType:

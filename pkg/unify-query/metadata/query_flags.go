@@ -59,6 +59,7 @@ func ParseQueryFlags(header string) (QueryFlags, error) {
 
 func defaultQueryFlags() EffectiveQueryFlags {
 	return EffectiveQueryFlags{
+		VMDirectQuery:     viper.GetBool(VMDirectQueryConfigPath),
 		DorisDirectQuery:  viper.GetBool(DorisDirectQueryConfigPath),
 		MetricRollupQuery: viper.GetBool(MetricRollupQueryConfigPath),
 	}
@@ -67,7 +68,9 @@ func defaultQueryFlags() EffectiveQueryFlags {
 // WithQueryFlags 在请求入口固定有效值，派生 context 会自动继承。
 func WithQueryFlags(ctx context.Context, flags QueryFlags) context.Context {
 	effective := defaultQueryFlags()
-	effective.VMDirectQuery = flags.VMDirectQuery != nil && *flags.VMDirectQuery && viper.GetBool(VMDirectQueryConfigPath)
+	if flags.VMDirectQuery != nil {
+		effective.VMDirectQuery = *flags.VMDirectQuery
+	}
 	if flags.DorisDirectQuery != nil {
 		effective.DorisDirectQuery = *flags.DorisDirectQuery
 	}

@@ -45,6 +45,29 @@ func TestMultiValueTableLabels(t *testing.T) {
 	}
 }
 
+func TestEmptyAndSingleTableLabels(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		op     string
+		want   bool
+	}{
+		{[]string{}, ConditionEqual, false},
+		{[]string{}, ConditionRegEqual, false},
+		{[]string{}, ConditionNotEqual, true},
+		{[]string{}, ConditionNotRegEqual, true},
+		{[]string{"A"}, ConditionEqual, true},
+		{[]string{"A"}, ConditionRegEqual, true},
+		{[]string{"A"}, ConditionNotEqual, false},
+		{[]string{"A"}, ConditionNotRegEqual, false},
+	} {
+		labels := map[string]ir.LabelValue{"tag": {Values: tc.values}}
+		c := AllConditions{{{DimensionName: "tag", Operator: tc.op, Value: []string{"A"}}}}
+		got, err := c.matchTableLabels(labels)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "%v %s", tc.values, tc.op)
+	}
+}
+
 func TestMultiValueTableLabelsSameCandidate(t *testing.T) {
 	labels := map[string]ir.LabelValue{"cluster_id": {Values: []string{"A", "B"}}, "zone": {Values: []string{"east", "west"}}}
 	field := func(op, value string) ConditionField {
@@ -70,6 +93,10 @@ func TestMultiValueTableLabelsSameCandidate(t *testing.T) {
 		require.Equal(t, tc.want, got, "%v", tc.c)
 	}
 	require.Equal(t, []string{"A", "B"}, labels["cluster_id"].Values)
+	labels["cluster_id"] = ir.LabelValue{Values: []string{"A"}}
+	got, err := (AllConditions{{a, noA}}).matchTableLabels(labels)
+	require.NoError(t, err)
+	require.False(t, got)
 }
 
 func BenchmarkScalarTableLabelFirstPattern(b *testing.B) {

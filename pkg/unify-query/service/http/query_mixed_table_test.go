@@ -27,6 +27,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	goRedis "github.com/go-redis/redis/v8"
 	"github.com/jarcoal/httpmock"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -61,6 +62,7 @@ func TestMixedTableRoutes(t *testing.T) {
 	httpmock.RegisterResponder(http.MethodGet, addr+"/", httpmock.NewStringResponder(200, `{"version":{"number":"7.17.0"}}`))
 	space := ir.Space{}
 	var calls [2]atomic.Int32
+	var checkPage, noRows atomic.Bool
 	for i, index := range []string{"standard_logs", "mixed_logs"} {
 		id := "logs." + index
 		cluster := ir.LabelValue{Scalar: "A"}
@@ -90,6 +92,15 @@ func TestMixedTableRoutes(t *testing.T) {
 			if i == 1 {
 				assert.Contains(t, string(body), `"row_cluster":{"query":"A"}`)
 			}
+			if checkPage.Load() {
+				var page map[string]any
+				assert.NoError(t, json.Unmarshal(body, &page))
+				assert.Equal(t, 0.0, page["from"])
+				assert.Equal(t, 2.0, page["size"])
+			}
+			if noRows.Load() {
+				return httpmock.NewStringResponse(200, `{"_shards":{"total":1,"successful":1,"failed":0},"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`), nil
+			}
 			if strings.Contains(string(body), `"search_after"`) {
 				assert.Contains(t, string(body), fmt.Sprintf(`"search_after":[170000002000%d]`, i))
 				return httpmock.NewStringResponse(200, `{"_shards":{"total":1,"successful":1,"failed":0},"hits":{"total":{"value":1,"relation":"eq"},"hits":[]}}`), nil
@@ -109,38 +120,44 @@ func TestMixedTableRoutes(t *testing.T) {
 		})
 	}
 	require.NoError(t, router.Add(ctx, ir.SpaceToResultTableKey, tableConditionsSpace, &space))
+	newQuery := func(path string) *structured.QueryTs {
+		q := &structured.QueryTs{SpaceUid: tableConditionsSpace, Start: "1700000000000", End: "1700000049999", Step: "10s", MetricMerge: "a"}
+		// 查询方要显式分开两路。示例用混表标记，标准表可以没有该标签。
+		for i, op := range []string{structured.ConditionNotEqual, structured.ConditionEqual} {
+			part := &structured.Query{
+				DataSource: "bklog", ReferenceName: "a", FieldName: "value",
+				TableIDConditions: structured.AllConditions{{
+					{DimensionName: "scene", Operator: structured.ConditionEqual, Value: []string{"k8s"}},
+					{DimensionName: "kind", Operator: op, Value: []string{"mixed"}},
+					{DimensionName: "cluster_id", Operator: structured.ConditionEqual, Value: []string{"A"}},
+				}},
+			}
+			if i == 1 {
+				part.Conditions.FieldList = []structured.ConditionField{{DimensionName: "row_cluster", Operator: structured.ConditionEqual, Value: []string{"A"}}}
+			}
+			if !strings.HasPrefix(path, "raw") {
+				part.AggregateMethodList = structured.AggregateMethodList{{Method: "sum"}}
+			}
+			if path == "ts" {
+				part.TimeAggregation = structured.TimeAggregation{Function: "sum_over_time", Window: "10s"}
+			}
+			q.QueryList = append(q.QueryList, part)
+		}
+		return q
+	}
 	for _, path := range []string{"raw", "raw-page", "raw-cursor", "raw-scroll", "reference", "ts"} {
 		t.Run(path, func(t *testing.T) {
 			calls[0].Store(0)
 			calls[1].Store(0)
-			q := &structured.QueryTs{SpaceUid: tableConditionsSpace, Start: "1700000000000", End: "1700000049999", Step: "10s", MetricMerge: "a"}
-			// 查询方要显式分开两路。示例用混表标记，标准表可以没有该标签。
-			for i, op := range []string{structured.ConditionNotEqual, structured.ConditionEqual} {
-				part := &structured.Query{
-					DataSource: "bklog", ReferenceName: "a", FieldName: "value",
-					TableIDConditions: structured.AllConditions{{
-						{DimensionName: "scene", Operator: structured.ConditionEqual, Value: []string{"k8s"}},
-						{DimensionName: "kind", Operator: op, Value: []string{"mixed"}},
-						{DimensionName: "cluster_id", Operator: structured.ConditionEqual, Value: []string{"A"}},
-					}},
-				}
-				if i == 1 {
-					part.Conditions.FieldList = []structured.ConditionField{{DimensionName: "row_cluster", Operator: structured.ConditionEqual, Value: []string{"A"}}}
-				}
-				if !strings.HasPrefix(path, "raw") {
-					part.AggregateMethodList = structured.AggregateMethodList{{Method: "sum"}}
-				}
-				if path == "ts" {
-					part.TimeAggregation = structured.TimeAggregation{Function: "sum_over_time", Window: "10s"}
-				}
-				q.QueryList = append(q.QueryList, part)
-			}
+			q := newQuery(path)
 			if strings.HasPrefix(path, "raw") {
 				q.OrderBy = structured.OrderBy{"-time"}
 				q.Limit = 1
 			}
 			if path == "raw-page" {
 				q.From = 1
+				checkPage.Store(true)
+				defer checkPage.Store(false)
 			}
 			if path == "raw-cursor" {
 				q.IsSearchAfter = true
@@ -209,6 +226,123 @@ func TestMixedTableRoutes(t *testing.T) {
 			require.EqualValues(t, 1, calls[1].Load())
 		})
 	}
+	// 选表命中与 ES 返回行数无关，空结果也不能带上另一路的路由错误。
+	noRows.Store(true)
+	for _, tc := range []struct {
+		name      string
+		tables    []string
+		configure func(*structured.QueryTs)
+		misses    float64
+	}{
+		{"standard-only", []string{"logs.standard_logs"}, nil, 0},
+		{"mixed-only", []string{"logs.mixed_logs"}, nil, 0},
+		{"both-miss", nil, nil, 1},
+		{"different-references", []string{"logs.standard_logs"}, func(q *structured.QueryTs) {
+			q.QueryList[1].ReferenceName = "b"
+			q.MetricMerge = "a+b"
+		}, 1},
+		{"unnamed-labels", []string{"logs.standard_logs"}, func(q *structured.QueryTs) {
+			q.MetricMerge = ""
+			for _, part := range q.QueryList {
+				part.ReferenceName = ""
+			}
+		}, 1},
+		{"explicit-tables", []string{"logs.standard_logs"}, func(q *structured.QueryTs) {
+			q.QueryList[0].TableID = "logs.standard_logs"
+			q.QueryList[1].TableID = "logs.unknown"
+			for _, part := range q.QueryList {
+				part.TableIDConditions = nil
+			}
+		}, 1},
+		{"explicit-among-labels", []string{"logs.standard_logs"}, func(q *structured.QueryTs) {
+			explicit := *q.QueryList[1]
+			explicit.TableID = "logs.unknown"
+			q.QueryList = []*structured.Query{q.QueryList[0], &explicit, q.QueryList[1]}
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subset := ir.Space{}
+			for _, id := range tc.tables {
+				subset[id] = space[id]
+			}
+			require.NoError(t, router.Add(ctx, ir.SpaceToResultTableKey, tableConditionsSpace, &subset))
+			q := newQuery("raw")
+			if tc.configure != nil {
+				tc.configure(q)
+			}
+			calls[0].Store(0)
+			calls[1].Store(0)
+			before := mixedTableMissCount(t)
+			out := runRawESPartialRequest(t, q, nil)
+			require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+			var result struct {
+				Status *metadata.Status
+				List   []any
+			}
+			require.NoError(t, json.Unmarshal(out.Body.Bytes(), &result))
+			assert.Empty(t, result.List)
+			for i, id := range []string{"logs.standard_logs", "logs.mixed_logs"} {
+				var want int32
+				if subset[id] != nil {
+					want = 1
+				}
+				assert.Equal(t, want, calls[i].Load(), id)
+			}
+			if tc.misses == 0 {
+				assert.Nil(t, result.Status)
+			} else if assert.NotNil(t, result.Status) {
+				assert.Equal(t, metadata.SpaceTableIDFieldIsNotExists, result.Status.Code)
+			}
+			assert.Equal(t, tc.misses, mixedTableMissCount(t)-before)
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		tables ir.Space
+		misses float64
+	}{
+		{"exemplar-empty", ir.Space{}, 1},
+		{"exemplar-standard", ir.Space{"logs.standard_logs": space["logs.standard_logs"]}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, router.Add(ctx, ir.SpaceToResultTableKey, tableConditionsSpace, &tc.tables))
+			body, err := json.Marshal(newQuery("ts"))
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/query/ts/exemplar", bytes.NewReader(body)).WithContext(tableConditionsContext())
+			before := mixedTableMissCount(t)
+			out := runCheckHandler(t, req, HandlerQueryExemplar)
+			require.Equal(t, http.StatusOK, out.Code, out.Body.String())
+			var result struct{ Status *metadata.Status }
+			require.NoError(t, json.Unmarshal(out.Body.Bytes(), &result))
+			if tc.misses == 0 {
+				require.Nil(t, result.Status)
+			} else {
+				require.NotNil(t, result.Status)
+				require.Equal(t, metadata.SpaceTableIDFieldIsNotExists, result.Status.Code)
+			}
+			require.Equal(t, tc.misses, mixedTableMissCount(t)-before)
+		})
+	}
+}
+
+func mixedTableMissCount(t *testing.T) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	var total float64
+	for _, family := range families {
+		if family.GetName() != "unify_query_space_router_total" {
+			continue
+		}
+		for _, counter := range family.GetMetric() {
+			for _, label := range counter.GetLabel() {
+				if label.GetName() == "reason" && label.GetValue() == metadata.SpaceTableIDFieldIsNotExists {
+					total += counter.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return total
 }
 
 // 标准表在第二页结束，混表更新游标后继续；每一页都从 Redis 恢复会话。

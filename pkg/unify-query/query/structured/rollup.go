@@ -61,13 +61,15 @@ type rollupTarget struct {
 }
 
 type rollupPlan struct {
+	selection  *tableSelection
 	conditions AllConditions
 	sources    TsDBs
 	target     *rollupTarget
 }
 
-func (q *Query) resolveMetricTables(ctx context.Context, space string, conditions AllConditions) (TsDBs, error) {
+func (q *Query) resolveMetricTables(ctx context.Context, space string, conditions AllConditions, selection *tableSelection) (TsDBs, error) {
 	return GetTsDBList(ctx, &TsDBOption{
+		selection:         selection,
 		SpaceUid:          space,
 		TableID:           q.TableID,
 		FieldName:         q.FieldName,
@@ -82,7 +84,7 @@ func (q *Query) resolveMetricTables(ctx context.Context, space string, condition
 
 // Resolve sources before buildStorageQuery records the request-wide VM execution mode.
 // A partial match must leave every reference on its original route.
-func (q *QueryTs) planRollups(ctx context.Context, mode queryMode) ([]rollupPlan, error) {
+func (q *QueryTs) planRollups(ctx context.Context, mode queryMode, selections map[int]*tableSelection) ([]rollupPlan, error) {
 	if mode != timeSeriesQuery || !metadata.GetQueryFlags(ctx).MetricRollupQuery {
 		return nil, nil
 	}
@@ -100,7 +102,7 @@ func (q *QueryTs) planRollups(ctx context.Context, mode queryMode) ([]rollupPlan
 		if err != nil {
 			return nil, err
 		}
-		sources, err := item.resolveMetricTables(ctx, q.SpaceUid, conditions)
+		sources, err := item.resolveMetricTables(ctx, q.SpaceUid, conditions, selections[i])
 		if err != nil {
 			return nil, err
 		}

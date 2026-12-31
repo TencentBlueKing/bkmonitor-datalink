@@ -87,3 +87,19 @@ func BenchmarkResultTableScalarLabels(b *testing.B) {
 		}
 	}
 }
+
+func TestLabelValueUnmarshalJSONWhitespace(t *testing.T) {
+	var label LabelValue
+	for _, tc := range []struct {
+		raw  string
+		want LabelValue
+	}{
+		{`["A","B"]`, LabelValue{Values: []string{"A", "B"}}},
+		{`"A"`, LabelValue{Scalar: "A"}},
+		{`"A\tB"`, LabelValue{Scalar: "A\tB"}},
+		{`null`, LabelValue{}},
+	} {
+		require.NoError(t, label.UnmarshalJSON([]byte(" \n"+tc.raw+"\t ")))
+		require.Equal(t, tc.want, label)
+	}
+}

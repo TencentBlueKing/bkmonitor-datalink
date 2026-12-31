@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -615,9 +616,12 @@ func (c AllConditions) matchLabelGroups(lookup func(string) (routerInfluxdb.Labe
 	for _, group := range c { //外层：OR 组
 		andOk := true
 		var excluded map[string][]bool
-		for _, field := range group { // 内层：AND 条件
+		for i, field := range group { // 内层：AND 条件
 			label, present := lookup(field.DimensionName)
-			if len(label.Values) > 1 && len(group) > 1 && excluded[field.DimensionName] == nil {
+			// 仅同一维度还有后续条件时，才需要记录已淘汰的候选值。
+			if len(label.Values) > 1 && excluded[field.DimensionName] == nil && slices.ContainsFunc(group[i+1:], func(next ConditionField) bool {
+				return next.DimensionName == field.DimensionName
+			}) {
 				if excluded == nil {
 					excluded = make(map[string][]bool)
 				}

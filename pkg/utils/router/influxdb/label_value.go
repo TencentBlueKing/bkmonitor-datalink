@@ -33,6 +33,7 @@ func (v LabelValue) MarshalJSON() ([]byte, error) {
 
 func (v *LabelValue) UnmarshalJSON(data []byte) error {
 	*v = LabelValue{}
+	data = bytes.TrimSpace(data)
 	if len(data) > 0 && data[0] == '[' {
 		var values []*string
 		if err := json.Unmarshal(data, &values); err != nil {

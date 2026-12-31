@@ -27,6 +27,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/bkapi"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/consul"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/curl"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
@@ -108,6 +110,80 @@ func TestVMDirectRewrite(t *testing.T) {
 	}
 }
 
+func useVMTestTransport(t *testing.T) {
+	t.Helper()
+	previousTransport := http.DefaultTransport
+	transport := &http.Transport{}
+	http.DefaultTransport = transport
+	t.Cleanup(func() { transport.CloseIdleConnections(); http.DefaultTransport = previousTransport })
+}
+
+func TestVMDirectTenantRouting(t *testing.T) {
+	mock.Init()
+	useVMTestTransport(t)
+	oldMulti := viper.GetBool(config.MultiTenantModeConfigPath)
+	oldDirect := viper.GetBool(metadata.VMDirectQueryConfigPath)
+	t.Cleanup(func() {
+		viper.Set(config.MultiTenantModeConfigPath, oldMulti)
+		viper.Set(metadata.VMDirectQueryConfigPath, oldDirect)
+		bkapi.LoadConfig()
+	})
+	disabled := false
+	for _, tc := range []struct {
+		name            string
+		multi           bool
+		tenant, cluster string
+		enabled         bool
+		override        *bool
+		wantBKHeader    string // 空值表示命中 VM
+	}{
+		{"single direct", false, "system", "x", true, nil, ""},
+		{"default off", false, "system", "x", false, nil, "default"},
+		{"request off", false, "system", "x", true, &disabled, "default"},
+		{"missing cluster", false, "system", "missing", true, nil, "default"},
+		{"multi direct", true, "system", "x", true, nil, ""},
+		{"other tenant", true, "other", "x", true, nil, "other"},
+		{"multi missing cluster", true, "system", "missing", true, nil, "system"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Set(config.MultiTenantModeConfigPath, tc.multi)
+			viper.Set(metadata.VMDirectQueryConfigPath, tc.enabled)
+			bkapi.LoadConfig()
+			sql, err := json.Marshal(vmDSL{API: APIQuery, Cluster: tc.cluster, Tables: []string{"rt"}, Params: map[string]any{"query": `{result_table_id="rt"}`}})
+			require.NoError(t, err)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				const body = `{"status":"success","data":{"resultType":"vector","result":[]}}`
+				if r.URL.Path == "/bk" {
+					assert.NotEmpty(t, tc.wantBKHeader)
+					assert.Equal(t, tc.wantBKHeader, r.Header.Get(metadata.TenantIDHeader))
+					var params map[string]string
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&params))
+					assert.Equal(t, string(sql), params["sql"])
+					assert.Equal(t, PreferStorage, params["prefer_storage"])
+					fmt.Fprint(w, `{"result":true,"code":"00","data":{"list":[`+body+"]}}")
+					return
+				}
+				assert.Empty(t, tc.wantBKHeader)
+				assert.Equal(t, "/select/0/prometheus/api/v1/query", r.URL.Path)
+				fmt.Fprint(w, body)
+			}))
+			defer server.Close()
+			port := server.Listener.Addr().(*net.TCPAddr).Port
+			loadVMDirect(t, fmt.Sprintf(`{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"system","storage_name":"x","select_host":"127.0.0.1","select_port":%d}}`, port))
+			i := &Instance{url: server.URL + "/bk", curl: &curl.HttpCurl{}, timeout: time.Second}
+			ctx := metadata.InitHashID(context.Background())
+			metadata.SetUser(ctx, &metadata.User{TenantID: tc.tenant})
+			ctx = metadata.WithQueryFlags(ctx, metadata.QueryFlags{VMDirectQuery: tc.override})
+			ctx, span := trace.NewSpan(ctx, "tenant-routing")
+			var resp VmResponse
+			err = i.vmQuery(ctx, string(sql), &resp, span)
+			span.End(&err)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantBKHeader == "", resp.direct)
+		})
+	}
+}
+
 func TestVMDirectComparison(t *testing.T) {
 	var native, gateway atomic.Int32
 	var mode atomic.Int32
@@ -166,10 +242,7 @@ func TestVMDirectComparison(t *testing.T) {
 	defer server.Close()
 	port := server.Listener.Addr().(*net.TCPAddr).Port
 	mock.Init()
-	previousTransport := http.DefaultTransport
-	transport := &http.Transport{}
-	http.DefaultTransport = transport
-	t.Cleanup(func() { transport.CloseIdleConnections(); http.DefaultTransport = previousTransport })
+	useVMTestTransport(t)
 	loadVMDirect(t, fmt.Sprintf(`{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"t","storage_name":"x","select_host":"127.0.0.1","select_port":%d}}`, port))
 	original := viper.GetBool(metadata.VMDirectQueryConfigPath)
 	t.Cleanup(func() { viper.Set(metadata.VMDirectQueryConfigPath, original) })

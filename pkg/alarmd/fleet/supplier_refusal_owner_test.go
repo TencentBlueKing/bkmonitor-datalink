@@ -142,7 +142,7 @@ func TestSampleLimitRefusalsFoldOnTheClassNotPerStrategy(t *testing.T) {
 		}
 	}
 	sentence, _, ok := factSentence(CheckPlanUnevaluable, first, now)
-	if !ok || !strings.Contains(sentence, "缩小查询") || !strings.Contains(sentence, "上限是否设得过低") {
+	if !ok || !strings.Contains(sentence, "加过滤条件") || !strings.Contains(sentence, "上限是否设得过低") {
 		t.Fatalf("sentence %q, want both remedies named", sentence)
 	}
 	budget := Anomaly{QueryGroup: "qg-budget", Kind: KindDegradedRun, ReasonCode: "PLAN_BUDGET_EXCEEDED",

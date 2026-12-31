@@ -56,6 +56,11 @@ func (apply *slotApply) sourcesFact(ctx context.Context, rounds *crossPieceRound
 		if rounds != nil && rounds.inherited[due.Identity] && !stored[due.NoDataIdentity()] {
 			continue
 		}
+		// And its end index: entries not taken up, or taken up and not written, would be lost with their sources once
+		// these counted consumed - the alerts they end no longer ending on no data.
+		if rounds != nil && rounds.endsUntaken[due.Identity] {
+			continue
+		}
 		// Named Sourced at the same cutover, or not said: what the Slot says
 		// is held to that shape, and a Plan the frozen activation does not
 		// name is not one to have consumed.

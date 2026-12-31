@@ -12,9 +12,11 @@ package realtimeperiod_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
@@ -80,6 +82,15 @@ func TestAPointCountedJudgeFailedOrRefusedNoLeaseIsHeardWithWhy(t *testing.T) {
 				}
 				if failure.Result != cell.result || failure.Cause != cell.cause || failure.QueryGroup != group || failure.PeriodStart != periodStart {
 					t.Fatalf("heard %+v, want %s/%s of %s at %d", failure, cell.result, cell.cause, group, periodStart)
+				}
+				if cell.cause == observability.RealtimeEarlyCauseConfirmRefused {
+					var short *execution.LeaseShortError
+					if !errors.As(failure.Err, &short) || errors.Is(failure.Err, ownership.ErrStaleFence) {
+						t.Fatalf("heard %v, want what left the lease short, no decision about the lease", failure.Err)
+					}
+					if short.Err != nil && !strings.Contains(failure.Err.Error(), short.Err.Error()) {
+						t.Fatalf("heard %q, want the confirmation's own error said", failure.Err)
+					}
 				}
 				if cell.err != nil && !errors.Is(failure.Err, cell.err) {
 					t.Fatalf("heard %v, want it to keep %v", failure.Err, cell.err)

@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -19,15 +20,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-redis/redis/v8"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
-	"github.com/go-redis/redis/v8"
 )
 
 // configuringPhaseTwoEventSink records the converters it was configured
@@ -54,6 +58,11 @@ func (s *configuringPhaseTwoEventSink) ConfigureLegacyOutput(_ enginekafka.Legac
 func (s *configuringPhaseTwoEventSink) WriteBatch(_ context.Context, events []contract.TriggerEventV1) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.refuse != nil {
+		if err := s.refuse(events); err != nil {
+			return err
+		}
+	}
 	s.events = append(s.events, events...)
 	return nil
 }
@@ -282,6 +291,267 @@ func TestLazyOutputSinkStateCarriesTheBrokersAnswer(t *testing.T) {
 	}
 	if err := sink.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// reopeningOpener opens a new sink each time, for which the brokers give the
+// next of its answers, the last one from then on; nil is one that did not open.
+type reopeningOpener struct {
+	mu      sync.Mutex
+	answers []*enginekafka.ProtocolNegotiation
+	opened  []*configuringPhaseTwoEventSink
+	calls   int
+	hold    chan struct{}
+}
+
+func (opener *reopeningOpener) Open() (productionPhaseTwoEventSink, error) {
+	opener.mu.Lock()
+	answer, hold := opener.answers[min(opener.calls, len(opener.answers)-1)], opener.hold
+	opener.calls++
+	opener.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	if answer == nil {
+		return nil, errors.New("no broker answered")
+	}
+	opened := &configuringPhaseTwoEventSink{}
+	opened.protocol = answer
+	opener.mu.Lock()
+	defer opener.mu.Unlock()
+	opener.opened = append(opener.opened, opened)
+	return opened, nil
+}
+
+// Brokers upgraded are written to at their new version with no restart: a
+// write refused for their version asks them again, and one that found them
+// changed takes the output over - its converters given, the old one closed. An
+// answer that changes nothing, or none, leaves the output as it was, and asks
+// at most every thirty seconds, one at a time, and only for a failure the
+// brokers' version can be the reason of.
+func TestTheOutputIsReopenedWhenItsBrokersAreUpgraded(t *testing.T) {
+	negotiation := func(version string, headers bool, answered ...bool) *enginekafka.ProtocolNegotiation {
+		protocol := &enginekafka.ProtocolNegotiation{Configured: "0.10.2.0", Wanted: "0.11.0.0", Negotiated: version, HeadersSupported: headers}
+		for index, ok := range answered {
+			protocol.Brokers = append(protocol.Brokers, enginekafka.BrokerProtocol{Address: fmt.Sprintf("b%d:9092", index+1), Answered: ok})
+		}
+		return protocol
+	}
+	old, upgraded := negotiation("0.10.2.0", false, true, true), negotiation("0.11.0.0", true, true, true)
+	tooOld, away := &brokerTooOldError{}, &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}
+	start := func(t *testing.T, answers ...*enginekafka.ProtocolNegotiation) (*lazyOutputSink, *reopeningOpener, *time.Time, func(error)) {
+		opener := &reopeningOpener{answers: answers}
+		clock := time.Unix(1_700_000_000, 0)
+		sink, err := newLazyOutputSink(opener, func() time.Time { return clock })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(sink.ConfigureStandardOutput(nil), sink.ConfigureLegacyOutput(nil, "compat-topic", 1024)); err != nil {
+			t.Fatal(err)
+		}
+		sink.Start()
+		t.Cleanup(func() { _ = sink.Close() })
+		// fail writes a batch that fails so, and waits for what that asks.
+		fail := func(cause error) {
+			t.Helper()
+			inner := sink.inner.(*configuringPhaseTwoEventSink)
+			inner.refuse = func([]contract.TriggerEventV1) error { return cause }
+			err := sink.WriteBatch(context.Background(), []contract.TriggerEventV1{{}})
+			sink.retrying.Wait()
+			inner.refuse = nil
+			if !errors.Is(err, cause) {
+				t.Fatalf("write = %v, want %v", err, cause)
+			}
+		}
+		return sink, opener, &clock, fail
+	}
+
+	t.Run("upgraded", func(t *testing.T) {
+		sink, opener, _, fail := start(t, old, upgraded)
+		var states []outputSinkState
+		sink.SetOnChange(func(state outputSinkState) { states = append(states, state) })
+		fail(tooOld)
+		if len(opener.opened) != 2 || !opener.opened[0].closed || opener.opened[1].closed {
+			t.Fatalf("opened %d outputs, want the second in the first one's place", len(opener.opened))
+		}
+		if !opener.opened[1].standardConfigured || opener.opened[1].legacyTopic != "compat-topic" {
+			t.Fatal("the new output was not given the converters")
+		}
+		if err := sink.WriteBatch(context.Background(), []contract.TriggerEventV1{{EventID: "e1"}}); err != nil || len(opener.opened[1].events) != 1 {
+			t.Fatalf("write = %v with %d events at the new output, want one written", err, len(opener.opened[1].events))
+		}
+		if len(states) != 1 || !states[0].Ready || states[0].Protocol == nil || !states[0].Protocol.HeadersSupported {
+			t.Fatalf("states told = %+v, want the new agreement", states)
+		}
+	})
+	t.Run("asked without a write", func(t *testing.T) {
+		sink, opener, _, _ := start(t, old, upgraded)
+		sink.AskAgain()
+		sink.retrying.Wait()
+		if state := sink.State(); len(opener.opened) != 2 || !opener.opened[0].closed || !state.Protocol.HeadersSupported {
+			t.Fatalf("opened %d outputs, state %+v, want the upgraded brokers' in the first one's place", len(opener.opened), state)
+		}
+	})
+	// A write that took the output just before it was replaced finds it closed.
+	t.Run("a write as the output is replaced", func(t *testing.T) {
+		sink, opener, _, _ := start(t, old, upgraded)
+		inner, refused := opener.opened[0], 0
+		inner.refuse = func([]contract.TriggerEventV1) error {
+			refused++
+			if refused == 1 {
+				sink.mu.Lock()
+				sink.inner = &configuringPhaseTwoEventSink{}
+				sink.mu.Unlock()
+			}
+			return enginekafka.ErrDecisionSinkClosed
+		}
+		if err := sink.WriteBatch(context.Background(), []contract.TriggerEventV1{{EventID: "e1"}}); err != nil {
+			t.Fatalf("write = %v, want it written to the new output", err)
+		}
+		if replacement := sink.inner.(*configuringPhaseTwoEventSink); len(replacement.events) != 1 || refused != 1 {
+			t.Fatalf("%d events at the new output after %d tries of the old, want one after one", len(replacement.events), refused)
+		}
+		sink.mu.Lock()
+		sink.inner = inner
+		sink.mu.Unlock()
+		if err := sink.WriteBatch(context.Background(), []contract.TriggerEventV1{{}}); !errors.Is(err, enginekafka.ErrDecisionSinkClosed) || refused != 2 {
+			t.Fatalf("write to a closed output nothing replaced = %v after %d tries, want its own answer after one", err, refused-1)
+		}
+	})
+	t.Run("not upgraded yet, or not answering", func(t *testing.T) {
+		sink, opener, clock, fail := start(t, old, old, nil, upgraded)
+		fail(tooOld)
+		if len(opener.opened) != 2 || opener.opened[0].closed || !opener.opened[1].closed || sink.inner != productionPhaseTwoEventSink(opener.opened[0]) {
+			t.Fatal("the same answer replaced the output, or left a second one open")
+		}
+		fail(tooOld)
+		if opener.calls != 2 {
+			t.Fatalf("opened %d times, want none within thirty seconds of the last", opener.calls)
+		}
+		*clock = clock.Add(30 * time.Second)
+		fail(tooOld)
+		if state := sink.State(); opener.calls != 3 || !state.Ready || state.Protocol == nil || state.Protocol.Negotiated != "0.10.2.0" {
+			t.Fatalf("after %d opens the state is %+v, want the output kept when nobody answered", opener.calls, state)
+		}
+		*clock = clock.Add(30 * time.Second)
+		fail(tooOld)
+		if state := sink.State(); !state.Protocol.HeadersSupported || !opener.opened[0].closed {
+			t.Fatalf("state = %+v, want the upgraded brokers' agreement", state)
+		}
+	})
+	t.Run("for another failure", func(t *testing.T) {
+		_, opener, _, fail := start(t, upgraded)
+		fail(away)
+		fail(errOutageSink)
+		if opener.calls != 1 {
+			t.Fatalf("opened %d times, want once: every broker had said its version", opener.calls)
+		}
+	})
+	// A broker that had not answered when the version was chosen may be one
+	// that refuses it.
+	t.Run("a broker unheard when it was opened", func(t *testing.T) {
+		_, opener, _, fail := start(t, negotiation("0.11.0.0", true, true, false), old)
+		fail(away)
+		if len(opener.opened) != 2 || !opener.opened[0].closed {
+			t.Fatalf("opened %d outputs, want one at the version both brokers take", len(opener.opened))
+		}
+	})
+	t.Run("closed while asking", func(t *testing.T) {
+		sink, opener, _, _ := start(t, old, upgraded)
+		opener.mu.Lock()
+		opener.hold = make(chan struct{})
+		opener.mu.Unlock()
+		inner := sink.inner
+		sink.askAfter(inner, tooOld)
+		sink.AskAgain()
+		done := make(chan error, 1)
+		go func() { done <- sink.Close() }()
+		testwait.Until(t, "the sink to be closing", func() bool {
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			return sink.closed
+		})
+		close(opener.hold)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if opener.calls != 2 || len(opener.opened) != 2 || !opener.opened[0].closed || !opener.opened[1].closed {
+			t.Fatalf("opened %d times, want two outputs and both closed", opener.calls)
+		}
+	})
+	// Brokers that do not answer hold a shutdown no longer than its deadline.
+	t.Run("shut down while nobody answers", func(t *testing.T) {
+		sink, opener, _, _ := start(t, old, upgraded)
+		opener.mu.Lock()
+		opener.hold = make(chan struct{})
+		opener.mu.Unlock()
+		sink.AskAgain()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := sink.Shutdown(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !opener.opened[0].closed || len(opener.opened) != 1 {
+			t.Fatal("the output in use was not closed by the shutdown")
+		}
+		close(opener.hold)
+		sink.retrying.Wait()
+		if len(opener.opened) != 2 || !opener.opened[1].closed {
+			t.Fatal("the output opened after the shutdown was left open")
+		}
+	})
+}
+
+// Brokers too old for the standard event are said once, by a replica that
+// evaluates a strategy published so and not before, and said again to be new
+// enough; in between they are asked again without a write being lost to ask.
+func TestBrokersTooOldAreSaidWhereAStrategyNeedsThem(t *testing.T) {
+	old := &enginekafka.ProtocolNegotiation{Configured: "auto", Wanted: "0.11.0.0", Negotiated: "0.10.2.0", WantedProduceVersion: 3,
+		Brokers: []enginekafka.BrokerProtocol{{Address: "b1:9092", Answered: true, ProduceMaxVersion: 2}}}
+	upgraded := &enginekafka.ProtocolNegotiation{Configured: "auto", Wanted: "0.11.0.0", Negotiated: "0.11.0.0", HeadersSupported: true}
+	for _, protocol := range []string{config.OutputProtocolAuto, config.OutputProtocolLegacy} {
+		t.Run(protocol, func(t *testing.T) {
+			bundle, _ := newBundleWithRecorder(t, newPhaseTwoApplicationHealth(), &fakePhaseTwoControl{}, &fakePhaseTwoOwnership{})
+			bundle.dependencies.Config.PhaseTwo.Output.Protocol = protocol
+			tracker := fleet.NewTracker(nil, "pod-a", time.Now)
+			bundle.fleetTracker = tracker
+			var said []string
+			bundle.dependencies.Observer = observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+				if observation.Stage == observability.StageStartup {
+					said = append(said, fmt.Sprintf("%s: %v", observation.Result, observation.Err))
+				}
+			})
+			asked := 0
+			bundle.askOutputAgain = func() { asked++ }
+			evaluated := func(strategy, format string) {
+				tracker.Observe(context.Background(), observability.Observation{Component: observability.ComponentEvaluation,
+					Stage: observability.StageEvaluationCompleted, Result: observability.ResultSuccess, OutputWireFormat: format,
+					Trace: observability.TraceFields{QueryGroupKey: "qg", EvaluationTime: 60, StrategyID: strategy, BusinessID: "2"}})
+				bundle.updateReadiness()
+			}
+			bundle.outputSinkChanged(outputSinkState{Ready: true, Protocol: old})
+			evaluated("41", contract.WireFormatPythonCompatible)
+			if len(said) != 0 || asked != 0 {
+				t.Fatalf("said %q and asked %d times with every strategy published the compatible way, want neither", said, asked)
+			}
+			evaluated("42", contract.WireFormatStandardRawEvent)
+			bundle.updateReadiness()
+			if protocol == config.OutputProtocolLegacy {
+				if len(said) != 0 || asked != 0 {
+					t.Fatalf("said %q and asked %d times where nothing is published the standard way, want neither", said, asked)
+				}
+				return
+			}
+			if len(said) != 1 || asked != 2 || !strings.HasPrefix(said[0], "degraded: ") ||
+				!strings.Contains(said[0], "upgrade it to 0.11 or later") || !strings.Contains(said[0], "b1:9092") {
+				t.Fatalf("said %q and asked %d times, want it said once, naming the broker and the version, and asked at each look", said, asked)
+			}
+			bundle.outputSinkChanged(outputSinkState{Ready: true, Protocol: upgraded})
+			bundle.updateReadiness()
+			if len(said) != 2 || said[1] != "success: <nil>" || asked != 2 {
+				t.Fatalf("said %q and asked %d times, want it said over and nobody asked", said, asked)
+			}
+		})
 	}
 }
 

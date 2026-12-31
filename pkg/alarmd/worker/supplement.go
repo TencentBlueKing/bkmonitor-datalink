@@ -26,10 +26,16 @@ import (
 // supplementRun is what a supplement execution carries beside the stream:
 // the series it may evaluate, what became of each, and the points of every
 // series that reached its evaluation, by Plan, for finalization to settle.
+var errAlertPiece = errors.New("alarmd: peer has not settled the alert window")
+
 type supplementRun struct {
+	waitingForAlerts bool
 	// all is a scope of every series the read returned (SupplementScope
 	// All), series empty.
-	all       bool
+	all bool
+	// unjudged is a scope of a round that judged nothing (SupplementScope
+	// Unjudged).
+	unjudged  bool
 	series    map[execution.SeriesIdentityDigest]struct{}
 	facts     execution.SupplementFacts
 	evaluated map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]uint64
@@ -40,8 +46,15 @@ func newSupplementRun(scope execution.SupplementScope) *supplementRun {
 	for _, identity := range scope.Series {
 		series[identity] = struct{}{}
 	}
-	return &supplementRun{all: scope.All, series: series,
+	return &supplementRun{all: scope.All, unjudged: scope.Unjudged, series: series,
 		evaluated: make(map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]uint64)}
+}
+
+// scoped is whether the series is inside the supplement's scope: one it
+// names, or any when it takes every series its read returned.
+func (run *supplementRun) scoped(series execution.SeriesIdentityDigest) bool {
+	_, named := run.series[series]
+	return named || run.all
 }
 
 // executeSupplement evaluates, for the Slot the request was frozen from, the
@@ -53,11 +66,12 @@ func newSupplementRun(scope execution.SupplementScope) *supplementRun {
 // read, and it differs from the Slot in three places only: it takes the
 // scope's series and no other, it skips a series whose State has reached the
 // Slot rather than failing on it, and it writes no marker, memory or
-// Progress. The outcome of every series is counted by name on the result.
+// Progress. The outcome of every series is counted by name on the result,
+// beside it is how each of the queries it was evaluated on was answered.
 func (coordinator *SlotExecutionCoordinator) executeSupplement(
 	ctx context.Context,
 	request execution.SlotExecutionRequest,
-) (execution.SlotExecutionResult, error) {
+) (execution.SlotExecutionResult, execution.QueryExecutionCompletion, error) {
 	stream := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request, supplement: newSupplementRun(*request.Supplement)}}
 	defer stream.releaseProvisional()
 	ctx = withRetainedOwner(ctx, stream)
@@ -71,11 +85,11 @@ func (coordinator *SlotExecutionCoordinator) executeSupplement(
 		if !errors.Is(err, execution.ErrSupplementKeptReadAbsent) {
 			coordinator.observeQueryFailure(ctx, request.Operation, started, "execute", err)
 		}
-		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: supplement query: %w", err)
+		return execution.SlotExecutionResult{}, completion, fmt.Errorf("alarmd worker: supplement query: %w", err)
 	}
 	if err := stream.complete(ctx, completion); err != nil {
 		coordinator.observeQueryFailure(ctx, request.Operation, started, "stream_complete", err)
-		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: complete supplement: %w", err)
+		return execution.SlotExecutionResult{}, completion, fmt.Errorf("alarmd worker: complete supplement: %w", err)
 	}
 	if stream.summary.planCount() > 0 {
 		err = coordinator.ports.Sequencer.Sequence(ctx, sequencingScope(stream.header, stream.stateItems, stream.gapItems),
@@ -83,16 +97,24 @@ func (coordinator *SlotExecutionCoordinator) executeSupplement(
 				return coordinator.finalizeSupplement(sequenceCtx, request, stream)
 			})
 		if err != nil {
-			return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: finalize supplement: %w", err)
+			return execution.SlotExecutionResult{}, completion, fmt.Errorf("alarmd worker: finalize supplement: %w", err)
 		}
 	}
 	facts := stream.supplement.facts
+	if coordinator.ports.AlertWindows != nil && facts.Refused == 0 {
+		if err := coordinator.sealAlertPieces(ctx, request, stream.header.DuePlans); err != nil {
+			return execution.SlotExecutionResult{}, completion, err
+		}
+		if stream.supplement.waitingForAlerts {
+			return execution.SlotExecutionResult{}, completion, errAlertPiece
+		}
+	}
 	if facts.Decided() != facts.Candidates {
-		return execution.SlotExecutionResult{}, fmt.Errorf(
+		return execution.SlotExecutionResult{}, completion, fmt.Errorf(
 			"alarmd worker: supplement decided %d of its %d series", facts.Decided(), facts.Candidates)
 	}
 	return execution.SlotExecutionResult{Result: observability.ResultSuccess, ReasonCode: observability.ReasonNone,
-		Supplement: &facts, Usage: stream.budgetUsage(), Timing: stream.timing()}, nil
+		Supplement: &facts, Usage: stream.budgetUsage(), Timing: stream.timing()}, completion, nil
 }
 
 // supplementTakes decides, before any State is read, whether a prepared
@@ -101,7 +123,7 @@ func (coordinator *SlotExecutionCoordinator) executeSupplement(
 // and, when it is not taken, by why.
 func (stream *streamedExecution) supplementTakes(prepared preparedSeries) bool {
 	run := stream.supplement
-	if _, named := run.series[prepared.identity]; !named && !run.all {
+	if !run.scoped(prepared.identity) {
 		return false
 	}
 	run.facts.Candidates++
@@ -228,7 +250,7 @@ const (
 // arrives.
 func (stream *streamedExecution) noDataStandingAt(prepared preparedSeries) noDataStanding {
 	config := prepared.due.CompiledPlan.NoData()
-	if config == nil {
+	if config == nil || stream.supplement.unjudged {
 		return noDataNone
 	}
 	snapshot, found := stream.noData.Find(prepared.due.NoDataIdentity())
@@ -246,13 +268,59 @@ func (stream *streamedExecution) noDataStandingAt(prepared preparedSeries) noDat
 	if !found {
 		return noDataUnknown
 	}
-	at := int64(stream.header.Contract.Slot.EvaluationTime)
-	for _, memory := range snapshot.Groups {
-		if (memory.GroupKey == own || memory.GroupKey == whole) && memory.FirstAbsent != 0 && memory.FirstAbsent <= at {
-			return noDataRecorded
-		}
+	absent := stream.absentByTheSlot(snapshot)
+	if _, recorded := absent[own]; recorded {
+		return noDataRecorded
+	}
+	if _, recorded := absent[whole]; recorded {
+		return noDataRecorded
 	}
 	return noDataNone
+}
+
+// absentGroups is the keys of one memory's groups recorded absent by the
+// Slot, of the first indexed groups of the array beginning at first.
+type absentGroups struct {
+	keys    map[string]struct{}
+	first   *execution.NoDataGroupMemory
+	indexed int
+}
+
+// absentByTheSlot is the keys of snapshot's groups whose absence began at or
+// before the Slot and still stands. Each group is looked at once however many
+// series ask: a supplement of every series its read returned asks for each of
+// them, and its Plan may have a group a series. A memory whose groups are in
+// another array - read afresh, or grown past the array it had - is looked at
+// from its start again, which growing by a share of itself keeps in step with
+// the groups.
+func (stream *streamedExecution) absentByTheSlot(snapshot execution.NoDataMemorySnapshot) map[string]struct{} {
+	if len(snapshot.Groups) == 0 {
+		return nil
+	}
+	absent := stream.noDataAbsent[snapshot.Identity]
+	if absent == nil {
+		absent = &absentGroups{}
+		if stream.noDataAbsent == nil {
+			stream.noDataAbsent = map[execution.PlanNoDataIdentity]*absentGroups{}
+		}
+		stream.noDataAbsent[snapshot.Identity] = absent
+	}
+	if absent.first != &snapshot.Groups[0] || absent.indexed > len(snapshot.Groups) {
+		*absent = absentGroups{keys: map[string]struct{}{}}
+	}
+	for _, memory := range snapshot.Groups[absent.indexed:] {
+		if stream.absentSince(memory) {
+			absent.keys[memory.GroupKey] = struct{}{}
+		}
+	}
+	absent.first, absent.indexed = &snapshot.Groups[0], len(snapshot.Groups)
+	return absent.keys
+}
+
+// absentSince is whether a group's absence began at or before the Slot and
+// still stands.
+func (stream *streamedExecution) absentSince(memory execution.NoDataGroupMemory) bool {
+	return memory.FirstAbsent != 0 && memory.FirstAbsent <= int64(stream.header.Contract.Slot.EvaluationTime)
 }
 
 // supplementNoDataGroupKeys is the two groups that answer for a series in
@@ -282,17 +350,19 @@ func (stream *streamedExecution) supplementNoDataGroupKeys(prepared preparedSeri
 // found, the groups the supplement's own series answer to and no others: by
 // name, a segment of keys an HMGET (execution.NoDataRosterSegmentGroups), and
 // never the memory whole. At 500,000 groups the whole read was one HGETALL of
-// every group for a supplement of a few series, on every supplement.
+// every group for a supplement of a few series, on every supplement. One of
+// every series its read returned names none and reads the groups of each: its
+// scope says which series it may decide, not that no absence was recorded.
 //
 // It decides what the whole read did: noDataStandingAt reads only a series'
 // own group and the whole item's, so a memory holding just those - each one
 // as the whole read decoded it, under the header's present-as-of - answers
 // every series the same. A read that fails leaves the Plan's memory
 // unavailable, as a whole read that failed did, and its series are withheld.
-// The groups are held on the Slot against its share, as the whole read held
-// all of them.
+// Of the groups read only those recorded absent by the Slot are held, each
+// once, on the Slot against its share.
 func (stream *streamedExecution) readSupplementNoDataGroups(ctx context.Context, prepared []preparedSeries) error {
-	if stream.supplement == nil || len(stream.noData.Items) == 0 {
+	if stream.supplement == nil || stream.supplement.unjudged || len(stream.noData.Items) == 0 {
 		return nil
 	}
 	wanted := map[execution.PlanNoDataIdentity][]string{}
@@ -300,7 +370,7 @@ func (stream *streamedExecution) readSupplementNoDataGroups(ctx context.Context,
 	var plans []execution.PlanNoDataIdentity
 	for _, series := range prepared {
 		config := series.due.CompiledPlan.NoData()
-		if _, inScope := stream.supplement.series[series.identity]; !inScope || config == nil {
+		if config == nil || !stream.supplement.scoped(series.identity) {
 			continue
 		}
 		own, whole, found := stream.supplementNoDataGroupKeys(series, config.AggDimension)
@@ -328,9 +398,9 @@ func (stream *streamedExecution) readSupplementNoDataGroups(ctx context.Context,
 			if snapshot.Identity != identity || snapshot.Status != execution.NoDataMemoryFound {
 				continue
 			}
-			before := noDataMemoryBytes(*snapshot)
+			before := noDataMemoryBytes(*snapshot) + stream.absentGroupsBytes(*snapshot)
 			stream.readSupplementGroupsOf(ctx, snapshot, wanted[identity])
-			if after := noDataMemoryBytes(*snapshot); after > before {
+			if after := noDataMemoryBytes(*snapshot) + stream.absentGroupsBytes(*snapshot); after > before {
 				held += after - before
 			}
 		}
@@ -362,12 +432,23 @@ func (stream *streamedExecution) readSupplementGroupsOf(ctx context.Context, sna
 			snapshot.ReasonCode = execution.ReasonCode(contract.ReasonRedisUnavailable)
 			return
 		}
+		absent := stream.absentByTheSlot(*snapshot)
 		for _, group := range result.Groups {
-			if group.GroupKey != "" {
+			if _, held := absent[group.GroupKey]; !held && group.GroupKey != "" && stream.absentSince(group) {
 				snapshot.Groups = append(snapshot.Groups, group)
 			}
 		}
 	}
+}
+
+// absentGroupsBytes is what the lookup of snapshot's absent groups holds
+// beside their keys, which are the snapshot's own.
+func (stream *streamedExecution) absentGroupsBytes(snapshot execution.NoDataMemorySnapshot) uint64 {
+	keys := uint64(len(stream.absentByTheSlot(snapshot)))
+	if keys == 0 {
+		return 0
+	}
+	return noDataCloseMapHeaderBytes + max((keys+noDataCloseMapGroupFill-1)/noDataCloseMapGroupFill, 1)*noDataCloseMapGroupBytes
 }
 
 // guardsAsOfSlot is the gap markers a supplement of the Slot evaluates
@@ -405,7 +486,8 @@ func guardsAsOfSlot(header execution.InternalExecutionHeader, loaded execution.G
 }
 
 // finalizeSupplement writes, Plan by Plan, what the supplement decided: the
-// events first and the State after them, as a Slot writes them. What it does
+// events first and the State after them, as a Slot writes them, and between
+// them the no-data end index (keepSupplementedEnds). What it does
 // not write is by name: a Plan whose activation moved since the Slot, or whose
 // side effects are no longer admitted, is config_drift; a series whose State
 // write would not be the next one is crossed_t; a series that ended with
@@ -531,15 +613,36 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 	for index, mutation := range mutations {
 		if _, refused := rejected[mutation.Identity]; refused {
 			run.facts.Withheld++
+			run.facts.Refused++
 			continue
 		}
 		accepted = append(accepted, mutation)
 		acceptedBytes = append(acceptedBytes, encodedBytes[index])
 	}
 	held.settle(acceptedBytes)
+	coordinator.oneCrossing(request.Contract.Slot, due, accepted, eventsByState)
+	if w, ok := alertWindow(request.Contract.Slot, due); ok && coordinator.ports.AlertWindows != nil && len(eventsByState) > 0 {
+		wait, err := coordinator.selectPieceAlerts(ctx, request.Contract.Slot, w, accepted, eventsByState)
+		if err != nil {
+			return err
+		}
+		if len(wait) > 0 {
+			run.waitingForAlerts = true
+			k := 0
+			for i, m := range accepted {
+				if wait[m.Identity] {
+					run.facts.Withheld++
+					continue
+				}
+				accepted[k], acceptedBytes[k] = m, acceptedBytes[i]
+				k++
+			}
+			accepted, acceptedBytes = accepted[:k], acceptedBytes[:k]
+		}
+	}
 	events, withoutMessage := outputsOf(accepted, eventsByState, withoutMessageByState)
-	sortTriggerEvents(events)
-	if err := coordinator.writeEvents(ctx, request.Operation, due.Identity, events, withoutMessage); err != nil {
+	prepareTriggerEvents(due, events)
+	if err := coordinator.writeEvents(ctx, request.Operation, due, events, withoutMessage); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
 			// The series whose events the sink would not represent keep the
 			// State they had, as on the Slot path; the rest go on.
@@ -548,27 +651,43 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 				return keepErr
 			}
 			run.facts.Withheld += len(accepted) - len(kept)
+			run.facts.Refused += len(accepted) - len(kept)
 			accepted, acceptedBytes = kept, keptBytes
 			held.settle(acceptedBytes)
 		} else {
+			if outputCutShort(err) {
+				coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
+			}
 			_, deferred := outputDeferralReason(err)
 			_, refused := outputRejectionReason(err)
 			if !deferred && !refused && !isRetryableOutputDependency(err) {
 				return err
 			}
 			// Written or not, the Plan's State stays where it was: State
-			// follows the acknowledgement. A supplement is not retried for
-			// it; the series are counted and left to the Slots after.
+			// follows the acknowledgement. A supplement is not retried here;
+			// the series are counted, and left to the Slots after or to the
+			// round it is of a missed one for (missedRounds.supplement).
 			run.facts.Withheld += len(accepted)
+			run.facts.Refused += len(accepted)
+			if !refused && outputAway(err) {
+				run.facts.Unsent += len(accepted)
+			}
 			return nil
 		}
 	}
 	if len(accepted) == 0 {
 		return nil
 	}
+	if err := coordinator.confirmPieceAlerts(ctx, request.Contract.Slot, due, accepted, eventsByState); err != nil {
+		return err
+	}
+	if err := coordinator.keepSupplementedEnds(planCtx, request, stream, due, planResult.NoDataEnds, accepted); err != nil {
+		return err
+	}
 	rejectedApply, err := coordinator.applyState(ctx, request.Operation, request.Contract, request.OwnerFence,
 		request.ContentScope, retention, horizon, accepted, acceptedBytes)
 	if err != nil {
+		coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
 		return err
 	}
 	for _, mutation := range accepted {
@@ -577,6 +696,73 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 		}
 		run.facts.Admitted++
 		run.facts.Points += evaluated[mutation.Identity.SeriesIdentityDigest]
+	}
+	return nil
+}
+
+// keepSupplementedEnds puts in the Plan's no-data end index what the
+// supplement says of the alerts of the series it writes: an alert it opened
+// whose series does not come again has no later round to put it there, and
+// would never end. It only puts entries and moves them on; which leave the
+// index is for the rounds after to decide.
+//
+// The events are out and the State is not written yet, so a write that fails
+// is an error as the State's is: a series whose State is not at the Slot is
+// decided again, one whose State is there never is.
+func (coordinator *SlotExecutionCoordinator) keepSupplementedEnds(ctx context.Context, request execution.SlotExecutionRequest,
+	stream *streamedExecution, due execution.DuePlan, said []execution.NoDataEndUpdate, written []execution.StateMutation) error {
+	loaded, read := stream.noDataEnds[due.Identity]
+	if !read || loaded.Unavailable {
+		return nil
+	}
+	series := make(map[execution.SeriesIdentityDigest]struct{}, len(written))
+	for _, mutation := range written {
+		series[mutation.Identity.SeriesIdentityDigest] = struct{}{}
+	}
+	var updates []execution.NoDataEndUpdate
+	for _, update := range said {
+		if _, found := series[update.Entry.Series]; found {
+			updates = append(updates, update)
+		}
+	}
+	decision := decideNoDataEnds(due, noDataEndPlan{loaded: loaded}, updates, nil, 0, MaxNoDataEndEntriesPerPlan)
+	if decision.overflow > 0 {
+		coordinator.observeNoDataEnds(ctx, request, due.Identity, observability.NoDataEndOverflow, decision.overflow)
+	}
+	if len(decision.write.Puts) == 0 {
+		return nil
+	}
+	if piecesNoDataEnds(due) && len(loaded.Entries) == 0 {
+		// A Plan takes up its sources' entries while its own index holds
+		// none (carryPieceNoDataEnds): until it has, one put here would lose
+		// it all of theirs.
+		consumed, err := stream.consumedOnce(ctx)
+		if err != nil {
+			return fmt.Errorf("alarmd worker: supplement no-data end index: %w", err)
+		}
+		if at, done := consumed[due.Key()]; !done || at < due.ShardSources.From {
+			return nil
+		}
+	}
+	write := execution.NoDataEndWrite{Key: loaded.Key, Puts: decision.write.Puts, TTL: noDataEndTTL(due)}
+	carry, carried := stream.noDataEndCarries[due.Identity]
+	if carried {
+		write = withCarriedEnds(write, carry)
+	}
+	cleared, err := coordinator.beforeWrite(ctx, true)
+	if err != nil {
+		return err
+	}
+	if err := execution.EnterCommit(cleared, execution.SlotStageState); err != nil {
+		return err
+	}
+	if err := coordinator.ports.NoDataEnds.ApplyNoDataEnds(cleared, write); err != nil {
+		return fmt.Errorf("alarmd worker: supplement no-data end index: %w", err)
+	}
+	if carried && !carry.shared {
+		if err := coordinator.ports.NoDataEnds.ApplyNoDataEnds(cleared, clearCarriedEnds(carry, write)); err != nil {
+			coordinator.observeNoDataCarry(ctx, request.Operation, NoDataCarryEndsPreviousNotCleared, 1)
+		}
 	}
 	return nil
 }

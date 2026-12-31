@@ -95,6 +95,11 @@ type PhaseTwoPlatformSettingsConfig struct {
 	IsAccessBKData           *bool     `yaml:"is_access_bk_data,omitempty"`
 	BKDataCMDBLevelTables    *[]string `yaml:"bkdata_cmdb_level_tables,omitempty"`
 	FileSystemTypeIgnore     *[]string `yaml:"file_system_type_ignore,omitempty"`
+	// DefaultLanguage is the platform's default language as the deployment
+	// renders it (BKAPP_DEFAULT_LANGUAGE, "zh_hans" or "en"): what alarmd
+	// writes its alert texts in unless KAC's system setting says otherwise,
+	// and Chinese when neither says (package i18n).
+	DefaultLanguage *string `yaml:"default_language,omitempty"`
 }
 
 // Layer is the deployment layer as the platformsettings copy resolves it.
@@ -111,6 +116,10 @@ func (c PhaseTwoPlatformSettingsConfig) Layer() platformsettings.Layer {
 	if c.FileSystemTypeIgnore != nil {
 		values := append([]string{}, *c.FileSystemTypeIgnore...)
 		layer.FileSystemTypeIgnore = &values
+	}
+	if c.DefaultLanguage != nil {
+		language := *c.DefaultLanguage
+		layer.DefaultLanguage = &language
 	}
 	return layer
 }

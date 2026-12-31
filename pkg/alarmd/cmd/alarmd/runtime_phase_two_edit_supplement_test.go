@@ -19,7 +19,6 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -124,7 +123,7 @@ func TestASupplementOfASlotBeforeAnEditIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
+	facts, err := supplementOnceTheViewAllows(t, runtime, execution.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
 		execution.SupplementScope{Series: series})
 	if err != nil {
 		t.Fatalf("Supplement() error = %v", err)
@@ -186,7 +185,7 @@ func TestASupplementWrittenUnderAGenerationTheNewOneHasRunPastIsCounted(t *testi
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
+	facts, err := supplementOnceTheViewAllows(t, runtime, execution.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
 		execution.SupplementScope{Series: []execution.SeriesIdentityDigest{digests[supplementHostB]}})
 	if err != nil {
 		t.Fatalf("Supplement() error = %v", err)
@@ -220,8 +219,16 @@ func TestASupplementUnderAnOpenGuardIsNotCarriedAcrossAnEdit(t *testing.T) {
 		t.Fatalf("probe digests %v, want one per host", digests)
 	}
 
+	// A strategy that waits for whole answers: one answered in part leaves
+	// its marker open.
+	waiting := func(threshold int) func(first map[string]any) {
+		return func(first map[string]any) {
+			thresholdTo(threshold)(first)
+			first["double_check_sum"] = true
+		}
+	}
 	fixture := startCutoverFixtureWith(t, nil, observability.Discard(observability.ComponentRuntime), func(ctx context.Context, client *redis.Client, _ config.Config) {
-		installEditedStrategies(t, ctx, client, 1725000000, thresholdTo(10))
+		installEditedStrategies(t, ctx, client, 1725000000, waiting(10))
 	})
 	ctx := context.Background()
 	// The Slot's read comes back partial and without host B: the Plan's
@@ -247,14 +254,14 @@ func TestASupplementUnderAnOpenGuardIsNotCarriedAcrossAnEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held,
+	facts, err := supplementOnceTheViewAllows(t, runtime, execution.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held,
 		fixture.progress(ctx).LastCompletion.Contract.ReadHoldMillis, execution.SupplementScope{Series: []execution.SeriesIdentityDigest{digests[supplementHostB]}})
 	if err != nil || facts.Admitted != 1 {
 		t.Fatalf("Supplement() = (%+v, %v), want host B admitted", facts, err)
 	}
 
 	// A threshold edit, carried with the detection changed.
-	installEditedStrategies(t, ctx, fixture.redisClient, 1725000600, thresholdTo(11))
+	installEditedStrategies(t, ctx, fixture.redisClient, 1725000600, waiting(11))
 	first := held + 60
 	fixture.clock.Store((int64(first) - 1) * 1000)
 	for round := 0; round < 2; round++ {

@@ -721,9 +721,11 @@ type earlyWork struct {
 	slot  *directedSlot
 	trial *earlierSample
 }
+
 type earlyHeap []earlyWork
 
 func (queue earlyHeap) Len() int { return len(queue) }
+
 func (queue earlyHeap) Less(i, j int) bool {
 	if !queue[i].at.Equal(queue[j].at) {
 		return queue[i].at.Before(queue[j].at)
@@ -736,8 +738,11 @@ func (queue earlyHeap) Less(i, j int) bool {
 	}
 	return deadline(queue[i]).Before(deadline(queue[j]))
 }
-func (queue earlyHeap) Swap(i, j int)   { queue[i], queue[j] = queue[j], queue[i] }
+
+func (queue earlyHeap) Swap(i, j int) { queue[i], queue[j] = queue[j], queue[i] }
+
 func (queue *earlyHeap) Push(value any) { *queue = append(*queue, value.(earlyWork)) }
+
 func (queue *earlyHeap) Pop() any {
 	last := len(*queue) - 1
 	value := (*queue)[last]
@@ -795,7 +800,7 @@ func (trial *earlierSample) readOfLocked() earlierReadOf {
 func (engine *Engine) earlierRead(ctx context.Context, trial *earlierSample, read earlierReadOf, release func(), yield <-chan struct{}) {
 	// As long as a read of the group's query takes, never past the candidate
 	// readiness point: the trial can never delay the formal read.
-	budget := min(engine.rereadTimeout(read.queryGroup), max(read.readyAt.Sub(engine.options.Now()), 0))
+	budget := min(engine.rereadTimeout(read.queryGroup, read.spec.PlanFacts), max(read.readyAt.Sub(engine.options.Now()), 0))
 	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, read.kind), budget)
 	engine.mu.Lock()
 	trial.cancel = cancel

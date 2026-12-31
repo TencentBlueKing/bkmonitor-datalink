@@ -73,8 +73,11 @@ func TestThePerSeriesRetainedStructsKeepTheirSize(t *testing.T) {
 		// nothing a series - the output charge below does not move. A
 		// one-Plan slice built per evaluation moves from the 448-byte size
 		// class to the 480 one, 32 bytes more an allocation; transient, not
-		// retained.
-		{"PlanEvaluationResult", unsafe.Sizeof(execution.PlanEvaluationResult{}), 456},
+		// retained. 456 until HistoryCoverage.UnreadInputs and
+		// UnreadReasons, a count and a set in one word: eight bytes a Plan
+		// again, 800 KB for 100k Plans in flight, nothing a series, and the
+		// one-Plan slice stays in the 480 class.
+		{"PlanEvaluationResult", unsafe.Sizeof(execution.PlanEvaluationResult{}), 464},
 	} {
 		if pinned.got != pinned.want {
 			t.Errorf("%s is %d bytes, pinned at %d", pinned.name, pinned.got, pinned.want)

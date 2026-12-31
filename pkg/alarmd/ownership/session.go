@@ -62,6 +62,14 @@ type Session struct {
 	// holds a view against (015 R1).
 	confirmedGeneration uint64
 	fenceRefusedAt      time.Time
+	// boundBy is what the last confirmation set the lease's horizon by
+	// (execution.LeaseShortCauses); short hears each write held back because
+	// the lease was short.
+	boundBy string
+	short   func(*execution.LeaseShortError)
+	// record is what the last confirmation read, its desired worker empty
+	// before one did: what a new declaration is held against until the next.
+	record AssignmentRecord
 }
 
 // WorkerSessionSource is the worker session this process holds now, if any.
@@ -186,33 +194,14 @@ func (session *Session) confirm(at time.Time, record AssignmentRecord) {
 	if !session.accepting || !at.After(session.confirmed) {
 		return
 	}
-	horizon := at.Add(session.lease.TTL)
-	draining := record.DesiredWorkerID != session.lease.Fence.OwnerID
-	pending := record.ContentChangePending() && session.declared != record.PendingContentScope
-	if draining || pending {
-		capAt := at
-		if !record.EffectiveAt.IsZero() && !record.ObservedAt.IsZero() {
-			capAt = at.Add(record.EffectiveAt.Sub(record.ObservedAt))
-		}
-		if capAt.Before(horizon) {
-			horizon = capAt
-		}
-	}
-	// The content declared is neither the record's nor pending as it: the
-	// change it was running toward has been promoted, perhaps with another
-	// pending behind it. The fence refuses that content as moved, so nothing
-	// it runs may go out, and a cap at the next change would let it.
-	if moved := session.declared != "" && record.ContentScope != "" && record.ContentScope != session.declared &&
-		!(record.ContentChangePending() && record.PendingContentScope == session.declared); moved {
-		horizon = at
-	}
+	horizon, boundBy := session.horizonOf(at, record)
 	session.confirmed = at
 	session.confirmedGeneration = record.AssignmentGeneration
 	// A check that began before the refusal says nothing about it.
 	if !session.fenceRefusedAt.IsZero() && at.After(session.fenceRefusedAt) {
 		session.fenceRefusedAt = time.Time{}
 	}
-	session.lease.Deadline = horizon
+	session.lease.Deadline, session.boundBy, session.record = horizon, boundBy, record
 	session.lease.ContentScope = record.ContentScope
 	session.lease.PendingContentScope = record.PendingContentScope
 	session.lease.EffectiveAt = time.Time{}
@@ -222,6 +211,44 @@ func (session *Session) confirm(at time.Time, record AssignmentRecord) {
 	if record.TimelineRecordRevision > session.lease.TimelineRecordRevision {
 		session.lease.TimelineRecordRevision = record.TimelineRecordRevision
 	}
+}
+
+// horizonOf is until when a lease held under a session may act on the
+// content declared, by a fence check that began at and answered with record,
+// and what sets it (execution.LeaseShortCauses). The caller holds mu.
+func (session *Session) horizonOf(at time.Time, record AssignmentRecord) (time.Time, string) {
+	horizon := at.Add(session.lease.TTL)
+	boundBy := execution.LeaseShortTTL
+	draining := record.DesiredWorkerID != session.lease.Fence.OwnerID
+	// The cap holds back what runs the content the change replaces. A Slot of
+	// a closed Segment declares none: it runs content already past, under the
+	// lease alone, as rightly after the change as before it. That holds only
+	// while the holder stays: a draining holder is capped whatever it
+	// declares, below, or two workers would write one Slot's events; and a
+	// move decided after an uncapped confirmation ends its grace no earlier
+	// than that confirmation's horizon (grace_end, publishAssignmentScript).
+	pending := record.ContentChangePending() && session.declared != "" && session.declared != record.PendingContentScope
+	if draining || pending {
+		capAt := at
+		if !record.EffectiveAt.IsZero() && !record.ObservedAt.IsZero() {
+			capAt = at.Add(record.EffectiveAt.Sub(record.ObservedAt))
+		}
+		if capAt.Before(horizon) {
+			horizon, boundBy = capAt, execution.LeaseShortContentPending
+			if draining {
+				boundBy = execution.LeaseShortDraining
+			}
+		}
+	}
+	// The content declared is neither the record's nor pending as it: the
+	// change it was running toward has been promoted, perhaps with another
+	// pending behind it. The fence refuses that content as moved, so nothing
+	// it runs may go out, and a cap at the next change would let it.
+	if moved := session.declared != "" && record.ContentScope != "" && record.ContentScope != session.declared &&
+		!(record.ContentChangePending() && record.PendingContentScope == session.declared); moved {
+		horizon, boundBy = at, execution.LeaseShortContentMoved
+	}
+	return horizon, boundBy
 }
 
 func OpenSession(
@@ -404,6 +431,45 @@ func (session *Session) Confirm(ctx context.Context, at time.Time) error {
 	return err
 }
 
+// Bound is what bounds Deadline, as the last confirmation left it
+// (execution.LeaseBoundReader): the worker session when it ends the lease
+// first, and what the confirmation set the horizon by otherwise.
+func (session *Session) Bound() execution.LeaseBound {
+	if session == nil {
+		return execution.LeaseBound{Cause: execution.LeaseShortSession}
+	}
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	bound := execution.LeaseBound{Cause: session.boundBy, Declared: session.declared, Scope: session.lease.ContentScope,
+		PendingScope: session.lease.PendingContentScope, EffectiveAt: session.lease.EffectiveAt}
+	switch {
+	case !session.accepting || session.horizonLocked().Before(session.lease.Deadline):
+		bound.Cause = execution.LeaseShortSession
+	case bound.Cause == "":
+		bound.Cause = execution.LeaseShortTTL
+	}
+	return bound
+}
+
+// ObserveLeaseShort has observe told each time a write under the lease was
+// held back because the lease was short (execution.HoldLease). Set once, as
+// the Query Group opens.
+func (session *Session) ObserveLeaseShort(observe func(*execution.LeaseShortError)) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	session.short = observe
+}
+
+// NoteLeaseShort tells the observer, if any (execution.LeaseShortObserver).
+func (session *Session) NoteLeaseShort(short *execution.LeaseShortError) {
+	session.mu.RLock()
+	observe := session.short
+	session.mu.RUnlock()
+	if observe != nil {
+		observe(short)
+	}
+}
+
 // confirmation names the one fence check a confirmation makes, on a context of
 // its own: the caller's goes on to reads that are not the confirmation's.
 func confirmation(ctx context.Context) context.Context {
@@ -426,12 +492,23 @@ func (session *Session) HeldUnderSession() bool {
 // of a Segment that has closed. One Slot of a Query Group runs at a time, so
 // this is the content the holder runs until the next note, and a renewal that
 // carries it is not capped at a pending change it already runs.
+//
+// The lease in hand was confirmed for what the Slot before declared. When
+// that ran past a change this Slot is bound by - the Slot before was of a
+// closed Segment, which declares nothing - the horizon comes back to where
+// the same answer puts it for this one. It is only ever brought back: what a
+// new declaration would add is the next confirmation's to give.
 func (session *Session) NoteContentScope(scope string) {
 	if session == nil {
 		return
 	}
 	session.mu.Lock()
 	session.declared = scope
+	if session.under != nil && session.accepting && session.record.DesiredWorkerID != "" {
+		if horizon, boundBy := session.horizonOf(session.confirmed, session.record); horizon.Before(session.lease.Deadline) {
+			session.lease.Deadline, session.boundBy = horizon, boundBy
+		}
+	}
 	session.mu.Unlock()
 }
 

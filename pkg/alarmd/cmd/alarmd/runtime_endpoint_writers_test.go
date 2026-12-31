@@ -31,6 +31,9 @@ func writersTestConfig() config.Config {
 	groups := config.RedisConnectionConfig{Mode: config.RedisModeStandalone, Address: "192.0.2.12:6379"}
 	prefix := "bkmonitor.dynamic_group"
 	cfg.PlatformCache.DynamicConfig, cfg.PlatformCache.TargetGroup, cfg.PlatformCache.DynamicGroupKeyPrefix = &dynamic, &groups, &prefix
+	route := config.RedisConnectionConfig{Mode: config.RedisModeStandalone, Address: "192.0.2.13:6379"}
+	routeKey := "space_route_hash"
+	cfg.PlatformCache.SpaceRoute, cfg.PlatformCache.SpaceRouteKey = &route, &routeKey
 	return cfg
 }
 
@@ -48,7 +51,7 @@ func noteRedisSuccess(recorder *metric.Recorder, client string) {
 func TestEveryEndpointRoleHasAWriter(t *testing.T) {
 	cfg := writersTestConfig()
 	recorder := metric.NewRecorder(metric.BuildInfo{})
-	for _, client := range []string{"source", "runtime", "cmdb", "dynamic_config", "target_group", "legacy_output"} {
+	for _, client := range []string{"source", "runtime", "cmdb", "dynamic_config", "target_group", "space_route", "legacy_output"} {
 		noteRedisSuccess(recorder, client)
 	}
 	recorder.RecordPhysicalQuery(20*time.Millisecond, "")

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-redis/redis/v8"
+
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
@@ -36,11 +38,12 @@ func withoutTheLink(protocol string) func(*config.Config, string) {
 
 // The recovery gate is keyed on the destination. Where the link is the
 // destination (a phase_two.linkd block, which does not load without its
-// control plane) it reads the link's copy. Where it is not, it answers as
-// the self-maintained gate did before the link copy existed: a RECOVERY of
-// an alert this process opened passes, one of an alert another process
-// opened is held and counted (held_no_open_alert), and a Plan on the
-// Python-compatible format is not gated at all (protocol_not_gated).
+// control plane) it reads the link's copy, and keeps no record of its own.
+// Where it is not, it answers from the record alarmd keeps of the alerts it
+// opened: a RECOVERY of one passes, whichever process opened it; one of an
+// alert not in the record is held and counted (held_no_open_alert); and a
+// Plan on the Python-compatible format is not gated at all
+// (protocol_not_gated), and has no record.
 //
 // The process says which at startup, on recovery_gate_source: copy with the
 // link, own without it.
@@ -49,27 +52,32 @@ func withoutTheLink(protocol string) func(*config.Config, string) {
 // its data is back and the round decides the closing RECOVERY - in the
 // process that raised it ("own"), or in another that took the Plan over
 // from the same store: after the first stopped and handed over what its
-// gate held of the Query Group in its ledger ("handed", 014 B4 H5), or
-// after the first left nothing - a crash, a ledger not written ("foreign").
+// gate held of the Query Group in its ledger ("handed", 014 B4 H5), after
+// the first left no ledger - a crash - but its alert on alarmd's own record
+// of open episodes, which the link's gate reads as it takes the Query Group
+// over, or in its record of open alerts, which the gate without the link
+// reads ("foreign", 019), or after it left neither: no alert of it is known
+// ("unknown").
 func TestTheRecoveryGateAnswersByTheDestination(t *testing.T) {
 	for name, test := range map[string]struct {
 		configure    func(*config.Config, string)
 		unrevisioned bool
-		// own, handed and foreign are the gate's outcome for the RECOVERY;
+		// own, handed, foreign and unknown are the gate's outcome for the RECOVERY;
 		// written is whether the own RECOVERY reaches the sink, and the
-		// handed one with it where it passes.
-		own, handed, foreign string
-		written              bool
+		// handed one with it where it passes; recorded is whether alarmd
+		// keeps a record of the alert.
+		own, handed, foreign, unknown string
+		written, recorded             bool
 	}{
-		"the link, native": {own: "passed", handed: "held_no_open_alert", foreign: "held_no_open_alert", written: true},
+		"the link, native": {own: "passed", handed: "passed", foreign: "passed", unknown: "held_no_open_alert", written: true},
 		"no link, native": {configure: withoutTheLink(config.OutputProtocolNative),
-			own: "passed", handed: "passed", foreign: "held_no_open_alert", written: true},
+			own: "passed", handed: "passed", foreign: "passed", unknown: "held_no_open_alert", written: true, recorded: true},
 		"no link, auto, revisioned": {configure: withoutTheLink(config.OutputProtocolAuto),
-			own: "passed", handed: "passed", foreign: "held_no_open_alert", written: true},
+			own: "passed", handed: "passed", foreign: "passed", unknown: "held_no_open_alert", written: true, recorded: true},
 		"no link, auto, unrevisioned": {configure: withoutTheLink(config.OutputProtocolAuto), unrevisioned: true,
-			own: "protocol_not_gated", handed: "protocol_not_gated", foreign: "protocol_not_gated"},
+			own: "protocol_not_gated", handed: "protocol_not_gated", foreign: "protocol_not_gated", unknown: "protocol_not_gated"},
 		"no link, legacy": {configure: withoutTheLink(config.OutputProtocolLegacy),
-			own: "protocol_not_gated", handed: "protocol_not_gated", foreign: "protocol_not_gated"},
+			own: "protocol_not_gated", handed: "protocol_not_gated", foreign: "protocol_not_gated", unknown: "protocol_not_gated"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := roundsOptions{hosts: true, configure: test.configure, unrevisioned: test.unrevisioned}
@@ -92,6 +100,12 @@ func TestTheRecoveryGateAnswersByTheDestination(t *testing.T) {
 				t.Fatalf("recovery_gate_source %v, want %s alone", got, gate)
 			}
 			series := open(fixture)
+			if records := openAlertRecords(t, fixture.redis); (len(records) == 1) != test.recorded || len(records) > 1 {
+				t.Fatalf("the records of open alerts are %v, want one = %t", records, test.recorded)
+			}
+			if _, served := servedSample(t, fixture.recorder, "alarmd_open_alert_record_alerts", map[string]string{"kind": "known"}); served != (gate == "own") {
+				t.Fatalf("open_alert_record_alerts is served = %t, want it where the gate answers from own alone", served)
+			}
 			fixture.report(ipSeries(followsHostA), ipSeries(followsHostB))
 			mark, sent := fixture.mark(), len(fixture.written())
 			fixture.run(2)
@@ -105,19 +119,23 @@ func TestTheRecoveryGateAnswersByTheDestination(t *testing.T) {
 
 			for _, takeover := range []struct {
 				name, outcome string
-				// leftNothing deletes the first process's handover ledger
-				// before the next takes the Query Group over.
-				leftNothing bool
-			}{{"handed", test.handed, false}, {"foreign", test.foreign, true}} {
+				// lost is what the first process kept that is deleted before
+				// the next takes the Query Group over.
+				lost []string
+			}{{"handed", test.handed, nil}, {"foreign", test.foreign, []string{"*handover*"}},
+				{"unknown", test.unknown, []string{"*handover*", "*:openepisodes:v1:*"}}} {
 				first := startRoundsFixture(t, options)
 				series = open(first)
 				first.stopBundle()
-				if takeover.leftNothing {
-					ctx := context.Background()
-					for _, key := range first.redis.Keys(ctx, "*handover*").Val() {
-						first.redis.Del(ctx, key)
+				for _, pattern := range takeover.lost {
+					for _, key := range first.redis.Keys(context.Background(), pattern).Val() {
+						first.redis.Del(context.Background(), key)
 					}
 				}
+				if takeover.name == "unknown" {
+					emptiedOpenAlertRecords(t, first.redis)
+				}
+				agedOpenAlertRecords(t, first.redis)
 				next := options
 				next.address, next.client, next.base = first.address, first.redis, first.base
 				taken := startRoundsFixture(t, next)
@@ -136,6 +154,39 @@ func TestTheRecoveryGateAnswersByTheDestination(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// openAlertRecords is the keys of alarmd's records of its open alerts.
+func openAlertRecords(t *testing.T, client *redis.Client) []string {
+	t.Helper()
+	keys, err := client.Keys(context.Background(), "*:ownalerts:v1:*").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+// agedOpenAlertRecords has every strategy's record begin long ago: what the
+// gate passes then is in the record, not unknown to it.
+func agedOpenAlertRecords(t *testing.T, client *redis.Client) {
+	t.Helper()
+	for _, key := range openAlertRecords(t, client) {
+		if err := client.HSet(context.Background(), key, "_since", 1).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// emptiedOpenAlertRecords takes every alert out of the records, which stay.
+func emptiedOpenAlertRecords(t *testing.T, client *redis.Client) {
+	t.Helper()
+	for _, key := range openAlertRecords(t, client) {
+		for _, field := range client.HKeys(context.Background(), key).Val() {
+			if field != "_since" {
+				client.HDel(context.Background(), key, field)
+			}
+		}
 	}
 }
 

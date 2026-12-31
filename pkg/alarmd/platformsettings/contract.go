@@ -24,6 +24,8 @@ package platformsettings
 import (
 	"errors"
 	"strings"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 )
 
 // ProtocolVersion is the version of the distribution protocol this package
@@ -114,6 +116,11 @@ const (
 	// above: a JSON null is no override, and a value equal to the default
 	// still overrides the layer below it.
 	FieldNoDataTrackingHorizonSeconds Field = "no_data_tracking_horizon_seconds"
+	// FieldDefaultLanguage: the language the platform writes what a user
+	// reads in, its alert texts included - KAC's system default language,
+	// which a page sets and alarmd writes its own alert texts in (package
+	// i18n). A JSON string as the platform stores it ("zh-hans", "en").
+	FieldDefaultLanguage Field = "default_language"
 )
 
 // DefaultNoDataTrackingHorizonSeconds is the effective horizon when no layer
@@ -135,7 +142,7 @@ var HorizonSources = []HorizonSource{HorizonSourceDefault, HorizonSourceValues, 
 // Fields is every field in the order they are read.
 var Fields = []Field{
 	FieldHostDisableMonitorStates, FieldIsAccessBKData, FieldBKDataCMDBLevelTables, FieldFileSystemTypeIgnore,
-	FieldNoDataTrackingHorizonSeconds,
+	FieldNoDataTrackingHorizonSeconds, FieldDefaultLanguage,
 }
 
 // DBKey is the field's full DB key in the publishing platform's dynamic
@@ -145,6 +152,10 @@ func (field Field) DBKey() string {
 	switch field {
 	case FieldHostDisableMonitorStates, FieldIsAccessBKData:
 		return "base_config.metadata." + string(field)
+	case FieldDefaultLanguage:
+		// The alert center's i18n domain setting, registered as
+		// base_config.<its path> like every dynamic setting.
+		return "base_config.domains.kac.i18n." + string(field)
 	case FieldBKDataCMDBLevelTables, FieldNoDataTrackingHorizonSeconds:
 		return "base_config.domains.strategy." + string(field)
 	case FieldFileSystemTypeIgnore:
@@ -175,6 +186,8 @@ type Settings struct {
 	// layer it came from.
 	NoDataTrackingHorizonSeconds int64
 	NoDataTrackingHorizonSource  HorizonSource
+	// DefaultLanguage is the language alarmd writes its alert texts in.
+	DefaultLanguage i18n.Language
 }
 
 // CodeDefaults is the bottom of the protocol's fallback chain: the value a
@@ -196,6 +209,8 @@ func CodeDefaults() Settings {
 		// declares no default of its own for this field.
 		NoDataTrackingHorizonSeconds: DefaultNoDataTrackingHorizonSeconds,
 		NoDataTrackingHorizonSource:  HorizonSourceDefault,
+		// The platform's DEFAULT_LANGUAGE ("zh_hans").
+		DefaultLanguage: i18n.Chinese,
 	}
 }
 
@@ -211,7 +226,10 @@ type Layer struct {
 	// horizon, and Origin says which layer this is, so the resolved horizon
 	// can say where it came from.
 	NoDataTrackingHorizonSeconds *int64
-	Origin                       HorizonSource
+	// DefaultLanguage is present when this layer states a language, as it
+	// is written ("zh_hans", "en"); an empty one states none.
+	DefaultLanguage *string
+	Origin          HorizonSource
 }
 
 // ResolveSources is Resolve and, for every field, the layer whose value is
@@ -250,6 +268,8 @@ func (layer Layer) states(field Field, resolved Settings) bool {
 		return layer.FileSystemTypeIgnore != nil && equalStrings(*layer.FileSystemTypeIgnore, resolved.FileSystemTypeIgnore)
 	case FieldNoDataTrackingHorizonSeconds:
 		return layer.NoDataTrackingHorizonSeconds != nil && *layer.NoDataTrackingHorizonSeconds == resolved.NoDataTrackingHorizonSeconds
+	case FieldDefaultLanguage:
+		return layer.statesLanguage() && i18n.Normalize(*layer.DefaultLanguage) == resolved.DefaultLanguage
 	default:
 		return false
 	}
@@ -269,6 +289,16 @@ func Resolve(defaults Settings, layers ...Layer) Settings {
 		FileSystemTypeIgnore:         cloneStrings(defaults.FileSystemTypeIgnore),
 		NoDataTrackingHorizonSeconds: defaults.NoDataTrackingHorizonSeconds,
 		NoDataTrackingHorizonSource:  defaults.NoDataTrackingHorizonSource,
+		DefaultLanguage:              i18n.Normalize(string(defaults.DefaultLanguage)),
+	}
+	// The language by presence, as KAC resolves its own (its dynamic value,
+	// else its environment's): the first layer that states one wins, a
+	// Chinese one included, whatever a lower layer states.
+	for _, layer := range layers {
+		if layer.statesLanguage() {
+			resolved.DefaultLanguage = i18n.Normalize(*layer.DefaultLanguage)
+			break
+		}
 	}
 	// The horizon by presence: the first layer that states one wins, whatever
 	// its value. The fall-through-on-default rule below would let a dynamic
@@ -306,7 +336,14 @@ func (settings Settings) Equal(other Settings) bool {
 		equalStrings(settings.BKDataCMDBLevelTables, other.BKDataCMDBLevelTables) &&
 		equalStrings(settings.FileSystemTypeIgnore, other.FileSystemTypeIgnore) &&
 		settings.NoDataTrackingHorizonSeconds == other.NoDataTrackingHorizonSeconds &&
-		settings.NoDataTrackingHorizonSource == other.NoDataTrackingHorizonSource
+		settings.NoDataTrackingHorizonSource == other.NoDataTrackingHorizonSource &&
+		settings.DefaultLanguage == other.DefaultLanguage
+}
+
+// statesLanguage is whether the layer states a language: present and not
+// empty, as KAC reads an empty dynamic value as none.
+func (layer Layer) statesLanguage() bool {
+	return layer.DefaultLanguage != nil && strings.TrimSpace(*layer.DefaultLanguage) != ""
 }
 
 // ChangedFields names the fields on which two settings differ.
@@ -327,6 +364,9 @@ func (settings Settings) ChangedFields(other Settings) []Field {
 	if settings.NoDataTrackingHorizonSeconds != other.NoDataTrackingHorizonSeconds ||
 		settings.NoDataTrackingHorizonSource != other.NoDataTrackingHorizonSource {
 		changed = append(changed, FieldNoDataTrackingHorizonSeconds)
+	}
+	if settings.DefaultLanguage != other.DefaultLanguage {
+		changed = append(changed, FieldDefaultLanguage)
 	}
 	return changed
 }

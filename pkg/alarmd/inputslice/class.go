@@ -68,36 +68,51 @@ func (c class) render() string {
 // mean something inside brackets, and characters that are not printable, are
 // written as `\x{…}` so that no value of the dimension can change how the
 // class parses; `[` is escaped too, because `[:` opens a POSIX class in RE2.
+// An escaped character is never an end of a range, it is written beside it:
+// a syntax check in front of the store that reads the query's text without
+// taking the string's own escapes off reads `\x{2d}-/` as a range down from
+// the closing brace, and refuses the slice.
 func renderSet(set []rune) string {
 	var builder strings.Builder
+	write := func(runes []rune) {
+		for _, r := range runes {
+			builder.WriteString(escapeRune(r))
+		}
+	}
 	for index := 0; index < len(set); {
-		end := index
-		for end+1 < len(set) && set[end+1] == set[end]+1 {
+		end := index + 1
+		for end < len(set) && set[end] == set[end-1]+1 {
 			end++
 		}
-		if end-index >= 2 {
-			builder.WriteString(escapeRune(set[index]))
-			builder.WriteByte('-')
-			builder.WriteString(escapeRune(set[end]))
-		} else {
-			for _, r := range set[index : end+1] {
-				builder.WriteString(escapeRune(r))
-			}
+		low, high := index, end
+		for low < high && escaped(set[low]) {
+			low++
 		}
-		index = end + 1
+		for high > low && escaped(set[high-1]) {
+			high--
+		}
+		write(set[index:low])
+		if high-low >= 3 {
+			builder.WriteString(string(set[low]) + "-" + string(set[high-1]))
+		} else {
+			write(set[low:high])
+		}
+		write(set[high:end])
+		index = end
 	}
 	return builder.String()
 }
 
+// escaped is whether a class writes r as its code.
+func escaped(r rune) bool {
+	return r == ']' || r == '\\' || r == '^' || r == '-' || r == '[' || !unicode.IsPrint(r)
+}
+
 func escapeRune(r rune) string {
-	switch {
-	case r == ']' || r == '\\' || r == '^' || r == '-' || r == '[':
+	if escaped(r) {
 		return fmt.Sprintf(`\x{%x}`, r)
-	case !unicode.IsPrint(r):
-		return fmt.Sprintf(`\x{%x}`, r)
-	default:
-		return string(r)
 	}
+	return string(r)
 }
 
 // splitClasses picks the classes of one split from the next characters the

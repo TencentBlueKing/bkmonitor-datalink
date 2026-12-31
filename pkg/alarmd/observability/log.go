@@ -99,7 +99,7 @@ func (p *BoundedLogPolicy) Admit(observation Observation) LogAdmission {
 			return LogAdmission{Candidate: true, Unwritten: true}
 		}
 	}
-	if mandatoryLogStage(observation.Stage) || takeoverHeld(observation) {
+	if mandatoryLogStage(observation.Stage) || writerPacedLogStage(observation.Stage) || writerPacedLine(observation) || takeoverHeld(observation) {
 		return LogAdmission{Allowed: true, Candidate: true}
 	}
 	if !repeatedLogObservation(observation) || p == nil || p.repeated == nil {
@@ -116,7 +116,16 @@ func (p *BoundedLogPolicy) Admit(observation Observation) LogAdmission {
 // function for both, so the two cannot part.
 func Routine(observation Observation) bool {
 	return routineResult(observation.Result) && !evaluationHeldQuery(observation) && !readAtLimitRound(observation) &&
-		!supersededRound(observation) && !slicedRound(observation)
+		!supersededRound(observation) && !slicedRound(observation) && !refusedBySkew(observation)
+}
+
+// refusedBySkew is the line of a Slot refused because its Plan's activation record names another state generation than
+// the frozen Plan (StateGenerationSkewFacts, kind record): the one place the record can be found from, on a stage whose
+// success is otherwise counted and not written. Under the hourly sample, as the Slot is refused again each round; the
+// other kind, a formula's, refuses nothing and stays counted.
+func refusedBySkew(observation Observation) bool {
+	facts := observation.StateGenerationSkew
+	return facts != nil && facts.Kind == "record"
 }
 
 type LoggingObserver struct {
@@ -363,7 +372,7 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		attributes = append(attributes, slog.Any("output_rejection", r))
 	}
 	if kind := observation.OutputFailureKind; kind != "" {
-		attributes = append(attributes, slog.String("output_failure_kind", kind))
+		attributes = append(attributes, slog.String("output_failure_kind", kind), slog.Int64("events_not_written", observation.OutputUnwritten))
 	}
 	if w := observation.OutputWrite; w != nil {
 		// Both numbers, zero included: a success that handed the broker
@@ -676,6 +685,9 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		attributes = append(attributes, slog.String("answer_truncation", "terms_cut_suspected"),
 			slog.String("truncation_source", cut.Source), slog.String("truncation_dimension", cut.Dimension))
 	}
+	if parts := observation.QueryParts; len(parts) > 0 {
+		attributes = append(attributes, slog.Any("query_parts", parts))
+	}
 	// The points the answers' normalization let go, by reason.
 	if dropped := observation.QueryPointsDropped; dropped != nil {
 		attributes = append(attributes, slog.Any("points_dropped", dropped))
@@ -690,6 +702,12 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		)
 		if facts.Field != "" {
 			attributes = append(attributes, slog.String("withheld_field", facts.Field))
+		}
+		if facts.Detail != "" {
+			attributes = append(attributes, slog.String("withheld_detail", facts.Detail))
+		}
+		if facts.AbsentSince > 0 {
+			attributes = append(attributes, slog.Int64("withheld_absent_since", facts.AbsentSince))
 		}
 		if facts.Dropped > 0 {
 			attributes = append(attributes, slog.Int("withheld_dropped", facts.Dropped))
@@ -843,6 +861,7 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	attributes = appendCompletionCause(attributes, observation)
 	attributes = appendEvaluationOutcome(attributes, observation)
 	attributes = appendReadinessDeferral(attributes, observation.ReadinessDeferral)
+	attributes = appendMissedRoundsRead(attributes, observation.MissedRoundsRead)
 	if facts := observation.SegmentContent; facts != nil {
 		attributes = append(attributes, slog.String("segment_content", facts.State))
 	}
@@ -1233,6 +1252,9 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		if facts.RepairedAtUnixMilli > 0 {
 			attributes = append(attributes, slog.Int64("cursor_advance_repaired_at_ms", facts.RepairedAtUnixMilli))
 		}
+		if facts.MissedRounds > 0 {
+			attributes = append(attributes, slog.Uint64("cursor_advance_missed_rounds", facts.MissedRounds))
+		}
 	}
 	if facts := observation.SourceRefresh; facts != nil {
 		attributes = append(attributes,
@@ -1319,6 +1341,19 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	// these are its Levels counted withheld this round, one fact a reason.
 	if len(observation.RecoveryWithheld) > 0 {
 		attributes = append(attributes, slog.Any("recovery_withheld", observation.RecoveryWithheld))
+	}
+	if facts := observation.InputSliceValues; facts != nil {
+		attributes = append(attributes, slog.String("input_slice_values_outcome", facts.Outcome),
+			slog.String("input_slice_values_cut", facts.Cut), slog.Float64("input_slice_values_seconds", facts.Seconds))
+	}
+	if facts := observation.PoolOverRelease; facts != nil {
+		attributes = append(attributes, slog.String("pool_over_release_kind", facts.Kind),
+			slog.Uint64("pool_over_release_asked", facts.Asked), slog.Uint64("pool_over_release_held", facts.Held))
+	}
+	if observation.NoDataEnd != "" {
+		// Which outcome the line's count is of: without it a line of the stage says that something of a Plan's index
+		// moved and not whether an alert was closed, held or lost.
+		attributes = append(attributes, slog.String("no_data_end", observation.NoDataEnd))
 	}
 	// Which source holds a Plan's no-data ends open, since when, on what.
 	if observation.SourceLivenessHeld != nil {
@@ -1587,6 +1622,10 @@ func mandatoryLogStage(stage Stage) bool {
 		// One line per assignment change in place of one per Query Group
 		// acquired, lost or taken over: about 2,100 a Pod at every start.
 		return true
+	case StageMissedRoundsRead:
+		// Only for a round after ones that were not answered, one line a
+		// slice: which rounds were judged late and which never is by it.
+		return true
 	case StageSeriesNotEvaluated:
 		// One line per completed Slot that lost series, at most one per Slot
 		// per Query Group: bounded by the Slot rate, and a sampled line would
@@ -1628,6 +1667,131 @@ func mandatoryLogStage(stage Stage) bool {
 		// and that burst is itself capped, with what did not fit counted
 		// rather than dropped in silence. See WithheldLineBudget.
 		return true
+	default:
+		return false
+	}
+}
+
+// writerPacedLogStage is a stage whose writer already decides how often a
+// line is written and writes it so - once a period, once an event, the first
+// of a minute, the first, second, fourth and eighth time and so on - so the
+// policy writes every one it is handed. Left to the repeated-line budget, a
+// result that is not a failure keeps the hourly sample (RoutineLogSample): the
+// first line of each (stage, Query Group) an hour, and none of the rest, with
+// the period, the trigger and the count each carries. Apart from
+// mandatoryLogStage, whose lines are rare by nature: what bounds these is the
+// writer's own rule, named on each case, and a stage joins this set only with
+// one.
+func writerPacedLogStage(stage Stage) bool {
+	switch stage {
+	case StageRealtimeVMReadConcluded, StageRealtimeIdentityIncomparable:
+		// One line a period, at most one per period per Query Group.
+		return true
+	case StageRealtimeEarlyFailed:
+		// The first of a (result, cause) in a minute, the rest of that minute
+		// counted on the next line written for it (realtimeEarlyFailureLines).
+		return true
+	case StageLeaseShort:
+		// The first of a (Query Group, cause) in a minute, the rest of that
+		// minute counted and not written (leaseShortLines).
+		return true
+	case StageRealtimeHoldWaiting, StageRealtimePeriodClosed:
+		// The first, second, fourth and eighth time in a row and so on: a
+		// step's tries (realtimeruntime), a reason's periods
+		// (realtimePeriodLines).
+		return true
+	case StageRealtimeHeld, StageRealtimeHoldRefused, StageRealtimeCoverageGap,
+		StageRealtimeStallEntered, StageRealtimeStallLeft, StageRealtimeChannelUnread, StageRealtimeChannelReadAgain,
+		StageRealtimeIdentityMismatchConfirmed, StageRealtimeIdentityMismatchCleared:
+		// Once an event: a holding, a refusal, a gap carried in, a stall's
+		// start and its end, a cluster's channels not read for long (hourly
+		// while so, under no Query Group) and read again, a mismatch confirmed
+		// and cleared.
+		return true
+	case StageRealtimePieceSplit:
+		// One line a group a publication split: a split is not joined back.
+		return true
+	case StageRealtimeRouteBaseline:
+		// One line a Control Leader term, its first publication: the REAL_TIME
+		// items the term starts from, which its switches are counted against.
+		// Under no Query Group, so the hourly sample kept one of the stage an
+		// hour, and a second term within the hour had no baseline line.
+		return true
+	case StageRealtimePieceSourceUnsettled, StageRealtimePieceSourcesTruncated:
+		// Once a piece's first Slot takes up a source past the wait, or a Plan
+		// merges more sources than its bound keeps (016 B9 sections 4 and
+		// 6b-2b: a line each).
+		return true
+	default:
+		return false
+	}
+}
+
+// writerPacedLine is writerPacedLogStage for a stage only some of whose lines are paced by their writer: the line of
+// an event, told apart from the stage's others by its result or its facts. The others keep their budget - a line
+// repeated every Slot or every round while a condition lasts the hourly sample, a failure the failures' - and no
+// longer share it with the event's, which the first of them in the hour used to hold back: a renewal's recovery behind
+// its own failure, a cooldown's end behind its start, the alerts ended behind a round whose source was not known. A
+// failure is never one: what repeats while a dependency is down is bounded here, not by its writer.
+//
+// Not here, though each is a line an event: a replay taken over and a cutover that kept every Query Group (left to the
+// sample on purpose: routineStages, cutoverChanged), a reservation released twice and an unfinished Slot's projection
+// superseded (once an occurrence, with no bound on how often a fault repeats it), a Slot sent to replay for its lateness
+// (once a Slot, and every Slot while the query stays slow: slot_diverting_query_groups counts the Query Groups that
+// stay so), a state carry (it names no Plan: the counter says as much), and the closes of a strategy's alerts, each job
+// of which writes a line of its own (newFilterCloseJobReporter).
+func writerPacedLine(observation Observation) bool {
+	if failedResult(observation.Result) {
+		return false
+	}
+	switch observation.Stage {
+	case StageHandoverDrained:
+		// Once a planned handover of a Query Group.
+		return true
+	case StageInputSliceValuesListed:
+		// Once a Query Group's cold start: the Slot after it asks nothing.
+		return true
+	case StageNoDataSuspended:
+		// Once a strategy's change, under no Query Group; a process's first round names every one, within a
+		// controlplane.WithheldLineBudget of its own, beside source_withheld's.
+		return true
+	case StageNoDataManualCloseChecked:
+		// Once a manual close met: the series' State moves all the same, so the alert is not sent again.
+		return true
+	case StageLegacyPodCache:
+		// The first fallback of a minute, whatever its cause (legacyoutput.DjangoPodResolver.fallback).
+		return true
+	case StageControlHandbackWatch:
+		// Once a window a gap between readings started over; the candidates not read is a failure.
+		return true
+	case StageActiveQGSet:
+		// Once the renewal starts to fail and once it answers again (observeCurrentObjectRenewal); a round's success is
+		// counted before this is asked (roundStages).
+		return observation.Result == ResultDegraded || observation.Result == Result(ResultRecovered)
+	case StageLeaseRenewed, StageGapGuardCommitted:
+		// Once the Worker's registration renews after it failed; once a gap marker's warmup starts over under a new
+		// schedule revision, which the write stores.
+		return observation.Result == ResultResumed
+	case StageExecutionHung:
+		return observation.ExecutionHung != nil && observation.ExecutionHung.Outcome == ExecutionHungReturned
+	case StageNoDataDecided:
+		// Once a stall, the round it becomes one (noDataSkipStreaks); every other line of the stage is a Slot's.
+		return observation.NoDataStall != nil
+	case StageNoDataEnd:
+		// Once an alert ended, its entry gone from the index with it; every other outcome is said again each round
+		// while it lasts.
+		switch observation.NoDataEnd {
+		case NoDataEndSent, NoDataEndLevelNotOpen, NoDataEndStaleClosed, NoDataEndClosedUnrecorded:
+			return true
+		}
+		return false
+	case StageQueryCooldown:
+		// Once a Query Group's cooldown is entered, taken over or left; one extended is said again each probe that
+		// fails, for as long as its backend is down.
+		return observation.QueryCooldown != nil && observation.QueryCooldown.Event != "extended"
+	case StageScheduleCursorAdvanced:
+		// Once a prune or a rewrite the cursor was moved past; one not applied is tried again each round.
+		return observation.CursorAdvance != nil && observation.CursorAdvance.Status == CursorAdvanceApplied
 	default:
 		return false
 	}
@@ -1879,6 +2043,24 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 	case StageRealtimeEarlyFailed:
 		return []slog.Attr{slog.String("realtime_early_cause", facts.Detail), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
 			slog.Int("realtime_repeats", facts.Repeats)}
+	case StageRealtimeStallEntered, StageRealtimeVMReadConcluded:
+		return []slog.Attr{slog.String("realtime_topic", facts.Topic), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.String("realtime_vm_read", facts.Detail)}
+	case StageRealtimeIdentityIncomparable:
+		return []slog.Attr{slog.String("realtime_result_table_id", facts.ResultTableID), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.String("realtime_identity_check", facts.Detail)}
+	case StageRealtimeIdentityMismatchConfirmed, StageRealtimeIdentityMismatchCleared:
+		return []slog.Attr{slog.String("realtime_result_table_id", facts.ResultTableID), slog.String("realtime_identity_side", facts.Detail),
+			slog.Any("realtime_identity_names", facts.Names), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli)}
+	case StageRealtimeStallLeft:
+		return []slog.Attr{slog.String("realtime_topic", facts.Topic), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.Int64("realtime_since_ms", facts.SinceUnixMilli), slog.Int("realtime_judged_on_vm", facts.JudgedOnVM),
+			slog.Int("realtime_unjudged", facts.Unjudged)}
+	case StageRealtimeChannelUnread, StageRealtimeChannelReadAgain:
+		return []slog.Attr{slog.String("realtime_cluster", facts.Cluster), slog.Any("realtime_channel_unread_reasons", facts.Reasons),
+			slog.Int("realtime_groups", facts.Groups), slog.Int64("realtime_since_ms", facts.SinceUnixMilli),
+			slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli), slog.Int("realtime_judged_on_vm", facts.JudgedOnVM),
+			slog.Int("realtime_unjudged", facts.Unjudged)}
 	case StageRealtimePieceSourceUnsettled:
 		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
 			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}

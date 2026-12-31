@@ -10,9 +10,11 @@
 package worker
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // Every physical query whose answer may have been cut is projected, one
@@ -28,5 +30,20 @@ func TestEveryTruncatedQueryIsProjected(t *testing.T) {
 	facts := providerTruncationFacts(completion)
 	if len(facts) != 2 || facts[0].Source != "custom/event" || facts[0].Dimension != "host" || facts[1].Source != "bk_log_search/log" {
 		t.Fatalf("projected %+v, want the two cut queries with their source and dimension", facts)
+	}
+}
+
+// Every physical query read in parts is projected with how it was read; one
+// read whole is not.
+func TestEveryQueryReadInPartsIsProjected(t *testing.T) {
+	completion := execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{
+		{PhysicalQuery: "whole"},
+		{PhysicalQuery: "answered", RouteFacts: execution.ProviderRouteFacts{Parts: &execution.QueryPartsFact{Of: 11, Read: 11, SideBySide: 4, Again: 1}}},
+		{PhysicalQuery: "refused", RouteFacts: execution.ProviderRouteFacts{Parts: &execution.QueryPartsFact{Of: 40, Read: 7, SideBySide: 2, Failed: "channel ^.*[3]$", Most: true}}},
+	}}
+	want := []observability.QueryPartsFacts{{Digest: "answered", Of: 11, Read: 11, SideBySide: 4, Again: 1},
+		{Digest: "refused", Of: 40, Read: 7, SideBySide: 2, NotRead: "channel ^.*[3]$", AtMost: true}}
+	if facts := providerPartsFacts(completion); !slices.Equal(facts, want) {
+		t.Fatalf("projected %+v, want %+v", facts, want)
 	}
 }

@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package controlplane
 
 import (
@@ -132,6 +141,26 @@ type BuildRequest struct {
 	// round that finds it absent. Without it the strategy serves
 	// AbsenceGracePeriod first.
 	WriterHoldsLastGood bool
+	// DepartedMarks are the writer's marks (DepartedMark) of strategies this
+	// round found absent from the observed set, read for those alone; nil
+	// when none was read. Without the writer's statement, an absent strategy
+	// whose mark was written no earlier than the change signal of the last
+	// observation that listed it (ObjectDisposition.ListedUnder), for a
+	// change saved after the version last listed, and confirmed by a round of
+	// the writer begun after it (StrategyRefreshedAt) leaves on this round,
+	// DEPARTED_MARK, instead of serving AbsenceGracePeriod: the mark is the
+	// writer's word that it took the strategy out because the strategy was
+	// disabled or deleted, and not by mistake (departedMarkEndsGrace).
+	DepartedMarks map[string]DepartedMark
+	// StrategyRefreshedAt is when the writer's latest completed incremental
+	// round began, in Unix seconds, as this round read it: zero when it was
+	// not read - no mark waited on it - or the writer leaves none.
+	StrategyRefreshedAt int64
+	// ListedUnder is, for a strategy the observation before this one listed
+	// and this one does not, that observation's change signal: the writer's
+	// last_updated, in Unix seconds. A strategy already under the grace
+	// carries its own on its PENDING_REMOVAL.
+	ListedUnder map[string]int64
 	// MultiDetect is whether this round admits the Plans of items detected
 	// over several inputs. The zero value admits none.
 	MultiDetect MultiDetectAdmission
@@ -362,6 +391,18 @@ const ReasonNoDataTriggerBeyondHorizon = "NO_DATA_TRIGGER_BEYOND_HORIZON"
 // by raising the bound.
 const ReasonNoDataGroupBoundAboveDefault = "NO_DATA_GROUP_BOUND_ABOVE_DEFAULT"
 
+// ReasonAccessLookbackIgnored names a Plan whose item sets how many periods
+// back the platform's access reads again (access_lookback_periods). The Plan
+// runs without it: a round is read once its data is due and asked for again
+// when it was not answered or was answered short, so there is no window of
+// past periods read every round for the number to size.
+const ReasonAccessLookbackIgnored = "ACCESS_LOOKBACK_IGNORED"
+
+// ReasonWholeAnswersOnly names a Plan judged only on rounds its storage
+// answered whole (contract.EvaluationPlanV2.WholeAnswersOnly), as its
+// strategy asks; every other Plan is judged on the part that came.
+const ReasonWholeAnswersOnly = "WHOLE_ANSWERS_ONLY"
+
 // ReasonRecoveryConfigDefaulted names a Level whose recovery takes the
 // platform's default of 5 windows because the backend cannot read a recovery
 // window for it - its own, or another level's, since one unreadable detect
@@ -376,10 +417,11 @@ const ReasonRecoveryStatusSetterDefaulted = "RECOVERY_STATUS_SETTER_DEFAULTED"
 
 // ReasonRecoveryDisabledByConfig names a Level whose recovery_config states
 // disable_recovery: its alerts are not recovered - neither on the recovery
-// window nor on no data - and end only by a control-plane close (the
-// strategy deleted or disabled, its target removed, a capability refusal,
-// the effective-time close). The level runs as its owner wrote it; the note
-// says alarmd honours the switch.
+// window nor on no data - and end only by a close (the strategy deleted or
+// disabled, its target removed, a capability refusal, the effective-time
+// close, its series gone past the platform's tolerance - 016 B16 - which the
+// platform's close checker makes whatever the switch). The level runs as its
+// owner wrote it; the note says alarmd honours the switch.
 const ReasonRecoveryDisabledByConfig = "RECOVERY_DISABLED_BY_CONFIG"
 
 // The item fields a strategy cannot be compiled without, each refused under
@@ -517,6 +559,19 @@ type ObjectDisposition struct {
 	// was a period - which the next build reads as absent since now, so a
 	// rollout can only lengthen a grace, never cut one short.
 	AbsentSince int64 `json:",omitempty"`
+	// ListedUnder is, on a PENDING_REMOVAL and on the REMOVED a departure
+	// mark ends it with (DEPARTED_MARK), the writer's change signal - its
+	// <prefix>.last_updated, Unix seconds on the writer's clock - of the last
+	// observation that still listed the strategy. A mark written no earlier
+	// is about this departure; one written before is left over from an
+	// earlier one the strategy came back from, and does not end the grace
+	// (departedMarkEndsGrace, which says why the writer's own invariant is
+	// the first guard and this the second, and what a skew between the
+	// writer's processes costs). Zero when it is not known - a strategy first found absent on a term's
+	// first observation, under a writer without a change signal, or by a
+	// build before the field - and then no mark ends the grace. Omitted when
+	// zero, so an audit without it keeps its bytes.
+	ListedUnder int64 `json:",omitempty"`
 }
 
 type Catalog struct {
@@ -524,6 +579,9 @@ type Catalog struct {
 	SnapshotRevision execution.SnapshotRevision
 	QueryGroups      []QueryGroup
 	Dispositions     []ObjectDisposition
+	// removals are the strategies this build took out of the Catalog, each
+	// with what took it out (StrategyRemoval).
+	removals []StrategyRemoval
 	// realtimeMissingAt is the earliest a REAL_TIME item polled as pending
 	// turns missing, zero when none is pending: a round that would reuse
 	// this Catalog past it builds instead, so the note moves on time.
@@ -533,6 +591,12 @@ type Catalog struct {
 	// reconciler compares it with the last one it published
 	// (RealtimeRouteSwitches).
 	realtimeRoutes map[contract.RealtimeItemKey]bool
+	// realtimeSpaces are the spaces this build's REAL_TIME items of a strategy scoped to a space are scoped to: the
+	// spaces the next round reads the route of (SourceReconciler.RealtimeSpaces).
+	realtimeSpaces map[RealtimeSpaceKey]struct{}
+	// realtimeTables are the names those items read their tables by, under their tenant: what the next round reads
+	// the data labels and the result table details of (SourceReconciler.RealtimeTables).
+	realtimeTables map[RealtimeTableKey]struct{}
 	// pieceSplits are the realtime Query Groups this build split into more
 	// pieces than the last publication had (RealtimePieceSplit).
 	pieceSplits []RealtimePieceSplit
@@ -812,7 +876,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			}
 			continue
 		}
-		if candidate.multiDetect != "" && !request.MultiDetect.Admitted {
+		if candidate.multiDetect != "" && !request.MultiDetect.admits(lastGood[source.SourceID]) {
 			// Compiled whole, and held out of the Catalog until every ready
 			// worker can run it: a reversible capability refusal, the alerts
 			// it holds left open, the Plan back on the round that admits it.
@@ -838,7 +902,22 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 				catalog.realtimeRoutes = make(map[contract.RealtimeItemKey]bool)
 			}
 			catalog.realtimeRoutes[candidate.realtime.key] = route.realtime
+			if !candidate.facts.GlobalBusiness && candidate.facts.SpaceScope != "" {
+				if catalog.realtimeSpaces == nil {
+					catalog.realtimeSpaces = make(map[RealtimeSpaceKey]struct{})
+				}
+				catalog.realtimeSpaces[RealtimeSpaceKey{Tenant: candidate.facts.TenantID, Space: candidate.facts.SpaceScope}] = struct{}{}
+				if candidate.realtime.resultTable != "" {
+					if catalog.realtimeTables == nil {
+						catalog.realtimeTables = make(map[RealtimeTableKey]struct{})
+					}
+					catalog.realtimeTables[RealtimeTableKey{Tenant: candidate.facts.TenantID, Name: candidate.realtime.resultTable}] = struct{}{}
+				}
+			}
 			if route.realtime {
+				if route.scopeNarrowed != "" {
+					notes = append(notes, realtimeScopeNarrowedNote(source.SourceID, route.scopeNarrowed))
+				}
 				// Split into the pieces the round decided for its group, each
 				// piece a Query Group of its own (016 B9 section 4).
 				base, count, partitions, held, err := pieces.of(route.facts)
@@ -878,14 +957,17 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// moment it was first found absent travels on the disposition, so every
 	// round of the grace publishes the same audit and the rounds inside it
 	// are UNCHANGED; a removal that served no grace carries no moment.
+	// Without the statement, the writer's departure mark ends the grace on
+	// the round it is read (departedMarkEndsGrace).
 	absentSince := indexAbsentSince(request.PreviousDispositions)
+	listedUnder := indexListedUnder(request.PreviousDispositions)
 	// An active set read whole and empty is a list like any other, and every
 	// strategy is absent from it. It used to be held without a time bound as
 	// a source that had lost its content; a store that lost the list answers
 	// with no list at all, which the source refuses (active_set_missing)
 	// before a Catalog is built, so an empty list here is one the writer
 	// wrote.
-	for sourceID := range lastGood {
+	for sourceID, entries := range lastGood {
 		if _, found := observed[sourceID]; found {
 			continue
 		}
@@ -897,14 +979,32 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 				removed.AbsentSince = since
 			}
 			catalog.Dispositions = append(catalog.Dispositions, removed)
+			catalog.removals = append(catalog.removals, StrategyRemoval{StrategyID: sourceID, Cause: RemovalCauseWriterStatement})
 			continue
 		}
+		listed := listedUnder[sourceID]
 		if !graced {
-			since = now.Unix()
+			since, listed = now.Unix(), request.ListedUnder[sourceID]
+		}
+		// The version the strategy was last listed at: its last good Plan's.
+		at := absence{listedUnder: listed, refreshedAt: request.StrategyRefreshedAt}
+		if len(entries) > 0 {
+			at.listedVersion = planSavedAt(entries[0].plan)
+		}
+		if mark, found := request.DepartedMarks[sourceID]; found && departedMarkEndsGrace(mark, at) {
+			removed := ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY", Disposition: DispositionRemoved,
+				Reason: ReasonDepartedMark, Detail: departedMarkDetail(mark, at), ListedUnder: listed}
+			if graced {
+				removed.AbsentSince = since
+			}
+			catalog.Dispositions = append(catalog.Dispositions, removed)
+			catalog.removals = append(catalog.removals, StrategyRemoval{StrategyID: sourceID, Cause: RemovalCauseDepartedMark})
+			continue
 		}
 		if now.Unix()-since >= int64(AbsenceGracePeriod/time.Second) {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY",
 				Disposition: DispositionRemoved, Reason: "ABSENT_FROM_ACTIVE_SET", AbsentSince: since})
+			catalog.removals = append(catalog.removals, StrategyRemoval{StrategyID: sourceID, Cause: RemovalCauseGraceExpired})
 			continue
 		}
 		retained, err := retainLastGood(sourceID, nil)
@@ -913,9 +1013,10 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 		}
 		if retained {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY",
-				Disposition: DispositionPendingRemoval, Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: since})
+				Disposition: DispositionPendingRemoval, Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: since, ListedUnder: listed})
 		}
 	}
+	sort.Slice(catalog.removals, func(i, j int) bool { return catalog.removals[i].StrategyID < catalog.removals[j].StrategyID })
 
 	for _, group := range groups {
 		sort.Slice(group.Plans, func(i, j int) bool { return lessPlanIdentity(group.Plans[i].Identity, group.Plans[j].Identity) })
@@ -923,7 +1024,8 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 		schedules := make([]execution.FrozenPlanSchedule, len(group.Plans))
 		for i, plan := range group.Plans {
 			identities[i] = plan.Identity
-			schedules[i] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec}
+			schedules[i] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec,
+				Shard: plan.Shard}
 		}
 		digest, err := contract.DeriveCanonicalDigestV2("alarmd-query-group-membership-v1", identities)
 		if err != nil {
@@ -1875,7 +1977,19 @@ type legacyStrategy struct {
 	Labels                []string        `json:"labels"`
 	Items                 []legacyItem    `json:"items"`
 	Detects               []legacyDetect  `json:"detects"`
+	// DoubleCheckSum says the strategy is on the platform's list of sums to
+	// check twice (DOUBLE_CHECK_SUM_STRATEGY_IDS), which the writer puts on
+	// those strategies alone: such a one is judged only on whole answers.
+	// Absent, or anything but true, is a strategy that is not on it. Raw and
+	// omitted when absent, for the same reason as legacyItem.DetectInterval.
+	DoubleCheckSum json.RawMessage `json:"double_check_sum,omitempty"`
 }
+
+// wholeAnswersOnly is what the document says of legacyStrategy.DoubleCheckSum.
+func (source legacyStrategy) wholeAnswersOnly() bool {
+	return strings.TrimSpace(string(source.DoubleCheckSum)) == "true"
+}
+
 type legacyItem struct {
 	TimeDelay int64 `json:"time_delay"`
 	// DetectInterval is the item's detection step in seconds, absent for
@@ -1923,6 +2037,22 @@ type legacyItem struct {
 	// one with everything at zero"; the two mean different things and the
 	// second is a malformed entry rather than a disabled item.
 	NoDataConfig json.RawMessage `json:"no_data_config"`
+	// AccessLookbackPeriods is read to be named (ReasonAccessLookbackIgnored)
+	// and for nothing else. Raw and omitted when absent, for the same reason
+	// as DetectInterval.
+	AccessLookbackPeriods json.RawMessage `json:"access_lookback_periods,omitempty"`
+}
+
+// accessLookbackIgnored is the note for an item that sets
+// access_lookback_periods, nil for one that does not or sets it to null.
+func (item legacyItem) accessLookbackIgnored(sourceID string) *ObjectDisposition {
+	written := strings.TrimSpace(string(item.AccessLookbackPeriods))
+	if written == "" || written == "null" {
+		return nil
+	}
+	return &ObjectDisposition{SourceID: sourceID, Scope: "PLAN", Disposition: DispositionConfigNoted,
+		Reason: ReasonAccessLookbackIgnored, FieldPath: "items[0].access_lookback_periods",
+		Detail: dispositionDetail("access_lookback_periods=" + written)}
 }
 
 // legacyTarget is the item's target as the strategy cache stores it: the
@@ -2263,6 +2393,7 @@ type legacyAlgorithm struct {
 	// digest of this struct stays what it was.
 	InputRef string `json:"input_ref,omitempty"`
 }
+
 type legacyDetect struct {
 	Level     uint32          `json:"level"`
 	Priority  *uint32         `json:"priority"`
@@ -2941,6 +3072,7 @@ func compilePlan(
 	plan.EffectiveTimeSnapshot = append(json.RawMessage(nil), source.EffectiveTimeSnapshot...)
 	plan.TargetPlan = targetPlan
 	plan.GlobalBusiness = identity.GlobalBusiness
+	plan.WholeAnswersOnly = source.wholeAnswersOnly()
 	// A no-data configuration this build cannot compile suspends no-data
 	// detection for this Plan and nothing else.
 	//
@@ -2977,6 +3109,13 @@ func compilePlan(
 	}
 	if note := noDataGroupBoundAboveDefault(sourceID, plan.NoData); note != nil {
 		dispositions = append(dispositions, *note)
+	}
+	if note := item.accessLookbackIgnored(sourceID); note != nil {
+		dispositions = append(dispositions, *note)
+	}
+	if plan.WholeAnswersOnly {
+		dispositions = append(dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN", Disposition: DispositionConfigNoted,
+			Reason: ReasonWholeAnswersOnly, FieldPath: "double_check_sum"})
 	}
 	if ref.SnapshotRevision > 0 {
 		plan.OutputIdentity = &contract.MonitorOutputIdentity{DynamicDimensions: dataset.DynamicDimensions, DimensionFields: append([]string{}, dataset.IdentityFields...)}

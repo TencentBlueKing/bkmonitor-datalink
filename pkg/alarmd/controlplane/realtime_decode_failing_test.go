@@ -78,7 +78,7 @@ func TestAnItemOfATopicHeldAsFailingToDecodeIsPolled(t *testing.T) {
 	failing.DecodeFailing = map[controlplane.RealtimeTopicKey]controlplane.RealtimeDecodeHold{
 		{Cluster: "kafka-inner", Topic: "inner_system_cpu"}: {Cluster: "kafka-inner", Topic: "inner_system_cpu", Reason: "schema_unsupported",
 			Workers: []string{"worker-a", "worker-b"}, Since: since}}
-	input := controlplane.RealtimeInput{Admission: failing, Channels: appliedChannel(strategy.ref())}
+	input := routed(controlplane.RealtimeInput{Admission: failing, Channels: appliedChannel(strategy.ref())})
 	catalog := buildRealtimeCatalog(t, input, realtimeNow, strategy)
 	if notes := realtimeNotes(catalog); len(notes) != 1 || notes[controlplane.ReasonRealtimeDecodeFailing] != 1 {
 		t.Fatalf("notes %v, want the item polled as failing to decode", notes)
@@ -92,11 +92,11 @@ func TestAnItemOfATopicHeldAsFailingToDecodeIsPolled(t *testing.T) {
 	other := admitted()
 	other.DecodeFailing = map[controlplane.RealtimeTopicKey]controlplane.RealtimeDecodeHold{
 		{Cluster: "kafka-inner", Topic: "inner_system_mem"}: {Cluster: "kafka-inner", Topic: "inner_system_mem", Reason: "schema_unsupported"}}
-	read := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: other, Channels: appliedChannel(strategy.ref())}, realtimeNow, strategy)
+	read := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: other, Channels: appliedChannel(strategy.ref())}), realtimeNow, strategy)
 	if notes := realtimeNotes(read); len(notes) != 0 || len(read.QueryGroups) != 1 || read.QueryGroups[0].Plans[0].Plan.Realtime == nil {
 		t.Fatalf("another topic held: notes %v, want the item read in process", notes)
 	}
-	plain := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}
+	plain := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())})
 	if input.KeyForTest() == plain.KeyForTest() {
 		t.Fatal("a topic held keyed the same round as none")
 	}

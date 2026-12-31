@@ -11,7 +11,9 @@ package worker
 
 import (
 	"context"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
@@ -49,8 +51,24 @@ func (store *readRecordingNoDataStore) ReadNoDataGroups(ctx context.Context, req
 // no-data does not track is judged twice - over the whole load, as the
 // supplement read it before, and through the supplement's own reads - and
 // the two agree; the store saw no whole load and no scan, and every read by
-// name asked for the supplement's groups and no others.
+// name asked for the supplement's groups and no others. A supplement of every
+// series its read returned, as a Slot handed over is, names none of them and
+// reads the same groups: a group recorded absent at the Slot is withheld
+// under it as under any other (execution.SupplementScope).
 func TestASupplementReadsItsOwnNoDataGroupsByNameAndDecidesAsTheWholeRead(t *testing.T) {
+	t.Run("series named", func(t *testing.T) {
+		supplementDecidesAsTheWholeNoDataRead(t, func(series execution.SeriesIdentityDigest) execution.SupplementScope {
+			return execution.SupplementScope{Series: []execution.SeriesIdentityDigest{series}}
+		})
+	})
+	t.Run("every series", func(t *testing.T) {
+		supplementDecidesAsTheWholeNoDataRead(t, func(execution.SeriesIdentityDigest) execution.SupplementScope {
+			return execution.SupplementScope{All: true}
+		})
+	})
+}
+
+func supplementDecidesAsTheWholeNoDataRead(t *testing.T, scopeOf func(execution.SeriesIdentityDigest) execution.SupplementScope) {
 	address, _ := startLifetimeRedis(t)
 	store := openLifetimeStore(t, address)
 	due := noDataWiredPlan(t)
@@ -86,12 +104,13 @@ func TestASupplementReadsItsOwnNoDataGroupsByNameAndDecidesAsTheWholeRead(t *tes
 			t.Fatal(err)
 		}
 		before.noData = loaded
+		before.supplement = newSupplementRun(scopeOf(series[0].identity))
 
 		recording := &readRecordingNoDataStore{ExecutionStore: store}
 		stream := noDataWiredStream(t, due, recording)
 		stream.header.Contract.Slot.EvaluationTime = execution.EvaluationTime(at)
 		stream.request = execution.SlotExecutionRequest{Contract: stream.header.Contract, Operation: execution.OperationSupplement}
-		stream.supplement = newSupplementRun(execution.SupplementScope{Series: []execution.SeriesIdentityDigest{series[0].identity}})
+		stream.supplement = newSupplementRun(scopeOf(series[0].identity))
 		if err := stream.loadNoDataMemory(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -127,5 +146,99 @@ func TestASupplementReadsItsOwnNoDataGroupsByNameAndDecidesAsTheWholeRead(t *tes
 	}
 	if answers[noDataUnknown] != 0 {
 		t.Fatalf("%d series were judged on a memory that could not be read", answers[noDataUnknown])
+	}
+}
+
+// A supplement of every series asks its Plan's memory about each of them, a
+// group a series at worst: what that costs grows with the series, not with
+// their square. Told by the ratio of two sizes eight apart: about eight when
+// each group is looked at once, about sixty-four when each series looks at
+// every group.
+func TestAskingEverySeriesOfASupplementCostsInStepWithTheSeries(t *testing.T) {
+	due := noDataWiredPlan(t)
+	at := int64(noDataPreflightContract(t, []execution.DuePlan{due}).Slot.EvaluationTime)
+	took := func(count int) time.Duration {
+		series := make([]preparedSeries, count)
+		groups := make([]execution.NoDataGroupMemory, count)
+		for index := range series {
+			dimensions := massExpiryHost(index)
+			series[index] = supplementSeries(t, due, at, dimensions)
+			group, tracked := nodata.Project(dimensions, due.CompiledPlan.NoData().AggDimension)
+			if !tracked {
+				t.Fatal("the series has no group of its own")
+			}
+			groups[index] = execution.NoDataGroupMemory{GroupKey: group.Key()}
+			if index%2 == 0 {
+				groups[index].FirstAbsent = at - 60
+			}
+		}
+		least := time.Duration(0)
+		for run := 0; run < 3; run++ { // fixed-wait: three measurements to take the least of, not a wait
+			stream := noDataWiredStream(t, due, nil)
+			stream.supplement = newSupplementRun(execution.SupplementScope{All: true})
+			stream.noData = execution.NoDataLoadResult{Items: []execution.NoDataMemorySnapshot{{Identity: due.NoDataIdentity(),
+				Status: execution.NoDataMemoryFound, Groups: groups}}}
+			started := time.Now()
+			for index := range series {
+				want := noDataNone
+				if index%2 == 0 {
+					want = noDataRecorded
+				}
+				if got := stream.noDataStandingAt(series[index]); got != want {
+					t.Fatalf("series %d of %d: standing %d, want %d", index, count, got, want)
+				}
+			}
+			if elapsed := time.Since(started); least == 0 || elapsed < least {
+				least = elapsed
+			}
+		}
+		return least
+	}
+	small, large := took(2000), took(16000)
+	if ratio := float64(large) / float64(small); ratio > 24 {
+		t.Fatalf("eight times the series took %.1f times as long (%v, %v)", ratio, small, large)
+	}
+}
+
+// Of the groups a supplement reads it holds the ones recorded absent by its
+// Slot, each once: a present group answers as one never read, and the whole
+// item, asked for with every batch, is held once.
+func TestASupplementHoldsEachAbsentGroupOnceAcrossItsBatches(t *testing.T) {
+	address, _ := startLifetimeRedis(t)
+	store := openLifetimeStore(t, address)
+	due := noDataWiredPlan(t)
+	rounds := &storeRounds{t: t, store: store, due: due}
+	start := int64(noDataPreflightContract(t, []execution.DuePlan{due}).Slot.EvaluationTime)
+	hosts := []map[string]string{massExpiryHost(0), massExpiryHost(1), massExpiryHost(2), massExpiryHost(3)}
+	rounds.run(start, hosts)
+	rounds.run(start+60, hosts[:2])
+
+	stream := noDataWiredStream(t, due, store)
+	stream.header.Contract.Slot.EvaluationTime = execution.EvaluationTime(start + 60)
+	stream.request = execution.SlotExecutionRequest{Contract: stream.header.Contract, Operation: execution.OperationSupplement}
+	stream.supplement = newSupplementRun(execution.SupplementScope{All: true})
+	if err := stream.loadNoDataMemory(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range [][]map[string]string{hosts[:3], hosts[1:], hosts} {
+		var series []preparedSeries
+		for _, dimensions := range batch {
+			series = append(series, supplementSeries(t, due, start+60, dimensions))
+		}
+		if err := stream.readSupplementNoDataGroups(context.Background(), series); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]int{}
+	for _, dimensions := range hosts[2:] {
+		group, _ := nodata.Project(dimensions, due.CompiledPlan.NoData().AggDimension)
+		want[group.Key()] = 1
+	}
+	got := map[string]int{}
+	for _, group := range stream.noData.Items[0].Groups {
+		got[group.GroupKey]++
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the supplement holds %v, want the two absent groups once each %v", got, want)
 	}
 }

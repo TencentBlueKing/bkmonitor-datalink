@@ -123,7 +123,9 @@ func (group *heldGroup) progress(shared map[int32]realtimeinput.PartitionProgres
 
 // gaps is what the catch-up could not read of each partition it finished: the data its partition no longer held where
 // it was placed, and for a partition it failed, from the latest event time it handed over - from its start, none
-// handed over - to the latest the shared reader had handed over as the group registered. Called under its lock.
+// handed over - to the latest the shared reader had handed over as the group registered and L, the latest its rows could
+// be dated: a row ahead of its message says no more than the message (realtimeinput.PartitionProgress). Called under its
+// lock.
 func (caught *catchUp) gaps(results map[int32]realtimeinput.CatchUpResult, reading map[int32]realtimeinput.PartitionProgress) map[int32][]realtimeinput.CoverageGap {
 	out := map[int32][]realtimeinput.CoverageGap{}
 	for partition, stop := range caught.stops {
@@ -137,7 +139,7 @@ func (caught *catchUp) gaps(results map[int32]realtimeinput.CatchUpResult, readi
 		if result.Read {
 			continue
 		}
-		from, to := caught.from, time.UnixMilli(stop.MaxEventTimeMs)
+		from, to := caught.from, time.UnixMilli(stop.MaxEventTimeMs).Add(realtimeinput.Lateness)
 		if result.ReachedMs > 0 {
 			from = time.UnixMilli(result.ReachedMs)
 		}

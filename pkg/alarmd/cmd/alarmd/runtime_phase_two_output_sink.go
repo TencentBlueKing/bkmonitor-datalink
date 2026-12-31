@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -111,6 +112,10 @@ type lazyOutputSink struct {
 	cancel   context.CancelFunc
 	retrying sync.WaitGroup
 	closed   bool
+	// askedAt is when an open sink last asked its brokers their protocol again
+	// (AskAgain), and asking that it is doing so.
+	askedAt time.Time
+	asking  bool
 }
 
 // The converters configured while the sink was closed, kept as they were
@@ -210,17 +215,7 @@ func (sink *lazyOutputSink) tryOpen() bool {
 		_ = opened.Close()
 		return true
 	}
-	if sink.standard != nil {
-		if configureErr := opened.ConfigureStandardOutput(sink.standard.converter); configureErr != nil {
-			err = errors.Join(err, configureErr)
-		}
-	}
-	if sink.legacy != nil {
-		if configureErr := opened.ConfigureLegacyOutput(sink.legacy.converter, sink.legacy.topic, sink.legacy.maxBytes); configureErr != nil {
-			err = errors.Join(err, configureErr)
-		}
-	}
-	if err != nil {
+	if err = sink.configureLocked(opened); err != nil {
 		// The converters were accepted by the same sink type at the same
 		// versions the deployment validated; a refusal here is a defect,
 		// and an open sink that could not be configured must not publish.
@@ -294,13 +289,113 @@ func boundedFailureText(err error) string {
 }
 
 func (sink *lazyOutputSink) WriteBatch(ctx context.Context, events []contract.TriggerEventV1) error {
-	sink.mu.Lock()
-	inner := sink.inner
-	sink.mu.Unlock()
+	inner := sink.current()
 	if inner == nil {
 		return &outputSinkNotOpenError{}
 	}
-	return inner.WriteBatch(ctx, events)
+	err := inner.WriteBatch(ctx, events)
+	if errors.Is(err, enginekafka.ErrDecisionSinkClosed) {
+		// Replaced (reopen) after it was taken and before it was asked to
+		// send: nothing went out, and the one in its place is there to.
+		if replacement := sink.current(); replacement != nil && replacement != inner {
+			inner = replacement
+			err = inner.WriteBatch(ctx, events)
+		}
+	}
+	if err != nil {
+		sink.askAfter(inner, err)
+	}
+	return err
+}
+
+func (sink *lazyOutputSink) current() productionPhaseTwoEventSink {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	return sink.inner
+}
+
+// AskAgain opens the output anew, beside the one in use, to ask its brokers
+// their protocol again. Brokers upgraded since are spoken to at their new
+// version and the new output takes the old one's place, with no restart. An
+// answer that changes nothing leaves the output as it is. Asked at most every
+// outputSinkRetryCap, however often it is called.
+func (sink *lazyOutputSink) AskAgain() {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	sink.askLocked()
+}
+
+// askAfter asks again when a write failed for what the brokers answered when
+// the output it went to was opened: they accept no protocol the standard raw
+// event can go out on, or one of them did not answer then and may refuse the
+// one chosen without it.
+func (sink *lazyOutputSink) askAfter(failed productionPhaseTwoEventSink, err error) {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.inner == failed && protocolMayBeWhy(sink.state.Protocol, err) {
+		sink.askLocked()
+	}
+}
+
+func (sink *lazyOutputSink) askLocked() {
+	at := sink.now()
+	if sink.closed || sink.asking || sink.inner == nil || !sink.askedAt.IsZero() && at.Sub(sink.askedAt) < outputSinkRetryCap {
+		return
+	}
+	sink.asking, sink.askedAt = true, at
+	sink.retrying.Add(1)
+	go sink.reopen(sink.inner)
+}
+
+// protocolMayBeWhy is whether a write failed for the protocol the brokers were
+// read to accept.
+func protocolMayBeWhy(protocol *enginekafka.ProtocolNegotiation, err error) bool {
+	if protocol == nil {
+		return false
+	}
+	switch observability.OutputFailureKindOf(err) {
+	case observability.OutputFailureBrokerTooOld:
+		return true
+	case observability.OutputFailureAckUnknown, observability.OutputFailureBrokerRefused:
+		return slices.ContainsFunc(protocol.Brokers, func(broker enginekafka.BrokerProtocol) bool { return !broker.Answered })
+	}
+	return false
+}
+
+func (sink *lazyOutputSink) reopen(current productionPhaseTwoEventSink) {
+	defer sink.retrying.Done()
+	opened, err := sink.opener.Open()
+	sink.mu.Lock()
+	sink.asking = false
+	if err != nil {
+		sink.mu.Unlock()
+		return
+	}
+	unused := opened
+	if protocol := copyNegotiation(opened.ProtocolNegotiation()); protocol != nil && !sink.closed && sink.configureLocked(opened) == nil {
+		if protocol.Negotiated != sink.state.Protocol.Negotiated {
+			sink.inner, unused = opened, current
+		}
+		sink.state.Protocol = protocol
+	}
+	state := sink.state
+	sink.mu.Unlock()
+	// Writes on their way out of the one replaced end before it closes.
+	_ = unused.Close()
+	sink.notify(state)
+}
+
+// configureLocked gives an output just opened the converters the sink was
+// given. Called with the lock held.
+func (sink *lazyOutputSink) configureLocked(opened productionPhaseTwoEventSink) error {
+	var err error
+	if sink.standard != nil {
+		err = opened.ConfigureStandardOutput(sink.standard.converter)
+	}
+	if sink.legacy != nil {
+		err = errors.Join(err, opened.ConfigureLegacyOutput(sink.legacy.converter, sink.legacy.topic, sink.legacy.maxBytes))
+	}
+	return err
 }
 
 func (sink *lazyOutputSink) ConfigureStandardOutput(converter enginekafka.StandardEventConverter) error {
@@ -326,7 +421,9 @@ func (sink *lazyOutputSink) ConfigureLegacyOutput(converter enginekafka.LegacyEv
 }
 
 // stop ends the retry loop and takes the inner sink, if any, out of service.
-func (sink *lazyOutputSink) stop() productionPhaseTwoEventSink {
+// An attempt to open one that outlasts ctx is not waited for: it closes what it
+// opened when it finds the sink closed.
+func (sink *lazyOutputSink) stop(ctx context.Context) productionPhaseTwoEventSink {
 	sink.mu.Lock()
 	sink.closed = true
 	cancel := sink.cancel
@@ -335,7 +432,15 @@ func (sink *lazyOutputSink) stop() productionPhaseTwoEventSink {
 	if cancel != nil {
 		cancel()
 	}
-	sink.retrying.Wait()
+	ended := make(chan struct{})
+	go func() {
+		sink.retrying.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-ctx.Done():
+	}
 	sink.mu.Lock()
 	inner := sink.inner
 	sink.inner = nil
@@ -344,14 +449,14 @@ func (sink *lazyOutputSink) stop() productionPhaseTwoEventSink {
 }
 
 func (sink *lazyOutputSink) Shutdown(ctx context.Context) error {
-	if inner := sink.stop(); inner != nil {
+	if inner := sink.stop(ctx); inner != nil {
 		return inner.Shutdown(ctx)
 	}
 	return nil
 }
 
 func (sink *lazyOutputSink) Close() error {
-	if inner := sink.stop(); inner != nil {
+	if inner := sink.stop(context.Background()); inner != nil {
 		return inner.Close()
 	}
 	return nil

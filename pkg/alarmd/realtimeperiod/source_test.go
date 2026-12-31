@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,6 +95,13 @@ func realtimeSlotDetecting(t *testing.T, evaluation execution.EvaluationTime, no
 func realtimeSlotReading(t *testing.T, evaluation execution.EvaluationTime, facts execution.QueryPlanFacts, noData map[string]bool,
 	strategies ...string) (execution.FrozenExecutionContractRef, access.FrozenPlan) {
 	t.Helper()
+	return realtimeSlotSignalled(t, evaluation, facts, noData, nil, strategies...)
+}
+
+// realtimeSlotSignalled is realtimeSlotReading, the Plans of signals of those signal types.
+func realtimeSlotSignalled(t *testing.T, evaluation execution.EvaluationTime, facts execution.QueryPlanFacts, noData map[string]bool,
+	signals map[string]string, strategies ...string) (execution.FrozenExecutionContractRef, access.FrozenPlan) {
+	t.Helper()
 	ref := execution.LogicalQueryRef(facts.QueryRevision)
 	schedule := execution.DeriveScheduleSpec(execution.RealtimePeriodSeconds)
 	schedule.CompletionDeadlineOffsetSeconds = execution.RealtimeCompletionDeadlineOffsetSeconds
@@ -116,7 +124,7 @@ func realtimeSlotReading(t *testing.T, evaluation execution.EvaluationTime, fact
 		if noData[strategyID] {
 			detecting = &contract.NoDataConfigV1{Continuous: 1, Level: 2, AggDimension: []string{"host"}}
 		}
-		due = append(due, execution.DuePlan{Identity: planOf(strategyID), CompiledPlan: thresholdPlanWith(t, strategyID, detecting),
+		due = append(due, execution.DuePlan{Identity: planOf(strategyID), CompiledPlan: thresholdPlanSignalled(t, strategyID, detecting, fatalAt, warningAt, 1, nil, signals[strategyID]),
 			StateGeneration: "state-v1", StateApplyEpoch: 1, ScheduleSpec: schedule, ScheduleRevision: scheduleRevision,
 			CompletionDeadlineUnixMilli: deadline, RealtimeItem: &item})
 		for _, level := range []uint32{1, 2} {
@@ -273,7 +281,9 @@ type rig struct {
 	strategies []string
 	plans      map[execution.EvaluationTime]access.FrozenPlan
 	contracts  map[execution.EvaluationTime]execution.FrozenExecutionContractRef
-	now        int64
+	now        atomic.Int64 // read by the permits the source waits for, too
+	// facts is what the group's input is read by, realtimeFacts when nil.
+	facts *execution.QueryPlanFacts
 }
 
 func newRig(t *testing.T, buckets *realtimeperiod.PeriodBuckets, progress *topicProgress, config realtimeperiod.SourceConfig,
@@ -281,9 +291,13 @@ func newRig(t *testing.T, buckets *realtimeperiod.PeriodBuckets, progress *topic
 	t.Helper()
 	r := &rig{t: t, strategies: strategies, plans: map[execution.EvaluationTime]access.FrozenPlan{},
 		contracts: map[execution.EvaluationTime]execution.FrozenExecutionContractRef{}}
-	config.Plans, config.Progress, config.Now = r, progress, func() time.Time { return time.Unix(r.now, 0) }
+	config.Plans, config.Progress, config.Now = r, progress, func() time.Time { return time.Unix(r.now.Load(), 0) }
 	if config.Channels == nil {
 		config.Channels = everEffective()
+	}
+	if config.VMReader != nil && config.Permits == nil {
+		// The process's query permits as the worker has them, on the rig's clock, with room to spare.
+		config.Permits = flightPermits{flights: newFlights(t, func() time.Time { return time.Unix(r.now.Load(), 0) }, 8)}
 	}
 	source, err := realtimeperiod.NewSource(buckets, config)
 	if err != nil {
@@ -305,9 +319,13 @@ func (r *rig) ResolveFrozenPlan(_ context.Context, contractRef execution.FrozenE
 func (r *rig) read(evaluation execution.EvaluationTime, now int64) (execution.QueryExecutionCompletion, *recordingConsumer, error) {
 	r.t.Helper()
 	if _, found := r.contracts[evaluation]; !found {
-		r.contracts[evaluation], r.plans[evaluation] = realtimeSlot(r.t, evaluation, r.strategies...)
+		if r.facts != nil {
+			r.contracts[evaluation], r.plans[evaluation] = realtimeSlotReading(r.t, evaluation, *r.facts, nil, r.strategies...)
+		} else {
+			r.contracts[evaluation], r.plans[evaluation] = realtimeSlot(r.t, evaluation, r.strategies...)
+		}
 	}
-	r.now = now
+	r.now.Store(now)
 	consumer := &recordingConsumer{}
 	completion, err := r.source.Execute(context.Background(), normalRead(r.contracts[evaluation]), consumer)
 	return completion, consumer, err
@@ -1441,5 +1459,41 @@ func TestAnEarlyPointIsDeliveredAsItsPeriodsSlotDeliversIt(t *testing.T) {
 		if !reflect.DeepEqual(earlyBinding, closingBinding) {
 			t.Fatalf("binding %d early %+v, closing %+v: want one", index, earlyBinding, closingBinding)
 		}
+	}
+}
+
+// A Plan whose alerts its series' absence closes (016 B16 section 8) judges absence as one detecting no-data does:
+// its item's channel not in effect, the period withholds it, so the channel's first periods - no point of it arrived
+// yet - are not read as every series gone. Asked of the channel with the detecting Plans; a Plan absence ends nothing
+// of - an event Plan, one with no signal type - is neither asked of nor withheld.
+func TestAPlanWhoseAbsenceClosesItsAlertsIsWithheldWhileItsChannelIsPending(t *testing.T) {
+	now := int64(periodStart + 91)
+	buckets := heldBuckets(t, 0, 1<<20, heldPlan(t, "7", "cpu_usage"), heldPlan(t, "8", "cpu_usage"),
+		heldPlan(t, "9", "cpu_usage"), heldPlan(t, "10", "cpu_usage"))
+	for _, strategyID := range []string{"7", "8", "9", "10"} {
+		add(t, buckets, planOf(strategyID), at("a", 95, periodStart, 10))
+	}
+	contractRef, frozen := realtimeSlotSignalled(t, slotAt, realtimeFacts(t), map[string]bool{"7": true},
+		map[string]string{"8": contract.SignalTypeMetric, "10": contract.SignalTypeEvent}, "7", "8", "9", "10")
+	channels := &channelStates{from: map[contract.RealtimeItemKey]int64{}}
+	progress := &topicProgress{known: true, partitions: map[int32]realtimeinput.PartitionProgress{0: idle(time.Unix(periodStart+50, 0))}}
+	source, err := realtimeperiod.NewSource(buckets, realtimeperiod.SourceConfig{Plans: frozenPlans{plan: frozen}, Progress: progress,
+		Channels: channels, Now: clockAt(now)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer := &recordingConsumer{}
+	completion, err := source.Execute(context.Background(), normalRead(contractRef), consumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"7": execution.NoDataWithheldRealtimeChannelPending, "8": execution.NoDataWithheldRealtimeChannelPending,
+		"9": "", "10": ""}
+	if got := withheldByPlan(completion, consumer); len(got) != len(want) || got["7"] != want["7"] || got["8"] != want["8"] ||
+		got["9"] != want["9"] || got["10"] != want["10"] {
+		t.Fatalf("withheld by Plan %v, want %v", got, want)
+	}
+	if len(channels.asks) != 1 || len(channels.asks[0]) != 2 {
+		t.Fatalf("asks %v, want 7's and 8's items asked once", channels.asks)
 	}
 }

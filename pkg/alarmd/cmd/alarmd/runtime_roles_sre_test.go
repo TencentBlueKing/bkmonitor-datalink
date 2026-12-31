@@ -16,6 +16,7 @@ import (
 	"github.com/go-redis/redis/v8"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/obchannel"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -160,11 +161,12 @@ func TestTheRolloutSinkWritesALineAndCountsTheEnd(t *testing.T) {
 	}
 }
 
-// The credentials the deployment holds are the redaction's literal secrets:
+// The credentials this process holds are the redaction's literal secrets:
 // the CLI administrator key, the link control plane JWT secret, and every Redis
 // connection's password and Sentinel password - the runtime store, each
 // platform cache on a Redis of its own (strategy, CMDB, dynamic config,
-// target groups) and the compatibility service Redis.
+// target groups) and the compatibility service Redis -, every Kafka's
+// password and the span export's token. A username is none.
 func TestTheRedactionKnowsEveryCredentialTheDeploymentHolds(t *testing.T) {
 	cfg := config.Default()
 	cfg.CLI.AdminKey = "fixture-admin-key"
@@ -182,18 +184,28 @@ func TestTheRedactionKnowsEveryCredentialTheDeploymentHolds(t *testing.T) {
 	cfg.PlatformCache.DynamicGroupKeyPrefix = &prefix
 	cfg.Kafka.LegacyAdapter.ServiceRedis = *own("service")
 	cfg.Kafka.LegacyAdapter.PodCache = &config.LegacyPodCacheConfig{Connection: *own("pods")}
-	cfg.SRE.Feed.Kafka = &config.RealtimeClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLSCRAMSHA512, Username: "feeder", Password: "fixture-feed-password"}
+	cfg.SRE.Feed.Kafka = &config.KafkaClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLSCRAMSHA512, Username: "feeder", Password: "fixture-feed-password"}
+	cfg.Kafka.SASL, cfg.Kafka.Username, cfg.Kafka.Password = enginekafka.SASLPlain, "writer", "fixture-events-password"
+	cfg.PhaseTwo.RealtimeInput.Clusters = map[string]*config.KafkaClusterConfig{
+		"default": {Brokers: []string{"192.0.2.21:9092"}, SASL: enginekafka.SASLPlain, Username: "reader", Password: "fixture-realtime-password"}}
+	cfg.PhaseTwo.Tracing.Token = "fixture-span-token"
 	known := map[string]bool{}
-	for _, value := range sreDeploymentSecrets(cfg) {
+	for _, value := range cfg.Secrets() {
 		known[value] = true
 	}
-	want := []string{"fixture-admin-key", "fixture-linkd-secret", "fixture-redis-password", "fixture-sentinel-password", "fixture-feed-password"}
+	want := []string{"fixture-admin-key", "fixture-linkd-secret", "fixture-redis-password", "fixture-sentinel-password", "fixture-feed-password",
+		"fixture-events-password", "fixture-realtime-password", "fixture-span-token"}
 	for _, name := range []string{"strategy", "cmdb", "dynamic", "group", "service", "pods"} {
 		want = append(want, "fixture-"+name+"-password", "fixture-"+name+"-sentinel")
 	}
 	for _, want := range want {
 		if !known[want] {
 			t.Fatalf("the redaction does not know %q: %v", want, known)
+		}
+	}
+	for _, username := range []string{"feeder", "writer", "reader"} {
+		if known[username] {
+			t.Fatalf("%q is a username, not a credential to leave out", username)
 		}
 	}
 }
@@ -206,7 +218,7 @@ func TestTheFeedIsBuiltOnlyWhereItsClusterIsStated(t *testing.T) {
 	if provider, reason := channelFeed(cfg, binding, nil); provider != nil || reason != "" {
 		t.Fatalf("with no feed cluster: provider %v, reason %q", provider, reason)
 	}
-	cfg.SRE.Feed.Kafka = &config.RealtimeClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}
+	cfg.SRE.Feed.Kafka = &config.KafkaClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}
 	if provider, reason := channelFeed(cfg, binding, nil); provider != nil || !strings.HasPrefix(reason, "feed_unavailable") {
 		t.Fatalf("with no runtime store: provider %v, reason %q", provider, reason)
 	}
@@ -217,21 +229,26 @@ func TestTheFeedIsBuiltOnlyWhereItsClusterIsStated(t *testing.T) {
 	}
 }
 
-// feed.events reads the brokers and the topic alarmd writes its trigger events to, and only where the feed is.
+// feed.events reads the brokers and the topic alarmd writes its trigger events to, authenticated as the output is, and
+// only where the feed is.
 func TestTheFeedReadsEventsWhereAlarmdWritesThem(t *testing.T) {
 	cfg := config.Default()
 	cfg.Kafka.Brokers = []string{"192.0.2.30:9092", "192.0.2.31:9092"}
 	cfg.Kafka.TriggerEvent.Topic = "alarmd_event_test"
+	cfg.Kafka.SASL, cfg.Kafka.Username, cfg.Kafka.Password = enginekafka.SASLSCRAMSHA512, "demo-user", "demo-password"
 	if source := channelFeedEvents(cfg, nil); source != nil {
 		t.Fatalf("without the feed: %+v", source)
 	}
-	cfg.SRE.Feed.Kafka = &config.RealtimeClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}
+	cfg.SRE.Feed.Kafka = &config.KafkaClusterConfig{Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}
 	client := redis.NewClient(&redis.Options{Addr: "192.0.2.1:6379"})
 	defer func() { _ = client.Close() }()
 	feeds, _ := channelFeed(cfg, ChannelBinding{EnvironmentID: "env"}, client)
 	source := channelFeedEvents(cfg, feeds)
 	if source == nil || !reflect.DeepEqual(source.Brokers, cfg.Kafka.Brokers) || source.Topic != "alarmd_event_test" {
 		t.Fatalf("source %+v, want the event brokers and topic", source)
+	}
+	if want := (enginekafka.Security{SASL: "scram-sha-512", Username: "demo-user", Password: "demo-password"}); source.Security != want {
+		t.Fatal("the events are not read with the output's own security")
 	}
 	operations, closeProvider, err := channelSREOperations(cfg, ChannelBinding{EnvironmentID: "env"}, client)
 	if err != nil {

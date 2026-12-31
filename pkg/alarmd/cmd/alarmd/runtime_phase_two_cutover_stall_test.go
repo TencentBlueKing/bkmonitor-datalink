@@ -666,6 +666,10 @@ func (probe cutoverStallProbe) run(
 // strategies; RequiredDetectHistoryPoints follows it (window + recovery - 1).
 var cutoverStallTriggerWindow = 1
 
+// cutoverStallWholeAnswers lists the fixture strategies as ones no answer in
+// part may be judged for.
+var cutoverStallWholeAnswers = false
+
 // installCutoverStallStrategies stores the two strategies of the cutover
 // fixtures. The second installation changes the sibling's query and the
 // first strategy's update_time only; see stripSegmentContent for how the
@@ -726,6 +730,9 @@ func installCutoverStallStrategies(t *testing.T, ctx context.Context, redisClien
 		t.Fatal(err)
 	}
 	first["update_time"] = updateTime
+	if cutoverStallWholeAnswers {
+		first["double_check_sum"] = true
+	}
 	firstItem := first["items"].([]any)[0].(map[string]any)
 	firstItem["query_configs"].([]any)[0].(map[string]any)["agg_interval"] = 60
 	for _, detect := range first["detects"].([]any) {

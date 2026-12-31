@@ -16,6 +16,7 @@ import (
 	"github.com/Shopify/sarama"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // scriptedAPIVersions plays a cluster: the bootstrap address answers
@@ -223,7 +224,7 @@ func TestAStandardRawEventIsRefusedByNameWhereTheBrokersTakeNoHeaders(t *testing
 
 	standard := triggerEventGolden(t)
 	standard.WireFormat = contract.WireFormatStandardRawEvent
-	rejected := outputRejectionOf(t, sink.WriteBatch(context.Background(), []contract.TriggerEventV1{standard}))
+	rejected := outputRejectionOfKind(t, sink.WriteBatch(context.Background(), []contract.TriggerEventV1{standard}), observability.OutputFailureBrokerTooOld)
 	if rejected.Reason != contract.ReasonOutputClientRejected || !strings.Contains(rejected.Detail, "record header") ||
 		!strings.Contains(rejected.Detail, "a:9092 produce v0..v2") {
 		t.Fatalf("rejection = %+v, want %s naming record headers and the broker's answer", rejected, contract.ReasonOutputClientRejected)
@@ -312,7 +313,7 @@ func TestTheOpenerSpeaksTheVersionTheBrokerAccepts(t *testing.T) {
 				t.Fatalf("WriteBatch(standard) = %v, want sent where the cluster takes headers", err)
 			}
 			if !test.standardSent {
-				if rejected := outputRejectionOf(t, err); rejected.Reason != contract.ReasonOutputClientRejected {
+				if rejected := outputRejectionOfKind(t, err, observability.OutputFailureBrokerTooOld); rejected.Reason != contract.ReasonOutputClientRejected {
 					t.Fatalf("WriteBatch(standard) = %+v, want %s where the cluster takes no headers", rejected, contract.ReasonOutputClientRejected)
 				}
 			}

@@ -58,6 +58,12 @@ func (noPresence) ProbePresence(context.Context, accessuq.PresenceProbe) accessu
 	return accessuq.PresenceAnswer{}
 }
 
+type noPeriods struct{}
+
+func (noPeriods) ReadPeriod(context.Context, accessuq.PeriodRead, func(context.Context, accessuq.PeriodSeries) error) accessuq.PeriodAnswer {
+	return accessuq.PeriodAnswer{Complete: true}
+}
+
 type noAdmission struct{}
 
 func (noAdmission) PrimeFor(context.Context, string) {}
@@ -83,7 +89,7 @@ func TestTheRealtimeInputShowsItsEarlyJudgeEachRealtimeSlotItReads(t *testing.T)
 		t.Fatal(err)
 	}
 	realtime, err := newPhaseTwoRealtime(phaseTwoRealtimeInputs{Polled: polled, Access: access.Config{MinReadyDelay: time.Second},
-		Plans: plans, Channels: noChannelRecords{}, Presence: noPresence{}, Detect: detector, Admission: noAdmission{},
+		Plans: plans, Channels: noChannelRecords{}, Presence: noPresence{}, Periods: noPeriods{}, Permits: noQueryPermits{}, Detect: detector, Admission: noAdmission{},
 		Recorder: metric.NewRecorder(metric.BuildInfo{}), Now: time.Now})
 	if err != nil {
 		t.Fatal(err)

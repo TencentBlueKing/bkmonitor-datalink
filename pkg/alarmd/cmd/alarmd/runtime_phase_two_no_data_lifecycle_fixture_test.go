@@ -84,14 +84,34 @@ type lifecycleStrategy struct {
 	// disableRecovery writes every level's recovery_config.disable_recovery
 	// as true.
 	disableRecovery bool
+	// checkWindow is every level's trigger_config.check_window; zero is 1.
+	checkWindow int
+	// triggerCount is every level's trigger_config.count, the anomalies its
+	// window holds before it raises, and recoveryWindow its
+	// recovery_config.check_window; zero is 1.
+	triggerCount, recoveryWindow int
 	// global makes it a global business strategy (is_global_strategy).
 	global bool
+	// base is the evaluation time of round 1; zero is the next minute of the
+	// wall clock.
+	base int64
+	// interval is the item's aggregation interval; zero is lifecycleInterval.
+	interval int64
+}
+
+func (strategy lifecycleStrategy) period() int64 {
+	if strategy.interval != 0 {
+		return strategy.interval
+	}
+	return lifecycleInterval
 }
 
 type lifecycleFixture struct {
 	t       *testing.T
 	address string
 	redis   *redis.Client
+	// logger is what the bundles opened from now on write to; nil discards.
+	logger *observability.Logger
 	// published are the alerts publishOpenAlert made active in the link.
 	published []string
 	cfg       config.Config
@@ -113,6 +133,9 @@ type lifecycleFixture struct {
 	// answers it itself by returning true: a case that holds a query on a
 	// gate, or fails it, sets it with interceptQueries.
 	intercept func(http.ResponseWriter, *http.Request) bool
+
+	// recorders are the metrics of the bundles opened, in their order.
+	recorders []*metric.Recorder
 
 	bundle     *phaseTwoWorkerBundle
 	runner     phaseTwoQueryGroupRuntime
@@ -151,16 +174,19 @@ func startLifecycleFixtureWith(t *testing.T, strategy lifecycleStrategy, hostRec
 func startLifecycleFixtureOn(t *testing.T, address string, client *redis.Client, strategy lifecycleStrategy,
 	hostRecords map[string]string, configure func(*config.Config)) *lifecycleFixture {
 	t.Helper()
-	fixture := &lifecycleFixture{t: t, address: address, redis: client, interval: lifecycleInterval,
+	fixture := &lifecycleFixture{t: t, address: address, redis: client, interval: strategy.period(),
 		clock: &atomic.Int64{}, sink: &followsSink{mode: followsOK}, reporting: []string{lifecycleHostA}, value: 5}
 	base := time.Now().Unix()
 	base += fixture.interval - base%fixture.interval
+	if strategy.base != 0 {
+		base = strategy.base
+	}
 	fixture.base = base
 	fixture.clock.Store(base * 1000)
 	fixture.tracker = fleet.NewTracker(nil, "lifecycle", func() time.Time { return time.UnixMilli(fixture.clock.Load()) })
 
 	uqServer := httptest.NewServer(http.HandlerFunc(fixture.answerQuery))
-	t.Cleanup(uqServer.Close)
+	cleanupAndLetGo(t, uqServer.Close)
 
 	cfg := validGoAccessRuntimeConfig()
 	cfg.Redis.Address = address
@@ -179,7 +205,7 @@ func startLifecycleFixtureOn(t *testing.T, address string, client *redis.Client,
 	// Without it the open alert copy is not configured and asks nothing, so
 	// the cases that publish an open alert and wait for it to be read need it.
 	link := httptest.NewServer(lifecycleLink(client))
-	t.Cleanup(link.Close)
+	cleanupAndLetGo(t, link.Close)
 	cfg.PhaseTwo.Linkd.ControlPlane = config.LinkdControlPlaneConfig{URL: link.URL, JWTSecret: "example-secret"}
 	if configure != nil {
 		configure(&cfg)
@@ -303,7 +329,7 @@ func (fixture *lifecycleFixture) install(strategy lifecycleStrategy) {
 	item := document["items"].([]any)[0].(map[string]any)
 	item["name"] = "CPU usage"
 	query := item["query_configs"].([]any)[0].(map[string]any)
-	query["agg_interval"] = lifecycleInterval
+	query["agg_interval"] = strategy.period()
 	query["agg_dimension"] = []any{"bk_target_ip", "bk_target_cloud_id"}
 	if strategy.targets != nil {
 		values := make([]any, 0, len(strategy.targets))
@@ -325,7 +351,9 @@ func (fixture *lifecycleFixture) install(strategy lifecycleStrategy) {
 		item["no_data_config"] = section
 	}
 	for _, detect := range document["detects"].([]any) {
-		detect.(map[string]any)["trigger_config"].(map[string]any)["check_window"] = 1
+		detect.(map[string]any)["trigger_config"].(map[string]any)["check_window"] = max(1, strategy.checkWindow)
+		detect.(map[string]any)["trigger_config"].(map[string]any)["count"] = max(1, strategy.triggerCount)
+		detect.(map[string]any)["recovery_config"].(map[string]any)["check_window"] = max(1, strategy.recoveryWindow)
 		if strategy.statusSetter != "" {
 			detect.(map[string]any)["recovery_config"].(map[string]any)["status_setter"] = strategy.statusSetter
 		}
@@ -364,8 +392,14 @@ func (fixture *lifecycleFixture) open(workerID string, client *http.Client) {
 		client = http.DefaultClient
 	}
 	now := func() time.Time { return time.UnixMilli(fixture.clock.Load()) }
+	logger := fixture.logger
+	if logger == nil {
+		logger = observability.Discard(observability.ComponentRuntime)
+	}
+	recorder := metric.NewRecorder(metric.BuildInfo{})
+	fixture.recorders = append(fixture.recorders, recorder)
 	bundle, err := openProductionPhaseTwoBundleWithDependencies(
-		ctx, cfg, metric.NewRecorder(metric.BuildInfo{}), observability.Discard(observability.ComponentRuntime),
+		ctx, cfg, recorder, logger,
 		newPhaseTwoApplicationHealth(),
 		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
 			return controlplane.NewLegacyRedisStrategySource(client, prefix)
@@ -392,7 +426,7 @@ func (fixture *lifecycleFixture) open(workerID string, client *http.Client) {
 		t.Fatalf("start the bundle of %s: %v", workerID, err)
 	}
 	fixture.bundle, fixture.workerID = bundle, workerID
-	t.Cleanup(func() { fixture.closeBundle(bundle) })
+	cleanupAndLetGo(t, func() { fixture.closeBundle(bundle) })
 	// The Query Group is owned once the Leader has placed it on this Worker
 	// and the Worker holds its lease, which the bundle's own loops do on the
 	// wall clock.
@@ -421,6 +455,17 @@ func (fixture *lifecycleFixture) open(workerID string, client *http.Client) {
 		}
 		time.Sleep(20 * time.Millisecond) // fixed-wait: the poll interval of a condition wait bounded by the test deadline
 	}
+}
+
+// cleanupAndLetGo is t.Cleanup for what holds a whole runtime. The testing
+// package keeps a finished parallel subtest, and every cleanup it was given,
+// until its parent ends: twenty-four worlds side by side by twos held all of
+// their runtimes at once, near five gigabytes of them.
+func cleanupAndLetGo(t *testing.T, cleanup func()) {
+	t.Cleanup(func() {
+		cleanup()
+		cleanup = nil
+	})
 }
 
 // closeBundle shuts a bundle down the way a process stopping does: it
@@ -706,6 +751,20 @@ func (fixture *lifecycleFixture) publishOpenAlert(dedupeMD5 string) {
 	fixture.published = append(fixture.published, dedupeMD5)
 }
 
+// publishOpenAlertOf makes one alert active in the link as alarmd's own event opened it there: its strategy version
+// label and its dimensions, which a backfill of alarmd's record and a seeded entry read (016 B16 section 7).
+func (fixture *lifecycleFixture) publishOpenAlertOf(dedupeMD5, version string, dimensions map[string]any) {
+	fixture.t.Helper()
+	meta, err := json.Marshal(map[string]any{"strategy_version": version, "dimensions": dimensions})
+	if err != nil {
+		fixture.t.Fatal(err)
+	}
+	if err := fixture.redis.HSet(context.Background(), lifecycleLinkPrefix+":meta", dedupeMD5, meta).Err(); err != nil {
+		fixture.t.Fatal(err)
+	}
+	fixture.publishOpenAlert(dedupeMD5)
+}
+
 // withdrawOpenAlert ends one alert in the link, as a close by hand does: the
 // search no longer finds it.
 func (fixture *lifecycleFixture) withdrawOpenAlert(dedupeMD5 string) {
@@ -791,23 +850,6 @@ func (fixture *lifecycleFixture) progressSlots() (next, lastFull int64) {
 		fixture.t.Fatalf("Progress %q does not decode: %v", raw, err)
 	}
 	return stored.Progress.NextSlot, stored.Progress.LastFullSlot
-}
-
-// heldForNoOpenAlert is how many RECOVERY records the open alert gate has held
-// so far because the consumer holds no alert on the series, as the rounds
-// reported them.
-func (fixture *lifecycleFixture) heldForNoOpenAlert() uint64 {
-	fixture.observationsMu.Lock()
-	defer fixture.observationsMu.Unlock()
-	var held uint64
-	for _, observation := range fixture.observations {
-		for _, gate := range observation.OpenAlertGates {
-			if gate.Outcome == observability.OpenAlertGateHeldNoOpenAlert {
-				held += gate.Records
-			}
-		}
-	}
-	return held
 }
 
 // lifecycleLinkPrefix is where the fixture's link stub keeps each
@@ -920,8 +962,21 @@ func lifecycleLinkSearch(ctx context.Context, client *redis.Client, tenant strin
 			if !allowed("fingerprint", fingerprint) {
 				continue
 			}
-			items = append(items, map[string]any{"alert_id": "alert-" + fingerprint, "bk_tenant_id": tenant, "event_source_id": "built_in_bk",
-				"fingerprint": fingerprint, "status": "active", "severity": "warning", "labels": map[string]any{"strategy_id": strategy}})
+			item := map[string]any{"alert_id": "alert-" + fingerprint, "bk_tenant_id": tenant, "event_source_id": "built_in_bk",
+				"fingerprint": fingerprint, "status": "active", "severity": "warning", "labels": map[string]any{"strategy_id": strategy}}
+			// An alert published with what alarmd's own events carry (publishOpenAlertOf): its strategy version
+			// and dimensions.
+			if raw, err := client.HGet(ctx, lifecycleLinkPrefix+":meta", fingerprint).Result(); err == nil {
+				var meta struct {
+					Version    string         `json:"strategy_version"`
+					Dimensions map[string]any `json:"dimensions"`
+				}
+				if json.Unmarshal([]byte(raw), &meta) == nil {
+					item["labels"].(map[string]any)["strategy_version"] = meta.Version
+					item["dimensions"] = meta.Dimensions
+				}
+			}
+			items = append(items, item)
 		}
 	}
 	return items

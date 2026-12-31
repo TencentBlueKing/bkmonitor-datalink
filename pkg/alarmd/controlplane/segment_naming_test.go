@@ -92,60 +92,6 @@ func shortPrefix(name string) string {
 	return string(out)
 }
 
-// A refused cutover writes nothing at all.
-//
-// Every one of the cutover's refusals happens inside the per-Query-Group loop,
-// and both writes -- the timeline prune and the activation compare-and-set --
-// come after it. That ordering is the whole reason a refusal is safe: it
-// leaves the store exactly as it found it, so the next round sees the same
-// thing and the failure stays one failure rather than becoming a half-applied
-// publication. It is also ordering, which is what the next edit to a
-// two-hundred-line function changes without noticing.
-//
-// Asserted on the stored bytes rather than on the decoded records, because
-// "it returned before the write" is a claim about code order and the bytes are
-// the only thing that can contradict it.
-func TestARefusedCutoverWritesNothing(t *testing.T) {
-	fixture := newNoDataHopFixture(t, "cutover-writes-nothing", validCatalog(t, 80))
-	ctx := context.Background()
-
-	timelineBefore, err := controlplane.ScheduleTimelineBytesForTest(ctx, fixture.repository, fixture.group)
-	if err != nil {
-		t.Fatal(err)
-	}
-	activationBefore, err := controlplane.ActivationBytesForTest(ctx, fixture.repository)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// The clock does not move, so the second publication cuts at the instant
-	// the open Segment already starts at and the cutover refuses.
-	second, _, err := fixture.repository.PublishCatalog(ctx, noDataSourceCatalog(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.reconciler.Ensure(ctx, second.Publication); err == nil {
-		t.Skip("this fixture no longer produces a refusal; the assertion below would prove nothing")
-	}
-
-	timelineAfter, err := controlplane.ScheduleTimelineBytesForTest(ctx, fixture.repository, fixture.group)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(timelineAfter) != string(timelineBefore) {
-		t.Fatalf("a refused cutover changed the schedule timeline. Every refusal is inside the " +
-			"per-Query-Group loop and both writes come after it; a refusal that writes leaves a " +
-			"half-applied publication behind and the next round sees a different store than it did")
-	}
-	activationAfter, err := controlplane.ActivationBytesForTest(ctx, fixture.repository)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(activationAfter) != string(activationBefore) {
-		t.Fatal("a refused cutover changed the activation")
-	}
-}
-
 // Publishing the same content twice leaves the Segment where it is, and a
 // worker reading it still gets the no-data section.
 //

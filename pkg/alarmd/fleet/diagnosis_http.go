@@ -417,6 +417,7 @@ func WithDiagnosis(next http.Handler, service *Service, lookup StrategyLookupFun
 					writeJSON(response, http.StatusNotFound, map[string]string{"error": "STRATEGY_NOT_IN_UNIVERSE"})
 					return
 				}
+				view.readMissedRounds(request.Context(), progress, lookup(query.Get("strategy_id")).Plans, at)
 				writeJSON(response, http.StatusOK, view)
 				return
 			}
@@ -617,7 +618,8 @@ func countDiagnosis(counted *summaryCache, entry *diagnosisEntry, replica string
 		readAt := entry.readAt
 		universe.ReadAt = &readAt
 	}
-	universe.Publication = lookup("0").Publication
+	catalog := lookup("0")
+	universe.Publication = catalog.Publication
 	summary := DiagnosisSummaryResponse{Diagnosis: entry.id, AnsweredBy: replica, Universe: universe,
 		Verdicts: DiagnosisVerdicts(), Words: ProductWords(), Timing: entry.timing()}
 	ctx := newDiagnosisContext(entry.view, replica, at)
@@ -642,6 +644,10 @@ func countDiagnosis(counted *summaryCache, entry *diagnosisEntry, replica string
 	if entry.view != nil {
 		counted.board.outages = strategyStoreOutages(entry.view, at, entry.stallAfter)
 		counted.board.noOutage = noStrategyStoreOutage(entry.view, at)
+	}
+	// Before the rows and after them: a catalog that came or went between left some of them undecided.
+	if catalog.Available && lookup("0").Available {
+		counted.board.facets.RealtimeByQuery = realtimeByQueryFacetOf(entry.view, counted.board.rows)
 	}
 	return &summary
 }
@@ -767,14 +773,17 @@ func parseBoardQuery(query url.Values) (BoardFilter, int, map[string]any) {
 		}
 		filter.Urgency[Urgency(word)] = true
 	}
-	// paused=true selects the strategies whose queries are paused; false,
-	// or none, every strategy.
-	switch paused := query.Get("paused"); paused {
-	case "", "false":
-	case "true":
-		filter.Paused = true
-	default:
-		return filter, 0, map[string]any{"error": "BOARD_FILTER_UNKNOWN", "facet": "paused", "value": paused[:min(len(paused), 64)]}
+	// paused=true selects the strategies whose queries are paused, and
+	// realtime_by_query=true those with realtime objects judged on the query
+	// service; false, or none, every strategy.
+	for facet, selected := range map[string]*bool{"paused": &filter.Paused, "realtime_by_query": &filter.RealtimeByQuery} {
+		switch value := query.Get(facet); value {
+		case "", "false":
+		case "true":
+			*selected = true
+		default:
+			return filter, 0, map[string]any{"error": "BOARD_FILTER_UNKNOWN", "facet": facet, "value": value[:min(len(value), 64)]}
+		}
 	}
 	limit := BoardDefaultRows
 	if raw := query.Get("limit"); raw != "" {

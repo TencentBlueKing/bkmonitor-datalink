@@ -36,10 +36,12 @@ type countingBackend struct {
 	// failMGet makes every MGET fail, as a read cut off.
 	failMGet atomic.Bool
 	// renewChunks is the key counts of the renewal scripts it sent; slow,
-	// when set, makes every renewal script answer it ran past its budget.
+	// when set, makes every renewal script answer it ran past its budget, and
+	// still, that its server's clock did not move for it.
 	renewMu     sync.Mutex
 	renewChunks []int
 	slow        atomic.Bool
+	still       atomic.Bool
 	// refuse, when set, is the result every segment write it carries comes
 	// back with after it was sent: a fence refusing a later chunk of a write
 	// whose earlier chunks landed.
@@ -66,6 +68,11 @@ func (backend *countingBackend) RenewSegments(ctx context.Context, guard *FenceG
 			outcomes[index].elapsed = segment.RenewScriptBudget + time.Millisecond
 		}
 	}
+	if backend.still.Load() {
+		for index := range outcomes {
+			outcomes[index].elapsed = 0
+		}
+	}
 	return outcomes
 }
 
@@ -90,6 +97,7 @@ type strategyRouter map[string]StorageTarget
 func (router strategyRouter) Route(_, strategy string) (StorageTarget, error) {
 	return router[strategy], nil
 }
+
 func (router strategyRouter) Targets() []StorageTarget {
 	targets := make([]StorageTarget, 0, len(router))
 	for _, target := range router {
@@ -831,13 +839,24 @@ func TestDuePagesAreRenewedInScriptsOfAtMostRenewKeysKeys(t *testing.T) {
 	if len(chunks) != 3 || chunks[0] != segment.RenewKeys || chunks[2] != 601-2*segment.RenewKeys {
 		t.Fatalf("601 member keys in scripts of %v, want %d, %d and the rest", chunks, segment.RenewKeys, segment.RenewKeys)
 	}
-	if len(renewed[0].Elapsed) != len(chunks) || len(renewed[1].Elapsed) != 1 {
-		t.Fatalf("run times %v and %v, want one for each of the %d scripts that renewed and the other target's one",
-			renewed[0].Elapsed, renewed[1].Elapsed, len(chunks))
-	}
-	for _, elapsed := range append(append([]time.Duration{}, renewed[0].Elapsed...), renewed[1].Elapsed...) {
-		if elapsed <= 0 || elapsed > time.Second {
-			t.Fatalf("a script's run time %v, want what the server's clock measured", elapsed)
+	// Whether the server's clock moves while a script runs is the server's
+	// own (Redis 5.0.9 moves it, 7.2.5 holds it), asked of it here with a
+	// script that is long by any clock: moving, every script names its run
+	// time; held, none does, and each is counted as not measured.
+	for index, scripts := range []int{len(chunks), 1} {
+		plan, moves := renewed[index], scriptClockMoves(t, rig.clients[index])
+		timed, unmeasured := scripts, 0
+		if !moves {
+			timed, unmeasured = 0, scripts
+		}
+		if len(plan.Elapsed) != timed || plan.Unmeasured != unmeasured {
+			t.Fatalf("Plan %d's %d scripts, the server's clock moving within one: %v: run times %v and %d unmeasured, want %d and %d",
+				index, scripts, moves, plan.Elapsed, plan.Unmeasured, timed, unmeasured)
+		}
+		for _, elapsed := range plan.Elapsed {
+			if elapsed <= 0 || elapsed > time.Second {
+				t.Fatalf("a script's run time %v, want what the server's clock measured", elapsed)
+			}
 		}
 	}
 	// How long a script ran is the server's clock, the host's load in it: no run time is held to the budget here - the
@@ -877,8 +896,8 @@ func TestDuePagesAreRenewedInScriptsOfAtMostRenewKeysKeys(t *testing.T) {
 	rig.clients[0].PExpire(ctx, firstKeys[0], 30*time.Second)
 	refused := renewSegments(t, store, stale, segment.PlanRenewal{Key: plan, Lifetime: segmentLifetime(),
 		Pages: []segment.PageRenewal{{Page: 0, Members: first}}})
-	if refused[0].Renewed[0] || len(refused[0].Elapsed) != 0 {
-		t.Fatalf("a stale fence's renewal: %+v, want no page renewed and no run time", refused[0])
+	if refused[0].Renewed[0] || len(refused[0].Elapsed) != 0 || refused[0].Unmeasured != 0 {
+		t.Fatalf("a stale fence's renewal: %+v, want no page renewed, no run time and none unmeasured", refused[0])
 	}
 	if left := rig.clients[0].PTTL(ctx, firstKeys[0]).Val(); left > time.Minute {
 		t.Fatalf("a stale fence's renewal gave a key %v", left)
@@ -897,9 +916,42 @@ func TestARenewalScriptPastItsBudgetIsCountedAndOneUncachedIsSentAgain(t *testin
 	rig.targets[0].slow.Store(true)
 	renewed := renewSegments(t, store, testApplyFence(), segment.PlanRenewal{Key: plan, Lifetime: segmentLifetime(),
 		Pages: []segment.PageRenewal{{Page: 0, Members: members}}})
-	if !renewed[0].Renewed[0] || renewed[0].OverBudget != 1 {
+	if !renewed[0].Renewed[0] || renewed[0].OverBudget != 1 || renewed[0].Unmeasured != 0 {
 		t.Fatalf("a slow renewal after SCRIPT FLUSH: %+v, want renewed and one over budget", renewed[0])
 	}
+}
+
+// A renewal script whose server's clock did not move for it was not measured:
+// its page is renewed, and it is counted unmeasured, no run time of zero named
+// for it - a histogram of them would read as a fast one.
+func TestARenewalScriptItsServersClockStoodStillForIsCountedUnmeasured(t *testing.T) {
+	rig := newSegmentRedis(t)
+	store := rig.store(t, 0)
+	plan := segmentPlanOf("9")
+	members, _ := memberKeys(t, rig, 0, plan, 0, 3)
+	rig.targets[0].still.Store(true)
+	renewed := renewSegments(t, store, testApplyFence(), segment.PlanRenewal{Key: plan, Lifetime: segmentLifetime(),
+		Pages: []segment.PageRenewal{{Page: 0, Members: members}}})
+	if !renewed[0].Renewed[0] || renewed[0].Missing != 0 || renewed[0].Unmeasured != 1 || len(renewed[0].Elapsed) != 0 || renewed[0].OverBudget != 0 {
+		t.Fatalf("a renewal the server's clock stood still for: %+v, want renewed, one unmeasured and no run time", renewed[0])
+	}
+}
+
+// scriptClockMoves says whether TIME moves within a script on the server,
+// asked with one that runs for milliseconds between its two reads.
+func scriptClockMoves(t *testing.T, client redis.UniversalClient) bool {
+	t.Helper()
+	read, err := client.Eval(context.Background(), `
+local first = redis.call('TIME')
+local sum = 0
+for index = 1, 300000 do sum = sum + index end
+local last = redis.call('TIME')
+return {first[1], first[2], last[1], last[2]}`, nil).Result()
+	times, ok := read.([]interface{})
+	if err != nil || !ok || len(times) != 4 {
+		t.Fatalf("the server's clock within a script: %v, %v", read, err)
+	}
+	return times[0] != times[2] || times[1] != times[3]
 }
 
 // A renewal without a fence that holds for its Slot renews nothing.

@@ -200,15 +200,18 @@ type Permit func() (release func(), yield <-chan struct{}, refused string)
 // Supplement runs a supplement of one Slot on the late series a directed
 // read kept for it (see directed.go); nil reads no Query Group directed.
 type Options struct {
-	Now        func() time.Time
-	Recheck    Recheck
-	Permit     Permit
-	Refusals   []string
-	Owns       func(execution.QueryGroupIdentity) bool
-	Owned      func() int
-	OnFault    func(reason string, queryGroup execution.QueryGroupIdentity)
-	Memory     func(bytes uint64) bool
-	Supplement func(context.Context, SupplementJob) SupplementOutcome
+	Now     func() time.Time
+	Recheck Recheck
+	// LeastForLater is the least a reread of a query is given
+	// (uq.Client.LeastForLater); nil gives each what its first reads took.
+	LeastForLater func(execution.QueryPlanFacts) time.Duration
+	Permit        Permit
+	Refusals      []string
+	Owns          func(execution.QueryGroupIdentity) bool
+	Owned         func() int
+	OnFault       func(reason string, queryGroup execution.QueryGroupIdentity)
+	Memory        func(bytes uint64) bool
+	Supplement    func(context.Context, SupplementJob) SupplementOutcome
 	// Respec plans a Slot handed over by the previous owner again, for its
 	// reread (handover.go); nil reads none of them. ShapeKnown says whether
 	// this process has read the Query Group, so knows the slices a reread
@@ -469,6 +472,8 @@ type group struct {
 	interval   time.Duration
 	measured   bool
 	measuredAt time.Time
+	// arrival is what Arrival says.
+	arrival    Arrival
 	completion time.Duration
 	// incompleteFirstReads is how many of its first reads were not whole,
 	// and completeFirstRead whether one ever was: a group whose every first
@@ -551,6 +556,9 @@ type sample struct {
 	probing      bool
 	probeChanged bool
 	settles      bool
+	// confirmed is a sample one of whose rechecks, after the last that found
+	// data arriving, found no more.
+	confirmed    bool
 	completion   time.Duration
 	holdReported bool
 	// emptyFirstRead is a first read complete with no point in it.
@@ -1034,13 +1042,20 @@ func (engine *Engine) faultLocked(reason, source string, queryGroup execution.Qu
 // taken from finished inside their own formal budget, so it is bounded by
 // that budget too, and a reread holds only a permit nobody is waiting for and
 // gives it back the moment a formal query asks.
-func (engine *Engine) rereadTimeout(queryGroup execution.QueryGroupIdentity) time.Duration {
+//
+// A query read in parts since is given what its parts take, which its first
+// reads do not say yet (Options.LeastForLater).
+func (engine *Engine) rereadTimeout(queryGroup execution.QueryGroupIdentity, facts execution.QueryPlanFacts) time.Duration {
+	least := RecheckTimeout
+	if engine.options.LeastForLater != nil {
+		least = max(least, engine.options.LeastForLater(facts))
+	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 	if state := engine.groups[queryGroup]; state != nil {
-		return state.rereadBound()
+		return max(least, state.rereadBound())
 	}
-	return RecheckTimeout
+	return least
 }
 
 // RereadBound is the group's own reading of how long its query takes - the
@@ -1085,6 +1100,32 @@ func (engine *Engine) QueryDuration(queryGroup execution.QueryGroupIdentity) (ti
 		return 0, false
 	}
 	return state.firstReads.longestSince(engine.options.Now().Add(-state.readingAgeLocked())), true
+}
+
+// Arrival is how long past its window's end a Query Group's data was last
+// seen arriving, by its latest sample that says.
+type Arrival struct {
+	Past time.Duration
+	// At is when the sample said it.
+	At time.Time
+	// Confirmed is a sample whose recheck after that moment found nothing
+	// more. Without one the data was still arriving at the last recheck, and
+	// Past is only the least it takes: the samples to come read deeper.
+	Confirmed bool
+}
+
+// Arrival is the group's Arrival, and false before a sample has said.
+func (engine *Engine) Arrival(queryGroup execution.QueryGroupIdentity) (Arrival, bool) {
+	if engine == nil {
+		return Arrival{}, false
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	state := engine.groups[queryGroup]
+	if state == nil || state.arrival.At.IsZero() {
+		return Arrival{}, false
+	}
+	return state.arrival, true
 }
 
 // readingAgeLocked is how old a reading of the group may be and still bound
@@ -1524,6 +1565,7 @@ func (engine *Engine) finishLocked(state *group, candidate *sample, now time.Tim
 			candidate.completion = candidate.lastChangeAge
 		}
 		candidate.completion = max(candidate.completion, 0)
+		candidate.confirmed = candidate.lastChange+1 < candidate.planned
 		if candidate.settles {
 			state.settle = false
 		}
@@ -1574,11 +1616,13 @@ func (engine *Engine) probedLocked(state *group, candidate *sample, now time.Tim
 		engine.recordLocked(state, candidate, OutcomeCompleted, now)
 	case candidate.probeChanged:
 		engine.counts.probes[key2(candidate.source, ProbeChanged)]++
+		state.arrival = Arrival{Past: candidate.completion, At: now}
 		deepest := len(RungSteps)
 		state.depth, state.clean, state.rest, state.settle = deepest, 0, RungSteps[deepest-1], true
 		engine.recordLocked(state, candidate, OutcomeProbeChanged, now)
 	default:
 		engine.counts.probes[key2(candidate.source, ProbeClean)]++
+		candidate.confirmed = true
 		engine.recordLocked(state, candidate, OutcomeCompleted, now)
 	}
 }
@@ -1592,6 +1636,7 @@ func (engine *Engine) recordLocked(state *group, candidate *sample, outcome stri
 	}
 	completion := candidate.completion
 	state.measured, state.measuredAt, state.completion = true, now, completion
+	state.arrival = Arrival{Past: completion, At: now, Confirmed: candidate.confirmed}
 	engine.noteClassLocked(state, candidate, now)
 	engine.counts.completion[key2(candidate.source, ageBucket(completion))]++
 	engine.counts.maxCompletion[candidate.source] = max(engine.counts.maxCompletion[candidate.source], completion)
@@ -1645,7 +1690,7 @@ func (candidate *sample) lookbackRead() execution.LookbackRead {
 // while the reread runs.
 func (engine *Engine) recheck(ctx context.Context, candidate *sample, at int, kind execution.LookbackRead, release func(), yield <-chan struct{}) {
 	defer engine.publishReadHold()
-	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, kind), engine.rereadTimeout(candidate.queryGroup))
+	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, kind), engine.rereadTimeout(candidate.queryGroup, candidate.spec.PlanFacts))
 	// The watcher waits for the read to come back, not for the read's
 	// context: a read that honours neither the yield nor its deadline is
 	// still holding its permit after its context ended, and a yield that

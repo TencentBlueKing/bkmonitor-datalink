@@ -310,8 +310,17 @@ func TestPublishedPlanFieldsAreEachPlacedInOneDigest(t *testing.T) {
 			// or held out of it, and why, for the round to report: what it
 			// says of a split is the pieces' Query Groups, which are digested;
 			// the reasons nothing reads back, and nothing persists it.
+			// removals is which strategies the build took out and what took
+			// each out, for the round to count: what it says is the
+			// Dispositions' REMOVED records, and nothing persists it.
+			// realtimeSpaces is which spaces the build's REAL_TIME items are
+			// scoped to, and realtimeTables the names they read their tables
+			// by, for the next round to read the route and the data labels
+			// of: what each read gives is in the Plans' scopes, which are
+			// digested, and nothing persists them.
 			neither: []string{"ObservationID", "SnapshotRevision", "Dispositions", "RetainedStaleRevisions", "LastGoodIdentityChanged",
-				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits", "saltModes"},
+				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits", "saltModes", "removals",
+				"realtimeSpaces", "realtimeTables"},
 		},
 		reflect.TypeOf(controlplane.QueryGroup{}): {
 			execution: []string{"Identity", "QueryPlan", "MembershipDigest", "ScheduleRevision"},
@@ -355,8 +364,10 @@ func TestPublishedPlanFieldsAreEachPlacedInOneDigest(t *testing.T) {
 			// where it is decided, not everywhere it is read.
 			// realtime is execution too: the metric a realtime item's points
 			// are and the conditions they are judged by as they are read.
+			// whole_answers_only is execution: which rounds are judged at all.
 			execution: []string{
 				"plan_id", "input_projection", "output_identity", "target_scope", "target_plan", "no_data", "realtime", "terminal_reason_code", "effective_time_snapshot",
+				"whole_answers_only",
 			},
 			// signal_type sits with wire_format: both describe the event this
 			// Plan publishes rather than what the Slot executes, and both are

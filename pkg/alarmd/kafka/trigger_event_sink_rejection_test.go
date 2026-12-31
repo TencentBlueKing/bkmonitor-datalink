@@ -29,6 +29,11 @@ import (
 
 func outputRejectionOf(t *testing.T, err error) *OutputRejectedError {
 	t.Helper()
+	return outputRejectionOfKind(t, err, observability.OutputFailureClientRejected)
+}
+
+func outputRejectionOfKind(t *testing.T, err error, want string) *OutputRejectedError {
+	t.Helper()
 	if err == nil {
 		t.Fatal("WriteBatch() = nil, want a refusal")
 	}
@@ -55,8 +60,8 @@ func outputRejectionOf(t *testing.T, err error) *OutputRejectedError {
 	}
 	// The kind is what the fleet reads a refusal by: a row with a refusal
 	// code and no kind is read as unknown, not as the client's.
-	if kind := observability.OutputFailureKindOf(err); kind != observability.OutputFailureClientRejected {
-		t.Fatalf("refusal %s: kind %q, want %q", rejected.Reason, kind, observability.OutputFailureClientRejected)
+	if kind := observability.OutputFailureKindOf(err); kind != want {
+		t.Fatalf("refusal %s: kind %q, want %q", rejected.Reason, kind, want)
 	}
 	return rejected
 }

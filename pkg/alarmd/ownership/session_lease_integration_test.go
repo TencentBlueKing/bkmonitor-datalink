@@ -374,8 +374,9 @@ func TestAConfirmationNamesItsFenceCheckAndARoundsCheckDoesNot(t *testing.T) {
 
 // What a confirmation leaves a lease held under a session, by the content its
 // Slot declares against the content the record names: its TTL on content the
-// record still authorizes; up to the change's effective time on the content a
-// pending change replaces, or that declares none; and nothing on content the
+// record still authorizes, or for a Slot of a closed Segment, which declares
+// none; up to the change's effective time on the content a pending change
+// replaces; and nothing on content the
 // record has moved past, because the fence refuses it as moved and its output
 // must not go out under a horizon the next change would give it. The lease
 // itself is not lost on any of them: the session holds, and the next round
@@ -390,14 +391,21 @@ func TestAConfirmationGivesALeaseWhatTheRecordAuthorizesForItsContent(t *testing
 		// thenPublish is the change published after, if any.
 		promote     bool
 		thenPublish string
-		want        string
+		// fellDue leaves the change due and view-b still pending on the
+		// record: no fenced call has read it since.
+		fellDue bool
+		want    string
 	}{
 		{name: "the record's content with a change pending", declared: "view-a", want: "capped"},
 		{name: "the pending content", declared: "view-b", want: "ttl"},
-		// As a renewal caps a lease that declares none: it is not on the
-		// pending content.
-		{name: "a closed Segment's, which declares none", declared: "", want: "capped"},
+		// It runs content already past, before the change as after it.
+		{name: "a closed Segment's, which declares none", declared: "", want: "ttl"},
 		{name: "none, after a promotion", declared: "", promote: true, want: "ttl"},
+		// The confirmation is the first to read the record since the change
+		// fell due, and settles it as any other fenced call does.
+		{name: "none, the change due and nobody read it", declared: "", fellDue: true, want: "ttl"},
+		{name: "the content of a change due and nobody read it", declared: "view-b", fellDue: true, want: "ttl"},
+		{name: "content a change due and nobody read replaces", declared: "view-a", fellDue: true, want: "none"},
 		{name: "content the record moved past", declared: "view-a", promote: true, want: "none"},
 		{name: "content the record moved past with another change pending", declared: "view-a", promote: true, thenPublish: "view-c", want: "none"},
 		{name: "the promoted content with another change pending", declared: "view-b", promote: true, thenPublish: "view-c", want: "capped"},
@@ -432,7 +440,7 @@ func TestAConfirmationGivesALeaseWhatTheRecordAuthorizesForItsContent(t *testing
 			// The change falls due in two seconds on the server's clock, so a
 			// cap at it is shorter than the TTL.
 			due := serverNow(t, store).Add(2 * time.Second)
-			if tc.promote {
+			if tc.promote || tc.fellDue {
 				due = serverNow(t, store).Add(-time.Millisecond)
 			}
 			if err := store.client.HSet(ctx, store.assignmentKey(queryGroup), "effective_at_ms", due.UnixMilli()).Err(); err != nil {
@@ -475,6 +483,11 @@ func TestAConfirmationGivesALeaseWhatTheRecordAuthorizesForItsContent(t *testing
 				if deadline.After(at) {
 					t.Fatalf("Deadline() = %s after the confirmation, want none on content the record moved past", deadline.Sub(at))
 				}
+			}
+			cause := map[string]string{"ttl": execution.LeaseShortTTL, "capped": execution.LeaseShortContentPending,
+				"none": execution.LeaseShortContentMoved}[tc.want]
+			if bound := session.Bound(); bound.Cause != cause || bound.Declared != tc.declared {
+				t.Fatalf("Bound() = %+v, want %s with %q declared", bound, cause, tc.declared)
 			}
 			if !session.Alive(at) {
 				t.Fatalf("Alive() = false after the confirmation, want the lease held: only its output waits")

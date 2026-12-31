@@ -569,8 +569,12 @@ func evaluateLevelV2(
 			//
 			// Settled is about holes only: the undecided rounds of a strict
 			// Level are counted as possible anomalies here too.
+			//
+			// So is what a hole of a round not judged is: a round that may
+			// have crossed (NotJudgedFrom).
 			seenLife := request.SeriesSeenBefore || windowStart > 0 && history.CountObserved(0, windowStart-1) > 0
-			if windowEnd <= settledThrough && anomalies+undecided < triggerPlan.RequiredAnomalies && seenLife {
+			notJudged := notJudgedHolesV2(request, history, windowStart, windowEnd, int64(triggerPlan.StepSeconds))
+			if windowEnd <= settledThrough && anomalies+undecided+notJudged < triggerPlan.RequiredAnomalies && seenLife {
 				observedMisses++
 				settledHoleMisses++
 				continue
@@ -693,6 +697,22 @@ func evaluateLevelV2(
 		DecisionWindow: decisionWindow, DetectEvidence: &detectEvidence, LevelTriggerFingerprint: level.Fingerprints().Trigger,
 	}
 	return outcome, levelResult, nil
+}
+
+// notJudgedHolesV2 is how many positions of a window have no point and are of
+// a round not judged (EvaluationRequestV2.NotJudgedFrom).
+// Positions are a step apart, counted back from the window's end.
+func notJudgedHolesV2(request EvaluationRequestV2, history HistoryView, windowStart, windowEnd, step int64) uint32 {
+	if request.NotJudgedThrough <= 0 {
+		return 0
+	}
+	newest := windowEnd - (max(windowEnd-request.NotJudgedThrough, 0)+step-1)/step*step
+	oldest := max(windowStart, request.NotJudgedFrom)
+	if newest < oldest {
+		return 0
+	}
+	positions := uint32((newest-oldest)/step) + 1
+	return positions - min(history.CountObserved(oldest, newest), positions)
 }
 
 // noDataEndDueV2 is whether a series whose last real point is last has had

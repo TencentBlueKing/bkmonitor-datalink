@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 	"unsafe"
@@ -22,6 +23,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	model "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
 
 // Anomaly kinds produced by the tracker.
@@ -376,10 +378,17 @@ func failedExecution(outcome string) bool {
 }
 
 type queryGroupState struct {
+	// unwritten is the object's failure to write its events while it lasts, by
+	// their wire format (output_unwritten.go); empty when what it decides goes
+	// out.
+	unwritten map[string]*unwrittenOutput
 	// readiness is the object's normal Slots' timing over the last hour:
 	// their readiness slack, wall time and execution-slot waits
 	// (ReadinessSlack).
 	readiness *readinessWindow
+	// diverted is the object's rounds in a row sent to replay for their
+	// lateness (noteSlotDiversion).
+	diverted divertedRun
 	// prunedSkip is the last span of Slots this object never had evaluated
 	// because its cursor was moved past a pruned part of the timeline. It
 	// outlives the rounds around it on purpose: the object recovers immediately
@@ -611,11 +620,16 @@ type queryGroupState struct {
 	// sourceHeld is, per strategy, the Levels whose no-data end its process
 	// holds on a source that cannot be shown alive (KindSourceUnknownHeld).
 	sourceHeld map[StrategyRef]SourceUnknownHeld
+	// targetsUnresolved are the Plans whose targets did not resolve at their
+	// latest round (KindTargetUnresolved).
+	targetsUnresolved map[targetPlanKey]TargetUnresolved
 	// queryRanges is what the latest round's primary queries were sent
 	// asking for, nil before any round named it (QueryRanges).
 	queryRanges *QueryRanges
 	// queryPhases is the latest completed Slot's query phases.
 	queryPhases *QueryPhases
+	// partialRead is the latest completed Slot's, nil when it read whole.
+	partialRead *PartialRead
 	// Once cooldown exposes a failure, keep that evidence visible until a real healthy completion.
 	cooldownExposed bool
 	strategies      map[StrategyRef]struct{}
@@ -1011,6 +1025,9 @@ type Tracker struct {
 	blockedRounds  int
 	// awaitingViewBound is SetAwaitingViewBound's.
 	awaitingViewBound time.Duration
+	// targetTransitions are the targets that went in or out of unresolved
+	// since TakeTargetTransitions last took them, the latest of each.
+	targetTransitions map[TargetRef]TargetTransition
 	// skipDependencyWindow is how far before a span's first skip a store
 	// failure of the same object attributes the span to it
 	// (SetSkipDependencyWindow).
@@ -1044,6 +1061,14 @@ type Tracker struct {
 
 	mu     sync.Mutex
 	groups map[string]*queryGroupState
+	// outputWrittenAt is when the broker last acknowledged a write of each
+	// wire format, any object's (output_unwritten.go).
+	outputWrittenAt map[string]time.Time
+	// Keep the last failed path across Forget, so giving up its
+	// Query Group does not immediately invite it back.
+	outputPaths map[string]ownership.OutputPath
+	// publishesStandard is PublishesStandard's.
+	publishesStandard atomic.Bool
 	// rejections are the latest refusal of each Query Group with the words
 	// of the provider's answer, kept on this replica only and never in a
 	// row (KeptRejection).
@@ -1107,6 +1132,7 @@ func NewTracker(next observability.Observer, replica string, now func() time.Tim
 		now:                  now,
 		startedAt:            now(),
 		groups:               make(map[string]*queryGroupState),
+		outputWrittenAt:      make(map[string]time.Time),
 		rejections:           make(map[string]KeptRejection),
 	}
 }
@@ -1202,6 +1228,53 @@ func (tracker *Tracker) horizonSourceOf(horizon int64, frozen string) (source, b
 	}
 }
 
+// trackedGroup is an object's row, begun at at; nil when the table is full.
+// Called with the lock held.
+func (tracker *Tracker) trackedGroup(queryGroup string, at time.Time) *queryGroupState {
+	state := tracker.groups[queryGroup]
+	if state == nil {
+		if len(tracker.groups) >= tracker.maxTracked {
+			tracker.noteDropped(TrackerDroppedObservation, queryGroup)
+			return nil
+		}
+		state = &queryGroupState{strategies: map[StrategyRef]struct{}{}}
+		tracker.groups[queryGroup] = state
+	}
+	if state.firstSeenAt.IsZero() {
+		state.firstSeenAt = at
+	}
+	return state
+}
+
+// outputFailureRef is what a failed write of events says of itself.
+func outputFailureRef(observation observability.Observation, slot int64, at time.Time) FailureRef {
+	code := string(observation.ReasonCode)
+	if !observability.ValidQueryFailureCode(code) {
+		code = ""
+	}
+	// The sink's own account first, when it gave one: its reason word and its
+	// sentence, apart from the chain. The chain's words are the fallback for a
+	// failure the sink did not name -- a broker that did not answer, wrapped by
+	// everything on the way up.
+	text := boundedErrorTail(observability.SanitizeErrorText(observation.Err.Error()))
+	if r := observation.OutputRejection; r != nil {
+		if r.Reason != "" && observability.ValidQueryFailureCode(r.Reason) {
+			code = r.Reason
+		}
+		if r.Detail != "" {
+			text = boundedErrorTail(observability.SanitizeErrorText(r.Detail))
+		}
+	}
+	// Kept only when it is one of the kinds; the reading decides what a failure
+	// without one is (outputFailureOf).
+	kind := observation.OutputFailureKind
+	if !validOutputFailureKind(kind) {
+		kind = ""
+	}
+	return FailureRef{Stage: observability.QueryFailureStageOutput, Category: observability.QueryFailureCategoryOutput,
+		Code: code, Text: text, Kind: kind, At: &at, Slot: slot}
+}
+
 // Observe records the round and forwards the observation untouched. Diagnostics
 // must never change what the pipeline reports about itself.
 func (tracker *Tracker) Observe(ctx context.Context, observation observability.Observation) {
@@ -1235,6 +1308,9 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	if queryGroup == "" {
 		return
 	}
+	if observation.OutputWireFormat == contract.WireFormatStandardRawEvent && !tracker.publishesStandard.Load() {
+		tracker.publishesStandard.Store(true)
+	}
 	// A supplement is not a round of the object. It evaluates, for a Slot
 	// already completed, the series that arrived late; it completes no Slot
 	// and commits no Progress, and its execute outcome reads "incomplete" by
@@ -1242,13 +1318,13 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	// end degraded was put on DEFECT as this deployment's, and its latest
 	// round was moved back to the supplemented Slot. Supplements are the
 	// lookback's to count (lookback_supplement_*, lookback.get); the rows
-	// here are rounds.
-	if observation.Operation == observability.OperationSupplement {
-		return
-	}
-
+	// here are rounds. Its events are not: written or not, they are alerts.
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
+	if observation.Operation == observability.OperationSupplement {
+		tracker.noteSupplementOutput(queryGroup, trace, observation)
+		return
+	}
 
 	// The query's answer, read for a suspected cut before anything decides
 	// the observation is not this tracker's: an answer that names none is
@@ -1267,6 +1343,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		observability.StageQueryBudgetResolved:
 		tracker.noteReadiness(queryGroup, trace.EvaluationTime, observation)
 	}
+	tracker.noteSlotDiversion(queryGroup, trace.EvaluationTime, observation)
 	// A page a round wrote whole because renewals did not keep it alive,
 	// kept for its line to be read after the fact; it goes on to whatever
 	// else it is.
@@ -1281,6 +1358,9 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	if observation.Stage == observability.StageSourceLiveness {
 		tracker.noteSourceHeld(queryGroup, trace, observation.SourceLivenessHeld)
 		return
+	}
+	if observation.Stage == observability.StageTargetResolved {
+		tracker.noteTargetResolution(queryGroup, observation.TargetResolution)
 	}
 	if observation.Stage == observability.StageNewOpens {
 		tracker.noteNewOpens(queryGroup, trace, observation.NewOpens)
@@ -1326,18 +1406,13 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		return
 	}
 
-	state := tracker.groups[queryGroup]
-	if state == nil {
-		if len(tracker.groups) >= tracker.maxTracked {
-			tracker.noteDropped(TrackerDroppedObservation, queryGroup)
-			return
-		}
-		state = &queryGroupState{strategies: map[StrategyRef]struct{}{}}
-		tracker.groups[queryGroup] = state
-	}
 	at := tracker.now()
-	if state.firstSeenAt.IsZero() {
-		state.firstSeenAt = at
+	state := tracker.trackedGroup(queryGroup, at)
+	if state == nil {
+		return
+	}
+	if observation.OutputWireFormat != "" {
+		state.notePublished(StrategyRef{StrategyID: trace.StrategyID, BusinessID: trace.BusinessID}, observation.OutputWireFormat, at)
 	}
 	// A round that failed, or is retried, on this deployment's own store:
 	// remembered for the span its Slots behind it may be given up in.
@@ -1350,6 +1425,10 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		state.noteShareRefusal(shareSkip.Share, shareSkip.FirstSlot, shareSkip.LastSlot, shareSkip.SlotCount, at)
 		state.noteShareRefusedUsage(shareSkip.Share, shareSkip.LastSlot, at)
 		return
+	}
+	state.noteUnwrittenRound(observation, at)
+	if outputACKed {
+		tracker.noteOutputWritten(state, observation, trace.EvaluationTime, at)
 	}
 	// The round's events went to the sink: for an object whose own failure
 	// was the client refusing to send, this is the failed stage passing.
@@ -1379,6 +1458,10 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		if usage := observation.SlotBudgetUsage; usage != nil {
 			state.queryPhases = &QueryPhases{Slot: trace.EvaluationTime, WaitMillis: usage.QueryWaitMillis, BodyMillis: usage.QueryBodyMillis,
 				WaitMillisMax: usage.QueryWaitMillisMax, BodyMillisMax: usage.QueryBodyMillisMax}
+			state.partialRead = nil
+			if usage.InputSlicesShort > 0 {
+				state.partialRead = &PartialRead{Slot: trace.EvaluationTime, Slices: usage.InputSlices, ShortSlices: usage.InputSlicesShort}
+			}
 		}
 	}
 	if progress := observation.GapProgress; progress != nil {
@@ -1746,36 +1829,13 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	// deployment's own client is the one that said no, and the failure is
 	// filed as internal only in the last case.
 	if outputFailed {
-		seen := at
-		code := string(observation.ReasonCode)
-		if !observability.ValidQueryFailureCode(code) {
-			code = ""
-		}
-		// The sink's own account first, when it gave one: its reason word
-		// and its sentence, apart from the chain. The chain's words are the
-		// fallback for a failure the sink did not name -- a broker that did
-		// not answer, wrapped by everything on the way up.
-		text := boundedErrorTail(observability.SanitizeErrorText(observation.Err.Error()))
-		if r := observation.OutputRejection; r != nil {
-			if r.Reason != "" && observability.ValidQueryFailureCode(r.Reason) {
-				code = r.Reason
-			}
-			if r.Detail != "" {
-				text = boundedErrorTail(observability.SanitizeErrorText(r.Detail))
-			}
-		}
-		// Kept only when it is one of the kinds; the reading decides what
-		// a failure without one is (outputFailureOf).
-		kind := observation.OutputFailureKind
-		if !validOutputFailureKind(kind) {
-			kind = ""
-		}
-		state.lastFailure = &FailureRef{Stage: observability.QueryFailureStageOutput, Category: observability.QueryFailureCategoryOutput,
-			Code: code, Text: text, Kind: kind, At: &seen, Slot: trace.EvaluationTime}
+		unwritten := outputFailureRef(observation, trace.EvaluationTime, at)
+		state.lastFailure = &unwritten
 		state.lastFailureSlot = trace.EvaluationTime
+		tracker.noteOutputFailed(state, unwritten, observation, trace, at)
 		// This deployment's own, when the sink said it refused or its error
 		// says, by its type, that the client did.
-		if observation.OutputRejection != nil || kind == observability.OutputFailureClientRejected {
+		if observation.OutputRejection != nil || unwritten.Kind == observability.OutputFailureClientRejected || unwritten.Kind == observability.OutputFailureBrokerTooOld {
 			copy := *state.lastFailure
 			state.internal = &copy
 			state.internalEndedRound = false
@@ -2173,6 +2233,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 				Guarded: facts.Guarded, HeldFullRounds: state.heldFullRounds,
 				Fresh: facts.Fresh, ShortFresh: facts.ShortFresh, FreshRounds: state.freshRounds,
 				Unusable: facts.Unusable, UnusableReason: facts.UnusableReason,
+				UnreadInputs: facts.UnreadInputs, UnreadReasons: facts.UnreadReasons,
 				Resumed: facts.Resumed, Constrained: facts.Constrained, Superseded: facts.Superseded,
 				ConstrainedRounds: state.constrainedRounds, ResumedRounds: state.resumedRounds,
 				Abnormal: facts.Abnormal, AbnormalOnIncomplete: facts.AbnormalOnIncomplete,
@@ -2593,6 +2654,7 @@ func (tracker *Tracker) rowOf(queryGroup string, state *queryGroupState) Anomaly
 	anomaly.PlanSeries = planSeriesRows(state)
 	anomaly.NoDataMemoryUpkeep = latestUpkeep(state)
 	anomaly.StateAdmissionRefusal = latestStateRefusal(state)
+	anomaly.PartialRead = state.partialRead
 	anomaly.NoDataTracking = noDataTrackingRows(state, tracker.replica, tracker.startedAt)
 	anomaly.WireFormats = wireFormatRows(state)
 	anomaly.MemoryGap = memoryGapOf(state)
@@ -3016,11 +3078,21 @@ func (tracker *Tracker) Forget(owned map[string]struct{}) {
 	// The table holds trackedPerOwned times what the replica owns, never
 	// less than the default.
 	tracker.maxTracked = max(DefaultTrackedQueryGroups, trackedPerOwned*len(owned))
+	// A transferred group no longer needs a handoff slot. Keep the
+	// cooldown and the one retry identity until this format writes.
+	for _, path := range tracker.outputPaths {
+		for group := range path.FailedGroups {
+			if _, ok := owned[group]; !ok {
+				delete(path.FailedGroups, group)
+			}
+		}
+	}
 	for queryGroup, state := range tracker.groups {
 		if _, kept := owned[queryGroup]; !kept {
 			if state.queryCooldown != nil {
 				tracker.demotionHandovers++
 			}
+			tracker.forgetTargets(queryGroup, state)
 			delete(tracker.groups, queryGroup)
 		}
 	}
@@ -3410,6 +3482,12 @@ func (tracker *Tracker) NoData() []Anomaly {
 		if state.filtered && (anomaly.Kind == KindNoData || anomaly.Kind == KindEmptyEveryRound && !state.emptiedByTarget) {
 			anomaly.Kind, anomaly.EmptyEveryRound = KindFilteredEmpty, nil
 		}
+		// Nor is it data that stopped or never came, or data a target turned
+		// away, while no strategy's target resolved: nothing was admitted for
+		// it to be, and the TARGET_UNRESOLVED rows below say why.
+		if (anomaly.Kind == KindNoData || anomaly.Kind == KindEmptyEveryRound) && state.everyTargetUnresolved() {
+			continue
+		}
 		if state.witnessData > 0 || state.witnessMissing > 0 {
 			anomaly.Witness = &WitnessFacts{DataRounds: state.witnessData, MissingRounds: state.witnessMissing}
 		} else if state.valueFiltered {
@@ -3442,6 +3520,8 @@ func (tracker *Tracker) NoData() []Anomaly {
 	// The objects with a Level whose no-data end is held past its bound on
 	// a source that cannot be shown alive.
 	anomalies = append(anomalies, tracker.sourceHeldAnomalies()...)
+	// The strategies whose targets the CMDB caches did not answer.
+	anomalies = append(anomalies, tracker.targetUnresolvedAnomalies()...)
 	// The strategies that opened more alerts in an hour than the threshold.
 	anomalies = append(anomalies, tracker.newAlertsBurstAnomalies()...)
 	sort.Slice(anomalies, func(left, right int) bool {
@@ -3748,21 +3828,25 @@ func (tracker *Tracker) memoryRowOf(queryGroup string, state *queryGroupState) A
 func (tracker *Tracker) noteSkipEvidence(queryGroup string, state *queryGroupState, at time.Time) {
 	skip := state.gapSkip
 	evidence := state.lastEvidence
-	if evidence == nil {
-		if skip.Evidence != nil {
-			skip.Evidence.Reading = model.EvidenceReadingAbsent
-			skip.Evidence.PlansApplied, skip.Evidence.PlansTotal = 0, 0
-		}
+	if evidence == nil && skip.Evidence == nil {
 		return
 	}
-	if skip.Evidence == nil {
-		skip.Evidence = &SkipEvidence{}
+	// Written anew each time: a snapshot being encoded still holds the last.
+	folded := SkipEvidence{}
+	if skip.Evidence != nil {
+		folded = *skip.Evidence
 	}
-	skip.Evidence.Reading = evidence.Reading
-	skip.Evidence.PlansApplied, skip.Evidence.PlansTotal = evidence.PlansApplied, evidence.PlansTotal
+	skip.Evidence = &folded
+	if evidence == nil {
+		folded.Reading = model.EvidenceReadingAbsent
+		folded.PlansApplied, folded.PlansTotal = 0, 0
+		return
+	}
+	folded.Reading = evidence.Reading
+	folded.PlansApplied, folded.PlansTotal = evidence.PlansApplied, evidence.PlansTotal
 	switch evidence.Reading {
 	case model.EvidenceReadingFullyApplied:
-		skip.Evidence.SlotsApplied++
+		folded.SlotsApplied++
 		tracker.bookkeeping.Slots++
 		tracker.bookkeeping.LastAt = at
 		if tracker.bookkeepingObjects == nil {
@@ -3771,9 +3855,9 @@ func (tracker *Tracker) noteSkipEvidence(queryGroup string, state *queryGroupSta
 		tracker.bookkeepingObjects[queryGroup] = struct{}{}
 		tracker.bookkeeping.Objects = len(tracker.bookkeepingObjects)
 	case model.EvidenceReadingMixed:
-		skip.Evidence.SlotsPartial++
+		folded.SlotsPartial++
 	case model.EvidenceReadingUnreadable:
-		skip.Evidence.SlotsUnreadable++
+		folded.SlotsUnreadable++
 	}
 }
 

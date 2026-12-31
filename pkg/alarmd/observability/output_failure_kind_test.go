@@ -20,16 +20,18 @@ type kinded struct {
 	inner error
 }
 
-func (k *kinded) Error() string             { return "kinded " + k.kind }
-func (k *kinded) Unwrap() error             { return k.inner }
+func (k *kinded) Error() string { return "kinded " + k.kind }
+
+func (k *kinded) Unwrap() error { return k.inner }
+
 func (k *kinded) OutputFailureKind() string { return k.kind }
 
 // When errors carrying kinds wrap one another, the written order decides:
-// snapshot_store, sink_not_open, client_rejected, broker_refused,
+// snapshot_store, sink_not_open, broker_too_old, client_rejected, broker_refused,
 // ack_unknown. A dependency error (ack_unknown) wrapping each of the others
 // reads as the other; the order holds through fmt wrapping and errors.Join.
 func TestNestedOutputFailureKindsFollowTheWrittenOrder(t *testing.T) {
-	order := []string{OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureClientRejected,
+	order := []string{OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureBrokerTooOld, OutputFailureClientRejected,
 		OutputFailureBrokerRefused, OutputFailureAckUnknown}
 	for i, outer := range order {
 		for _, inner := range order[:i] {

@@ -8,6 +8,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -24,9 +25,11 @@ type partialEventError struct {
 }
 
 func (err *partialEventError) Error() string { return "some events rejected" }
+
 func (err *partialEventError) OutputRejectionReason() string {
 	return contract.ReasonOutputConversionRejected
 }
+
 func (err *partialEventError) OutputNotWrittenEventIDs() []string { return err.notWritten }
 
 // partialEventsPorts writes every batch, and answers a batch holding the
@@ -61,8 +64,11 @@ type acknowledgingCopy struct {
 	acknowledged []string
 }
 
-func (*acknowledgingCopy) Contains(string, string, string) bool                              { return true }
-func (*acknowledgingCopy) TrackPlans(execution.QueryGroupIdentity, []execution.PlanIdentity) {}
+func (*acknowledgingCopy) Contains(string, string, string) bool { return true }
+
+func (*acknowledgingCopy) TrackPlans(context.Context, execution.QueryGroupIdentity, []execution.TrackedPlan) {
+}
+
 func (copy *acknowledgingCopy) Acknowledged(events []contract.TriggerEventV1) {
 	for _, event := range events {
 		copy.acknowledged = append(copy.acknowledged, event.EventID)
@@ -207,6 +213,58 @@ func TestAWhollyRefusedPlanAppliesNoGapStatement(t *testing.T) {
 		if identity.Plan == fixture.refused.Plan {
 			t.Fatalf("applied State %v includes the wholly refused Plan", fixture.base.stateApplied)
 		}
+	}
+}
+
+// keepingCopy is an acknowledging copy whose record is kept outside the
+// process: what it was told, each with how many batches the sink had by then.
+type keepingCopy struct {
+	acknowledgingCopy
+	events *partialEventsPorts
+	told   []string
+}
+
+func (copy *keepingCopy) KeepOpening(_ context.Context, events []contract.TriggerEventV1) {
+	copy.told = append(copy.told, fmt.Sprintf("opening %v, %d sent", eventIDsOf(events), len(copy.events.batches)))
+}
+
+func (copy *keepingCopy) KeepAcknowledged(_ context.Context, events []contract.TriggerEventV1) {
+	copy.told = append(copy.told, fmt.Sprintf("acknowledged %v, %d sent", eventIDsOf(events), len(copy.events.batches)))
+}
+
+func eventIDsOf(events []contract.TriggerEventV1) []string {
+	ids := make([]string, len(events))
+	for index, event := range events {
+		ids[index] = event.EventID
+	}
+	return ids
+}
+
+// A record of the open alerts kept outside the process is written before the
+// sink has a batch, with all of it, and after the sink took it, with what it
+// took: nothing, of a batch refused whole.
+func TestTheRecordOfTheOpenAlertsIsWrittenBeforeTheSendAndAfterIt(t *testing.T) {
+	for name, test := range map[string]struct {
+		whole error
+		want  []string
+	}{
+		"in part": {want: []string{"opening [failed-event kept-event], 0 sent", "acknowledged [kept-event], 1 sent",
+			"opening [healthy-event], 1 sent", "acknowledged [healthy-event], 2 sent"}},
+		"whole": {whole: &rejectedPlanEventError{reason: contract.ReasonOutputConversionRejected, detail: "the sink's own sentence"},
+			want: []string{"opening [failed-event kept-event], 0 sent", "opening [healthy-event], 1 sent", "acknowledged [healthy-event], 2 sent"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newOutputIsolationFixture(t)
+			fixture.events.whole = test.whole
+			keeper := &keepingCopy{events: fixture.events}
+			fixture.coordinator.ports.OpenAlerts = keeper
+			if _, err := fixture.finalize(t); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(keeper.told, test.want) {
+				t.Fatalf("the record was told %q, want %q", keeper.told, test.want)
+			}
+		})
 	}
 }
 

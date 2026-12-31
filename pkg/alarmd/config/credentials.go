@@ -208,11 +208,14 @@ func (c *Config) credentialGroups() []credentialGroup {
 	everyRole = append(everyRole, redisCredentialReferences("platform_cache.cmdb", c.PlatformCache.CMDB)...)
 	everyRole = append(everyRole, redisCredentialReferences("platform_cache.dynamic_config", c.PlatformCache.DynamicConfig)...)
 	everyRole = append(everyRole, redisCredentialReferences("platform_cache.target_group", c.PlatformCache.TargetGroup)...)
+	everyRole = append(everyRole, redisCredentialReferences("platform_cache.space_route", c.PlatformCache.SpaceRoute)...)
 
 	output := redisCredentialReferences("kafka.legacy_adapter.service_redis", &c.Kafka.LegacyAdapter.ServiceRedis)
 	if cache := c.Kafka.LegacyAdapter.PodCache; cache != nil {
 		output = append(output, redisCredentialReferences("kafka.legacy_adapter.pod_cache.connection", &cache.Connection)...)
 	}
+	// The output's Kafka: Control and Worker write it, and the channel reads it back where it has a feed.
+	events := c.Kafka.credentialReferences("kafka")
 	linkd := []credentialReference{
 		// By file only: the secret has no inline field.
 		{field: "phase_two.linkd.control_plane.jwt_secret", value: &c.PhaseTwo.Linkd.ControlPlane.JWTSecret, file: &c.PhaseTwo.Linkd.ControlPlane.JWTSecretFile},
@@ -227,16 +230,33 @@ func (c *Config) credentialGroups() []credentialGroup {
 	// The realtime input clusters' credentials: the Worker reads realtime input.
 	realtime := c.PhaseTwo.RealtimeInput.credentialReferences()
 	// The feed cluster's credentials: the channel runs the feed operations.
-	feed := c.SRE.Feed.credentialReferences()
+	feed := c.SRE.Feed.Kafka.credentialReferences(sreFeedField)
 	return []credentialGroup{
 		{references: everyRole, used: true},
 		{references: output, used: business},
+		{references: events, used: business || selected.Has(roles.Channel) && c.SRE.Feed.Configured()},
 		{references: linkd, used: business},
 		{references: cli, used: selected.Has(roles.Channel)},
 		{references: tracing, used: selected.Has(roles.Worker)},
 		{references: realtime, used: selected.Has(roles.Worker)},
 		{references: feed, used: selected.Has(roles.Channel)},
 	}
+}
+
+// Secrets is every credential the process holds but the usernames, for what
+// shows text of the deployment to leave out. One of a part its roles do not
+// use is not among them: it is not read (resolveCredentials), so it is not
+// known here, nor to anything this process says by itself.
+func (c *Config) Secrets() []string {
+	var secrets []string
+	for _, group := range c.credentialGroups() {
+		for _, reference := range group.references {
+			if *reference.value != "" && !strings.HasSuffix(reference.field, "username") {
+				secrets = append(secrets, *reference.value)
+			}
+		}
+	}
+	return secrets
 }
 
 // resolveCredentials gives every credential its one value. It runs right

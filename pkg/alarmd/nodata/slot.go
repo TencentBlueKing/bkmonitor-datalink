@@ -53,7 +53,13 @@ type SlotInput struct {
 	// groups it returned are present; the ones it may have dropped are not
 	// known absent.
 	AnswerTruncated bool
-	Memory          map[string]GroupMemory
+	// RealtimeReadShort says the Plan's realtime channel could not be read
+	// and its period, read from the query service, held fewer series than
+	// the group has (execution.NoDataWithheldRealtimeReadShort): as with a
+	// cut answer, the groups that are there are present and the rest are not
+	// known absent.
+	RealtimeReadShort bool
+	Memory            map[string]GroupMemory
 	// TrackingHorizonSeconds and TrackingExhaustedAt are the horizon in force
 	// for this Plan and the Plan-level fact the record held. They are carried
 	// rather than derived: the horizon lives in the Plan the catalog froze and
@@ -188,6 +194,12 @@ const (
 	// absence open before left open and not said again - until the channel
 	// takes effect (016 section 5.4).
 	OutcomeSkippedRealtimeChannelPending SlotOutcome = "SKIPPED_REALTIME_CHANNEL_PENDING"
+	// OutcomeSkippedRealtimeReadShort means the Plan's realtime channel could
+	// not be read and the query service held fewer series of the period than
+	// the group has: no absence is judged, and the groups that are there are
+	// judged present and remembered, as for a cut answer. For five periods of
+	// an outage at most; the period is asked for again (016 B17).
+	OutcomeSkippedRealtimeReadShort SlotOutcome = "SKIPPED_REALTIME_READ_SHORT"
 	// OutcomeSkippedPieceUnsupported means the Plan is a piece of a split
 	// strategy and this worker does not judge absence across its pieces -
 	// one not cut by series hash, or a worker without the store of the
@@ -209,7 +221,7 @@ var SlotOutcomes = []SlotOutcome{
 	OutcomeEvaluated, OutcomeSkippedQueryNotFull, OutcomeSkippedSlotBudget, OutcomeSkippedMemoryUnreadable,
 	OutcomeSkippedHostsUnresolved, OutcomeSkippedTargetSelectorUnavailable, OutcomeSkippedTargetMembersDropped,
 	OutcomeSkippedDerivationFailed, OutcomeSkippedOutputFailed, OutcomeSkippedAnswerTruncated,
-	OutcomeSkippedRealtimeChannelPending, OutcomeSkippedPieceUnsupported,
+	OutcomeSkippedRealtimeChannelPending, OutcomeSkippedRealtimeReadShort, OutcomeSkippedPieceUnsupported,
 }
 
 // TargetResolutionState is what the worker's resolution of a target plan
@@ -354,7 +366,7 @@ func newSlotJudgeWith(input SlotInput, kept *PresentSet) (*absenceJudge, SlotOut
 			return nil, OutcomeNone, err
 		}
 	}
-	// None of the three below judges absence; all still judge the groups
+	// None of the four below judges absence; all still judge the groups
 	// that arrived (A1). A target that did not resolve in full is named
 	// first: the expected set could not be built whatever the answer was.
 	// An answer that is not full is named as such, which is the stronger
@@ -367,6 +379,8 @@ func newSlotJudgeWith(input SlotInput, kept *PresentSet) (*absenceJudge, SlotOut
 		outcome = OutcomeSkippedQueryNotFull
 	case input.AnswerTruncated:
 		outcome = OutcomeSkippedAnswerTruncated
+	case input.RealtimeReadShort:
+		outcome = OutcomeSkippedRealtimeReadShort
 	}
 	judge := newAbsenceJudgeOver(AbsenceInput{
 		EvaluationTime:         input.EvaluationTime,
@@ -379,7 +393,7 @@ func newSlotJudgeWith(input SlotInput, kept *PresentSet) (*absenceJudge, SlotOut
 		TrackingHorizonSeconds: input.TrackingHorizonSeconds,
 		TrackingExhaustedAt:    input.TrackingExhaustedAt,
 		RecoveryDisabled:       config.RecoveryDisabled,
-		AnswerTruncated:        input.AnswerTruncated,
+		AnswerTruncated:        input.AnswerTruncated || input.RealtimeReadShort,
 		RosterUnresolved:       targetSkip != OutcomeNone,
 		CrossPiece:             input.CrossPiece,
 	}, class.Source == RosterHistory, input.ManualCloses, present)

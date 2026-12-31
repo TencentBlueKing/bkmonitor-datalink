@@ -23,7 +23,7 @@ import (
 // (016 B11).
 func TestARealtimeItemGroupedByItsTargetIdentityAloneIsReadInProcessAsASeriesPerLabelSet(t *testing.T) {
 	plain := defaultRealtimeStrategy(1001)
-	catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(plain.ref())}, realtimeNow, plain)
+	catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(plain.ref())}), realtimeNow, plain)
 	if len(catalog.QueryGroups) != 1 || catalog.QueryGroups[0].QueryPlan.Realtime == nil {
 		t.Fatalf("an item of no agg_dimension: %d Query Groups, dispositions %#v", len(catalog.QueryGroups), catalog.Dispositions)
 	}
@@ -31,7 +31,7 @@ func TestARealtimeItemGroupedByItsTargetIdentityAloneIsReadInProcessAsASeriesPer
 	for _, dimensions := range []string{`["model_id","model_inst_id"]`, `["model_inst_id","model_id"]`} {
 		strategy := defaultRealtimeStrategy(1001)
 		strategy.dimensions = dimensions
-		catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+		catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 			realtimeNow, strategy)
 		if len(catalog.QueryGroups) != 1 || catalog.QueryGroups[0].QueryPlan.Provider != execution.ProviderRealtime {
 			t.Fatalf("grouped by %s: %d Query Groups, dispositions %#v; want it read in process", dimensions, len(catalog.QueryGroups),
@@ -49,7 +49,7 @@ func TestARealtimeItemGroupedByItsTargetIdentityAloneIsReadInProcessAsASeriesPer
 	for _, dimensions := range []string{`["model_id"]`, `["model_id","model_inst_id","disk_name"]`, `["ip"]`} {
 		strategy := defaultRealtimeStrategy(1001)
 		strategy.dimensions = dimensions
-		catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+		catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 			realtimeNow, strategy)
 		if notes := realtimeNotes(catalog); notes[controlplane.ReasonRealtimeShapeUnsupported] != 1 {
 			t.Fatalf("grouped by %s: notes %v, want the shape refused", dimensions, notes)

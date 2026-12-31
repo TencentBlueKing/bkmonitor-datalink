@@ -18,8 +18,12 @@ package execution
 // ReadyAtUnixMilli is when the query became ready to send, as planned. A
 // query sent after it waited - for a permit, or for the execution ahead of it
 // - and the clock's budget is what that wait left.
+//
+// Parts is how many parts the query was read in (QueryPartsFact), zero for one
+// read whole: the times of the two are not each other's.
 type PhysicalQueryClock struct {
 	BudgetMillis     int64 `json:"budget_ms"`
 	ElapsedMillis    int64 `json:"elapsed_ms"`
 	ReadyAtUnixMilli int64 `json:"ready_at_ms,omitempty"`
+	Parts            int   `json:"parts,omitempty"`
 }

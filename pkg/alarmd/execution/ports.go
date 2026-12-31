@@ -115,7 +115,12 @@ type HostBusiness interface {
 	// that cannot tell the two apart reads a cold index as a target that
 	// resolved to nobody. It is a method rather than a field on the answer so
 	// that a caller asking about a whole target asks once.
-	HostIndexResolved() bool
+	//
+	// hosts is how many the caller is asking about. An index that cannot be
+	// answered from is a dependency down for a caller with hosts to ask about,
+	// and nothing at all for one with none: a no-data Plan of a tenant without
+	// hosts asks this every round.
+	HostIndexResolved(hosts int) bool
 }
 
 // TenantHostBusiness is a HostBusiness that answers each tenant from its own
@@ -159,14 +164,35 @@ type EventSink interface {
 
 // OpenAlertCopy is the process copy of the alert consumer's open alert set,
 // as the worker drives it: the trigger asks it through contract.OpenAlertSet
-// on every evaluation, the worker tells it which Plans are about to be
-// evaluated so their strategies are in its next read, and tells it which
-// envelopes the sink took so it can keep itself current while the
+// on every evaluation, the worker tells it once a Slot which Plans it
+// evaluates, those it has no series of too, so their strategies are in its
+// next read, or read at once when the Query Group is new here, and tells it
+// which envelopes the sink took so it can keep itself current while the
 // consumer's publication is unavailable.
 type OpenAlertCopy interface {
 	contract.OpenAlertSet
-	TrackPlans(QueryGroupIdentity, []PlanIdentity)
+	TrackPlans(context.Context, QueryGroupIdentity, []TrackedPlan)
 	Acknowledged([]contract.TriggerEventV1)
+}
+
+// TrackedPlan is a Plan a Slot evaluates and how often: what is known of its
+// strategy's alerts is kept for as long as its next Slot may take to come.
+type TrackedPlan struct {
+	Identity PlanIdentity
+	Period   time.Duration
+	// Gated is a Plan whose RECOVERYs ask the set before they go: one on the
+	// consumer's protocol. Another's has no use for what is open.
+	Gated bool
+}
+
+// OpenAlertKeeper is an OpenAlertCopy whose record of the open alerts is kept
+// outside the process, where the consumer's own set cannot be read: the
+// worker has it written before the alerts a Slot opens are sent and after the
+// ones it ends were taken; it is read as the Slot's Plans are tracked. None of
+// it fails a Slot. Optional: a copy that does not implement it keeps nothing.
+type OpenAlertKeeper interface {
+	KeepOpening(context.Context, []contract.TriggerEventV1)
+	KeepAcknowledged(context.Context, []contract.TriggerEventV1)
 }
 
 type StateStore interface {

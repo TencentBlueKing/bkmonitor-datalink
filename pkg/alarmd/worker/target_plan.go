@@ -7,9 +7,9 @@ package worker
 
 import (
 	"context"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -297,7 +297,9 @@ func newResolvedTarget(resolution *targetplan.Resolution) *resolvedTarget {
 // old grain, and each selector by name.
 func (stream *streamedExecution) observeTargetResolution(ctx context.Context, due execution.DuePlan, resolution *targetplan.Resolution, scopeGroups bool) {
 	facts := &observability.TargetResolutionFacts{
-		StrategyID: due.Identity.StrategyID, State: string(resolution.State), ScopeGroups: scopeGroups,
+		StrategyID: due.Identity.StrategyID, TenantID: due.Identity.TenantID, BusinessID: due.Identity.BusinessID,
+		IntervalSeconds: int64(due.CompiledPlan.EvaluationSemantics().EvaluationInterval),
+		State:           string(resolution.State), ScopeGroups: scopeGroups,
 		StaleAgeSeconds: int64(resolution.StaleAge.Seconds()),
 		Selectors:       make([]observability.TargetSelectorFacts, 0, len(resolution.Selectors)),
 	}
@@ -309,6 +311,7 @@ func (stream *streamedExecution) observeTargetResolution(ctx context.Context, du
 		facts.Selectors = append(facts.Selectors, observability.TargetSelectorFacts{
 			Kind: selector.Kind, ID: selector.ID, State: string(selector.State), Reason: selector.Reason,
 			Kept: selector.Kept, Dropped: selector.Dropped, NodeMissing: selector.NodeMissing, NodeForeign: selector.NodeForeign,
+			FromHostIndex:  selector.FromHostIndex,
 			DroppedMembers: named,
 		})
 	}

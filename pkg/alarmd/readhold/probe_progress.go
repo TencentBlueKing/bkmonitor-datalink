@@ -62,6 +62,8 @@ type FloorProbeProgressEvidence struct {
 	Clean    int
 	Started  execution.EvaluationTime
 	Period   time.Duration
+	// ContentScope: as Evidence.ContentScope.
+	ContentScope *string
 }
 
 // progressStale is whether kept rounds whose latest was read at kept are too
@@ -153,7 +155,11 @@ func (controller *Controller) FloorProbeProgress(ctx context.Context, evidence F
 		floor := *next.EarlierFloorMillis
 		next.Probe.FloorMillis = &floor
 	}
-	switch err := controller.persist(ctx, qg, state, next, nil); {
+	owner, err := controller.evidenceOwner(qg, evidence.ContentScope)
+	if err != nil {
+		return err
+	}
+	switch err := controller.persist(ctx, qg, state, next, owner); {
 	case errors.Is(err, ErrConflict):
 		controller.counted(controller.probeProgress, ProbeProgressConflict)
 		return nil

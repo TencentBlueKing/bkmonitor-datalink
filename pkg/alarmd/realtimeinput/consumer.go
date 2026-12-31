@@ -18,20 +18,12 @@ import (
 	"time"
 
 	"github.com/Shopify/sarama"
-	"github.com/xdg-go/scram"
 
 	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 )
 
-// The SASL mechanisms a channel's Kafka cluster may name. None is PLAINTEXT.
-const (
-	SASLNone        = ""
-	SASLSCRAMSHA256 = sarama.SASLTypeSCRAMSHA256
-	SASLSCRAMSHA512 = sarama.SASLTypeSCRAMSHA512
-)
-
 // scramBrokerVersion is the protocol SCRAM needs: the client authenticates with SaslHandshake v1 and SaslAuthenticate,
-// which brokers from 1.0.0 accept. A PLAINTEXT cluster is spoken to at the program's floor, which already has listing
+// which brokers from 1.0.0 accept. Any other cluster is spoken to at the program's floor, which already has listing
 // offsets by time (0.10.1.0).
 const scramBrokerVersion = "1.0.0"
 
@@ -40,9 +32,7 @@ const scramBrokerVersion = "1.0.0"
 type Cluster struct {
 	Name     string
 	Brokers  []string
-	SASL     string
-	Username string
-	Password string
+	Security enginekafka.Security
 }
 
 // The outcomes of placing a partition by time. The set is closed.
@@ -78,17 +68,20 @@ type Message struct {
 // and room besides. A message of a partition may hold points that far behind the latest event time read before it.
 const Lateness = 30 * time.Second
 
-// CoverageGap is data a partition no longer holds: from the requested time to the event time of the first row read after
-// it.
+// CoverageGap is data a partition no longer holds: from the requested time to the later of the earliest event time and
+// the Kafka timestamp of the first message read after it. The messages gone were written no later than that one, and a
+// row's event time is no later than its message's writing; its earliest event time alone is short of them, messages of
+// a partition being up to L out of order.
 type CoverageGap struct {
 	Partition int32
 	From      time.Time
 	To        time.Time
 }
 
-// PartitionProgress is how far a partition has been read: the latest event time seen, and whether the reader has reached
-// the partition's high watermark, which is what lets an idle partition's watermark follow the wall clock (design 016
-// section 3.3).
+// PartitionProgress is how far a partition has been read: the latest event time seen, a row's taken as no later than its
+// message's writing, and whether the reader has reached the partition's high watermark, which is what lets an idle
+// partition's watermark follow the wall clock (design 016 section 3.3). A row past its message's writing comes of a clock
+// that is ahead: taken as it says, it would close the periods the partition is still being read for as whole.
 type PartitionProgress struct {
 	MaxEventTimeMs int64
 	CaughtUp       bool
@@ -325,64 +318,27 @@ func (c *Counts) copied() CountsSnapshot {
 	return out
 }
 
-// ClientConfig is the sarama configuration for reading a cluster: no consumer group and no offset commits; SCRAM when the
-// cluster names it.
+// ClientConfig is the sarama configuration for reading a cluster: no consumer group and no offset commits, reached as the
+// cluster's security says.
 func ClientConfig(cluster Cluster, clientID string) (*sarama.Config, error) {
 	config := sarama.NewConfig()
 	config.ClientID = clientID
 	config.Consumer.Return.Errors = true
 	config.Consumer.Offsets.AutoCommit.Enable = false
 	version := enginekafka.MinimumBrokerVersion
-	switch cluster.SASL {
-	case SASLNone:
-	case SASLSCRAMSHA256, SASLSCRAMSHA512:
-		if cluster.Username == "" || cluster.Password == "" {
-			return nil, fmt.Errorf("realtime input cluster %q: %s needs a user and a password", cluster.Name, cluster.SASL)
-		}
+	if cluster.Security.SCRAM() {
 		version = scramBrokerVersion
-		config.Net.SASL.Enable = true
-		config.Net.SASL.Handshake = true
-		config.Net.SASL.Version = sarama.SASLHandshakeV1
-		config.Net.SASL.Mechanism = sarama.SASLMechanism(cluster.SASL)
-		config.Net.SASL.User = cluster.Username
-		config.Net.SASL.Password = cluster.Password
-		hash := scram.SHA512
-		if cluster.SASL == SASLSCRAMSHA256 {
-			hash = scram.SHA256
-		}
-		config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient { return &scramClient{hash: hash} }
-	default:
-		return nil, fmt.Errorf("realtime input cluster %q: SASL mechanism %q is not supported", cluster.Name, cluster.SASL)
 	}
 	parsed, err := sarama.ParseKafkaVersion(version)
 	if err != nil {
 		return nil, err
 	}
 	config.Version = parsed
-	if err := config.Validate(); err != nil {
+	if err := enginekafka.Secure(config, cluster.Security); err != nil {
 		return nil, fmt.Errorf("realtime input cluster %q: %w", cluster.Name, err)
 	}
 	return config, nil
 }
-
-// scramClient is sarama's SCRAM client over xdg-go/scram.
-type scramClient struct {
-	hash         scram.HashGeneratorFcn
-	conversation *scram.ClientConversation
-}
-
-func (c *scramClient) Begin(user, password, authzID string) error {
-	client, err := c.hash.NewClient(user, password, authzID)
-	if err != nil {
-		return err
-	}
-	c.conversation = client.NewConversation()
-	return nil
-}
-
-func (c *scramClient) Step(challenge string) (string, error) { return c.conversation.Step(challenge) }
-
-func (c *scramClient) Done() bool { return c.conversation.Done() }
 
 // Reader reads every partition of one inner topic, assigned rather than joined: no consumer group, no committed offsets.
 // Each partition is placed by time when it is first read, so a reader that starts or takes over reads from the earliest
@@ -681,7 +637,7 @@ func newReader(cluster Cluster, clientID, topic string, from func() time.Time, d
 	if err != nil {
 		return nil, err
 	}
-	client, err := sarama.NewClient(cluster.Brokers, config)
+	client, err := enginekafka.NewClient(cluster.Brokers, config)
 	if err != nil {
 		return nil, fmt.Errorf("realtime input cluster %q: %w", cluster.Name, err)
 	}
@@ -927,13 +883,21 @@ func (r *Reader) read(partition int32, consumer sarama.PartitionConsumer) {
 			continue
 		}
 		for _, row := range rows {
-			if row.EventTimeMs != nil && *row.EventTimeMs > state.maxEventTimeMs {
-				state.maxEventTimeMs = *row.EventTimeMs
+			if row.EventTimeMs == nil {
+				continue
 			}
+			at := *row.EventTimeMs
+			if !message.Timestamp.IsZero() {
+				at = min(at, message.Timestamp.UnixMilli())
+			}
+			state.maxEventTimeMs = max(state.maxEventTimeMs, at)
 		}
 		if state.gap != nil && state.gap.To.IsZero() {
 			if first := minEventTime(rows); first > 0 {
 				state.gap.To = time.UnixMilli(first).UTC()
+			}
+			if message.Timestamp.After(state.gap.To) {
+				state.gap.To = message.Timestamp.UTC()
 			}
 		}
 		if err != nil {

@@ -40,6 +40,17 @@ const (
 	seriesPlanGroupsKept = 4096
 )
 
+// InitialSeriesPlanBound is a new group's bound before any readings or operator cap.
+// The Leader uses it to size new pieces whose identities have no history.
+func InitialSeriesPlanBound(share uint64) uint64 {
+	perSeriesPlan, statePeak := initialSeriesPlanEstimate(share)
+	return seriesPlanBoundOf(share, statePeak, perSeriesPlan)
+}
+
+func initialSeriesPlanEstimate(share uint64) (uint64, uint64) {
+	return initialInputBytesPerSeriesPlan, min(uint64(initialStatePeakBytes), share/4)
+}
+
 // SeriesPlanBound is the most series × Plans one Slot of group can hold
 // within its share; 0 is none. c_in and P_state are the most this group's
 // last Slots that ran whole held - the input's highest over its series ×
@@ -154,7 +165,7 @@ func (estimates *seriesPlanEstimates) observeRefused(group execution.QueryGroupI
 
 // estimate is group's c_in and P_state under share.
 func (estimates *seriesPlanEstimates) estimate(group execution.QueryGroupIdentity, share uint64) (uint64, uint64) {
-	perSeriesPlan, statePeak := uint64(initialInputBytesPerSeriesPlan), min(uint64(initialStatePeakBytes), share/4)
+	perSeriesPlan, statePeak := initialSeriesPlanEstimate(share)
 	estimates.mu.Lock()
 	defer estimates.mu.Unlock()
 	entry := estimates.groups[group]

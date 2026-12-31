@@ -87,7 +87,7 @@ func sameSharedBinding(left, right *execution.NamedInputBinding) bool {
 		left.Completeness != right.Completeness || left.DataState != right.DataState ||
 		left.Disposition != right.Disposition || left.ReasonCode != right.ReasonCode ||
 		left.ImpactScope != right.ImpactScope || left.Provenance != right.Provenance ||
-		left.UnavailableAttribution != right.UnavailableAttribution {
+		left.UnavailableAttribution != right.UnavailableAttribution || left.AnsweredInPart != right.AnsweredInPart {
 		return false
 	}
 	if (left.PartialEvidence == nil) != (right.PartialEvidence == nil) ||
@@ -140,7 +140,8 @@ func sharedBindingHeldBytes(binding *execution.NamedInputBinding) uint64 {
 func (stream *streamedExecution) keepStreamed(ctx context.Context, key streamedInputKey, binding execution.NamedInputBinding) error {
 	shared, fresh := stream.shared.share(binding)
 	if fresh {
-		if err := stream.reserveRetainedInput(ctx, sharedBindingHeldBytes(shared)); err != nil {
+		bytes := sharedBindingHeldBytes(shared)
+		if err := stream.reserveRetainedInput(ctx, bytes-stream.useSettled(bytes)); err != nil {
 			return err
 		}
 	}

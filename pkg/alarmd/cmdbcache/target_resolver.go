@@ -108,6 +108,14 @@ func (resolver *TargetResolver) ResolveFor(ctx context.Context, tenant string, p
 	}
 	resolver.markServedPastAFailedRefresh(plan, resolution.Selectors, index, readErr)
 	resolution.Compose()
+	if unusable != "" {
+		for _, selector := range resolution.Selectors {
+			if selector.FromHostIndex {
+				resolver.hosts.NoteUnanswered()
+				break
+			}
+		}
+	}
 	return resolution
 }
 
@@ -214,7 +222,7 @@ func (resolver *TargetResolver) resolveExclusions(plan *contract.TargetPlanV1, i
 			// An empty or missing host hash proves nothing about whether every
 			// excluded host was deleted, and one past its bound may not hold
 			// a host added since.
-			result.Reason = selectorReason(unusable)
+			result.Reason, result.FromHostIndex = selectorReason(unusable), true
 		case groupFacts != nil && groupFacts.reason != "":
 			result.Reason = groupFacts.reason
 		}
@@ -331,6 +339,7 @@ func (resolver *TargetResolver) resolveGroup(ctx context.Context, plan *contract
 		// with the cache and not with the group.
 		if unusable != "" {
 			result.State, result.Reason = targetplan.SelectorUnavailable, selectorReason(unusable)
+			result.FromHostIndex = true
 			return result
 		}
 		hosts := make([]string, 0, len(members))
@@ -377,6 +386,7 @@ func (resolver *TargetResolver) resolveStaticMembers(plan *contract.TargetPlanV1
 	}
 	if unusable != "" {
 		result.State, result.Reason = targetplan.SelectorUnavailable, selectorReason(unusable)
+		result.FromHostIndex = true
 		return result
 	}
 	members := make(map[string]struct{}, len(plan.StaticMembers))
@@ -417,6 +427,7 @@ func (resolver *TargetResolver) resolveStaticHosts(plan *contract.TargetPlanV1, 
 	}
 	if unusable != "" {
 		result.State, result.Reason = targetplan.SelectorUnavailable, selectorReason(unusable)
+		result.FromHostIndex = true
 		return result
 	}
 	placed, unplaced, ambiguous, named := placeAddresses(index, plan, plan.StaticHosts, nil)
@@ -499,6 +510,7 @@ func (resolver *TargetResolver) resolveTopology(plan *contract.TargetPlanV1, nod
 	}
 	if unusable != "" {
 		result.State, result.Reason = targetplan.SelectorUnavailable, selectorReason(unusable)
+		result.FromHostIndex = true
 		return result
 	}
 	answer := index.Topology(node.BusinessID, node.ObjectID, node.InstanceID)

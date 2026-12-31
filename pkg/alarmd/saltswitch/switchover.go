@@ -46,6 +46,12 @@ const (
 	// each has a field of its own, the union of the switchovers of the tables it resolves to, where any has one, and
 	// none where none has. A label it does not list is not resolved.
 	dataLabelsField = "__data_labels__"
+	// dataLabelsRefusedField lists the names the publisher could not resolve as data labels, <tenant>|<name> lower
+	// case, a JSON array, where any: two spellings that differ only in case, a dotless label named like a dotless table,
+	// a first segment empty. The query service reads a dotted name as the label's tables and the table its first two
+	// segments name, and the publisher writes a dotted label it resolves under that same field, the union of both; a
+	// dotted name it lists here is a label it could not resolve, held to its tenant - not a table with no switchover.
+	dataLabelsRefusedField = "__data_labels_refused__"
 	// acksField is "1" where metadata waits for the Leader's confirmation before it turns a table's salt off or
 	// changes its key (006 design 7.2 item 3): only then may a group be split by salt.
 	acksField = "__acks__"
@@ -102,6 +108,11 @@ type Window struct {
 	From    int64
 	To      int64
 	Applied bool
+}
+
+// Covers says the window and [start, end] share a second.
+func (window Window) Covers(start, end int64) bool {
+	return window.covers(start, end)
 }
 
 // covers says the window and [start, end] share a second.
@@ -169,6 +180,9 @@ type Reader struct {
 	// labels are the data labels the hash last read lists, nil where it lists none - a publisher that resolves none,
 	// or a list that does not read.
 	labels map[string]bool
+	// refused are the names the hash lists as data labels not resolved (dataLabelsRefusedField), as the last read that
+	// read the list found them, nil where it lists none.
+	refused map[string]bool
 	// malformed are the fields the read that made the copy refused (record_malformed), in order; copyAt when that
 	// read was, and lastRead what the latest read came to (ReadResults).
 	malformed []string
@@ -216,7 +230,7 @@ func (reader *Reader) refresh(ctx context.Context) {
 		return
 	case len(values) == 0:
 		reader.heard(ReadAbsent, "")
-		reader.tables, reader.acks, reader.labels, reader.malformed = nil, false, nil, nil
+		reader.tables, reader.acks, reader.labels, reader.refused, reader.malformed = nil, false, nil, nil, nil
 		reader.copyAt, reader.lastRead = reader.readAt, ReadAbsent
 		return
 	case values[schemaField] != schema:
@@ -239,6 +253,21 @@ func (reader *Reader) refresh(ctx context.Context) {
 			reader.labels = make(map[string]bool, len(labels))
 			for _, label := range labels {
 				reader.labels[label] = true
+			}
+		}
+	}
+	// The refused list is replaced by each read that has it and dropped by one without it (a publisher refusing none);
+	// one that does not read keeps the list held, as a table's record does: a name refused is not let through for it.
+	if listed, found := values[dataLabelsRefusedField]; !found {
+		reader.refused = nil
+	} else {
+		var names []string
+		if err := json.Unmarshal([]byte(listed), &names); err != nil {
+			refuse(dataLabelsRefusedField)
+		} else {
+			reader.refused = make(map[string]bool, len(names))
+			for _, name := range names {
+				reader.refused[name] = true
 			}
 		}
 	}
@@ -328,12 +357,13 @@ func (reader *Reader) Health(ctx context.Context, now time.Time) Health {
 	return health
 }
 
-// held is the switchovers held, by <tenant>|<table> (Windows), and the data labels the hash lists.
-func (reader *Reader) held(ctx context.Context) (map[string][]Window, map[string]bool) {
+// held is the switchovers held, by <tenant>|<table> (Windows), the data labels the hash lists, and the names it lists
+// as data labels not resolved.
+func (reader *Reader) held(ctx context.Context) (map[string][]Window, map[string]bool, map[string]bool) {
 	windows := reader.Windows(ctx)
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
-	return windows, reader.labels
+	return windows, reader.labels, reader.refused
 }
 
 // Skips decides which due Plans of a Slot are not read this round for a salt switchover (access.PlanSkips).
@@ -373,7 +403,7 @@ func (skips *Skips) PlanSkips(ctx context.Context, evaluationTime execution.Eval
 	if skips == nil || skips.Reader == nil {
 		return nil
 	}
-	held, labels := skips.Reader.held(ctx)
+	held, labels, refused := skips.Reader.held(ctx)
 	if len(held) == 0 {
 		return nil
 	}
@@ -396,7 +426,7 @@ func (skips *Skips) PlanSkips(ctx context.Context, evaluationTime execution.Eval
 			if result := decided[plan].result; result == RoundSkipped || result == RoundSkippedTenant {
 				continue
 			}
-			if decided1 := decide(resolve(spans, labels, plan.TenantID), reachKnown, held, byTenant[plan.TenantID],
+			if decided1 := decide(resolve(spans, labels, refused, plan.TenantID), reachKnown, held, byTenant[plan.TenantID],
 				plan.TenantID); decided1.result != "" {
 				decided[plan] = decided1
 			}
@@ -441,17 +471,23 @@ type span struct {
 }
 
 // resolve is spans with each naming a data label the publisher lists for tenant read as the label's field, which
-// holds the switchovers of the tables it resolves to.
-func resolve(spans []span, labels map[string]bool, tenant string) []span {
+// holds the switchovers of the tables it resolves to, and each naming a table the publisher refuses as a data label
+// (dataLabelsRefusedField) read as tables not known, held to every switchover of its tenant.
+func resolve(spans []span, labels, refused map[string]bool, tenant string) []span {
 	var resolved []span
 	for index, read := range spans {
-		if read.table != "" || read.label == "" || !labels[tenant+"|"+read.label] {
-			continue
+		switch {
+		case read.table == "" && read.label != "" && labels[tenant+"|"+read.label]:
+			if resolved == nil {
+				resolved = slices.Clone(spans)
+			}
+			resolved[index].table = read.label
+		case read.table != "" && refused[tenant+"|"+read.table]:
+			if resolved == nil {
+				resolved = slices.Clone(spans)
+			}
+			resolved[index].table, resolved[index].label = "", read.table
 		}
-		if resolved == nil {
-			resolved = slices.Clone(spans)
-		}
-		resolved[index].table = read.label
 	}
 	if resolved == nil {
 		return spans

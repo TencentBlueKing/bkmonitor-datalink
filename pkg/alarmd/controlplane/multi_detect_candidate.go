@@ -289,12 +289,29 @@ func multiDetectCompiledDetail(detected MultiDetect, plan contract.EvaluationPla
 // the capability (ownership.CapabilityMultiDetect), since a worker without it
 // refuses such a Plan's requirements and with them its Query Group's Slot,
 // the single-query Plans in it too (015 F1 6.2). Unaware names the ready
-// workers that do not declare it, sorted; Known says the ready set was read
-// at all. The zero value is no ready set known, and admits nothing.
+// workers that do not declare it, sorted; Known says a ready worker was there
+// to ask. Not known - none is ready, the registry not read, the zero value -
+// the Catalog holds the Plans the last publication held (admits).
 type MultiDetectAdmission struct {
 	Admitted bool
 	Known    bool
 	Unaware  []string
+}
+
+// admits is whether the round's Catalog may hold the Plan of an item detected
+// over several inputs, published its strategy's Plans of the last
+// publication. With no worker to ask, one that was published stays: the
+// workers it was published for declared the capability, and one that does not
+// takes it out once it is ready.
+func (admission MultiDetectAdmission) admits(published []lastGoodPlan) bool {
+	if admission.Admitted || admission.Known {
+		return admission.Admitted
+	}
+	return slices.ContainsFunc(published, func(entry lastGoodPlan) bool {
+		return slices.ContainsFunc(entry.plan.RequirementTemplates, func(requirement execution.DataRequirementTemplate) bool {
+			return requirement.Role == execution.InputRoleMultiDetectInput
+		})
+	})
 }
 
 // key is the admission as the round key carries it: a round whose sources
@@ -320,10 +337,7 @@ const multiDetectHeldWorkersListed = 5
 // left as they are, naming what it compiled to and which workers held it.
 func multiDetectWithheld(sourceID, compiled string, admission MultiDetectAdmission) ObjectDisposition {
 	held := "no ready worker is known yet"
-	switch {
-	case admission.Known && len(admission.Unaware) == 0:
-		held = "no worker is ready"
-	case admission.Known:
+	if admission.Known {
 		listed := admission.Unaware
 		if len(listed) > multiDetectHeldWorkersListed {
 			listed = listed[:multiDetectHeldWorkersListed]

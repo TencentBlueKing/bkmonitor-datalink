@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
@@ -81,7 +82,17 @@ type SlotQueryInput struct {
 type SlotQueryPlan struct {
 	PhysicalQueryDigest execution.PhysicalQueryDigest `json:"physical_query_digest"`
 	Inputs              []SlotQueryInput              `json:"inputs"`
-	Request             uq.DiagnosticPreview          `json:"request"`
+	// Request is what is asked of UQ; absent where Realtime is what is read
+	// instead.
+	Request  *uq.DiagnosticPreview `json:"request,omitempty"`
+	Realtime *SlotRealtimeInput    `json:"realtime,omitempty"`
+}
+
+// SlotRealtimeInput is what a realtime Query Group's Slot reads: its result
+// table's rows of the period, from the inner topic they are cleaned into.
+type SlotRealtimeInput struct {
+	ResultTable string `json:"result_table"`
+	Topic       string `json:"topic"`
 }
 
 type SlotGetResult struct {
@@ -111,6 +122,10 @@ type SlotQueryResult struct {
 	PlanCarries            []controlplane.PlanCarryFact `json:"plan_carries,omitempty"`
 	PlanCarriesUnavailable string                       `json:"plan_carries_unavailable,omitempty"`
 }
+
+// slotRealtimeInput is said of a realtime Query Group's Slot. Its rows are not
+// kept once judged; the ones stored are a query of the caller's own away.
+const slotRealtimeInput = "The Slot's input is read from the result table's Kafka topic, not queried from UQ, so there is no query to run again. For what was stored of the period, query the table with uq.query."
 
 const slotBoundary = "Reconstructed with this build from a retained contract. A query now can contain late data; it is not the original response or a replay of detection, state, progress or events. The answering process is not necessarily the historical producer."
 
@@ -165,11 +180,16 @@ func SlotOperations(options SlotOptions) []Operation {
 			out.Limitations = append(out.Limitations, slotNoHoldRecord)
 		}
 		for _, query := range plan.Prepared.Queries {
-			preview, err := options.UQ.Preview(query.Spec)
-			if err != nil {
-				return Outcome{Error: &Failure{Code: "query_plan_unavailable", Message: "Historical query cannot be rendered by this build."}}
+			item := SlotQueryPlan{PhysicalQueryDigest: query.Spec.Digest, Inputs: []SlotQueryInput{}}
+			if realtime := query.Spec.PlanFacts.Realtime; realtime != nil {
+				item.Realtime = &SlotRealtimeInput{ResultTable: realtime.ResultTableID, Topic: realtime.Topic}
+			} else {
+				preview, err := options.UQ.Preview(query.Spec)
+				if err != nil {
+					return Outcome{Error: &Failure{Code: "query_plan_unavailable", Message: "Historical query cannot be rendered by this build."}}
+				}
+				item.Request = &preview
 			}
-			item := SlotQueryPlan{PhysicalQueryDigest: query.Spec.Digest, Request: preview, Inputs: []SlotQueryInput{}}
 			for _, requirement := range append(append([]execution.DataRequirement{}, query.Requirements...), query.ReadinessInvalidRequirements...) {
 				input := SlotQueryInput{RequirementID: requirement.RequirementID, Dataset: requirement.DatasetName, Role: requirement.Role, Consumers: []execution.ConsumerRef{}}
 				for _, consumer := range requirement.Consumers {
@@ -178,8 +198,15 @@ func SlotOperations(options SlotOptions) []Operation {
 				item.Inputs = append(item.Inputs, input)
 			}
 			result.Queries = append(result.Queries, item)
+			if item.Request == nil {
+				// Said once: a realtime group has a query for each of its items.
+				if !slices.Contains(out.Limitations, slotRealtimeInput) {
+					out.Limitations = append(out.Limitations, slotRealtimeInput)
+				}
+				continue
+			}
 			next := slotParams(result.Slot)
-			next["contract_digest"], next["physical_query_digest"], next["request_digest"] = result.Slot.ContractDigest, string(query.Spec.Digest), preview.RequestDigest
+			next["contract_digest"], next["physical_query_digest"], next["request_digest"] = result.Slot.ContractDigest, string(query.Spec.Digest), item.Request.RequestDigest
 			out.Next = append(out.Next, Call{Operation: "slot.query", Params: next, Reason: "选取此物理查询按原条件重查UQ；默认通过控制面定位当前owner，结果属于本次查询。"})
 		}
 		if options.LatestPublication != nil {
@@ -244,6 +271,9 @@ func SlotOperations(options SlotOptions) []Operation {
 		}
 		if selected == nil {
 			return changed("query_reference_unknown", "Physical query is not part of this Slot contract; no UQ query executed.")
+		}
+		if selected.Spec.PlanFacts.Realtime != nil {
+			return Outcome{Error: &Failure{Code: "query_not_requeryable", Message: slotRealtimeInput}}
 		}
 		preview, err := options.UQ.Preview(selected.Spec)
 		if err != nil {

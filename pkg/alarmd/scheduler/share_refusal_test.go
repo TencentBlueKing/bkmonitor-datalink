@@ -79,6 +79,16 @@ func (source *advancingSource) advance() {
 	source.mu.Unlock()
 }
 
+// retryPending scripts an attempt that returns no error and leaves the Slot to
+// be retried for the reason, its events not written for the output being away
+// or not.
+type retryPending struct {
+	reason     execution.ReasonCode
+	outputAway bool
+}
+
+func (pending retryPending) Error() string { return string(pending.reason) }
+
 // shareExecutor plays the worker: a request marked ShareExceeded is
 // finalized query-free as RESOURCE_SHARE_EXCEEDED; any other runs a query and
 // returns the next scripted error, or completes the Slot when the script is
@@ -102,6 +112,10 @@ func (executor *shareExecutor) Execute(_ context.Context, request execution.Slot
 	if len(executor.errs) > 0 {
 		err := executor.errs[0]
 		executor.errs = executor.errs[1:]
+		var pending retryPending
+		if errors.As(err, &pending) {
+			return execution.SlotExecutionResult{Result: observability.ResultRetrying, ReasonCode: pending.reason, OutputAway: pending.outputAway}, nil
+		}
 		if err != nil {
 			return execution.SlotExecutionResult{}, err
 		}

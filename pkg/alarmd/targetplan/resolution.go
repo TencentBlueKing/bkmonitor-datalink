@@ -116,6 +116,10 @@ type SelectorResult struct {
 	// under another business than the reference names: a reference written
 	// against the wrong business, reported beside the empty answer.
 	NodeForeign bool
+	// FromHostIndex marks an Unavailable selector whose reason is the host
+	// index's judgement: stale is also a group's own word, for a snapshot of
+	// the group past its bound.
+	FromHostIndex bool
 }
 
 // MaxNamedDroppedMembers bounds how many dropped members a selector names:

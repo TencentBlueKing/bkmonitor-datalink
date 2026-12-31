@@ -10,6 +10,7 @@
 package controlplane
 
 import (
+	"testing"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
@@ -33,3 +34,13 @@ func (catalog Catalog) RealtimeMissingAtForTest() time.Time { return catalog.rea
 
 // KeyForTest is the input as the round key carries it.
 func (input RealtimeInput) KeyForTest() string { return input.key() }
+
+// DecidedForTest is the input as a round over lastGood decides it before it builds the Catalog.
+func (input RealtimeInput) DecidedForTest(t *testing.T, lastGood *PublishedSnapshot) RealtimeInput {
+	t.Helper()
+	decided, err := input.decided(lastGood)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decided
+}

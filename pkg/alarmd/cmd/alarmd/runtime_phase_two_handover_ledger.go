@@ -15,24 +15,31 @@ import (
 	"sync"
 	"time"
 
+	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/activecopy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 )
 
 // A Query Group's handover ledger is what the process that lets it go leaves
 // for the next owner, under the Query Group's fence, before it releases the
 // lease; the next owner reads it once it holds the lease, before the Query
 // Group's first Slot. It holds what is lost with the process otherwise: the
-// recovery gate's record of the alerts this process opened (activecopy.Own),
-// on a deployment without the link - without it the next owner sees none of
-// those alerts and holds every one's RECOVERY for good; and the Query
-// Group's lookback, its Slots on their reread ladder and its series_late
-// state (lookback.Handover) - without it each of those Slots' late series is
-// never supplemented, and the Query Group read directed again only once a
-// plan or its own samples say so.
+// Query Group's lookback, its Slots on their reread ladder and its
+// series_late state (lookback.Handover) - without it each of those Slots'
+// late series is never supplemented, and the Query Group read directed again
+// only once a plan or its own samples say so. And the parts its queries are read
+// in (access/uq.PartsHandover), which the next owner would else learn by a
+// round refused or two waited out.
+//
+// It also carries the recovery gate's record of the open alerts
+// (activecopy.Own), on a deployment without the link, which is kept in Redis
+// now (019): for this version alone, so one upgraded from, or rolled back to,
+// which knows them from the ledger only, hands its alerts over and is handed
+// them. The next version reads and writes none.
 //
 // The ledger is advice, not evidence: one that is not there, or not read,
 // leaves the next owner as it was before the ledger existed. One is read
@@ -66,23 +73,33 @@ type handoverLedgerStore interface {
 }
 
 type handoverLedgerValue struct {
+	Short       json.RawMessage        `json:"short,omitempty"`
 	Version     int                    `json:"version"`
 	OwnerEpoch  uint64                 `json:"owner_epoch"`
 	WrittenAtMs int64                  `json:"written_at_ms"`
 	Own         []activecopy.OwnRecord `json:"own,omitempty"`
-	Lookback    *lookback.Handover     `json:"lookback,omitempty"`
+	// OwnKept is that Redis has every alert of Own: a version that reads them
+	// there takes none from here.
+	OwnKept  bool               `json:"own_kept,omitempty"`
+	Lookback *lookback.Handover `json:"lookback,omitempty"`
+	// QueryParts is none where no query of the Query Group is read in parts.
+	QueryParts []accessuq.PartsHandover `json:"query_parts,omitempty"`
 }
 
 type productionHandoverLedger struct {
-	store handoverLedgerStore
+	periods   *realtimeperiod.Source
+	lostShort func(execution.QueryGroupIdentity, execution.EvaluationTime, string)
+	store     handoverLedgerStore
 	// own is the recovery gate's record, nil where the gate reads the link's
 	// copy; lookback the late-data lookback, nil where none runs.
 	own      *activecopy.Own
 	lookback *lookback.Engine
-	now      func() time.Time
-	record   func(result string, exported, imported int)
-	mu       sync.Mutex
-	groups   map[execution.QueryGroupIdentity]*handoverLedgerGroup
+	// parts is the client that reads the Query Groups' queries.
+	parts  *accessuq.Client
+	now    func() time.Time
+	record func(result string, exported, imported int)
+	mu     sync.Mutex
+	groups map[execution.QueryGroupIdentity]*handoverLedgerGroup
 	// pending is each Query Group's lookback as it was forgotten on its way
 	// out (holdLookback), until its ledger is written.
 	pending map[execution.QueryGroupIdentity]*lookback.Handover
@@ -209,6 +226,9 @@ func (ledger *productionHandoverLedger) load(ctx context.Context, queryGroups []
 		}
 	}
 	ledger.mu.Unlock()
+	for _, qg := range read {
+		ledger.own.TakenOver(string(qg))
+	}
 	for start := 0; start < len(read); start += ownership.ControlReadBatch {
 		end := min(start+ownership.ControlReadBatch, len(read))
 		values, err := ledger.store.ReadControlHashFieldBatch(ctx, read[start:end], handoverLedgerNamespace, handoverLedgerField)
@@ -240,8 +260,15 @@ func (ledger *productionHandoverLedger) take(qg execution.QueryGroupIdentity, ep
 		ledger.record(observability.HandoverLedgerStale, 0, 0)
 		return
 	}
-	imported := ledger.own.Import(decoded.Own)
+	imported := 0
+	if !decoded.OwnKept {
+		imported = ledger.own.Import(string(qg), decoded.Own)
+	}
+	if len(decoded.Short) > 0 && !ledger.periods.ImportShort(qg, decoded.Short) && ledger.lostShort != nil {
+		ledger.lostShort(qg, 0, "restore")
+	}
 	ledger.lookback.Restore(qg, decoded.Lookback)
+	ledger.parts.TakeOverParts(qg, decoded.QueryParts)
 	ledger.mu.Lock()
 	if group := ledger.groups[qg]; group != nil {
 		for _, record := range decoded.Own {
@@ -267,6 +294,14 @@ func (ledger *productionHandoverLedger) handOver(ctx context.Context, qg executi
 	handover := ledger.pending[qg]
 	delete(ledger.pending, qg)
 	ledger.mu.Unlock()
+	var keys []activecopy.StrategyKey
+	if group != nil {
+		for key := range group.strategies {
+			keys = append(keys, key)
+		}
+	}
+	records := ledger.own.Export(keys)
+	kept := ledger.own.Leave(ctx, string(qg))
 	if group == nil || group.session == nil {
 		return
 	}
@@ -274,22 +309,25 @@ func (ledger *productionHandoverLedger) handOver(ctx context.Context, qg executi
 	if lease.Fence.OwnerEpoch == 0 {
 		return
 	}
-	keys := make([]activecopy.StrategyKey, 0, len(group.strategies))
-	for key := range group.strategies {
-		keys = append(keys, key)
+	parts := ledger.parts.HandOverParts(qg)
+	short, at, reason := ledger.periods.ExportShort(qg)
+	if reason != "" && ledger.lostShort != nil {
+		ledger.lostShort(qg, at, reason)
 	}
-	records := ledger.own.Export(keys)
-	if len(records) == 0 && handover == nil {
+	if len(records) == 0 && handover == nil && len(parts) == 0 && len(short) == 0 {
 		ledger.record(observability.HandoverLedgerEmpty, 0, 0)
 		return
 	}
 	raw, err := json.Marshal(handoverLedgerValue{Version: handoverLedgerVersion, OwnerEpoch: lease.Fence.OwnerEpoch,
-		WrittenAtMs: ledger.now().UnixMilli(), Own: records, Lookback: handover})
+		WrittenAtMs: ledger.now().UnixMilli(), Own: records, OwnKept: kept, Lookback: handover, QueryParts: parts, Short: short})
 	if err == nil {
 		err = ledger.store.FencedHashUpdate(ctx, ownership.FencedHashRequest{Fence: lease.Fence, Namespace: handoverLedgerNamespace,
 			Set: map[string][]byte{handoverLedgerField: raw}, TTL: handoverLedgerLife})
 	}
 	if err != nil {
+		if len(short) > 0 && ledger.lostShort != nil {
+			ledger.lostShort(qg, at, "write")
+		}
 		ledger.record(observability.HandoverLedgerWriteFailed, 0, 0)
 		return
 	}

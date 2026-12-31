@@ -163,18 +163,10 @@ func (coordinator *SlotExecutionCoordinator) shapeAfterPrefix(reading *sliceRead
 		return shape, before.history
 	}
 	reading.compactForNext(1)
-	reads := make(map[int]inputslice.LeafRead, len(reading.leafMillis)+len(reading.timedOutSplits))
-	for leaf, took := range reading.leafMillis {
-		reads[leaf] = inputslice.LeafRead{Millis: took, Series: reading.leafSeriesByID[leaf], Bytes: reading.leafBytesByID[leaf],
-			Bounds: reading.slowBounds[leaf], TimedOut: reading.timedOutLeaves[leaf]}
-	}
+	reads := reading.leafReads()
 	// A slice split for a timeout is judged by the time it ran out after.
 	maps.Copy(reads, reading.timeoutSplitReads())
-	limit := coordinator.wholeSliceLimit(max(reading.consumers, 1))
-	shape, history, counts := reading.tree.Next(reads, before.history, inputslice.Rules{
-		TargetMillis: sliceTimeTargetMillis, Rounds: sliceDecayRounds,
-		HalfSeries: sizedSplitSeries() / 2, HalfBytes: limit / 2,
-	})
+	shape, history, counts := reading.tree.Next(reads, before.history, coordinator.shapeRules(reading))
 	reading.shape.next = counts
 	if shape.IsZero() {
 		// Every split taken back: the next Slot reads the Query Group whole,
@@ -189,6 +181,49 @@ func (coordinator *SlotExecutionCoordinator) shapeAfterPrefix(reading *sliceRead
 		return inputslice.Shape{}, nil
 	}
 	return shape, history
+}
+
+// leafReads is what each slice the Slot read whole took and held, by leaf.
+func (reading *sliceReading) leafReads() map[int]inputslice.LeafRead {
+	reads := make(map[int]inputslice.LeafRead, len(reading.leafMillis)+len(reading.timedOutSplits))
+	for leaf, took := range reading.leafMillis {
+		reads[leaf] = inputslice.LeafRead{Millis: took, Series: reading.leafSeriesByID[leaf], Bytes: reading.leafBytesByID[leaf],
+			Bounds: reading.slowBounds[leaf], TimedOut: reading.timedOutLeaves[leaf]}
+	}
+	return reads
+}
+
+// shapeRules is what a round's slices are judged by (inputslice.Tree.Next).
+func (coordinator *SlotExecutionCoordinator) shapeRules(reading *sliceReading) inputslice.Rules {
+	limit := coordinator.wholeSliceLimit(max(reading.consumers, 1))
+	return inputslice.Rules{TargetMillis: sliceTimeTargetMillis, Rounds: sliceDecayRounds,
+		HalfSeries: sizedSplitSeries() / 2, HalfBytes: limit / 2}
+}
+
+// shapeCutShort gives remembered the shape of a Slot whose window ended with
+// slices of its tree cut by prefix still to read: the tree judged as a
+// completed Slot's is (shapeAfterPrefix), on the slices that came back and,
+// by how long they had run, the ones that did not (readsCutShort). The slow
+// ones are split for the next read, its retry first, rather than asked again
+// as they were to end it the same way. With none slow the Slot keeps the
+// shape it started in: its window was short.
+func (coordinator *SlotExecutionCoordinator) shapeCutShort(reading *sliceReading, before slicedReading, current []string, sliceable bool, remembered *slicedReading) {
+	// With none answered, nothing says its time is the slice's and not the
+	// backend's. Others may be coming back meanwhile (noteBack).
+	reading.treeMu.Lock()
+	answered := reading.answered
+	reading.treeMu.Unlock()
+	if answered == 0 || !reading.tree.ByPrefix() || reading.tree.Switched() || reading.unsliceable || !sliceable {
+		return
+	}
+	reading.compactForNext(1)
+	shape, history, counts := reading.tree.Next(reading.readsCutShort(), before.history, coordinator.shapeRules(reading))
+	if counts.SplitForTime == 0 || shape.IsZero() || !slices.Equal(current, shape.Dimensions()) {
+		return
+	}
+	reading.shape.next = counts
+	remembered.shape, remembered.history = shape, history
+	remembered.shapeQuickRounds, remembered.shapeSizedRounds = 0, 0
 }
 
 // merged is the shape a split taken back leaves, counted merged; or, when

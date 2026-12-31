@@ -12,11 +12,13 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // levelCopy is an open-alert copy that knows each series' open Levels
@@ -27,12 +29,43 @@ type levelCopy struct {
 	acknowledged []contract.TriggerEventV1
 }
 
-func (c *levelCopy) Contains(string, string, string) bool                              { return true }
-func (c *levelCopy) TrackPlans(execution.QueryGroupIdentity, []execution.PlanIdentity) {}
+func (c *levelCopy) Contains(string, string, string) bool { return true }
+
+func (c *levelCopy) TrackPlans(context.Context, execution.QueryGroupIdentity, []execution.TrackedPlan) {
+}
+
 func (c *levelCopy) Acknowledged(events []contract.TriggerEventV1) {
 	c.acknowledged = append(c.acknowledged, events...)
 }
+
 func (c *levelCopy) OpenLevels(string, string, string) ([]uint32, bool) { return c.open, c.known }
+
+// An end not written stays in its index: it is not among those sent, and its
+// write says the event was not written.
+func TestAnEndNotWrittenIsNotAmongThoseSent(t *testing.T) {
+	plan := internalCompiledPlanAtSnapshot(t, "301", 1, 60, json.RawMessage(`{"enabled":true,"consecutive_windows":2,"missing_data":"evaluate_as_zero"}`), 7)
+	due := execution.DuePlan{Identity: execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "301"}, CompiledPlan: plan}
+	const now = int64(1_788_000_000)
+	entry := noDataEndEntryFor("a", strings.Repeat("fa", 16), now-240)
+	var acked []observability.Observation
+	coordinator := &SlotExecutionCoordinator{ports: Ports{Events: &reportingSink{refuseFirst: errors.New("no broker")},
+		OpenAlerts: &levelCopy{open: []uint32{5}, known: true},
+		Observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			if observation.Stage == observability.StageEventACKed {
+				acked = append(acked, observation)
+			}
+		})}}
+	request := execution.SlotExecutionRequest{Operation: execution.OperationNormal}
+	request.Contract.Slot.EvaluationTime = execution.EvaluationTime(now)
+	sends := coordinator.sendNoDataEnds(context.Background(), request, "execution-1", now-60, due,
+		map[execution.SeriesIdentityDigest][]execution.NoDataEndEntry{entry.Series: {entry}}, nil)
+	if sends.failed != 1 || len(sends.sent) != 0 {
+		t.Fatalf("sends = %+v, want one failed and none sent", sends)
+	}
+	if len(acked) != 1 || acked[0].OutputUnwritten != 1 {
+		t.Fatalf("writes = %+v, want one event not written", acked)
+	}
+}
 
 // An absent series' no-data end carries only the Level the alert is at, as
 // the open-alert gate does for an evaluated series: it goes
@@ -61,8 +94,9 @@ func TestAnAbsentSeriesEndGoesOnlyForTheLevelTheAlertIsAt(t *testing.T) {
 			coordinator := &SlotExecutionCoordinator{ports: Ports{Events: sink, OpenAlerts: copy}}
 			request := execution.SlotExecutionRequest{Operation: execution.OperationNormal}
 			request.Contract.Slot.EvaluationTime = execution.EvaluationTime(now)
-			sent, held, failed := coordinator.sendNoDataEnds(context.Background(), request, "execution-1", now-60, due,
-				map[execution.SeriesIdentityDigest][]execution.NoDataEndEntry{entry.Series: {entry}})
+			sends := coordinator.sendNoDataEnds(context.Background(), request, "execution-1", now-60, due,
+				map[execution.SeriesIdentityDigest][]execution.NoDataEndEntry{entry.Series: {entry}}, nil)
+			sent, held, failed := sends.sent, sends.held, sends.failed
 			if failed != 0 {
 				t.Fatalf("failed %d", failed)
 			}

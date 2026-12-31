@@ -143,15 +143,27 @@ func bodyTraceID(body []byte) string {
 func rejectionClass(status int, body []byte) string {
 	text := bytes.ToLower(body)
 	switch {
+	case status == http.StatusBadRequest && bytes.Contains(text, []byte("[receive_timeout_transport_exception]")):
+		// Elasticsearch's name of the error, in brackets as the provider
+		// writes it ahead of its reason; a query that has the word in its
+		// conditions has it without.
+		return execution.RejectionClassStorageReadTimeout
 	case bytes.Contains(text, []byte("maxquerylen")) || bytes.Contains(text, []byte("too long query")):
 		// VictoriaMetrics' words for a query past -search.maxQueryLen.
 		return execution.RejectionClassQueryTooLong
-	case bytes.Contains(text, []byte("reduce the time range")) ||
-		bytes.Contains(text, []byte("samples")) && bytes.Contains(text, []byte("limit")):
+	case bytes.Contains(text, []byte("maxsamplesperquery")):
+		// VictoriaMetrics' words for a query past -search.maxSamplesPerQuery.
+		// The flag is in the sentence of every version and in no query,
+		// where "samples" and "limit" are in the names of metrics too.
 		return execution.RejectionClassVMSampleLimit
-	case bytes.Contains(text, []byte("parse error")) || bytes.Contains(text, []byte("promql")) && bytes.Contains(text, []byte("parse")):
+	case bytes.Contains(text, []byte("parse error")) || bytes.Contains(text, []byte("promql")) &&
+		(bytes.Contains(text, []byte("parse")) || bytes.Contains(text, []byte("语法检查失败"))):
+		// The PromQL parser's words, and the query platform's for its own
+		// check in front of the storage ("promql 语法检查失败").
 		return execution.RejectionClassPromQLParse
-	case bytes.Contains(text, []byte("invalid query")):
+	case bytes.Contains(text, []byte("invalid query")) || bytes.Contains(text, []byte("error parsing regexp")):
+		// The second is Go's regexp package, whose words the storages written
+		// in Go pass on for a matcher they do not take.
 		return execution.RejectionClassInvalidQuery
 	}
 	return "HTTP_" + strconv.Itoa(status)

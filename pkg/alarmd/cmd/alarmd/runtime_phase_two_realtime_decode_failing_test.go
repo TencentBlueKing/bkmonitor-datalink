@@ -58,7 +58,7 @@ func TestAWorkersRegistrationNamesTheTopicsItReadsFailingToDecode(t *testing.T) 
 // its hold ends. Each decision is told to the metrics, and the page lists the topics held with their hold.
 func TestASourceRoundHoldsTheTopicsTheReadyWorkersReportFailingToDecode(t *testing.T) {
 	clock := time.Unix(1_800_000_000, 0).UTC()
-	since := clock.Add(-2 * time.Minute)
+	since := clock.Add(-controlplane.RealtimeDecodeHoldAfter)
 	report := func(worker string) ownership.WorkerRegistration {
 		return ownership.WorkerRegistration{WorkerID: worker, Capabilities: []string{ownership.CapabilityRealtimeInput},
 			RealtimeDecodeFailing: []ownership.RealtimeDecodeFailing{{Cluster: "kafka-inner", Topic: "inner_system_cpu",
@@ -89,6 +89,26 @@ func TestASourceRoundHoldsTheTopicsTheReadyWorkersReportFailingToDecode(t *testi
 	if len(facts) != 1 || facts[0].Topic != "inner_system_cpu" || facts[0].HoldSeconds != controlplane.RealtimeDecodeHoldFirst.Seconds() ||
 		!facts[0].Until.Equal(clock.Add(-time.Minute).Add(controlplane.RealtimeDecodeHoldFirst)) || facts[0].Retries != 0 || facts[0].LetBackAt != nil {
 		t.Fatalf("the page lists %+v, want the topic, its hold and when it ends", facts)
+	}
+}
+
+// A topic's periods are judged on the query service while it does not decode, and a report of it holds it only once it
+// has failed for RealtimeDecodeHoldAfter: a few bad messages are not worth the two rewrites of a hold.
+func TestATopicWhosePeriodsAreJudgedMeanwhileIsHeldOnlyOnceItHasFailedForLong(t *testing.T) {
+	since := time.Unix(1_800_000_000, 0).UTC()
+	clock := since
+	held := func(after time.Duration) bool {
+		gate := &readyWorkersGate{now: func() time.Time { return clock }}
+		clock = since.Add(after)
+		gate.record([]ownership.WorkerRegistration{{WorkerID: "worker-a", Capabilities: []string{ownership.CapabilityRealtimeInput},
+			RealtimeDecodeFailing: []ownership.RealtimeDecodeFailing{{Cluster: "kafka-inner", Topic: "inner_system_cpu",
+				Reason: "schema_unsupported", Since: since}}}})
+		return len(gate.realtimeInput(context.Background()).DecodeFailing) == 1
+	}
+	for after, want := range map[time.Duration]bool{2 * time.Minute: false, 10*time.Minute - time.Second: false, 10 * time.Minute: true} {
+		if got := held(after); got != want {
+			t.Errorf("failing for %s: held %t, want %t", after, got, want)
+		}
 	}
 }
 

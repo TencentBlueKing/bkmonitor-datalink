@@ -6,6 +6,7 @@
 package metric
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
@@ -18,9 +19,19 @@ import (
 // strategy identity reaches the labels.
 var admissionResults = map[string]struct{}{"admitted": {}, "rejected": {}, "held": {}}
 
+// How a refresh of the CMDB index read the cache, and why: cmdbcache's
+// ReadResults and ReadReasons, and other for a reason that is in neither.
+var (
+	cmdbIndexReadResults = []string{"full", "service_instances", "unchanged", "failed"}
+	cmdbIndexReadReasons = []string{"first", "published", "no_publish_time", "other_writer", "agents_unreadable",
+		"marks_unreadable", "service_instances_published", "service_instances_no_publish_time", "service_instances_absent",
+		"none", "other"}
+)
+
 // The reason vocabulary is closed on purpose: it is a metric label, and a
 // free-form reason turns one series into as many as there are strings.
 var admissionFilters = map[string]struct{}{"target_scope": {}, "target_plan": {}, "host_status": {}, "host_identity": {}, "none": {}}
+
 var admissionReasons = map[string]struct{}{
 	"in_scope": {}, "out_of_scope": {}, "scope_empty": {}, "none": {},
 	// Target scope on object identity: a record that built no identity is a
@@ -147,18 +158,20 @@ func (r *Recorder) SetCMDBHostIndexPublish(boundSeconds, maxGapSeconds float64) 
 }
 
 // RecordCMDBIndexRead counts one refresh of the CMDB index by how it read
-// the cache: full, unchanged or failed. Any other word is counted as failed
-// rather than as a new series.
-func (r *Recorder) RecordCMDBIndexRead(result string) {
+// the cache and by why. A result outside its set is counted as failed and a
+// reason outside its set as other, rather than as new series.
+func (r *Recorder) RecordCMDBIndexRead(result, reason string) {
 	if r == nil {
 		return
 	}
-	switch result {
-	case "full", "unchanged", "failed":
-	default:
+	if !slices.Contains(cmdbIndexReadResults, result) {
 		result = "failed"
 	}
+	if !slices.Contains(cmdbIndexReadReasons, reason) {
+		reason = "other"
+	}
 	r.phaseTwo.cmdbIndexReads.WithLabelValues(result).Inc()
+	r.phaseTwo.cmdbIndexReadReasons.WithLabelValues(reason).Inc()
 }
 
 // SetCMDBServiceInstanceIndex publishes how many service instances the index

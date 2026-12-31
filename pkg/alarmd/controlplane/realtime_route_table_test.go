@@ -47,8 +47,8 @@ func TestARealtimeItemsChannelIsKeyedByItsResultTableOrElseItsDataLabel(t *testi
 		t.Run(cell.name, func(t *testing.T) {
 			strategy := defaultRealtimeStrategy(1001)
 			strategy.tables = cell.tables
-			input := controlplane.RealtimeInput{Admission: admitted(),
-				Channels: tableChannels([]controlplane.RealtimeItemRef{strategy.ref()}, "system.cpu", "k8s", "")}
+			input := routed(controlplane.RealtimeInput{Admission: admitted(),
+				Channels: tableChannels([]controlplane.RealtimeItemRef{strategy.ref()}, "system.cpu", "k8s", "")})
 			catalog := buildRealtimeCatalog(t, input, realtimeNow, strategy)
 			if cell.wantTable == "" {
 				for _, group := range catalog.QueryGroups {

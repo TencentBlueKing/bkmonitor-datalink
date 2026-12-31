@@ -41,9 +41,16 @@ type SupplementScope struct {
 	// which is each its first read did not hold. Bounded by the read, as a
 	// Slot's own series are.
 	All bool
+	// Unjudged says T judged nothing: its query was not answered, and it was
+	// given up. No absence recorded by T was judged at T, so no group's
+	// keeps a series from being decided there.
+	Unjudged bool
 }
 
 func (scope SupplementScope) Validate() error {
+	if scope.Unjudged && !scope.All {
+		return errors.New("alarmd execution: a round that judged nothing is supplemented for every series")
+	}
 	if scope.All {
 		if len(scope.Series) != 0 {
 			return errors.New("alarmd execution: a supplement of every series names none")
@@ -103,6 +110,13 @@ type SupplementFacts struct {
 	// load they depend on did not answer, the evaluation decided nothing, or
 	// their output or State was refused.
 	Withheld int `json:"withheld"`
+	// Refused is the withheld pairs whose output or State was refused: what
+	// was decided of them did not land. Not an outcome.
+	Refused int `json:"refused,omitempty"`
+	// Unsent is the refused pairs whose events were not written for the
+	// output being away as a whole (SlotExecutionResult.OutputAway): sent
+	// again they may land, as a Slot's own are. Not an outcome.
+	Unsent int `json:"unsent,omitempty"`
 }
 
 // Decided is how many pairs have an outcome; equal to Candidates when every

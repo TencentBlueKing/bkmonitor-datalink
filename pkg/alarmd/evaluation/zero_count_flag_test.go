@@ -242,11 +242,11 @@ func TestTheLastRealPointMovesOnRealPointsAndThroughReadGaps(t *testing.T) {
 		"a zero under a read gap":     {gap, zero, 40, 100},
 		"a real point before the one": {execution.GapLoadResult{}, real, 120, 120},
 	} {
-		if got := lastRealPointAfter(due, test.gaps, view(test.stored), record, test.outcomes, 5); got != test.want {
+		if got := lastRealPointAfter(execution.EvaluationRequest{Gaps: test.gaps}, due, view(test.stored), record, test.outcomes, 5); got != test.want {
 			t.Errorf("%s: last real point %d, want %d", name, got, test.want)
 		}
 	}
-	if got := lastRealPointAfter(due, execution.GapLoadResult{}, view(40), record, real, 6); got != 0 {
+	if got := lastRealPointAfter(execution.EvaluationRequest{}, due, view(40), record, real, 6); got != 0 {
 		t.Errorf("a Level not written to end on no data kept a last real point %d", got)
 	}
 }

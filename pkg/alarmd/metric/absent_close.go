@@ -21,7 +21,7 @@ import (
 type absentCloseCollector struct {
 	mu         sync.Mutex
 	outcomes   func() map[string]uint64
-	rounds     func() map[string]uint64
+	rounds     func(trigger string) map[string]uint64
 	difference func() map[string]int
 	outcomeIs  *prometheus.Desc
 	roundIs    *prometheus.Desc
@@ -51,15 +51,15 @@ func newAbsentCloseCollector() *absentCloseCollector {
 				"they stay zero. "+
 				"Two paths are counted apart: a strategy with no mark is within_grace until three rounds found it "+
 				"missing (rounds, not time), unconfirmed until two observations did, then close_decided; one the "+
-				"strategy list's writer marked disabled or deleted (departed_strategies) is departed_waiting on its "+
-				"first round under that mark, then departed_close_decided, and is re-checked just before its own close: "+
+				"strategy list's writer marked disabled or deleted (departed_strategies) is departed_close_decided on the "+
+				"round that reads it missing under that mark, and is re-checked just before its own close: "+
 				"departed_reappeared (listed again) or departed_mark_changed (the mark gone or moved) is not closed. "+
 				"marks_unreadable (once a round, the round's read or a re-check's; the implicit path then) and "+
 				"mark_invalid (per mark: not decoded, or naming another tenant) are the marks' reads. The candidates are "+
 				"kept across leader terms under the Control Leader's lease: memory_load_failed (per term: the term starts "+
 				"from nothing), memory_invalid (per kept candidate that did not decode), memory_save_failed (per round), "+
-				"and memory_fenced (the lease is gone; that round sends nothing). In a new term both paths wait for the "+
-				"term's own second round, and a kept candidate is confirmed again under two observations of the term's own. "+
+				"and memory_fenced (the lease is gone; that round sends nothing). In a new term the implicit path waits for "+
+				"the term's own second round, and a kept candidate is confirmed again under two observations of the term's own. "+
 				"Why a whole round "+
 				"decided nothing is "+
 				"absent_strategy_round_total, not a cell here. Every cell exists from the start so a zero is a "+
@@ -69,8 +69,8 @@ func newAbsentCloseCollector() *absentCloseCollector {
 				"that was not good enough to decide on - link_unavailable (the alert link's search could not be "+
 				"read or its control plane is not named), snapshot_unusable (the source was not observed this round), snapshot_empty, "+
 				"snapshot_stale and writer_unstated (the strategy list's writer made no publication_semantics statement "+
-				"about this list: a strategy missing from it is not known to be gone, so nothing is closed). Rounds, not strategies. none is the denominator the outcome family is read against.",
-			[]string{"disposition"}, nil),
+				"about this list: a strategy missing from it is not known to be gone, so nothing is closed). Rounds, not strategies. none is the denominator the outcome family is read against. trigger is what ran the round: timer, the loop's own every five minutes; wake, a round run early because a source round's publication took a strategy out on the writer's word, which decides the marked candidates alone (the fast path) and counts no read of any other - a woken round that read no mark ends none.",
+			[]string{"trigger", "disposition"}, nil),
 		sides: prometheus.NewDesc(prometheus.BuildFQName("", metricSubsystem, "absent_strategy_difference"),
 			"The sizes the last round decided on: found_strategies is the strategies the alert link's search "+
 				"found with an active alert outside the running set, discovery_searches and discovery_tenants the "+
@@ -83,9 +83,11 @@ func newAbsentCloseCollector() *absentCloseCollector {
 	}
 }
 
-// SetAbsentCloseSource binds the collector to the loop's counts. Safe before
+// SetAbsentCloseSource binds the collector to the loop's counts: rounds is
+// how the rounds on each trigger ended (absentalerts.Triggers). Safe before
 // or after registration; a nil recorder is a no-op.
-func (r *Recorder) SetAbsentCloseSource(outcomes func() map[string]uint64, rounds func() map[string]uint64, difference func() map[string]int) {
+func (r *Recorder) SetAbsentCloseSource(outcomes func() map[string]uint64, rounds func(trigger string) map[string]uint64,
+	difference func() map[string]int) {
 	if r == nil || r.phaseTwo.absentClose == nil {
 		return
 	}
@@ -113,9 +115,11 @@ func (c *absentCloseCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, outcome := range absentalerts.Outcomes {
 		ch <- prometheus.MustNewConstMetric(c.outcomeIs, prometheus.CounterValue, float64(counts[outcome]), outcome)
 	}
-	dispositions := rounds()
-	for _, refusal := range absentalerts.Refusals {
-		ch <- prometheus.MustNewConstMetric(c.roundIs, prometheus.CounterValue, float64(dispositions[refusal]), refusal)
+	for _, trigger := range absentalerts.Triggers {
+		dispositions := rounds(trigger)
+		for _, refusal := range absentalerts.Refusals {
+			ch <- prometheus.MustNewConstMetric(c.roundIs, prometheus.CounterValue, float64(dispositions[refusal]), trigger, refusal)
+		}
 	}
 	sizes := difference()
 	for _, side := range differenceSides {

@@ -60,3 +60,19 @@ func TestTheLinesCarryThePointsDropped(t *testing.T) {
 		t.Fatalf("the completion line does not carry the Slot's drops: %s", output.String())
 	}
 }
+
+// The query line says how each query read in parts was read; one of whole
+// queries carries no field.
+func TestTheQueryLineSaysHowAQueryWasReadInParts(t *testing.T) {
+	var output bytes.Buffer
+	renderTo(&output, Observation{Component: ComponentAccess, Stage: StageQueryCompleted, Result: ResultDegraded,
+		QueryParts: []QueryPartsFacts{{Digest: "q", Of: 11, Read: 4, SideBySide: 4, NotRead: "channel ^.*[3]$"}}})
+	if !bytes.Contains(output.Bytes(), []byte(`"query_parts":[{"query":"q","of":11,"read":4,"side_by_side":4,"not_read":"channel ^.*[3]$"}]`)) {
+		t.Fatalf("the line does not say how the query was read: %s", output.String())
+	}
+	output.Reset()
+	renderTo(&output, Observation{Component: ComponentAccess, Stage: StageQueryCompleted, Result: ResultSuccess})
+	if bytes.Contains(output.Bytes(), []byte("query_parts")) {
+		t.Fatalf("a line of whole queries names parts: %s", output.String())
+	}
+}

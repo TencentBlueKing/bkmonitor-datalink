@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 // Package access implements the phase-two Go query execution source. It owns
 // query planning and provider adaptation, but no evaluation or side effects.
 package access
@@ -252,10 +261,17 @@ type Config struct {
 	// compare later reads of the same window with; see package lookback. It
 	// sees the query and hands nothing back into the pipeline. Optional.
 	Lookback *lookback.Engine
+	// History answers a comparison's history read its storage refused for the
+	// samples it would read, from points settled as they were current (017).
+	// Nil leaves every refusal as it is.
+	History HistoryStore
 	// LiveReserve is this runtime's measured post-query tail, which sizes the
 	// deadline its queries run under (execution.LiveReserve); nil runs every
 	// query under the plan's frozen reserve.
 	LiveReserve *execution.LiveReserve
+	// MissedReadPermit grants a read of missed rounds its queries' permits
+	// (ReadMissedRounds); nil asks for none.
+	MissedReadPermit MissedReadPermit
 	// ReadinessJudged says the caller judged the Slot ready itself - a
 	// realtime group's period source, by its watermark - so the source does
 	// not defer it again by the schedule's settling wait or the Slot's read
@@ -324,6 +340,14 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		recoveryStartedAt = arrivedAt
 		if recoveryStartedAt.IsZero() {
 			return execution.QueryExecutionCompletion{}, errors.New("alarmd access: recovery query start time is required")
+		}
+		if request.FollowingRead && !request.AttemptStartedAt.IsZero() {
+			// The attempt's window, not one of this slice's own: with one a
+			// slice, a retry read in slices from a backend slow as a whole
+			// ran for as many windows as it has slices, over every round due
+			// meanwhile. A slice begun past it is asked of no one, and
+			// completes as one out of budget does.
+			recoveryStartedAt = request.AttemptStartedAt
 		}
 	}
 	frozen, err := source.plans.ResolveFrozenPlan(ctx, request.Contract)
@@ -540,7 +564,7 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		attempt := execution.QueryAttempt{Spec: query.Spec, Slot: request.Contract.Slot, Operation: request.Operation,
 			AttemptNo: request.AttemptNo, DeadlineUnixMilli: queryDeadline.UnixMilli(), RecoveryPermit: permit.RecoveryPermit(),
 			BudgetStartUnixMilli: budgetStart, ReadyAtUnixMilli: query.ReadyAtUnixMilli,
-			Strategies: queryStrategies(query), Slice: request.Slice}
+			Strategies: queryStrategies(query), Slice: request.Slice, Primary: queryIndex == firstRead}
 		if err := attempt.Validate(); err != nil {
 			permit.Release()
 			dispatchErr = err
@@ -589,6 +613,9 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 			// clock of the Source's, which the dispatch loop owns.
 			results[index].clock = &execution.PhysicalQueryClock{BudgetMillis: budgetMillis,
 				ElapsedMillis: int64(completion.Stats.QueryMillis), ReadyAtUnixMilli: query.ReadyAtUnixMilli}
+			if parts := completion.RouteFacts.Parts; parts != nil {
+				results[index].clock.Parts = parts.Of
+			}
 			if err != nil {
 				err = fmt.Errorf("alarmd access: execute physical query: %w", err)
 			} else if !trustedProviderCompletion(query.Spec.Digest, completion) {
@@ -605,8 +632,13 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 			}
 			if err == nil {
 				completion = adapter.reconcileCompletion(completion)
+				if index == firstRead && attempt.Slice.IsZero() && source.config.History != nil {
+					if window, whole := currentWindowOf(ctx, attempt.Slot, query, completion); whole {
+						source.config.History.Current(window)
+					}
+				}
 			}
-			results[index].completion = completion
+			results[index].completion, results[index].adapter, results[index].deadlineUnixMilli = completion, adapter, attempt.DeadlineUnixMilli
 			if err != nil {
 				queryFailure.Do(func() {
 					firstQueryErr, firstQueryDeadline = err, attempt.DeadlineUnixMilli
@@ -624,6 +656,9 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	}
 	if dispatchErr != nil {
 		return execution.QueryExecutionCompletion{}, dispatchErr
+	}
+	if err := source.answerFromHistory(queryCtx, request, prepared.Queries, results); err != nil {
+		return execution.QueryExecutionCompletion{}, err
 	}
 	completion := execution.QueryExecutionCompletion{PhysicalQueries: make([]execution.PhysicalQueryCompletion, 0, len(prepared.Queries))}
 	for index, query := range prepared.Queries {
@@ -695,6 +730,11 @@ type physicalQueryResult struct {
 	budgetExhausted bool
 	// clock is what the query had from its send and what it used.
 	clock *execution.PhysicalQueryClock
+	// adapter is what the query's series were handed on through, and
+	// deadlineUnixMilli when it was to be answered by; not set for one that
+	// was not sent.
+	adapter           *seriesAdapter
+	deadlineUnixMilli int64
 }
 
 // queryPermitDeadlineError names a normal-operation permit wait that ended at
@@ -705,7 +745,9 @@ type physicalQueryResult struct {
 type queryPermitDeadlineError struct{ err error }
 
 func (e *queryPermitDeadlineError) Error() string { return e.err.Error() }
+
 func (e *queryPermitDeadlineError) Unwrap() error { return e.err }
+
 func (e *queryPermitDeadlineError) QueryFailure() (string, string) {
 	return observability.QueryFailureCategoryAdmission, "QUERY_PERMIT_DEADLINE"
 }
@@ -718,7 +760,9 @@ func (e *queryPermitDeadlineError) QueryFailure() (string, string) {
 type queryDeadlineError struct{ err error }
 
 func (e *queryDeadlineError) Error() string { return e.err.Error() }
+
 func (e *queryDeadlineError) Unwrap() error { return e.err }
+
 func (e *queryDeadlineError) QueryFailure() (string, string) {
 	return observability.QueryFailureCategoryProviderTransport, contract.ReasonQueryTimeout
 }
@@ -1391,6 +1435,12 @@ func (adapter *seriesAdapter) ConsumeProviderSeries(ctx context.Context, batch e
 		}
 		return nil
 	}
+	return adapter.forward(ctx, batch, bindings, overlays)
+}
+
+// forward hands a series on as bindings, and counts it.
+func (adapter *seriesAdapter) forward(ctx context.Context, batch execution.ProviderSeriesBatch, bindings []execution.NamedInputBinding,
+	overlays map[execution.PlanIdentity]map[string]json.RawMessage) error {
 	if err := adapter.consumer.ConsumeSeries(ctx, execution.SeriesExecutionBatch{PhysicalQuery: batch.PhysicalQuery,
 		QueryRevision: adapter.query.Spec.PlanFacts.QueryRevision, CompletionRef: batch.CompletionRef,
 		Dataset: batch.Dataset, Inputs: bindings, Delivery: batch.Delivery, HostOverlays: overlays}); err != nil {
@@ -1784,6 +1834,34 @@ func (consumer *serializedQueryConsumer) ReleaseRetainedBytes(bytes uint64) {
 	consumer.mu.Lock()
 	defer consumer.mu.Unlock()
 	reserver.ReleaseRetainedBytes(bytes)
+}
+
+// SettledBytes, TakeSettled and GiveSettled pass through to the wrapped
+// consumer, the two that move what it holds under the mutex its series are
+// delivered under (execution.SettledSeriesConsumer).
+func (consumer *serializedQueryConsumer) SettledBytes(batch execution.SeriesExecutionBatch) uint64 {
+	if of, ok := consumer.QueryExecutionConsumer.(execution.SettledSeriesConsumer); ok {
+		return of.SettledBytes(batch)
+	}
+	return 0
+}
+
+func (consumer *serializedQueryConsumer) TakeSettled(bytes uint64) bool {
+	of, ok := consumer.QueryExecutionConsumer.(execution.SettledSeriesConsumer)
+	if !ok {
+		return true
+	}
+	consumer.mu.Lock()
+	defer consumer.mu.Unlock()
+	return of.TakeSettled(bytes)
+}
+
+func (consumer *serializedQueryConsumer) GiveSettled(bytes uint64) {
+	if of, ok := consumer.QueryExecutionConsumer.(execution.SettledSeriesConsumer); ok {
+		consumer.mu.Lock()
+		defer consumer.mu.Unlock()
+		of.GiveSettled(bytes)
+	}
 }
 
 // ReserveRetainedBytes and ReleaseRetainedBytes reserve, through the

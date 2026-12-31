@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -302,6 +303,14 @@ func decodeLayer(values map[Field]json.RawMessage) (Layer, error) {
 				return Layer{}, fmt.Errorf("alarmd platformsettings: field %s: %w", field, err)
 			}
 			layer.IsAccessBKData = &value
+		case FieldDefaultLanguage:
+			value, stated, err := decodeLanguage(raw)
+			if err != nil {
+				return Layer{}, fmt.Errorf("alarmd platformsettings: field %s: %w", field, err)
+			}
+			if stated {
+				layer.DefaultLanguage = &value
+			}
 		default:
 			value, err := decodeStringList(raw)
 			if err != nil {
@@ -335,6 +344,8 @@ func CheckFieldValue(field Field, raw json.RawMessage) error {
 		_, _, err = decodeHorizon(raw)
 	case FieldIsAccessBKData:
 		_, err = decodeBool(raw)
+	case FieldDefaultLanguage:
+		_, _, err = decodeLanguage(raw)
 	default:
 		_, err = decodeStringList(raw)
 	}
@@ -342,6 +353,25 @@ func CheckFieldValue(field Field, raw json.RawMessage) error {
 }
 
 var jsonNull = []byte("null")
+
+// decodeLanguage reads the language by presence: a JSON null or an empty
+// string states none, any other string states the language it names, which
+// resolving reads as English or Chinese (i18n.Normalize); anything but a
+// string is refused, as every field of another type is.
+func decodeLanguage(raw json.RawMessage) (string, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, jsonNull) {
+		return "", false, nil
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false, fmt.Errorf("not a string: %s", shorten(trimmed))
+	}
+	if strings.TrimSpace(value) == "" {
+		return "", false, nil
+	}
+	return value, true, nil
+}
 
 // decodeHorizon reads the horizon by presence: a JSON null states nothing
 // (no override), and anything else must be a positive whole number of

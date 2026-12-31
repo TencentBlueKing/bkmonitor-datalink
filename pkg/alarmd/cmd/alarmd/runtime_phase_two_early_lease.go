@@ -42,14 +42,14 @@ func (runtime *productionPhaseTwoQueryGroup) earlyLeaseAuthority() (execution.Le
 // replica draining, and a handover's drain waits for it. A runtime holding
 // no lease refuses it, nothing counted.
 func (bundle *phaseTwoWorkerBundle) EnterLease(queryGroup execution.QueryGroupIdentity) (execution.LeaseAuthority, func(), bool) {
-	lifecycle, owned := bundle.enterOwnedWork(queryGroup)
+	lifecycle, owned := bundle.enterOwnedWork(queryGroup, workEarlyWrite)
 	if !owned {
 		return nil, nil, false
 	}
 	// Once however often called: a second exit would take the count below
 	// zero, and a handover would wait on work gone or release under work in
 	// flight.
-	done := sync.OnceFunc(func() { bundle.exitOwnedWork(lifecycle) })
+	done := sync.OnceFunc(func() { bundle.exitOwnedWork(lifecycle, workEarlyWrite) })
 	holder, holds := lifecycle.runner.(earlyLeaseHolder)
 	if !holds {
 		done()

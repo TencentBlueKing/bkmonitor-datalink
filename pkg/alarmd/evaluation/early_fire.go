@@ -46,7 +46,10 @@ const (
 const EarlyOpenPeriodsMax = 2
 
 // EarlyJudgement is how a point was judged early, and for EarlyAbnormal the
-// evaluation every way gave, whose events are the ones to write.
+// evaluation whose events are the ones to write: that of the open periods
+// closing without crossing, so an event counts the anomalies known by then,
+// and begins at the first of them. How the open periods do close is told by
+// the event the period's Slot writes, which may count more.
 type EarlyJudgement struct {
 	Result string
 	Plan   execution.PlanEvaluationResult
@@ -116,8 +119,10 @@ func (e *Evaluator) JudgeEarly(ctx context.Context, request execution.Evaluation
 
 // earlyClosings is how an open period may close, at every Level alike: each
 // Level's result turns on its own position alone, so the three taken for all
-// Levels at once are every result a Level may come to.
-var earlyClosings = [...]execution.LevelFactResult{execution.LevelFactAnomalous, execution.LevelFactNormal, execution.LevelFactUnavailable}
+// Levels at once are every result a Level may come to. Not crossing is first:
+// the combination judged first is the one whose events are written
+// (EarlyJudgement).
+var earlyClosings = [...]execution.LevelFactResult{execution.LevelFactNormal, execution.LevelFactAnomalous, execution.LevelFactUnavailable}
 
 // combinations is how many ways periods open periods may close together.
 func combinations(periods int) int {

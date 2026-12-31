@@ -176,6 +176,7 @@ func ProductWords() Words {
 			string(observability.CoverageRejectShortFreshOverFresh):    "新序列的短窗多于新序列的窗",
 			string(observability.CoverageRejectUnusableOverLevels):     "用不了记录的级别多于窗口数",
 			string(observability.CoverageRejectUnusableReasonUnpaired): "用不了记录的计数与原因不配对",
+			string(observability.CoverageRejectUnreadInputsMismatch):   "没读到的输入多于用不了的记录，或与原因不配对",
 			string(observability.CoverageRejectEmptyWithValidPoints):   "有空窗却报了有效点",
 			string(observability.CoverageRejectWindowsOverShort):       "点名的窗多于短窗数",
 			string(observability.CoverageRejectWindowsOverBound):       "点名的窗超过上限",

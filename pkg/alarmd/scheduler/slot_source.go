@@ -438,8 +438,7 @@ func (source *ProductionSlotSource) PeekNextSlot(ctx context.Context) (execution
 // the catalog seals from them - what a realtime group is held by ahead of its next Slot, and an early point judged by
 // ahead of its own (016 B5, B6). Nothing is written: SlotReadHold would write the hold as in force from at, and the
 // Slots before it could no longer be written. A Slot its schedule does not hold has none. A Slot already begun and
-// left unfinished is frozen again with the hold it began under (readHoldMillis), which a peek does not read: the Slot
-// is past being peeked for, its period closing.
+// left unfinished is peeked with the hold it began under (begunReadHoldMillis), as its Runner freezes it again.
 func (source *ProductionSlotSource) PeekSlotContract(ctx context.Context, at execution.EvaluationTime) (execution.FrozenExecutionContractRef, error) {
 	if source == nil || at <= 0 {
 		return execution.FrozenExecutionContractRef{}, errors.New("alarmd scheduler: a peek is of one Slot of its Query Group")
@@ -455,9 +454,11 @@ func (source *ProductionSlotSource) PeekSlotContract(ctx context.Context, at exe
 	if len(duePlans) == 0 {
 		return execution.FrozenExecutionContractRef{}, ErrProgressOffSchedule
 	}
-	hold, err := source.peekSlotReadHoldMillis(schedule, at)
-	if err != nil {
-		return execution.FrozenExecutionContractRef{}, err
+	hold, begun, unread := source.begunReadHoldMillis(ctx, at)
+	if !begun {
+		if hold, err = source.peekSlotReadHoldMillis(schedule, at); err != nil {
+			return execution.FrozenExecutionContractRef{}, errors.Join(err, unread)
+		}
 	}
 	if hold < 0 || hold > execution.MaxReadHoldMillis {
 		return execution.FrozenExecutionContractRef{}, ErrSlotContractDrift
@@ -484,6 +485,26 @@ func (source *ProductionSlotSource) PeekSlotContract(ctx context.Context, at exe
 		return execution.FrozenExecutionContractRef{}, ErrSlotContractDrift
 	}
 	return fact.Contract, nil
+}
+
+// begunReadHoldMillis is the read hold the Slot at at began under, where the Query Group's Progress holds it begun and
+// unfinished: the one its Runner freezes it with again (slotReadHoldMillis), asking the read holds nothing. The read
+// holds of a process that took the group over in the middle of the Slot may not know the group until its next one, or
+// be at another hold by then: a realtime group waiting on their answer would be held only once the Slot had ended
+// unread. A Progress that cannot be read says so, and the Slot is taken as not begun.
+func (source *ProductionSlotSource) begunReadHoldMillis(ctx context.Context, at execution.EvaluationTime) (int64, bool, error) {
+	identity := execution.ProgressIdentity{QueryGroup: source.queryGroup}
+	load, err := source.progress.LoadProgress(ctx, identity)
+	if err == nil {
+		err = load.Validate(identity)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if load.Progress == nil || load.Progress.UnfinishedSlot == nil || load.Progress.UnfinishedSlot.Contract.Slot.EvaluationTime != at {
+		return 0, false, nil
+	}
+	return load.Progress.UnfinishedSlot.Contract.ReadHoldMillis, true, nil
 }
 
 // WithTakeoverClock lets the source tell a Slot due before this process took
@@ -679,6 +700,7 @@ func (source *ProductionSlotSource) Next(
 	}
 	var schedule execution.FrozenQueryGroupSchedule
 	var nextSlot execution.EvaluationTime
+	var missed *execution.MissedRounds
 	if load.Status == execution.ProgressMissing {
 		schedule, err = source.catalog.ReadInitialFrozenSchedule(ctx, source.queryGroup)
 		if err == nil {
@@ -732,9 +754,10 @@ func (source *ProductionSlotSource) Next(
 				// What the store now holds: the Slot below is frozen against the
 				// cursor the skip set, and nothing of the discarded one is
 				// carried into its read hold or its range.
-				load.Progress = &resumed
+				load.Progress, navigated = &resumed, resumed
 			}
 		}
+		missed = navigated.Missed
 	}
 	if err != nil {
 		return FrozenSlot{}, false, SlotDueFacts{}, err
@@ -887,6 +910,8 @@ func (source *ProductionSlotSource) Next(
 		ExpectedNextSlot: nextSlot,
 		Recovery:         recovery,
 		FollowingSlot:    followingSlot(schedule, nextSlot),
+		Missed:           missed,
+		TriggerWindow:    longestTriggerWindow(fact.DuePlans),
 	}
 	if queryCooldownHeld(ctx) && at.UnixMilli() < recoveryUntil {
 		// While the pool holds the Query Group and before the Slot's recovery
@@ -1001,10 +1026,7 @@ func shortPeriodCohort(schedule execution.FrozenQueryGroupSchedule, slot executi
 // effect, and the Query Group would never catch up. Replays run under the
 // lease alone, as they always have.
 func declaredContentScope(segment execution.ScheduleSegmentFact) string {
-	if segment.End != nil {
-		return ""
-	}
-	return string(segment.ObjectDigest)
+	return segment.DeclaredContentScope()
 }
 
 // projectionContentScope is declaredContentScope for a Slot rebuilt from
@@ -2190,12 +2212,14 @@ func (source *ProductionSlotSource) repairedLanding(
 }
 
 // skippedProgress is what the store wrote for an applied skip: a skip keeps
-// both facts about records and drops every continuity anchor.
+// both facts about records and how the last missed rounds ended, and drops
+// every continuity anchor and the missed rounds.
 func skippedProgress(progress execution.ScheduleProgress, request execution.ProgressSkipPrunedRequest) execution.ScheduleProgress {
 	return execution.ScheduleProgress{
 		Identity: request.Identity, NextSlot: request.ResumeAt, LastCompletionKind: execution.CompletionGapSkipped,
 		CurrentOrRecentGap: request.SkipGap(),
 		LastDataSlot:       progress.LastDataSlot, EmptyRunSinceSlot: progress.EmptyRunSinceSlot,
+		LastReask: progress.LastReask,
 	}
 }
 
@@ -2226,6 +2250,9 @@ func (source *ProductionSlotSource) observeCursorAdvance(
 		observed.ReasonCode = observability.ReasonInternalUnknown
 	case result.Status == execution.ProgressCommitted:
 		facts.Status = observability.CursorAdvanceApplied
+		if result.Missed != nil {
+			facts.MissedRounds = result.Missed.Rounds
+		}
 		observed.Result, observed.ReasonCode = observability.ResultSuccess, observability.ReasonNone
 	case result.Status == execution.ProgressConflict:
 		facts.Status = observability.CursorAdvanceConflict

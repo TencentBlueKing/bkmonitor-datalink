@@ -220,6 +220,19 @@ func TestValidateRejectsInvalidRedisAndRuntimeBudgets(t *testing.T) {
 			empty := "  "
 			cfg.PlatformCache.DynamicGroupKeyPrefix = &empty
 		},
+		// The space route and its key are one rendering: either alone, or the
+		// key rendered empty, is a rendering that went wrong.
+		"space route without its key": func(cfg *Config) {
+			cfg.PlatformCache.SpaceRoute = &RedisConnectionConfig{Address: "127.0.0.1:6379"}
+		},
+		"space route key without the route": func(cfg *Config) {
+			key := "bkmonitorv3:spaces:space_to_result_table"
+			cfg.PlatformCache.SpaceRouteKey = &key
+		},
+		"rendered but empty space route key": func(cfg *Config) {
+			empty := " "
+			cfg.PlatformCache.SpaceRoute, cfg.PlatformCache.SpaceRouteKey = &RedisConnectionConfig{Address: "127.0.0.1:6379"}, &empty
+		},
 	}
 
 	for name, mutate := range tests {
@@ -247,6 +260,25 @@ func TestTheDynamicGroupKeyPrefixIsAbsentOrSpelledAsTheWriterSpellsIt(t *testing
 	}
 	if prefix, rendered := cfg.DynamicGroupKeyPrefix(); !rendered || prefix != "cw_prefix:" {
 		t.Fatalf("rendered prefix = %q rendered=%v, want the writer's spelling untouched", prefix, rendered)
+	}
+}
+
+// Absent means the deployment renders no space route and nothing is read;
+// present names the connection and the hash's key as the writer spells it.
+func TestTheSpaceRouteIsAbsentOrRenderedWithItsKey(t *testing.T) {
+	cfg := validGoAccessConfigObject()
+	if _, key, rendered := cfg.SpaceRouteRedis(); rendered || key != "" {
+		t.Fatalf("absent space route = %q rendered=%v", key, rendered)
+	}
+	key := "bkmonitorv3:spaces:space_to_result_table"
+	route := cfg.Redis.Connection()
+	route.Address, route.DB = "127.0.0.1:6380", 3
+	cfg.PlatformCache.SpaceRoute, cfg.PlatformCache.SpaceRouteKey = &route, &key
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if route, got, rendered := cfg.SpaceRouteRedis(); !rendered || got != key || route.Address != "127.0.0.1:6380" || route.DB != 3 {
+		t.Fatalf("rendered space route = %+v %q rendered=%v, want the rendered connection and key", route, got, rendered)
 	}
 }
 

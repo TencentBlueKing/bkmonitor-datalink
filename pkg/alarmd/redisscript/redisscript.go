@@ -42,7 +42,7 @@ const (
 	// MaxScripts bounds the table, and so every metric labelled by a script.
 	// A constant rather than the table's size, which depends on the packages
 	// a binary happens to link.
-	MaxScripts = 64
+	MaxScripts = 65
 )
 
 var validName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)

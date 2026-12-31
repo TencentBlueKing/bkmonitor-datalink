@@ -159,6 +159,19 @@ func (live *LiveReserve) GroupTail(queryGroup QueryGroupIdentity) time.Duration 
 	return 0
 }
 
+// PostQueryTail is how long queryGroup's rounds take after their query: its
+// own longest recent tail, the runtime's pooled one for a group with none,
+// zero before either was measured.
+func (live *LiveReserve) PostQueryTail(queryGroup QueryGroupIdentity) time.Duration {
+	if live == nil {
+		return 0
+	}
+	if own := live.GroupTail(queryGroup); own > 0 {
+		return own
+	}
+	return live.Reserve()
+}
+
 // reserveFor is the reserve queryGroup's queries run under: the longer of the
 // pooled tail and the group's own longest recent one; zero - the frozen
 // reserve - until the pooled tail is published, so a group never leaves the

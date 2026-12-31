@@ -213,7 +213,7 @@ func (ledger *sliceLedger) through(number int) (map[execution.PlanIdentity]int, 
 		}
 		bindings = append(bindings, entry.streamed...)
 		for _, binding := range entry.completion {
-			if position == 0 || binding.Completeness != execution.CompletenessFull {
+			if position == 0 || binding.ShortOfWhole() {
 				bindings = append(bindings, binding)
 			}
 		}

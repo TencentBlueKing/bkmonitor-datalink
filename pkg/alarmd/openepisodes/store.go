@@ -73,6 +73,17 @@ const scanCount = 1000
 // fingerprint spells it (fingerprints are hex).
 const SinceField = "_since"
 
+// BackfilledField is the unix second the record was backfilled from the link
+// (Gate): from then on it holds the alerts open before its start too, as the
+// link listed them, and a round's stale closes take an empty record for a
+// strategy with no alert open (016 B16 section 7). A build that does not know
+// the field reads it as one unreadable entry, which only widens a dry run's
+// margin.
+const BackfilledField = "_backfilled"
+
+// claimSuffix names a strategy's backfill claim, beside its record.
+const claimSuffix = ":backfill"
+
 // Key names one strategy's record.
 type Key struct {
 	TenantID   string
@@ -106,6 +117,9 @@ type Record struct {
 	Entries   []Entry
 	// Since is the hash's start (SinceField); zero when it has none.
 	Since time.Time
+	// Backfilled is when the record was backfilled from the link
+	// (BackfilledField); zero when it was not.
+	Backfilled time.Time
 }
 
 // Store is the record in the runtime Redis.
@@ -250,9 +264,13 @@ func (store *Store) Load(ctx context.Context, key Key) (Record, error) {
 			return Record{}, err
 		}
 		for i := 0; i+1 < len(fields); i += 2 {
-			if fields[i] == SinceField {
+			if fields[i] == SinceField || fields[i] == BackfilledField {
 				if at, err := strconv.ParseInt(fields[i+1], 10, 64); err == nil && at > 0 {
-					record.Since = time.Unix(at, 0)
+					if fields[i] == SinceField {
+						record.Since = time.Unix(at, 0)
+					} else {
+						record.Backfilled = time.Unix(at, 0)
+					}
 				}
 				record.Exists = true
 				continue
@@ -302,4 +320,59 @@ func (store *Store) Prune(ctx context.Context, key Key, fingerprints []string) e
 		}
 	}
 	return nil
+}
+
+// Begin starts a strategy's record if it has none - its start now, as an
+// envelope's first write starts it (Apply) - and reads its start back: the
+// record holds every episode opened from then on.
+func (store *Store) Begin(ctx context.Context, key Key, now time.Time) (time.Time, error) {
+	pipe := store.client.Pipeline()
+	pipe.HSetNX(ctx, store.key(key), SinceField, strconv.FormatInt(now.Unix(), 10))
+	since := pipe.HGet(ctx, store.key(key), SinceField)
+	pipe.Expire(ctx, store.key(key), TTL)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return time.Time{}, err
+	}
+	at, err := strconv.ParseInt(since.Val(), 10, 64)
+	if err != nil || at <= 0 {
+		return time.Time{}, errors.New("alarmd openepisodes: the record's start does not read")
+	}
+	return time.Unix(at, 0), nil
+}
+
+// Claim takes a strategy's backfill for one process for life, set if absent:
+// false when another holds it.
+func (store *Store) Claim(ctx context.Context, key Key, owner string, life time.Duration) (bool, error) {
+	return store.client.SetNX(ctx, store.key(key)+claimSuffix, owner, life).Result()
+}
+
+// Backfill writes the alerts the link listed open into a strategy's record,
+// each only where the record has none of its own, and marks it backfilled at
+// at.
+func (store *Store) Backfill(ctx context.Context, key Key, entries []Entry, at time.Time) error {
+	pipe := store.client.Pipeline()
+	for _, entry := range entries {
+		value, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		pipe.HSetNX(ctx, store.key(key), entry.Fingerprint, value)
+	}
+	pipe.HSet(ctx, store.key(key), BackfilledField, strconv.FormatInt(at.Unix(), 10))
+	pipe.Expire(ctx, store.key(key), TTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Refresh sets a strategy's record's life again.
+func (store *Store) Refresh(ctx context.Context, key Key) error {
+	return store.client.Expire(ctx, store.key(key), TTL).Err()
+}
+
+// Forget removes episodes of a strategy the consumer's set judged not open.
+func (store *Store) Forget(ctx context.Context, key Key, fingerprints []string) error {
+	if len(fingerprints) == 0 {
+		return nil
+	}
+	return store.client.HDel(ctx, store.key(key), fingerprints...).Err()
 }

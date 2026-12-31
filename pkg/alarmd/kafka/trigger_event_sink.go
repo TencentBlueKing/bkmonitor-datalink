@@ -101,9 +101,14 @@ func (sink *TriggerEventSink) ConfigureLegacyOutput(converter LegacyEventConvert
 // kind is what the failure was (OutputFailureKind): the broker's answer read
 // by brokerFailureKind for a send, and nothing for a conversion, whose
 // wrapped error says its own (a snapshot store's) or is the caller's context.
+//
+// unwritten is how many of the batch's messages failed, zero when that is not
+// known: the brokers acknowledged the others, on partitions of their own. The
+// batch is retried whole all the same.
 type triggerEventDependencyError struct {
-	err  error
-	kind string
+	err       error
+	kind      string
+	unwritten int
 }
 
 // OutputRejectedError is a decision this process will not write, decided
@@ -121,6 +126,9 @@ type OutputRejectedError struct {
 	StrategyID string
 	BusinessID string
 	Format     string
+	// brokerTooOld is a refusal the brokers' version makes, the same for
+	// every standard raw event.
+	brokerTooOld bool
 }
 
 func (err *OutputRejectedError) Error() string {
@@ -162,14 +170,21 @@ func (err *OutputRejectedError) OutputRejectionDetail() string {
 type OutputDeferredError struct {
 	Remaining time.Duration
 	Needed    time.Duration
+	// Short is what left the lease short, nil when it is not known. Said and
+	// not unwrapped (execution.LeaseShortError).
+	Short *execution.LeaseShortError
 }
 
 func (err *OutputDeferredError) Error() string {
 	if err == nil {
 		return "kafka trigger event sink: output deferred"
 	}
-	return fmt.Sprintf("kafka trigger event sink: %s: the lease has %s left and one batch needs %s to land",
+	text := fmt.Sprintf("kafka trigger event sink: %s: the lease has %s left and one batch needs %s to land",
 		contract.ReasonOutputLeaseExpiring, err.Remaining.Round(time.Millisecond), err.Needed)
+	if err.Short != nil {
+		text += ": " + err.Short.Error()
+	}
+	return text
 }
 
 // OutputDeferralReason is how a caller tells a deferral from every other
@@ -190,18 +205,11 @@ func admitAgainstLease(ctx context.Context, now func() time.Time) error {
 	if !ok {
 		return nil
 	}
-	needed := OutputAdmissionMargin + OutputBatchBound
-	remaining := authority.Deadline().Sub(now())
-	if remaining < needed {
-		// A lease held under a session is moved on by a confirmation: one
-		// asked for here, once, before the batch is deferred. A refused
-		// confirmation stops the lease, and the batch defers as it would.
-		if confirmer, ok := authority.(execution.LeaseConfirmer); ok && confirmer.Confirm(ctx, now()) == nil {
-			remaining = authority.Deadline().Sub(now())
-		}
-	}
-	if remaining < needed {
-		return &OutputDeferredError{Remaining: remaining, Needed: needed}
+	// A lease held under a session is moved on by a confirmation: HoldLease
+	// asks for one, once, before the batch is deferred. A refused confirmation
+	// stops the lease, and the batch defers as it would.
+	if short := execution.HoldLease(ctx, authority, now, OutputAdmissionMargin+OutputBatchBound); short != nil {
+		return &OutputDeferredError{Remaining: short.Remaining, Needed: short.Needed, Short: short}
 	}
 	return nil
 }
@@ -285,6 +293,13 @@ func (err *triggerEventDependencyError) Unwrap() error {
 
 func (err *triggerEventDependencyError) RetryableOutputDependency() {}
 
+func (err *triggerEventDependencyError) OutputEventsUnwritten() int {
+	if err == nil {
+		return 0
+	}
+	return err.unwritten
+}
+
 func (err *triggerEventDependencyError) OutputFailureKind() string {
 	if err == nil {
 		return ""
@@ -294,6 +309,9 @@ func (err *triggerEventDependencyError) OutputFailureKind() string {
 
 // OutputFailureKind: refused before sending, or for good by the producer.
 func (err *OutputRejectedError) OutputFailureKind() string {
+	if err != nil && err.brokerTooOld {
+		return observability.OutputFailureBrokerTooOld
+	}
 	return observability.OutputFailureClientRejected
 }
 
@@ -333,7 +351,7 @@ func (opener *TriggerEventSinkOpener) Open() (*TriggerEventSink, error) {
 	}
 	config := *opener.config
 	config.Version = negotiation.Version()
-	client, err := sarama.NewClient(opener.coordinates.Brokers, &config)
+	client, err := NewClient(opener.coordinates.Brokers, &config)
 	if err != nil {
 		return nil, fmt.Errorf("kafka trigger event sink: open client: %w", err)
 	}
@@ -445,9 +463,11 @@ func (sink *TriggerEventSink) WriteBatch(ctx context.Context, events []contract.
 				// the Python-compatible output on the same sink is not
 				// affected, it carries no header. It is the deployment's,
 				// the same for every event, so it refuses the batch whole.
-				return outputRejected(contract.ReasonOutputClientRejected,
+				rejected := outputRejected(contract.ReasonOutputClientRejected,
 					"the standard RawEvent carries the tenant in a record header and the brokers accept no Produce version that carries headers: "+sink.protocol.String(),
 					format, &events[index])
+				rejected.brokerTooOld = true
+				return rejected
 			}
 			converted, convertErr := sink.standardConverter.Convert(&events[index])
 			if convertErr != nil {
@@ -631,7 +651,14 @@ func (sink *TriggerEventSink) WriteBatch(ctx context.Context, events []contract.
 			// is the client's own sentence.
 			return outputRejected(contract.ReasonOutputClientRejected, detail, string(contract.ResolveOutputWireFormat(events[0].WireFormat, eventRevision(events[0]))), &events[0])
 		}
-		return &triggerEventDependencyError{err: publishErr, kind: brokerFailureKind(err)}
+		// Each message is of one event; the client lists those of a batch that
+		// failed, and one sent by itself fails by itself.
+		unwritten := len(messages)
+		var failed sarama.ProducerErrors
+		if errors.As(err, &failed) {
+			unwritten = len(failed)
+		}
+		return &triggerEventDependencyError{err: publishErr, kind: brokerFailureKind(err), unwritten: unwritten}
 	}
 	return partial.err()
 }

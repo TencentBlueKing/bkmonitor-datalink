@@ -285,7 +285,8 @@ func segmentChunkResult(cmd redis.Cmder) (string, int) {
 // already gone - a key gone is not made again, it reads MISSING_WARMING -
 // and how long it ran by the server's clock, in microseconds, which is what
 // the 2.5 ms budget is held to (a pipelined round trip says nothing of one
-// script). PEXPIRE is idempotent: a segment sent again renews again.
+// script). A server that holds its clock still while a script runs - Redis
+// 7.2.5 does, 5.0.9 does not - answers 0: the run was not measured. PEXPIRE is idempotent: a segment sent again renews again.
 //
 // ARGV[1] fenced ('1'/'0'); ARGV[2] the TTL in milliseconds. Fenced, KEYS[1..2]
 // are the assignment and ownership hashes and ARGV[3..7] the fence's. Then the
@@ -325,7 +326,8 @@ type segmentRenewChunk struct {
 }
 
 // segmentRenewOutcome is how one renewal script came back: its result, the
-// keys it found gone and how long it ran.
+// keys it found gone and how long it ran, zero when the server's clock did
+// not move for it.
 type segmentRenewOutcome struct {
 	result  string
 	missing int

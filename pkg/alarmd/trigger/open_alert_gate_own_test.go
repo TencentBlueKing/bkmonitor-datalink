@@ -30,7 +30,8 @@ type ownGateSeries struct {
 
 func newOwnGateSeries(t *testing.T) *ownGateSeries {
 	series := &ownGateSeries{t: t, now: time.Unix(1_800_000_000, 0), source: 300}
-	series.own = activecopy.NewOwn(func() time.Time { return series.now })
+	// No Slot loads or keeps the record here: it is asked of its memory alone.
+	series.own = activecopy.NewOwn(nil, func() time.Time { return series.now })
 	return series
 }
 

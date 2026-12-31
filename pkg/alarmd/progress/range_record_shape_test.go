@@ -272,6 +272,9 @@ func TestARangeRecordCarriesOnlyFieldsThePreviousSnapshotDecodes(t *testing.T) {
 	if progress.UnfinishedRange == nil || progress.LastCompletion == nil || progress.LastCompletion.Empty == nil {
 		t.Fatal("the filled record has no range or no last completion to carry")
 	}
+	if progress.Missed == nil || progress.LastReask == nil {
+		t.Fatal("the filled record has no missed rounds to leave out")
+	}
 	raw, err := encodeValidated(progress)
 	if err != nil {
 		t.Fatal(err)

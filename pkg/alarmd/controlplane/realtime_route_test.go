@@ -114,7 +114,7 @@ var realtimeNow = time.Unix(1700000300, 0).UTC()
 // metric and its conditions. It carries no note.
 func TestAnAppliedRealtimeItemIsReadInProcess(t *testing.T) {
 	strategy := defaultRealtimeStrategy(1001)
-	catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+	catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 		realtimeNow, strategy)
 	if len(catalog.QueryGroups) != 1 || len(catalog.QueryGroups[0].Plans) != 1 {
 		t.Fatalf("query groups %d, dispositions %#v", len(catalog.QueryGroups), catalog.Dispositions)
@@ -156,7 +156,7 @@ func TestARealtimeItemNotReadInProcessIsPolledWithWhy(t *testing.T) {
 	}{
 		{controlplane.ReasonRealtimeChannelAbsent, nil,
 			func(realtimeStrategy) controlplane.RealtimeInput {
-				return controlplane.RealtimeInput{Admission: admitted()}
+				return routed(controlplane.RealtimeInput{Admission: admitted()})
 			}, realtimeNow},
 		{controlplane.ReasonRealtimeConditionUnsupported, func(s *realtimeStrategy) {
 			s.conditions = `[{"key":"ip","method":"req","value":["127.*"]}]`
@@ -173,8 +173,8 @@ func TestARealtimeItemNotReadInProcessIsPolledWithWhy(t *testing.T) {
 			s.algorithm = `{"level":1,"type":"SimpleRingRatio","config":{"floor":50,"ceil":null}}`
 		}, nil, realtimeNow},
 		{controlplane.ReasonRealtimeInputHeld, nil, func(s realtimeStrategy) controlplane.RealtimeInput {
-			return controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2"}},
-				Channels: applied(s)}
+			return routed(controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2"}},
+				Channels: applied(s)})
 		}, realtimeNow},
 		{controlplane.ReasonRealtimeRuleRefused, nil, func(s realtimeStrategy) controlplane.RealtimeInput {
 			channels := appliedChannel()
@@ -182,13 +182,13 @@ func TestARealtimeItemNotReadInProcessIsPolledWithWhy(t *testing.T) {
 				channel.RefusedItems = []controlplane.RealtimeRefusedItem{{RealtimeItemRef: s.ref(), Reason: "metrics_over_limit"}}
 				channels[key] = channel
 			}
-			return controlplane.RealtimeInput{Admission: admitted(), Channels: channels}
+			return routed(controlplane.RealtimeInput{Admission: admitted(), Channels: channels})
 		}, realtimeNow},
 		{controlplane.ReasonRealtimeChannelPending, nil, func(realtimeStrategy) controlplane.RealtimeInput {
-			return controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()}
+			return routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()})
 		}, time.Unix(1700000000, 0).Add(controlplane.RealtimeChannelMissingAfter - time.Second).UTC()},
 		{controlplane.ReasonRealtimeChannelMissing, nil, func(realtimeStrategy) controlplane.RealtimeInput {
-			return controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()}
+			return routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()})
 		}, time.Unix(1700000000, 0).Add(controlplane.RealtimeChannelMissingAfter).UTC()},
 	} {
 		t.Run(cell.reason, func(t *testing.T) {
@@ -196,7 +196,7 @@ func TestARealtimeItemNotReadInProcessIsPolledWithWhy(t *testing.T) {
 			if cell.change != nil {
 				cell.change(&strategy)
 			}
-			input := controlplane.RealtimeInput{Admission: admitted(), Channels: applied(strategy)}
+			input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: applied(strategy)})
 			if cell.input != nil {
 				input = cell.input(strategy)
 			}
@@ -244,12 +244,12 @@ func TestARealtimeItemNotReadInProcessIsPolledWithWhy(t *testing.T) {
 // others': their Plans keep their revisions and the group its input.
 func TestATablesRealtimeItemsAreOneGroupAndOneItemsSwitchLeavesTheOthers(t *testing.T) {
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
-	both := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref())},
+	both := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref())}),
 		realtimeNow, first, second)
 	if len(both.QueryGroups) != 1 || len(both.QueryGroups[0].Plans) != 2 {
 		t.Fatalf("groups %d, want one of two Plans: %#v", len(both.QueryGroups), both.Dispositions)
 	}
-	one := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref())},
+	one := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref())}),
 		realtimeNow, first, second)
 	var realtimeGroup *controlplane.QueryGroup
 	for index := range one.QueryGroups {
@@ -287,7 +287,7 @@ func TestAnItemThatIsNotRealtimeCarriesNoRealtimeNote(t *testing.T) {
 // period (REQUIRES_FULL, no proof).
 func TestARealtimePlansThresholdLevelsProveAbnormalFromAPartialPeriod(t *testing.T) {
 	strategy := defaultRealtimeStrategy(1001)
-	realtime := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+	realtime := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 		realtimeNow, strategy)
 	group := realtime.QueryGroups[0]
 	capabilities := controlplane.LevelPartialCapabilitiesForTest(group.Plans[0], compileEveryLevel(t, group))
@@ -300,7 +300,7 @@ func TestARealtimePlansThresholdLevelsProveAbnormalFromAPartialPeriod(t *testing
 			t.Fatalf("level %d: %+v, want PROVABLE_ABNORMAL_ONLY with the realtime proof", capability.LevelID, capability)
 		}
 	}
-	polled := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted()}, realtimeNow, strategy)
+	polled := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted()}), realtimeNow, strategy)
 	group = polled.QueryGroups[0]
 	for _, capability := range controlplane.LevelPartialCapabilitiesForTest(group.Plans[0], compileEveryLevel(t, group)) {
 		if capability.Policy != execution.PartialRequiresFull || capability.Proof != nil {
@@ -313,7 +313,7 @@ func TestARealtimePlansThresholdLevelsProveAbnormalFromAPartialPeriod(t *testing
 // polled with none: what the realtime Plan's physical query is its own by.
 func TestARealtimePlanIsFrozenWithTheItemItJudges(t *testing.T) {
 	strategy := defaultRealtimeStrategy(1001)
-	realtime := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+	realtime := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 		realtimeNow, strategy)
 	plan := realtime.QueryGroups[0].Plans[0]
 	if plan.Plan.Realtime == nil {
@@ -322,7 +322,7 @@ func TestARealtimePlanIsFrozenWithTheItemItJudges(t *testing.T) {
 	if item := controlplane.RealtimeItemOfForTest(plan); item == nil || *item != plan.Plan.Realtime.Item {
 		t.Fatalf("the realtime Plan is frozen with item %+v, want %+v", item, plan.Plan.Realtime.Item)
 	}
-	polled := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted()}, realtimeNow, strategy)
+	polled := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted()}), realtimeNow, strategy)
 	if item := controlplane.RealtimeItemOfForTest(polled.QueryGroups[0].Plans[0]); item != nil {
 		t.Fatalf("the polled Plan is frozen with item %+v, want none", item)
 	}
@@ -333,7 +333,7 @@ func TestARealtimePlanIsFrozenWithTheItemItJudges(t *testing.T) {
 // the same item polled is due as a polled Plan is, one period after.
 func TestARealtimePlanIsDueTwoOfItsPeriodsAfterItsEvaluationTime(t *testing.T) {
 	strategy := defaultRealtimeStrategy(1001)
-	realtime := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+	realtime := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 		realtimeNow, strategy)
 	group := realtime.QueryGroups[0]
 	plan := group.Plans[0]
@@ -354,7 +354,7 @@ func TestARealtimePlanIsDueTwoOfItsPeriodsAfterItsEvaluationTime(t *testing.T) {
 	if err != nil || group.ScheduleRevision != groupRevision {
 		t.Fatalf("the realtime Query Group's schedule revision %s, its Plan's schedule's %s (%v)", group.ScheduleRevision, groupRevision, err)
 	}
-	polled := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted()}, realtimeNow, strategy).QueryGroups[0].Plans[0]
+	polled := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted()}), realtimeNow, strategy).QueryGroups[0].Plans[0]
 	if polled.ScheduleSpec.CompletionOffsetSeconds() != execution.RealtimePeriodSeconds {
 		t.Fatalf("the polled Plan's schedule %+v, want due one period after", polled.ScheduleSpec)
 	}
@@ -365,11 +365,11 @@ func TestARealtimePlanIsDueTwoOfItsPeriodsAfterItsEvaluationTime(t *testing.T) {
 // pending says nothing.
 func TestACatalogSaysWhenItsFirstPendingRealtimeItemTurnsMissing(t *testing.T) {
 	strategy := defaultRealtimeStrategy(1001)
-	pending := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()}, realtimeNow, strategy)
+	pending := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()}), realtimeNow, strategy)
 	if want := time.Unix(1700000000, 0).Add(controlplane.RealtimeChannelMissingAfter).UTC(); !pending.RealtimeMissingAtForTest().Equal(want) {
 		t.Fatalf("missing at %s, want %s", pending.RealtimeMissingAtForTest(), want)
 	}
-	applied := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+	applied := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 		realtimeNow, strategy)
 	if !applied.RealtimeMissingAtForTest().IsZero() {
 		t.Fatalf("missing at %s with nothing pending", applied.RealtimeMissingAtForTest())
@@ -385,9 +385,9 @@ func TestARoundsRealtimeInputKeyMovesWithTheRecordsAndTheAdmission(t *testing.T)
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
 	held := controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2", "worker-1"},
 		BasereportUnaware: []string{"worker-4", "worker-3"}}
-	base := controlplane.RealtimeInput{Admission: held, Channels: appliedChannel(first.ref())}
-	same := controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-1", "worker-2"},
-		BasereportUnaware: []string{"worker-3", "worker-4"}}, Channels: appliedChannel(first.ref())}
+	base := routed(controlplane.RealtimeInput{Admission: held, Channels: appliedChannel(first.ref())})
+	same := routed(controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-1", "worker-2"},
+		BasereportUnaware: []string{"worker-3", "worker-4"}}, Channels: appliedChannel(first.ref())})
 	hostBasicAdmitted, hostBasicOther := held, held
 	hostBasicAdmitted.BasereportAdmitted, hostBasicAdmitted.BasereportUnaware = true, nil
 	hostBasicOther.BasereportUnaware = []string{"worker-3"}
@@ -401,7 +401,7 @@ func TestARoundsRealtimeInputKeyMovesWithTheRecordsAndTheAdmission(t *testing.T)
 		"the host basic source admitted":            {Admission: hostBasicAdmitted, Channels: appliedChannel(first.ref())},
 		"another worker not reading the host basic": {Admission: hostBasicOther, Channels: appliedChannel(first.ref())},
 	} {
-		if other.KeyForTest() == base.KeyForTest() {
+		if routed(other).KeyForTest() == base.KeyForTest() {
 			t.Errorf("%s: keyed the same round", name)
 		}
 	}
@@ -415,7 +415,7 @@ func TestARealtimeItemsConditionsAreGroupedAsThePolledQueryGroupsThem(t *testing
 	strategy.conditions = `[{"key":"host","method":"eq","value":[]},{"condition":"and","key":"ip","method":"eq","value":["127.0.0.1"]},` +
 		`{"condition":"or","key":"module","method":"reg","value":["db-.*"]},{"condition":"and","key":"env","method":"neq","value":["test"]},` +
 		`{"condition":"AND","key":"zone","method":"eq","value":["a"]}]`
-	catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())},
+	catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(strategy.ref())}),
 		realtimeNow, strategy)
 	if len(catalog.QueryGroups) != 1 || catalog.QueryGroups[0].Plans[0].Plan.Realtime == nil {
 		t.Fatalf("not read in process: %#v", catalog.Dispositions)
@@ -457,7 +457,7 @@ func TestARealtimeItemIsPendingFromItsStrategysUpdateAsTheCatalogReadsIt(t *test
 	build := func(cache *controlplane.CandidateCache, now time.Time, source controlplane.SourceStrategy) controlplane.Catalog {
 		t.Helper()
 		catalog, err := controlplane.BuildCatalog(context.Background(), controlplane.BuildRequest{Strategies: []controlplane.SourceStrategy{source},
-			Planner: planner, Now: now, Cache: cache, Realtime: controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()}})
+			Planner: planner, Now: now, Cache: cache, Realtime: routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel()})})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -116,11 +116,21 @@ func TestAnEarlyPointOnALeaseQuietPastItsHorizonIsWrittenOnceTheLeaseIsConfirmed
 	}
 }
 
-// The same over a lease the ownership store holds under a worker session,
-// as a Worker holds its Query Groups: quiet past its horizon, the session
-// still held, the point is written on the lease the writer confirmed with
-// the store; once the session is let go, it is refused.
-func TestAnEarlyPointOnAStoreLeaseQuietPastItsHorizonIsWrittenOnceConfirmed(t *testing.T) {
+// heldLease is a Query Group's lease as the ownership store holds it under
+// worker-1's session, opened at opened for a second.
+type heldLease struct {
+	store   *ownership.RedisStore
+	session *ownership.Session
+	opened  time.Time
+	// letGo ends worker-1's session, as the worker sees it; moved has the
+	// Leader move the group to worker-2 and returns once worker-2 took its
+	// lease.
+	letGo func()
+	moved func()
+}
+
+func newHeldLease(t *testing.T) heldLease {
+	t.Helper()
 	ctx := context.Background()
 	server := redistest.Start(t)
 	store, err := ownership.NewRedisStore(ownership.RedisStoreOptions{Address: server.Addr, Prefix: "alarmd-early-confirm-test",
@@ -142,8 +152,9 @@ func TestAnEarlyPointOnAStoreLeaseQuietPastItsHorizonIsWrittenOnceConfirmed(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PublishAssignment(ctx, authority, ownership.AssignmentDecision{QueryGroup: group, DesiredWorkerID: "worker-1",
-		PlacementReason: ownership.PlacementRendezvous, DecidedAt: time.Now()}); err != nil {
+	record, err := store.PublishAssignment(ctx, authority, ownership.AssignmentDecision{QueryGroup: group, DesiredWorkerID: "worker-1",
+		PlacementReason: ownership.PlacementRendezvous, DecidedAt: time.Now()})
+	if err != nil {
 		t.Fatal(err)
 	}
 	worker, err := store.AcquireWorkerSession(ctx, "worker-1", time.Now(), time.Minute)
@@ -162,7 +173,43 @@ func TestAnEarlyPointOnAStoreLeaseQuietPastItsHorizonIsWrittenOnceConfirmed(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	idle := opened.Add(5 * time.Second)
+	return heldLease{store: store, session: session, opened: opened, letGo: func() {
+		mu.Lock()
+		defer mu.Unlock()
+		held = false
+	}, moved: func() {
+		next, err := store.AcquireWorkerSession(ctx, "worker-2", time.Now(), time.Minute)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := store.PublishAssignment(ctx, authority, ownership.AssignmentDecision{QueryGroup: group, DesiredWorkerID: "worker-2",
+			HolderWorkerID: "worker-1", ExpectedRecordRevision: record.RecordRevision, PlacementReason: ownership.PlacementRebalance,
+			DecidedAt: time.Now()}); err != nil {
+			t.Error(err)
+			return
+		}
+		for deadline := testwait.Deadline(t); ; {
+			_, err := store.AcquireUnder(ctx, group, next, time.Now(), time.Minute)
+			if err == nil {
+				return
+			}
+			if !errors.Is(err, ownership.ErrLeaseBusy) || !time.Now().Before(deadline) {
+				t.Errorf("worker-2 did not take the group: %v", err)
+				return
+			}
+			time.Sleep(20 * time.Millisecond) // fixed-wait: the pace of worker-2's tries while worker-1's lease runs out
+		}
+	}}
+}
+
+// The same over a lease the ownership store holds under a worker session,
+// as a Worker holds its Query Groups: quiet past its horizon, the session
+// still held, the point is written on the lease the writer confirmed with
+// the store; once the session is let go, it is refused.
+func TestAnEarlyPointOnAStoreLeaseQuietPastItsHorizonIsWrittenOnceConfirmed(t *testing.T) {
+	lease := newHeldLease(t)
+	session, idle := lease.session, lease.opened.Add(5*time.Second)
 	if session.Deadline().After(idle) || !session.Alive(idle) {
 		t.Fatalf("idle: Deadline() = %v, alive %t; want the horizon passed and the lease alive", session.Deadline(), session.Alive(idle))
 	}
@@ -177,15 +224,13 @@ func TestAnEarlyPointOnAStoreLeaseQuietPastItsHorizonIsWrittenOnceConfirmed(t *t
 	if !session.Deadline().After(idle) {
 		t.Fatalf("Deadline() = %v, want it moved past %v by the confirmation", session.Deadline(), idle)
 	}
-	mu.Lock()
-	held = false
-	mu.Unlock()
+	lease.letGo()
 	add(t, r.buckets, planOf("7"), at("b", 95, periodStart, 10))
 	if result := r.next(t); result != observability.RealtimeEarlyRefusedNoLease || r.sink.batches() != 1 || len(r.judge.requests()) != 1 {
 		t.Fatalf("the session let go: went %q, %d written, %d judged; want refused, nothing more read or written",
 			result, r.sink.batches(), len(r.judge.requests()))
 	}
-	if !errors.Is(session.Confirm(ctx, idle.Add(time.Second)), ownership.ErrStaleFence) {
+	if !errors.Is(session.Confirm(context.Background(), idle.Add(time.Second)), ownership.ErrStaleFence) {
 		t.Fatal("the session let go still confirms")
 	}
 }

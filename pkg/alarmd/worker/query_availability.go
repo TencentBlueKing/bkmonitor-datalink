@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package worker
 
 import (
@@ -43,9 +52,63 @@ type queryAvailabilityEvidence struct {
 	identitySamples                               []execution.IdentitySample
 	// clock is the slowest primary query's budget and elapsed time.
 	clock *execution.PhysicalQueryClock
+	// sliced says the Slot is read in slices. A slice that holds no series
+	// (emptySlice) is answered at once by a backend that answers none that
+	// holds any: it says the Query Group can be read only where every other
+	// slice was answered too (sliceUnanswered is one that was not, or was
+	// left unread), and cannot where one was not, by the backend
+	// (backendUnanswered).
+	sliced, emptySlice, sliceUnanswered, backendUnanswered bool
 	// sentLateTimeout says a primary query timed out after being sent late
 	// (timedOutSentLate).
 	sentLateTimeout bool
+	// mayAnswer says a primary query failed for a reason a later read may
+	// not meet, and refused that one failed for a reason it would.
+	mayAnswer, refused bool
+	// dependencyMayAnswer says a query for another input than the primary
+	// failed for a reason a later read may not meet.
+	dependencyMayAnswer bool
+	// short says a primary query was answered short of what it should hold,
+	// and unanswered that it was not and holds what came another way; a later
+	// read may hold the rest (ProviderRouteFacts.AskAgain).
+	short, unanswered bool
+	// inPart says a primary query was answered in part
+	// (execution.PhysicalQueryCompletion.AnsweredInPart).
+	inPart bool
+}
+
+// roundMissed is whether a round whose primary was not answered is one to
+// ask for again: a primary query of it may be answered later, and none was
+// refused as it is written.
+func (e queryAvailabilityEvidence) roundMissed() bool { return e.mayAnswer && !e.refused }
+
+// noteFailure notes why a query was not answered, a slice's the attempt's
+// window left unread among them: that one says nothing of the backend, and
+// its series are as much not judged. A consumer set aside before its query was
+// sent says nothing, unless the Slot had run out of time for it.
+func (e *queryAvailabilityEvidence) noteFailure(binding execution.NamedInputBinding, physical execution.PhysicalQueryCompletion) {
+	if physical.Completeness != execution.CompletenessUnavailable {
+		return
+	}
+	attempts := physical.RouteFacts.Attempts
+	if binding.Role != execution.InputRolePrimary {
+		e.dependencyMayAnswer = e.dependencyMayAnswer || slices.ContainsFunc(attempts, execution.TransientAttempt)
+		return
+	}
+	switch {
+	case slices.ContainsFunc(attempts, execution.TransientAttempt),
+		len(attempts) == 0 && binding.ReasonCode == execution.ReasonCode(contract.ReasonExecutionBudgetExhausted):
+		e.mayAnswer = true
+	case len(attempts) > 0:
+		e.refused = true
+	}
+}
+
+// observeSlices notes a slice's completion, before any query of it, and
+// whether the Slot's window left it unread.
+func (e *queryAvailabilityEvidence) observeSlices(unread bool) {
+	e.sliced = true
+	e.sliceUnanswered = e.sliceUnanswered || unread
 }
 
 // observeSentLate notes a primary query that timed out after being sent
@@ -57,17 +120,28 @@ func (e *queryAvailabilityEvidence) observeSentLate(binding execution.NamedInput
 }
 
 func (e *queryAvailabilityEvidence) observe(binding execution.NamedInputBinding, physical execution.PhysicalQueryCompletion, streamed, sourceBackend bool) {
+	e.noteFailure(binding, physical)
 	if binding.Role != execution.InputRolePrimary {
 		return
 	}
 	e.noteEarlyEvents(binding, physical)
+	e.short = e.short || physical.RouteFacts.AskAgain == execution.AskAgainShort
+	e.unanswered = e.unanswered || physical.RouteFacts.AskAgain == execution.AskAgainUnanswered
+	e.inPart = e.inPart || physical.AnsweredInPart()
 	e.primarySeen = true
 	if physical.Clock != nil && (e.clock == nil || physical.Clock.ElapsedMillis > e.clock.ElapsedMillis) {
 		clock := *physical.Clock
 		e.clock = &clock
 	}
 	e.nonBackendFailure = e.nonBackendFailure || (physical.Completeness == execution.CompletenessUnavailable && !sourceBackend)
-	e.primaryNotUnavailable = e.primaryNotUnavailable || physical.Completeness != execution.CompletenessUnavailable
+	emptySlice := e.sliced && physical.Completeness == execution.CompletenessFull && physical.Delivery.Series == 0
+	if emptySlice {
+		e.emptySlice = true
+	} else {
+		e.primaryNotUnavailable = e.primaryNotUnavailable || physical.Completeness != execution.CompletenessUnavailable
+	}
+	unanswered := e.sliced && physical.Completeness == execution.CompletenessUnavailable
+	e.sliceUnanswered, e.backendUnanswered = e.sliceUnanswered || unanswered, e.backendUnanswered || unanswered && sourceBackend
 	e.primaryDelivered = e.primaryDelivered || streamed
 	if physical.Withheld > physical.WithheldOutsideTarget {
 		e.primaryWithheldOtherwise = true
@@ -94,15 +168,15 @@ func (e *queryAvailabilityEvidence) observe(binding execution.NamedInputBinding,
 	// FULL_EMPTY establishes availability too, even when a local consumer or
 	// algorithm fails. PARTIAL needs actual usable data, not merely an empty
 	// partial response. An UNAVAILABLE completion invalidates provisional data.
-	e.available = e.available || physical.Completeness == execution.CompletenessFull ||
+	e.available = e.available || physical.Completeness == execution.CompletenessFull && !emptySlice ||
 		(physical.Completeness == execution.CompletenessPartial && streamed && binding.Disposition == execution.AccessAvailable)
 }
 
 func (e queryAvailabilityEvidence) availability() execution.QueryAvailability {
-	if e.available {
+	if e.available || e.emptySlice && !e.sliceUnanswered {
 		return execution.QueryAvailabilityAvailable
 	}
-	if e.primarySeen && !e.primaryNotUnavailable && !e.primaryDelivered && !e.nonBackendFailure {
+	if e.primarySeen && !e.primaryNotUnavailable && !e.primaryDelivered && !e.nonBackendFailure && (!e.sliced || e.backendUnanswered) {
 		return execution.QueryAvailabilityUnavailable
 	}
 	return execution.QueryAvailabilityUnknown

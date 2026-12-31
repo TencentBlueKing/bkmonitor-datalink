@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
@@ -45,10 +46,10 @@ func (fixture *roundsFixture) openAlertGatesFor(mark int, series string) []obser
 // Host B is absent in round 1 and its no-data alert goes out; in round 2 its
 // data is back and the round decides the closing RECOVERY. With the alert
 // open in the copy this process keeps of the consumer's set - it took the
-// anomaly's acknowledgement - the envelope passes and is written. A process
-// that did not send the anomaly holds no such alert in its copy, and the
-// consumer's set it reads holds none either: the same decision is held and
-// nothing is written. The third shape the row names, a worker with no set at
+// anomaly's acknowledgement, or took the Plan over from the process that did
+// and reads what alarmd's record says that one left open - the envelope passes
+// and is written. A process without either, whose consumer's set holds none,
+// has the same decision held and nothing is written. The last shape the row names, a worker with no set at
 // all, is refused when the coordinator is built
 // (TestCoordinatorRequiresTheOpenAlertCopy); the production wiring always
 // passes one, which is why neither case here may see not_configured.
@@ -80,17 +81,44 @@ func TestANoDataRecoveryGoesOnlyToAnOpenAlert(t *testing.T) {
 			t.Fatalf("the gate answered %+v for host B's no-data series, want %+v", got, want)
 		}
 	})
-	t.Run("no open alert", func(t *testing.T) {
+	takenOver := func(t *testing.T, lose func(*roundsFixture)) (*roundsFixture, string, int) {
+		t.Helper()
 		first := startRoundsFixture(t, roundsOptions{hosts: true})
 		series := open(t, first)
 		// Another process takes the Plan over from the same store: the State
 		// that says the alert is open carries over, the copy of the
 		// consumer's set does not, and the consumer's set holds nothing.
 		first.stopBundle()
+		if lose != nil {
+			lose(first)
+		}
 		fixture := startRoundsFixture(t, roundsOptions{address: first.address, client: first.redis, base: first.base})
 		fixture.report(ipSeries(followsHostA), ipSeries(followsHostB))
 		mark := fixture.mark()
 		fixture.run(2)
+		return fixture, series, mark
+	}
+	t.Run("the alert is open and another process took over", func(t *testing.T) {
+		fixture, series, mark := takenOver(t, nil)
+		closed, _ := eventsAbout(fixture.written(), "bk_target_ip", followsHostB)
+		if len(closed) != 1 || closed[0].EventKind != contract.TriggerEventRecovery || closed[0].RecordRef.DimensionIdentityDigest != series {
+			t.Fatalf("round 2 wrote host B's no-data events %+v, want the one RECOVERY the process before would have sent", closed)
+		}
+		want := []observability.OpenAlertGateFact{{Outcome: "passed", Records: 1}}
+		if got := fixture.openAlertGatesFor(mark, series); !reflect.DeepEqual(got, want) {
+			t.Fatalf("the gate answered %+v for host B's no-data series, want %+v", got, want)
+		}
+	})
+	t.Run("no open alert", func(t *testing.T) {
+		fixture, series, mark := takenOver(t, func(first *roundsFixture) {
+			records, err := first.redis.Keys(context.Background(), "*:openepisodes:*").Result()
+			if err != nil || len(records) == 0 {
+				t.Fatalf("the records of open episodes are %v (%v), want the one round 1 wrote", records, err)
+			}
+			if err := first.redis.Del(context.Background(), records...).Err(); err != nil {
+				t.Fatal(err)
+			}
+		})
 		if held, _ := eventsAbout(fixture.written(), "bk_target_ip", followsHostB); len(held) != 0 {
 			t.Fatalf("round 2 wrote host B's no-data events %+v; the consumer holds no alert for it to close", held)
 		}

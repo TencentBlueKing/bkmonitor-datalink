@@ -333,7 +333,8 @@ type segmentsUnreadError struct{ why string }
 var ErrSegmentsUnread = errors.New("alarmd worker: the Slot's stable segments did not read")
 
 func (err segmentsUnreadError) Error() string { return ErrSegmentsUnread.Error() + ": " + err.why }
-func (segmentsUnreadError) Unwrap() error     { return ErrSegmentsUnread }
+
+func (segmentsUnreadError) Unwrap() error { return ErrSegmentsUnread }
 
 func segmentsUnread(err error) bool {
 	_, unread := SegmentReadFailedReason(err)
@@ -1636,6 +1637,7 @@ func settleSegmentShadow(ctx context.Context, store segment.Store, request execu
 			}
 			facts.Renewal(observability.SegmentRenewalMissing, int64(plan.Missing))
 			facts.Renewal(observability.SegmentRenewalOverBudget, int64(plan.OverBudget))
+			facts.Renewal(observability.SegmentRenewalUnmeasured, int64(plan.Unmeasured))
 			for _, elapsed := range plan.Elapsed {
 				facts.RenewScript(elapsed)
 			}

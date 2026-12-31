@@ -260,7 +260,7 @@ func (runtime *phaseTwoRoleRuntime) Close() error {
 			errs = append(errs, runtime.Channel.Close())
 		}
 		if runtime.client != nil {
-			errs = append(errs, runtime.client.Close())
+			errs = append(errs, closeStep("close role client", runtime.client.Close()))
 		}
 		runtime.closeErr = errors.Join(errs...)
 	})

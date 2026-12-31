@@ -747,3 +747,76 @@ func (store *ExecutionStore) ReadCrossPieceRosters(ctx context.Context, pieces [
 	}
 	return reads, nil
 }
+
+// Select the first offered high per fingerprint and window. A response
+// lost in transit reselects the same ID. Flags are per piece, not per
+// runner. One Redis key on the strategy's own state target.
+const selectAlertsScript = `
+local k=KEYS[1]
+local r={}
+if ARGV[1]~='' and redis.call('HSETNX',k,ARGV[1],'1')==1 then
+ redis.call('HINCRBY',k,'count',1)
+end
+for i=4,#ARGV,3 do
+ local fp,id,source=ARGV[i],ARGV[i+1],tonumber(ARGV[i+2])
+ local field='h'..fp
+ if source==0 and id~='' then redis.call('HSETNX',k,field,id) end
+ local choice=redis.call('HGET',k,field) or ''
+ if source>0 and choice==id and id~='' then redis.call('HSET',k,'a'..fp,ARGV[i+2]) end
+ if source<0 then choice=redis.call('HGET',k,'a'..fp) or '' end
+ r[#r+1]=choice
+end
+redis.call('EXPIRE',k,ARGV[2])
+local count=tonumber(redis.call('HGET',k,'count')) or 0
+for p in string.gmatch(ARGV[3],'%d+') do
+ if redis.call('HEXISTS',k,'p'..p)==0 then count=count+1 end
+end
+r[#r+1]=tostring(count)
+return r`
+
+func (store *ExecutionStore) SelectAlerts(ctx context.Context, w execution.AlertWindow, offers []execution.AlertChoice, seal bool) ([]string, bool, error) {
+	if err := (execution.CrossPieceIdentity{Plan: w.Plan, StateGeneration: execution.StateGeneration(w.Compatibility), Shard: w.Shard}).Validate(); err != nil {
+		return nil, false, err
+	}
+	target, err := store.options.Router.Route(w.Plan.TenantID, w.Plan.StrategyID)
+	if err != nil {
+		return nil, false, err
+	}
+	backend, ok := target.Backend.(*RedisBackend)
+	if !ok {
+		return nil, false, errors.New("alarmd: no alert window backend")
+	}
+	key := executionKey(store.options.Prefix, "realtime_alert", w.Plan, execution.StateGeneration(w.Compatibility), "") + fmt.Sprintf(":%s:%d:%d", w.Shard.Dimension, w.Shard.Count, w.At)
+	marker := ""
+	if seal {
+		marker = "p" + strconv.Itoa(w.Shard.Index)
+	}
+	var out []string
+	complete := true
+	for {
+		n := min(len(offers), 512)
+		args := []any{marker, 600, w.Passed}
+		for _, offer := range offers[:n] {
+			at := offer.AcknowledgeAt
+			if offer.ReadACK {
+				at = -1
+			}
+			args = append(args, offer.Fingerprint, offer.HighID, at)
+		}
+		reply, err := backend.client.Eval(ctx, selectAlertsScript, []string{key}, args...).StringSlice()
+		if err != nil {
+			return nil, false, err
+		}
+		if len(reply) != n+1 {
+			return nil, false, errors.New("alarmd: invalid alert window answer")
+		}
+		// A peer may offer its last high and seal between batches. A later
+		// seal cannot certify a miss read before that high arrived.
+		complete = complete && reply[n] == strconv.Itoa(w.Shard.Count)
+		out = append(out, reply[:n]...)
+		offers = offers[n:]
+		if len(offers) == 0 {
+			return out, complete, nil
+		}
+	}
+}

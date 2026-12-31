@@ -21,6 +21,7 @@ import (
 type countingHostBusiness struct {
 	byIdentity map[string]string
 	lookups    int
+	asked      []int
 }
 
 func (lookup *countingHostBusiness) LookupHostBusiness(identity string) (string, bool) {
@@ -31,7 +32,10 @@ func (lookup *countingHostBusiness) LookupHostBusiness(identity string) (string,
 
 // HostIndexResolved follows the map, so a fake standing for a process with no
 // index cannot claim to have resolved anything out of it.
-func (lookup *countingHostBusiness) HostIndexResolved() bool { return len(lookup.byIdentity) > 0 }
+func (lookup *countingHostBusiness) HostIndexResolved(hosts int) bool {
+	lookup.asked = append(lookup.asked, hosts)
+	return len(lookup.byIdentity) > 0
+}
 
 func hostCandidate(t *testing.T, ip, cloud string) nodata.HostCandidate {
 	t.Helper()
@@ -88,6 +92,24 @@ func TestResolvingNoDataHostsAnswersBothQuestionsInOnePass(t *testing.T) {
 	// every static target.
 	if index.lookups != len(candidates) {
 		t.Fatalf("lookups = %d, want one per candidate (%d)", index.lookups, len(candidates))
+	}
+}
+
+// A Plan with no host to ask about - one that groups by pod - asks for none,
+// whatever the index holds: an index without hosts is not a dependency down
+// for it. One with hosts asks for all of them.
+func TestAPlanWithoutHostsNeedsNoHostIndex(t *testing.T) {
+	for name, candidates := range map[string][]nodata.HostCandidate{
+		"no host":   nil,
+		"two hosts": {hostCandidate(t, "192.0.2.1", "0"), hostCandidate(t, "192.0.2.2", "0")},
+	} {
+		index := &countingHostBusiness{}
+		if resolution := resolveNoDataHosts(index, "2", candidates); resolution.Resolved || len(resolution.Known) != 0 {
+			t.Errorf("%s: resolution over no index = %+v", name, resolution)
+		}
+		if len(index.asked) != 1 || index.asked[0] != len(candidates) {
+			t.Errorf("%s: asked about %v hosts, want once, about %d", name, index.asked, len(candidates))
+		}
 	}
 }
 

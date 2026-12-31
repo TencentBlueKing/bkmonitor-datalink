@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package controlplane
 
 import (
@@ -1583,7 +1592,10 @@ func (repository *RedisCatalogRepository) materializeSchedule(
 	}
 	plans := make([]execution.FrozenPlanSchedule, len(group.Plans))
 	for index, plan := range group.Plans {
-		plans[index] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec}
+		// The entry names the Plan's piece: activation records are matched to it by the Plan's key, which a piece's
+		// index is part of - left out, every piece of a split strategy reads as piece 0 and takes piece 0's record.
+		plans[index] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec,
+			Shard: plan.Shard}
 	}
 	schedule := execution.FrozenQueryGroupSchedule{Segment: segment, Plans: plans}
 	if err := schedule.Validate(); err != nil {
@@ -2911,6 +2923,9 @@ func eventCountProviderLeads(query execution.QueryPlanFacts, duePlans []executio
 func countPrimary(requirement *execution.DataRequirement, facts execution.QueryPlanFacts, duePlans []execution.DuePlan) {
 	requirement.UnfilledCounts = execution.ReadsUnfilledCounts(facts)
 	requirement.ZeroIsNoObservation = execution.ZeroCountIsNoObservation(facts)
+	// Not a count word, read off the same query here for the same reason: a template-bound primary is the threshold's
+	// in what it reads (016 B12 section 8).
+	requirement.UnaggregatedIdentity = execution.UnaggregatedIdentity(facts)
 	requirement.ValueFiltered = readsValueFilter(facts)
 	if !execution.ReadsEventCountOnly(facts) || requirement.StepMillis <= 0 {
 		return
@@ -3082,10 +3097,11 @@ func (runtime *RedisCatalogRuntime) primaryRequirements(
 				return nil, err
 			}
 			requirement = &execution.DataRequirement{RequirementID: execution.RequirementID(identity), ProviderLeadSeconds: lead,
-				UnfilledCounts:      execution.ReadsUnfilledCounts(group.QueryPlan),
-				ZeroIsNoObservation: execution.ZeroCountIsNoObservation(group.QueryPlan),
-				ValueFiltered:       readsValueFilter(group.QueryPlan),
-				DatasetName:         execution.DatasetName("primary:" + identity), Role: execution.InputRolePrimary,
+				UnfilledCounts:       execution.ReadsUnfilledCounts(group.QueryPlan),
+				ZeroIsNoObservation:  execution.ZeroCountIsNoObservation(group.QueryPlan),
+				UnaggregatedIdentity: execution.UnaggregatedIdentity(group.QueryPlan),
+				ValueFiltered:        readsValueFilter(group.QueryPlan),
+				DatasetName:          execution.DatasetName("primary:" + identity), Role: execution.InputRolePrimary,
 				LogicalQueryRef: execution.LogicalQueryRef(group.QueryPlan.QueryRevision),
 				RelativeWindow:  execution.RelativeQueryWindow{StartOffsetSeconds: -group.QueryPlan.QueryDelaySeconds - window, EndOffsetSeconds: -group.QueryPlan.QueryDelaySeconds, HalfOpen: true},
 				StepMillis:      group.QueryPlan.StepMillis, AlignmentMillis: group.QueryPlan.AlignmentMillis,

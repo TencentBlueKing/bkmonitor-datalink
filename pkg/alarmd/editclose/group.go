@@ -70,6 +70,11 @@ func DecideGroup(plan Plan, group Group) (decision, note string) {
 		if groupDrifted(plan, group) {
 			return OutcomeDimensionsChanged, NoteGroupingDrift
 		}
+		if group.Family == familyMetricAlgorithm && plan.DynamicDimensions && len(plan.DynamicDimensionsExclude) > 0 {
+			// Only each alert's labels say whether it was raised under a projection that held a label the Plans now
+			// leave out (carriesExcludedDimension): the facts state no grouping.
+			return OutcomeGroupDimensionsUndecided, ""
+		}
 		return OutcomeCurrentRevision, ""
 	case group.Revision > plan.Revision:
 		return OutcomeRevisionAhead, ""

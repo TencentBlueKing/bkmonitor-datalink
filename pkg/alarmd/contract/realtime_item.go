@@ -36,6 +36,18 @@ type RealtimeItemV2 struct {
 	// the queried path refuses it (QUERY_CONDITION_EMPTY_GROUP). No groups is
 	// every series.
 	Conditions [][]RealtimeConditionV2 `json:"conditions,omitempty"`
+	// Scope is the strategy's space's filter on the item's result table, as
+	// the unified query applies it to the polled read of the same item
+	// (016 B15): the space route's filters for the Plan's space and this
+	// table. A point's series is in scope when it passes any one group, and a
+	// group when its label equals the condition's one value for every
+	// condition of it - or between groups, and within one; eq only, and a
+	// missing label reads as the empty string. Normalized as it is compiled
+	// (NormalizeRealtimeScope), so the Plan's revision moves with its meaning
+	// and not with the order the route was written in. None - no filter, or a
+	// strategy of the global business, whose polled read names no space - is
+	// left out of the Plan, so a Plan without one keeps the revision it had.
+	Scope [][]RealtimeConditionV2 `json:"scope,omitempty"`
 }
 
 // Field is the field of a row the item's metric is read from, and what a row read of it is named: a host basic
@@ -71,11 +83,12 @@ const (
 	RealtimeConditionEq = "eq"
 	// RealtimeConditionNeq: the value equals none of Values.
 	RealtimeConditionNeq = "neq"
-	// RealtimeConditionInclude: the whole value matches ^(?:v1|v2)$, the
-	// values joined as written - a whole-string regular expression, not a
-	// substring, as VictoriaMetrics matches it.
+	// RealtimeConditionInclude: the value matches the values joined by |,
+	// as the polled read's req comes to (RealtimeConditionV2.Pattern): with
+	// no anchor a substring, with ^ alone a prefix, with $ alone a suffix,
+	// with both the whole value.
 	RealtimeConditionInclude = "include"
-	// RealtimeConditionExclude: the whole value does not match it.
+	// RealtimeConditionExclude: the value does not match it.
 	RealtimeConditionExclude = "exclude"
 	// RealtimeConditionReg is RealtimeConditionInclude under its other name.
 	RealtimeConditionReg = "reg"
@@ -102,14 +115,104 @@ func (item RealtimeItemV2) Validate() error {
 	if item.Metric == "" {
 		return errors.New("contract: a realtime item names its metric")
 	}
+	if err := ValidateRealtimeScope(item.Scope); err != nil {
+		return err
+	}
 	return ValidateRealtimeConditions(item.Conditions)
+}
+
+// NormalizeRealtimeScope is a space route's filters for one table as the
+// unified query reads them, in the one form the Plan carries: in each group
+// a key whose value is empty is dropped; a group left with no key is
+// dropped, never read as matching everything; the keys of a group are
+// sorted; a group that repeats another is dropped; the groups are sorted.
+// No group left is no filter, nil. The order the filters were written in,
+// and a group written twice, change nothing a point is judged by, and
+// nothing of the result.
+func NormalizeRealtimeScope(filters []map[string]string) [][]RealtimeConditionV2 {
+	seen := map[string]struct{}{}
+	type keyed struct {
+		text  string
+		group []RealtimeConditionV2
+	}
+	var groups []keyed
+	for _, filter := range filters {
+		keys := make([]string, 0, len(filter))
+		for key, value := range filter {
+			if value != "" {
+				keys = append(keys, key)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		slices.Sort(keys)
+		group := make([]RealtimeConditionV2, len(keys))
+		parts := make([]string, len(keys))
+		for index, key := range keys {
+			group[index] = RealtimeConditionV2{Key: key, Method: RealtimeConditionEq, Values: []string{filter[key]}}
+			parts[index] = fmt.Sprintf("%q=%q", key, filter[key])
+		}
+		text := strings.Join(parts, ",")
+		if _, repeated := seen[text]; repeated {
+			continue
+		}
+		seen[text] = struct{}{}
+		groups = append(groups, keyed{text: text, group: group})
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	slices.SortFunc(groups, func(a, b keyed) int { return strings.Compare(a.text, b.text) })
+	scope := make([][]RealtimeConditionV2, len(groups))
+	for index, entry := range groups {
+		scope[index] = entry.group
+	}
+	return scope
+}
+
+// ValidateRealtimeScope reports why groups are not a scope as
+// NormalizeRealtimeScope writes one, nil when they are: every group holding
+// a condition at least, each an eq on its label with one value that is not
+// empty, the labels of a group sorted and not repeated, and the groups
+// sorted and not repeated. A Plan whose scope another writer left in any
+// other form would read the same filter under another revision.
+func ValidateRealtimeScope(groups [][]RealtimeConditionV2) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	filters := make([]map[string]string, len(groups))
+	for index, group := range groups {
+		if len(group) == 0 {
+			return errors.New("contract: a realtime scope group holds a condition at least")
+		}
+		filters[index] = make(map[string]string, len(group))
+		for _, condition := range group {
+			if condition.Key == "" || condition.Method != RealtimeConditionEq || len(condition.Values) != 1 || condition.Values[0] == "" {
+				return errors.New("contract: a realtime scope condition is an eq on its label with one value")
+			}
+			filters[index][condition.Key] = condition.Values[0]
+		}
+	}
+	normalized := NormalizeRealtimeScope(filters)
+	if len(normalized) != len(groups) {
+		return errors.New("contract: a realtime scope repeats a group, or a label within one")
+	}
+	for index := range groups {
+		if !slices.EqualFunc(groups[index], normalized[index], func(a, b RealtimeConditionV2) bool {
+			return a.Key == b.Key && a.Method == b.Method && slices.Equal(a.Values, b.Values)
+		}) {
+			return errors.New("contract: a realtime scope is not in its normal order (NormalizeRealtimeScope)")
+		}
+	}
+	return nil
 }
 
 // ValidateRealtimeConditions reports why groups are not condition groups a
 // point's series can be judged by, nil when they are: every group holding a
 // condition at least, and every condition naming its label, one of the six
-// methods and its values - a regular expression's compiled as the
-// whole-string match it is judged by. No group is every series.
+// methods and its values - a regular expression's compiled as the match it
+// is judged by (Pattern). No group is every series.
 func ValidateRealtimeConditions(groups [][]RealtimeConditionV2) error {
 	for _, group := range groups {
 		if len(group) == 0 {
@@ -130,17 +233,34 @@ func ValidateRealtimeConditions(groups [][]RealtimeConditionV2) error {
 	return nil
 }
 
-// Pattern is the whole-string expression a regular-expression condition
-// (include, exclude, reg, nreg) is judged by: its values joined as written,
-// ^(?:v1|v2)$, the match VictoriaMetrics makes of the same condition. Nil
-// for a condition judged by equality.
+// Pattern is the expression a regular-expression condition (include,
+// exclude, reg, nreg) is judged by: the one the polled read of the same item
+// comes to. The polled read sends the condition as req or nreq with its
+// values as written; UQ joins them by | (query/structured/condition_field.go,
+// ContainsToPromReg), and the computing platform's PromQL service rewrites
+// the joined text by its anchors - its first character ^ and its last $, as
+// written (bkpromqlapi InfluxRegexOptimizer): both, kept; ^ alone, (x).*; $
+// alone, .*(x); neither, .*(x).* - before VictoriaMetrics matches it whole,
+// ^(?:x)$. With no anchor it is a substring. Nil for a condition judged by
+// equality.
 func (condition RealtimeConditionV2) Pattern() (*regexp.Regexp, error) {
 	switch condition.Method {
 	case RealtimeConditionInclude, RealtimeConditionExclude, RealtimeConditionReg, RealtimeConditionNreg:
 	default:
 		return nil, nil
 	}
-	pattern, err := regexp.Compile("^(?:" + strings.Join(condition.Values, "|") + ")$")
+	expression := strings.Join(condition.Values, "|")
+	start, end := strings.HasPrefix(expression, "^"), strings.HasSuffix(expression, "$")
+	switch {
+	case start && end:
+	case start:
+		expression = "(" + expression + ").*"
+	case end:
+		expression = ".*(" + expression + ")"
+	default:
+		expression = ".*(" + expression + ").*"
+	}
+	pattern, err := regexp.Compile("^(?:" + expression + ")$")
 	if err != nil {
 		return nil, fmt.Errorf("contract: realtime condition on %q is not a regular expression: %w", condition.Key, err)
 	}

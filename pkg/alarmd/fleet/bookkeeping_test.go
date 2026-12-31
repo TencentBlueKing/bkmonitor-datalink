@@ -187,6 +187,26 @@ func TestAbsentEvidenceSaysNothing(t *testing.T) {
 	}
 }
 
+// A snapshot is encoded with the lock let go: what a later Slot adds to the
+// span's evidence is not written into the one a snapshot was given.
+func TestASnapshotsSkipEvidenceIsNotChangedByALaterSlot(t *testing.T) {
+	tracker := newTracker(t, &clock{at: now})
+	ctx := observability.ContextWithTraceFields(context.Background(), observability.TraceFields{QueryGroupKey: "qg-held"})
+	gapSkipped(ctx, tracker, 1000, applied(2, 2))
+	for index, evidence := range []*observability.ExecutionEvidenceFacts{applied(1, 2), nil} {
+		slot := int64(1060 + 60*index)
+		held := tracker.GapSkips()["qg-held"].Evidence
+		was := *held
+		gapSkipped(ctx, tracker, slot, evidence)
+		if *held != was {
+			t.Errorf("the evidence a snapshot held became %+v by the Slot at %d, want %+v", *held, slot, was)
+		}
+		if after := tracker.GapSkips()["qg-held"].Evidence; *after == was {
+			t.Errorf("the evidence after the Slot at %d = %+v, want what it adds", slot, *after)
+		}
+	}
+}
+
 // The running counts add up across replicas and keep the latest; an object
 // that moved is counted on both, as each replica saw it.
 func TestBookkeepingCountsSumAcrossReplicas(t *testing.T) {

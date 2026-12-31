@@ -214,6 +214,11 @@ type QueryGroupPlanObject struct {
 	Realtime           *contract.RealtimeItemV2 `json:"realtime,omitempty"`
 	StrategyIR         contract.StrategyIRV2    `json:"strategy_ir"`
 	TerminalReasonCode string                   `json:"terminal_reason_code,omitempty"`
+	// WholeAnswersOnly is execution content: which rounds the Plan is judged
+	// on (contract.EvaluationPlanV2.WholeAnswersOnly). Omitted when false,
+	// which keeps the digest of every other Plan. A reader that predates the
+	// field judges no Plan on a part, which is what this asks for.
+	WholeAnswersOnly bool `json:"whole_answers_only,omitempty"`
 	// Shard is the piece of a split strategy this Plan is; omitted for a
 	// Plan that is not split, so no object of an unsplit Plan changes bytes.
 	Shard *execution.ShardRef `json:"shard,omitempty"`
@@ -322,6 +327,7 @@ func buildQueryGroupPlanObject(plan FrozenPlan) QueryGroupPlanObject {
 		StrategyIR:            strategyIR,
 		EffectiveTimeSnapshot: append(json.RawMessage(nil), plan.Plan.EffectiveTimeSnapshot...),
 		TerminalReasonCode:    plan.Plan.TerminalReasonCode,
+		WholeAnswersOnly:      plan.Plan.WholeAnswersOnly,
 		Shard:                 plan.Shard,
 	}
 }

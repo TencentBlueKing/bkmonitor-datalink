@@ -408,6 +408,12 @@ func (stream *streamedExecution) noDataCompleteness(due execution.DuePlan) execu
 	// Plan's round is reported as short as its shortest binding.
 	worst := execution.CompletenessFull
 	for _, binding := range planBindings(stream.bindings, due.Identity) {
+		if binding.AnsweredInPart && worst == execution.CompletenessFull {
+			// The series that came are judged; a group that did not come is
+			// not known to be absent.
+			worst = execution.CompletenessPartial
+			continue
+		}
 		switch binding.Completeness {
 		case execution.CompletenessFull:
 		case execution.CompletenessPartial:

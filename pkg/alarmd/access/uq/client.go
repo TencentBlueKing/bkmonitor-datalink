@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package uq
 
 import (
@@ -122,6 +131,9 @@ type Client struct {
 	// step before the window's and why not (WithRequestEndObserver); nil
 	// hears nothing.
 	observeEnd func(string)
+	// parts has a query too large for its storage read in parts (WithParts);
+	// nil reads every query whole.
+	parts *partsReading
 }
 
 // markReplayable lets the transport send a query again, once, when the
@@ -179,6 +191,13 @@ func (client *Client) Execute(ctx context.Context, attempt execution.QueryAttemp
 	if err := execution.CheckInputSlice(attempt.Slice, attempt.Spec.PlanFacts); err != nil {
 		return execution.ProviderCompletion{}, err
 	}
+	var shares execution.EarlierSinks
+	if attempt.Earlier != nil {
+		var takes bool
+		if shares, takes = sink.(execution.EarlierSinks); !takes {
+			return execution.ProviderCompletion{}, errors.New("alarmd access uq: a query asked from earlier needs a sink for its missed rounds")
+		}
+	}
 	callerCtx := ctx
 	deadline := time.UnixMilli(attempt.DeadlineUnixMilli)
 	if current, ok := ctx.Deadline(); !ok || deadline.Before(current) {
@@ -195,7 +214,9 @@ func (client *Client) Execute(ctx context.Context, attempt execution.QueryAttemp
 			attempt.Spec.PlanFacts.Normalization.Version != "uq-polling-normalization-v1",
 		Budget: queryBudget{StartUnixMilli: attempt.BudgetStartUnixMilli, ReadyAtUnixMilli: attempt.ReadyAtUnixMilli,
 			DeadlineUnixMilli: attempt.DeadlineUnixMilli},
-		Strategies: attempt.Strategies, NamedOutputs: namedOutputReserver(attempt.Spec, sink), Slice: attempt.Slice}, sink, nil)
+		Strategies: attempt.Strategies, NamedOutputs: namedOutputReserver(attempt.Spec, sink), Slice: attempt.Slice,
+		Earlier: attempt.Earlier, EarlierSinks: shares, Primary: attempt.Primary,
+		QueryGroup: attempt.Slot.QueryGroup}, sink, nil)
 }
 
 // queryIdentity carries provider-local accounting only. Diagnostic reads do
@@ -221,6 +242,19 @@ type queryIdentity struct {
 	// Slice is the slice of the Query Group's series the request asks for
 	// (withInputSlice); the zero slice asks for all of them.
 	Slice execution.InputSlice
+	// Earlier is the missed rounds the request asks from earlier for
+	// (earlierSplit) and EarlierSinks what takes their shares; EarlierSeen,
+	// while the APM application is carried, tells a share that repeats a
+	// series.
+	Earlier      *execution.EarlierReads
+	EarlierSinks execution.EarlierSinks
+	EarlierSeen  *earlierSeen
+	// Primary is a formal read of the query's own points, QueryGroup's, which
+	// alone says what the query is read in parts by; Part, on a request for
+	// one of them, is which and what it is answered.
+	Primary    bool
+	QueryGroup execution.QueryGroupIdentity
+	Part       *partRequest
 }
 
 // queryBudget is a Slot query's budget as its attempt carries it: where it
@@ -265,10 +299,23 @@ func buildWireRequestCarrying(spec execution.PhysicalQuerySpec, carryApp bool) (
 // conditions on the wire (withInputSlice), and the spec they are built from,
 // its digest and everything keyed by it stay the unsliced query's.
 func buildWireRequestSliced(spec execution.PhysicalQuerySpec, carryApp bool, slice execution.InputSlice) (string, []byte, error) {
+	return buildWireRequestFrom(spec, carryApp, slice, spec.ProviderRange.Start)
+}
+
+// buildWireRequestFrom is buildWireRequestSliced asking from start, the
+// query's own start or one before it (execution.EarlierReads).
+func buildWireRequestFrom(spec execution.PhysicalQuerySpec, carryApp bool, slice execution.InputSlice, start int64) (string, []byte, error) {
+	return buildWireRequestMerged(spec, carryApp, slice, start, spec.PlanFacts.MetricMerge)
+}
+
+// buildWireRequestMerged is buildWireRequestFrom merged by merge, the query's
+// own metric merge or, for a part of it, the ranked series alone.
+func buildWireRequestMerged(spec execution.PhysicalQuerySpec, carryApp bool, slice execution.InputSlice, start int64, merge string) (string, []byte, error) {
 	body, err := buildRequestCarrying(spec, carryApp)
 	if err != nil {
 		return "", nil, err
 	}
+	body.StartTime, body.MetricMerge = strconv.FormatInt(start, 10), merge
 	if !slice.IsZero() {
 		// The PromQL path sends one expression and no conditions; its
 		// selectors are not rewritten (decision-020 batch 8, 7.3.1).
@@ -311,15 +358,40 @@ func buildWireRequestSliced(spec execution.PhysicalQuerySpec, carryApp bool, sli
 	return path, encoded, nil
 }
 
-func (client *Client) execute(callerCtx, ctx context.Context, attempt queryIdentity, sink execution.ProviderSeriesSink, scanned *DiagnosticScan) (execution.ProviderCompletion, error) {
-	if scanned != nil || attempt.NoAppCarry || !carriesAPMApp(attempt.Spec) {
-		return client.executeRequest(callerCtx, ctx, attempt, sink, scanned)
+// buildWireRequestOf is attempt's request: of its slice, from its missed
+// rounds on, and for a part of it that part's ranked series, not merged yet.
+func buildWireRequestOf(attempt queryIdentity) (string, []byte, error) {
+	slice, merge := attempt.Slice, attempt.Spec.PlanFacts.MetricMerge
+	if part := attempt.Part; part != nil {
+		slice, merge = part.slice, part.merge
 	}
-	return client.executeCarryingAPMApp(callerCtx, ctx, attempt, sink)
+	return buildWireRequestMerged(attempt.Spec, carriesAPMApp(attempt.Spec) && !attempt.NoAppCarry, slice, attempt.Earlier.Start(attempt.Spec), merge)
+}
+
+func (client *Client) execute(callerCtx, ctx context.Context, attempt queryIdentity, sink execution.ProviderSeriesSink, scanned *DiagnosticScan) (execution.ProviderCompletion, error) {
+	if scanned == nil && !attempt.NoAppCarry && carriesAPMApp(attempt.Spec) {
+		return client.executeCarryingAPMApp(callerCtx, ctx, attempt, sink)
+	}
+	if scanned == nil {
+		if cut, inParts := client.cutOf(attempt); inParts {
+			return client.executeInParts(callerCtx, ctx, attempt, cut, sink)
+		}
+	}
+	sent := client.now()
+	completion, err := client.executeRequest(callerCtx, ctx, attempt, sink, scanned)
+	if err == nil && refusedForSamples(completion) {
+		if client.learn(attempt) {
+			completion.RouteFacts.Attempts[0].AskedOtherwise = true
+		}
+		return completion, err
+	}
+	client.noteWhole(attempt, err == nil && completion.Completeness != execution.CompletenessUnavailable,
+		waitedOut(completion, err, attempt.Budget, sent, client.now()))
+	return completion, err
 }
 
 func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt queryIdentity, sink execution.ProviderSeriesSink, scanned *DiagnosticScan) (spanResult execution.ProviderCompletion, spanErr error) {
-	path, encoded, err := buildWireRequestSliced(attempt.Spec, carriesAPMApp(attempt.Spec) && !attempt.NoAppCarry, attempt.Slice)
+	path, encoded, err := buildWireRequestOf(attempt)
 	if err != nil {
 		return execution.ProviderCompletion{}, err
 	}
@@ -370,7 +442,7 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 		completion := client.unavailableCompletion(attempt, reason, execution.TransportRouteDetail(execution.ClassifyTransportFailure(err)))
 		completion.Stats.QueryMillis = uint64(client.now().Sub(started).Milliseconds())
 		completion.Stats.WaitMillis = completion.Stats.QueryMillis
-		completion.RouteFacts.Attempts[0].Timing = attemptTiming(attempt.Budget, started, client.now(), 0)
+		completion.RouteFacts.Attempts[0].Timing = attemptTiming(attempt.Budget, attempt.beganAt(started), client.now(), 0)
 		// Which deadline was on the request, which ran out, and what failed:
 		// a deadline error from the transport names none of them.
 		request := failedRequest(err)
@@ -421,7 +493,7 @@ func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt que
 		completion.Stats.QueryMillis = uint64(client.now().Sub(started).Milliseconds())
 		completion.Stats.Answered = true
 		completion.Stats.WaitMillis, completion.Stats.BodyMillis, completion.Stats.BodyMicros = answerPhases(started, answered, client.now())
-		completion.RouteFacts.Attempts[0].Timing = attemptTiming(attempt.Budget, started, client.now(), 0)
+		completion.RouteFacts.Attempts[0].Timing = attemptTiming(attempt.Budget, attempt.beganAt(started), client.now(), 0)
 		return completion, nil
 	}
 	counted := &countingReader{reader: response.Body, now: client.now}
@@ -548,7 +620,7 @@ func (client *Client) bodyFailure(callerCtx, ctx context.Context, attempt queryI
 	// of its body - was alarmd's own decoding and delivery.
 	local := failed.Sub(answered) - body.waited
 	return &bodyFailureError{err: err, category: category, code: code, detail: detail, timeoutSource: source, failedAt: failed,
-		timing: attemptTiming(attempt.Budget, started, failed, local),
+		timing: attemptTiming(attempt.Budget, attempt.beganAt(started), failed, local),
 		volume: &observability.QueryVolume{BytesRead: body.bytes, SeriesDelivered: series}}
 }
 

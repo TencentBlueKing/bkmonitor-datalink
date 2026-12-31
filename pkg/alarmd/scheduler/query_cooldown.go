@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package scheduler
 
 import (
@@ -79,10 +88,12 @@ type queryCooldownMemory struct {
 	lastProbe *observability.QueryCooldownProbe
 	// runTimes are its latest answered normal run times, oldest first, and
 	// ceiling the backend's cut its failures showed, both of the query
-	// revision runRevision (query_cooldown_ceiling.go); probes its latest
+	// revision runRevision read in runParts parts, zero for whole
+	// (query_cooldown_ceiling.go); probes its latest
 	// deciding probes, and answeredInRow how many answered probes in a row
 	// were held near the ceiling.
 	runRevision   execution.QueryRevision
+	runParts      int
 	runTimes      []int64
 	ceiling       int64
 	probes        []observability.QueryCooldownProbe
@@ -128,13 +139,14 @@ type QueryCooldownRecord struct {
 	// was, what budget it had and how long it took. A record written before
 	// it existed has none.
 	LastProbe *observability.QueryCooldownProbe `json:"last_probe,omitempty"`
-	// RunQueryRevision, RunTimesMillis and CeilingMillis are what its normal
+	// RunQueryRevision, RunParts, RunTimesMillis and CeilingMillis are what its normal
 	// executions showed of how long its query takes and where its backend
 	// cuts it; Probes its latest deciding probes and AnsweredInRow the
 	// answered ones in a row held near the ceiling. A record written before
 	// they existed has none, and the Query Group leaves on an answer as it
 	// did.
 	RunQueryRevision execution.QueryRevision            `json:"run_query_revision,omitempty"`
+	RunParts         int                                `json:"run_parts,omitempty"`
 	RunTimesMillis   []int64                            `json:"run_times_ms,omitempty"`
 	CeilingMillis    int64                              `json:"ceiling_ms,omitempty"`
 	Probes           []observability.QueryCooldownProbe `json:"probes,omitempty"`
@@ -201,7 +213,12 @@ func (runner *Runner) restoreQueryCooldown(ctx context.Context, fence execution.
 	memory := &runner.cooldownMemory
 	memory.exitedAt, memory.exitReason, memory.reentries = record.ExitedAt, record.ExitReason, record.Reentries
 	memory.lastProbe = record.LastProbe
-	memory.runRevision, memory.runTimes, memory.ceiling = record.RunQueryRevision, record.RunTimesMillis, record.CeilingMillis
+	memory.runRevision, memory.runParts = record.RunQueryRevision, record.RunParts
+	memory.runTimes, memory.ceiling = record.RunTimesMillis, record.CeilingMillis
+	if !isBackendCut(memory.ceiling, memory.runTimes) {
+		// Kept by a version that read an error or an outage as a cut.
+		memory.ceiling = 0
+	}
 	memory.probes, memory.answeredInRow = record.Probes, record.AnsweredInRow
 	if record.Until.IsZero() {
 		return
@@ -229,7 +246,7 @@ func (runner *Runner) saveQueryCooldown(ctx context.Context) {
 		ExitedAt: memory.exitedAt, ExitReason: memory.exitReason, Reentries: memory.reentries, Reason: state.reason,
 		RequestTargets: state.targets,
 		Timeouts:       state.timeouts, FirstTimeoutAt: state.firstTimeoutAt, Cuts: state.cuts, LastProbe: memory.lastProbe,
-		RunQueryRevision: memory.runRevision, RunTimesMillis: append([]int64(nil), memory.runTimes...),
+		RunQueryRevision: memory.runRevision, RunParts: memory.runParts, RunTimesMillis: append([]int64(nil), memory.runTimes...),
 		CeilingMillis: memory.ceiling, Probes: append([]observability.QueryCooldownProbe(nil), memory.probes...),
 		AnsweredInRow: memory.answeredInRow,
 	})
@@ -558,6 +575,7 @@ func (runner *Runner) recordQueryAvailability(ctx context.Context, slot FrozenSl
 		// the pool's (queryCooldownDecidedBy).
 		return
 	}
+	runner.noteRunParts(result)
 	if decides {
 		runner.cooldownMemory.lastProbe = queryCooldownProbe(runner.now(), operation, result)
 		if result.QueryAvailability != execution.QueryAvailabilityAvailable {

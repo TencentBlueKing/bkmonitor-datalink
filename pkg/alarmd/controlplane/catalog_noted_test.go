@@ -29,7 +29,7 @@ func withheldTotal(composition controlplane.CatalogComposition) int {
 // is counted among the noted objects, once, and withheld - what did not run -
 // stays as it was without the item.
 func TestARealtimeItemWithoutAChannelRecordIsNotedAndNotWithheld(t *testing.T) {
-	catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted()}, realtimeNow, defaultRealtimeStrategy(101))
+	catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted()}), realtimeNow, defaultRealtimeStrategy(101))
 	composition := controlplane.ComposeCatalog(catalog)
 	if total := withheldTotal(composition); total != 0 || len(composition.WithheldObjects) != 0 {
 		t.Fatalf("withheld %v (%d records), want nothing: the item runs", composition.Withheld, len(composition.WithheldObjects))
@@ -50,7 +50,7 @@ func TestARealtimeItemWithoutAChannelRecordIsNotedAndNotWithheld(t *testing.T) {
 func TestARejectedObjectIsWithheldAndNotNoted(t *testing.T) {
 	strategy := defaultRealtimeStrategy(102)
 	strategy.algorithm = `{"level":1,"type":"Threshold","config":[[{"method":"bogus","threshold":1}]]}`
-	composition := controlplane.ComposeCatalog(buildRealtimeCatalog(t, controlplane.RealtimeInput{}, realtimeNow, strategy))
+	composition := controlplane.ComposeCatalog(buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{}), realtimeNow, strategy))
 	rejected := 0
 	for key, count := range composition.Withheld {
 		if key.Disposition == controlplane.DispositionConfigNoted && count != 0 {
@@ -73,7 +73,7 @@ func TestARejectedObjectIsWithheldAndNotNoted(t *testing.T) {
 func TestAnAggIntervalDefaultedNoteIsNotedAndNotWithheld(t *testing.T) {
 	strategy := defaultRealtimeStrategy(103)
 	strategy.interval = 0
-	composition := controlplane.ComposeCatalog(buildRealtimeCatalog(t, controlplane.RealtimeInput{}, realtimeNow, strategy))
+	composition := controlplane.ComposeCatalog(buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{}), realtimeNow, strategy))
 	if composition.Noted[controlplane.ReasonAggIntervalDefaulted] != 1 {
 		t.Fatalf("noted %v, want one %s", composition.Noted, controlplane.ReasonAggIntervalDefaulted)
 	}

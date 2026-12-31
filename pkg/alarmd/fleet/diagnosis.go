@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	model "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 )
 
 // The environment diagnosis: one row for every strategy the source lists,
@@ -83,6 +85,9 @@ type DiagnosisPlan struct {
 	// why is in the row's UnknownParts.
 	LastFullSlot *int64 `json:"last_full_slot,omitempty"`
 	NextSlot     *int64 `json:"next_slot,omitempty"`
+	// MissedRounds is the rounds of the object its query service did not
+	// answer, from the same read; absent when none is on record.
+	MissedRounds *DiagnosisMissedRounds `json:"missed_rounds,omitempty"`
 }
 
 // DiagnosisPart is a part of a row that could not be read, and why.
@@ -144,12 +149,17 @@ type DiagnosisRow struct {
 	// paused is the strategy's objects the degraded pool holds, each once,
 	// in no order (queryPauseOf orders them).
 	paused []Anomaly
+	// realtimeByQuery is its realtime objects judged on the query service
+	// (strategyRealtimeByQueryOf), nil with none.
+	realtimeByQuery *StrategyRealtimeByQuery
 }
 
 // ProgressFacts is one object's persisted progress, as the runtime reads it.
 type ProgressFacts struct {
 	LastFullSlot int64
 	NextSlot     int64
+	Missed       *model.MissedRounds
+	LastReask    *model.ReaskSummary
 }
 
 // ProgressReader reads the persisted progress of the given objects in
@@ -257,6 +267,7 @@ func diagnoseStrategyRow(id string, facts StrategyLookupFacts, ctx diagnosisCont
 		}
 	}
 	row.Tenant = soleTenant(standing.Plans)
+	row.realtimeByQuery = strategyRealtimeByQueryOf(&standing)
 	observed := 0
 	for _, plan := range standing.Plans {
 		entry := DiagnosisPlan{StrategyPlanRef: plan.StrategyPlanRef, Replica: plan.Replica, Existence: plan.Existence}
@@ -402,6 +413,7 @@ func applyProgress(rows []DiagnosisRow, progress map[string]ProgressFacts, unrea
 			}
 			last, next := facts.LastFullSlot, facts.NextSlot
 			plan.LastFullSlot, plan.NextSlot = &last, &next
+			plan.MissedRounds = diagnosisMissedRounds(facts.Missed, facts.LastReask)
 		}
 	}
 }

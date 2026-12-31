@@ -123,8 +123,7 @@ func (controller *Controller) awaitPredecessor(state *entry, at execution.Evalua
 	key := waitKey(predecessor, link)
 	wait, waited := state.waits[key]
 	now := controller.options.Now().UnixMilli()
-	transient := fact.reason == PredecessorRecordOpen || fact.reason == PredecessorUnreadable
-	if !transient && !unread {
+	if !fact.transient() && !unread {
 		if waited {
 			if wait.closedAtMillis == 0 {
 				wait.closedAtMillis = now
@@ -164,6 +163,36 @@ func (controller *Controller) awaitPredecessor(state *entry, at execution.Evalua
 	wait.bounded = true
 	state.waits[key] = wait
 	return false, 0
+}
+
+// transient is a fact that may read otherwise on a later round: its
+// predecessor's record is open, or was not read.
+func (fact previousFact) transient() bool {
+	return fact.reason == PredecessorRecordOpen || fact.reason == PredecessorUnreadable
+}
+
+// seedSettled is whether what the group's first Slot here would seed from is
+// all there and final, so that Slot is known before it is frozen: the group
+// is seeded, or its own record holds what its predecessors closed with, or
+// each of them reads closed, zero or corrupt and none was waited on. A link
+// that names no last Slot asks nothing of its predecessor, whose record names
+// the same one: the two are computed alike, by whoever links the groups and by
+// the owner that closes the old one. Called with the group's lock held.
+func (controller *Controller) seedSettled(state *entry, predecessors map[execution.QueryGroupIdentity]Inspection) bool {
+	if state.seeded || inherited(state.record, state.spec) {
+		return true
+	}
+	if len(state.waits) > 0 {
+		return false
+	}
+	for _, predecessor := range state.spec.Previous {
+		for _, link := range predecessor.Links {
+			if fact := controller.previousHold(predecessors[predecessor.QueryGroup], predecessor, link); fact.slot > 0 && fact.transient() {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // endWaits counts how the group's waits ended, once its seed is frozen, and

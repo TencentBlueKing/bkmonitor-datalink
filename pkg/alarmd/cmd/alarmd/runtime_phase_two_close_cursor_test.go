@@ -54,6 +54,7 @@ func sent(f *maintenanceTestFixture, strategy string) bool {
 // nor would the second if the step started from the last Query Group it
 // stopped at instead of the first.
 func TestALaterQueryGroupGetsItsCloseAfterAStepRanOutOfTime(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, maintenanceTime(8, 0), maintenanceMatches)
 	f.stub.itemBusy = true
 	f.stub.dryRunDelay, f.stub.closeDelay = 6*time.Second, 6*time.Second
@@ -91,6 +92,7 @@ func TestALaterQueryGroupGetsItsCloseAfterAStepRanOutOfTime(t *testing.T) {
 // before it was started (the step's time spent by the close before), or
 // after its own owner check took the step's last request budget.
 func TestThePlanAStepStoppedBeforeIsTheNextStepsFirst(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		checks []time.Duration
@@ -103,6 +105,7 @@ func TestThePlanAStepStoppedBeforeIsTheNextStepsFirst(t *testing.T) {
 		{"stopped after its owner check", []time.Duration{16 * time.Second, 16 * time.Second}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, maintenanceTime(8, 0), maintenanceMatches)
 			morePlans(f, 2)
 			f.stub.dryRunDelay, f.stub.closeDelay = tc.request, tc.request
@@ -200,6 +203,7 @@ func TestAStepStoppedInsideAQueryGroupStartsTheNextAtTheOneAfter(t *testing.T) {
 // the second's check (16 s more) leave 23 s of the step's 55: the second's
 // close is not started. The next step's first requests are the second's.
 func TestAStepStoppedByAnOwnerCheckStartsTheNextAtThatQueryGroup(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, maintenanceTime(8, 0), maintenanceMatches)
 	f.stub.itemBusy = true
 	catalog := f.m.catalog.(*maintenanceTestCatalog)
@@ -248,6 +252,7 @@ func TestAStepStoppedByAnOwnerCheckStartsTheNextAtThatQueryGroup(t *testing.T) {
 // request's budget, and the step stops. The next step's first requests are
 // that second Plan's, not the second Query Group's.
 func TestAStepStoppedAfterARefusedRecheckStartsTheNextAtThatQueryGroup(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, maintenanceTime(8, 59), maintenanceMatches)
 	addMaintenancePlan(t, f, 124, maintenanceReadySnapshot, "10:00")
 	catalog := f.m.catalog.(*maintenanceTestCatalog)

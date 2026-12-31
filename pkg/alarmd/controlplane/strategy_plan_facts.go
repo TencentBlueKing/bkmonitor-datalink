@@ -36,6 +36,10 @@ type StrategyPlanFacts struct {
 	DimensionFields   []string
 	DynamicDimensions bool
 	HasOutputIdentity bool
+	// DynamicDimensionsExclude are the labels Plans grouping by every dimension leave out of a series' dimensions
+	// and identity (the Query Group's dataset contract), sorted; nil for a fixed grouping. An alert carrying one was
+	// raised under another projection (editclose).
+	DynamicDimensionsExclude []string
 	// RecordDimensionFields are the dimensions the Plans' records carry
 	// (InputProjection.DimensionFields), which reach the alert with the
 	// opening event. Some reach beyond the output identity: ProcPort's
@@ -95,7 +99,7 @@ func (index *strategyIndex) planFacts(tenantID, strategyID string) (StrategyPlan
 			continue
 		}
 		interval = max(interval, time.Duration(plan.Plan.StrategyIR.ExecutionSemantics.EvaluationInterval)*time.Second)
-		facts := frozenPlanFacts(plan)
+		facts := frozenPlanFacts(plan, &index.groups[at.group])
 		if first == nil {
 			first = &facts
 			continue
@@ -122,7 +126,7 @@ func (index *strategyIndex) planFacts(tenantID, strategyID string) (StrategyPlan
 	return facts, true
 }
 
-func frozenPlanFacts(plan *FrozenPlan) StrategyPlanFacts {
+func frozenPlanFacts(plan *FrozenPlan, group *QueryGroup) StrategyPlanFacts {
 	facts := StrategyPlanFacts{Revision: plan.Plan.StrategyRef.SnapshotRevision, NoDataSuspended: plan.NoDataSuspended != ""}
 	if plan.Plan.StrategyFacts != nil {
 		strategyFacts := *plan.Plan.StrategyFacts
@@ -132,6 +136,9 @@ func frozenPlanFacts(plan *FrozenPlan) StrategyPlanFacts {
 		facts.HasOutputIdentity = true
 		facts.DynamicDimensions = identity.DynamicDimensions
 		facts.DimensionFields = sortedCopy(identity.DimensionFields)
+		if identity.DynamicDimensions {
+			facts.DynamicDimensionsExclude = sortedCopy(group.QueryPlan.Normalization.DatasetContract.DynamicDimensionsExclude)
+		}
 	}
 	facts.RecordDimensionFields = sortedCopy(plan.Plan.InputProjection.DimensionFields)
 	for _, level := range plan.Plan.StrategyIR.Levels {

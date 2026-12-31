@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 )
@@ -135,7 +136,8 @@ func writePart(out *strings.Builder, part string) {
 }
 
 // Project turns a row into the points of the series the aggregated path stores for it (design 016 section 5.3), each
-// rule observed against VictoriaMetrics for the same input. K8s and custom report rows are one series of their
+// rule observed against VictoriaMetrics for the same input: a label of a name VictoriaMetrics is not given, one a custom
+// report may carry, is none of the series' either, and a value is as it is given (storedLabelName, storedLabelValue). K8s and custom report rows are one series of their
 // dimensions. A plugin row starts from its dimensions, the envelope's derived labels over them (ip, bk_supplier_id from
 // bizid, bk_cloud_id from cloudid, and for the flat format bk_agent_id and bk_host_id), and its target's group_info entries
 // over both: the flat format makes one series per entry and none for a row without one; the nested format lays every
@@ -358,14 +360,44 @@ func overlay(labels, over map[string]string) {
 	}
 }
 
+// storedLabelName is whether Databus writes a label of this name to VictoriaMetrics: letters, digits and underscores, no
+// digit first. It leaves out any other: a dot, a space, Chinese.
+func storedLabelName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// storedLabelBytes is how much of a label's value Databus writes to VictoriaMetrics, unless its own deployment says
+// otherwise (MAX_VM_TAG_LENGTH).
+const storedLabelBytes = 512
+
+// storedLabelValue is a label's value as Databus writes it to VictoriaMetrics: a line break as an underscore, and cut at
+// storedLabelBytes, at the character it would cut through.
+func storedLabelValue(value string) string {
+	value = strings.ReplaceAll(value, "\n", "_")
+	if len(value) <= storedLabelBytes {
+		return value
+	}
+	end := storedLabelBytes
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
+
 func withLabels(base Point, labels map[string]string) Point {
 	out := base
 	out.Labels = make([]Label, 0, len(labels))
 	for name, value := range labels {
-		if value == "" {
+		if value == "" || !storedLabelName(name) {
 			continue
 		}
-		out.Labels = append(out.Labels, Label{Name: name, Value: value})
+		out.Labels = append(out.Labels, Label{Name: name, Value: storedLabelValue(value)})
 	}
 	sort.Slice(out.Labels, func(i, j int) bool { return out.Labels[i].Name < out.Labels[j].Name })
 	return out

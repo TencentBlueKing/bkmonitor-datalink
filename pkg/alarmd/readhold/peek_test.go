@@ -11,6 +11,7 @@ package readhold
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -80,14 +81,87 @@ func TestAskingALaterSlotsHoldKeepsATransition(t *testing.T) {
 	}
 }
 
-// A group not seeded yet is not asked: seeding counts what it finds, and a
-// question must count nothing. The asker falls back to freezing the Slot
-// the ordinary way.
-func TestAnUnseededGroupIsNotAsked(t *testing.T) {
-	c, _, _ := controllerFixture(t)
+// A group not seeded yet - this process has frozen no Slot of it: a group new here, or taken over - is answered as its
+// first freeze then freezes it, and the question seeds, writes and counts nothing.
+func TestAGroupNotSeededIsAnsweredAsItsFirstFreezeWouldBe(t *testing.T) {
+	c, store, now := controllerFixture(t)
+	ctx := context.Background()
 	prepare(t, c, groupSpec("qg", 0))
-	if _, err := c.PeekSlotReadHold(scheduleFor(t, "qg", 60, nil), 120); err == nil {
-		t.Fatal("an unseeded group answered the question")
+	if _, err := c.SlotReadHold(ctx, scheduleFor(t, "qg", 60, nil), 120, holdFence("qg")); err != nil {
+		t.Fatal(err)
+	}
+	observeEarly(t, c, "qg", 180*time.Second, 0)
+	seeding := groupSpec("new", 0)
+	seeding.SeedArrivalAge, seeding.SeedOrigin = 90*time.Second, SeedColdStart
+	for name, tc := range map[string]struct {
+		spec GroupSpec
+		want time.Duration
+	}{
+		// Its record holds the arrival of 180 s seen before, less the settling wait of 30 s.
+		"taken over with a record": {spec: groupSpec("qg", 0), want: 150 * time.Second},
+		// No record: it starts at the seed's 90 s, less the 30 s.
+		"new, starting at a seed": {spec: seeding, want: 60 * time.Second},
+		"new, starting at none":   {spec: groupSpec("bare", 0), want: 0},
+	} {
+		taker, err := NewController(Options{Control: store, Prefix: "schedule", MaxHold: 10 * time.Minute, Now: func() time.Time { return *now },
+			Owner: func(qg execution.QueryGroupIdentity) (Owner, error) {
+				return Owner{Fence: holdFence(qg), ContentScope: "view"}, nil
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepare(t, taker, tc.spec)
+		schedule := scheduleFor(t, tc.spec.QueryGroup, 60, nil)
+		inspected, stats, writes := taker.Inspect(tc.spec.QueryGroup), taker.Stats(), len(store.requests)
+		asked, err := taker.PeekSlotReadHold(schedule, 180)
+		if err != nil || asked != tc.want {
+			t.Errorf("%s: asked %v, %v; want %v", name, asked, err, tc.want)
+		}
+		if after := taker.Inspect(tc.spec.QueryGroup); !reflect.DeepEqual(after, inspected) || after.Seeded || len(store.requests) != writes ||
+			!reflect.DeepEqual(taker.Stats(), stats) {
+			t.Errorf("%s: asking left %+v and %+v, %d writes; want %+v, %+v and none", name, after, taker.Stats(), len(store.requests)-writes, inspected, stats)
+		}
+		if frozen, err := taker.SlotReadHold(ctx, schedule, 180, holdFence(tc.spec.QueryGroup)); err != nil || frozen != asked {
+			t.Errorf("%s: the freeze after it gave %v, %v; want %v", name, frozen, err, asked)
+		}
+	}
+}
+
+// A group whose predecessor has not closed is not answered: its first Slot waits, and is frozen by what the predecessor
+// closes with. Closed, it is answered as that Slot is then frozen - unless the group already waited, for the time it
+// waited is in the hold too and is known only as it is frozen.
+func TestAGroupIsNotAnsweredWhileItsPredecessorIsOpen(t *testing.T) {
+	for name, waits := range map[string]bool{"asked first": false, "waited first": true} {
+		c, _, now := controllerFixture(t)
+		ctx, boundary := context.Background(), execution.EvaluationTime(1200)
+		// Just past the first Slot after the move, where a wait on the old group has time left.
+		*now = time.Unix(int64(boundary)+5, 0)
+		prepare(t, c, groupSpec("old", 0))
+		observeEarly(t, c, "old", 180*time.Second, 0)
+		spec := groupSpec("new", 120*time.Second)
+		spec.Previous = []Previous{linked(spec, "old", boundary, boundary-60)}
+		prepare(t, c, spec)
+		schedule := scheduleFor(t, "new", boundary, nil)
+		if waits {
+			var awaiting *AwaitingPredecessorError
+			if hold, err := c.SlotReadHold(ctx, schedule, boundary, holdFence("new")); !errors.As(err, &awaiting) {
+				t.Fatalf("%s: fixture: the first Slot froze %v, %v; want it to wait", name, hold, err)
+			}
+		}
+		if asked, err := c.PeekSlotReadHold(schedule, boundary); !errors.Is(err, ErrNotSeeded) {
+			t.Fatalf("%s: asked %v, %v of an open predecessor; want refused as not seeded", name, asked, err)
+		}
+		if err := c.CloseSchedule(ctx, scheduleFor(t, "old", 60, &boundary), holdFence("old")); err != nil {
+			t.Fatal(err)
+		}
+		asked, askErr := c.PeekSlotReadHold(schedule, boundary)
+		if waits != errors.Is(askErr, ErrNotSeeded) {
+			t.Fatalf("%s: asked %v, %v once it closed; want refused only where it waited", name, asked, askErr)
+		}
+		frozen, err := c.SlotReadHold(ctx, schedule, boundary, holdFence("new"))
+		if err != nil || (!waits && (asked != frozen || asked != 115*time.Second)) {
+			t.Fatalf("%s: asked %v, then frozen %v, %v; want both 115 s, the old group's deadline", name, asked, frozen, err)
+		}
 	}
 }
 

@@ -311,6 +311,60 @@ func (router *Router) incumbentEligibleIn(
 	return router.additionalEligibility == nil || router.additionalEligibility.Eligible(queryGroup, worker, at)
 }
 
+// An output outage is not a lost lease. Only a peer already able to
+// write the same format since the failure may take this piece. A common
+// outage, a destination over its share, or no peer leaves it in place.
+func (router *Router) outputReplacement(group execution.QueryGroupIdentity, holder ownership.WorkerRegistration, workers []ownership.WorkerRegistration, at time.Time, projection *byteProjection) ownership.WorkerRegistration {
+	for format, path := range holder.Output {
+		p, ok := path.FailedGroups[string(group)]
+		if !ok || p.Since <= 0 || p.Failed <= p.Since || p.Failed < at.Unix()-ownership.OutputEvidenceSeconds || p.Failed > at.Unix() {
+			continue
+		}
+		ranked, err := router.ranked(group, workers, at)
+		if err != nil {
+			break
+		}
+		for _, w := range ranked {
+			peer := w.Output[format]
+			// Either order of two writers in the same Slot is possible.
+			if w.WorkerID == holder.WorkerID || len(peer.FailedGroups) != 0 || peer.ACK < at.Unix()-ownership.OutputEvidenceSeconds || peer.ACK > at.Unix() {
+				continue
+			}
+			if peer.ACK < p.Since && (p.FirstSlot <= 0 || peer.ACKSlot < p.FirstSlot) {
+				continue
+			}
+			if projection.fits(w.WorkerID, group) {
+				return w
+			}
+		}
+	}
+	return ownership.WorkerRegistration{}
+}
+
+// A catalog digest does not identify the wire format of an arbitrary
+// group. Keep all elective traffic off this destination until an ACK.
+// After cooldown permit only one previously failing piece to return.
+// This does not affect a lost owner's replacement or evict incumbents.
+func outputUnavailable(group execution.QueryGroupIdentity, w ownership.WorkerRegistration, at time.Time) bool {
+	var retry string
+	for _, path := range w.Output {
+		if path.RetryGroup != "" && path.FailedAt > 0 && path.FailedAt <= at.Unix() {
+			if path.FailedAt >= at.Unix()-ownership.OutputReturnSeconds {
+				return true
+			}
+			if retry == "" || path.RetryGroup < retry {
+				retry = path.RetryGroup
+			}
+		}
+		for key, p := range path.FailedGroups {
+			if p.Failed >= at.Unix()-ownership.OutputEvidenceSeconds && p.Failed <= at.Unix() && (key == string(group) || p.Failed > p.Since) {
+				return true
+			}
+		}
+	}
+	return retry != "" && retry != string(group)
+}
+
 type AssignmentStore interface {
 	ListReadyWorkers(context.Context, time.Time) ([]ownership.WorkerRegistration, ownership.ControlReadStats, error)
 	ReadAssignment(context.Context, execution.QueryGroupIdentity) (ownership.AssignmentRecord, error)
@@ -838,21 +892,29 @@ func (reconciler *Reconciler) settle(
 		expectedRevision = current.RecordRevision
 	}
 	timeline := reconciler.timelineRevisionFor(ctx, queryGroup, current, hasCurrent)
+	var selected ownership.WorkerRegistration
 	if hasCurrent && reconciler.router.incumbentEligibleIn(queryGroup, current.DesiredWorkerID, workers, at) {
-		scope, withdraw, needed := scopes.wanted(queryGroup, current)
-		if !needed && timeline == 0 {
-			return current, settleKept, "", nil
+		selected = reconciler.router.outputReplacement(queryGroup, workers.byID[current.DesiredWorkerID], workers.ordered, at, projection)
+		if selected.WorkerID == "" {
+			scope, withdraw, needed := scopes.wanted(queryGroup, current)
+			if !needed && timeline == 0 {
+				return current, settleKept, "", nil
+			}
+			record, _, err := reconciler.store.PublishAssignmentReporting(
+				ctx, authority, ownership.AssignmentDecision{
+					QueryGroup: queryGroup, DesiredWorkerID: current.DesiredWorkerID,
+					ExpectedRecordRevision: expectedRevision, PlacementReason: current.PlacementReason, DecidedAt: at,
+					ContentScope: scope, WithdrawContentScope: withdraw, TimelineRecordRevision: timeline,
+				},
+			)
+			return record, settleKept, "", err
 		}
-		record, _, err := reconciler.store.PublishAssignmentReporting(
-			ctx, authority, ownership.AssignmentDecision{
-				QueryGroup: queryGroup, DesiredWorkerID: current.DesiredWorkerID,
-				ExpectedRecordRevision: expectedRevision, PlacementReason: current.PlacementReason, DecidedAt: at,
-				ContentScope: scope, WithdrawContentScope: withdraw, TimelineRecordRevision: timeline,
-			},
-		)
-		return record, settleKept, "", err
 	}
-	selected, placedUnfit, err := reconciler.router.selectFitting(queryGroup, workers.ordered, at, projection)
+	var placedUnfit bool
+	var err error
+	if selected.WorkerID == "" {
+		selected, placedUnfit, err = reconciler.router.selectFitting(queryGroup, workers.ordered, at, projection)
+	}
 	if errors.Is(err, ErrDeclinedEverywhere) {
 		return current, settleDeclinedEverywhere, "", nil
 	}

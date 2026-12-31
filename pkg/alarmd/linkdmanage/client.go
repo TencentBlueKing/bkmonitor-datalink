@@ -239,6 +239,9 @@ type Alert struct {
 	ExtraData     json.RawMessage            `json:"extra_data"`
 	// CreateAt is when the link opened the alert, on the link's clock.
 	CreateAt time.Time `json:"create_at"`
+	// BeginAt is the first occurrence at the source. A bad optional timestamp
+	// must not invalidate other fingerprints in a page.
+	BeginAt json.RawMessage `json:"begin_at,omitempty"`
 }
 
 // Label reads a label the way the link's index does: a string as it is, an

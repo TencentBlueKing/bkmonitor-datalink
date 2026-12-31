@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
@@ -189,6 +190,7 @@ func (progress *exitProgress) BeginSlot(ctx context.Context, _ execution.Progres
 type exitCounts map[string]int
 
 func (counts exitCounts) RecordSlotBegin(result string) { counts[result]++ }
+
 func (counts exitCounts) RecordSlotNotCommitted(string) {}
 
 // An attempt that still owes its put-off BeginSlot as it leaves without
@@ -290,6 +292,27 @@ func TestARefusedOwnerSendsNoNoDataEndAndReturnsTheRefusal(t *testing.T) {
 		if !errors.Is(err, refuse) || sink.calls != 0 || index.writes != 0 {
 			t.Fatalf("a refused owner's due end: err %v, sends %d, index writes %d; want the refusal, nothing sent or written",
 				err, sink.calls, index.writes)
+		}
+	}
+}
+
+// A batch with no event left - its recoveries are ones the protocol has no
+// message for - sends nothing: no owner fence is checked before it, whoever
+// owns the round. The sink is asked still, for its admission against the lease.
+// One event, and the fence is checked before it.
+func TestABatchWithNoEventLeftChecksNoFence(t *testing.T) {
+	recovery := []execution.EventWithoutMessage{{EventKind: contract.TriggerEventRecovery, Format: contract.WireFormatPythonCompatible}}
+	for _, refuse := range []error{nil, ownership.ErrStaleFence} {
+		for _, events := range [][]contract.TriggerEventV1{nil, {{EventKind: contract.TriggerEventAbnormal}}} {
+			sink, admission := &reportingSink{}, &ledgerAdmission{refuse: refuse}
+			coordinator := &SlotExecutionCoordinator{ports: Ports{Admission: admission, Events: sink, Observer: observability.NopObserver{}}}
+			ctx, _ := withSlotWrites(context.Background(), coordinator, execution.SlotExecutionRequest{Operation: execution.OperationNormal})
+			err := coordinator.writeEvents(ctx, execution.OperationNormal, execution.DuePlan{Identity: execution.PlanIdentity{StrategyID: "301"}}, events, recovery)
+			refused := refuse != nil && len(events) > 0
+			if admission.fenceChecks != len(events) || errors.Is(err, ownership.ErrStaleFence) != refused || (sink.calls == 0) != refused {
+				t.Fatalf("%d events, the fence refused %t: %d checks, %d batches at the sink, err=%v", len(events), refuse != nil,
+					admission.fenceChecks, sink.calls, err)
+			}
 		}
 	}
 }

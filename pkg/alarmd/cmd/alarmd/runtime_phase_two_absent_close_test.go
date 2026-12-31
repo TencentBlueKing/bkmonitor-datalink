@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package main
 
 import (
@@ -34,9 +43,11 @@ type absentTestControl struct {
 func (control *absentTestControl) ObservedSnapshot() (controlplane.ObservedSnapshot, bool) {
 	return control.snapshot, control.haveSnaphot
 }
+
 func (control *absentTestControl) DepartedStrategies() ([]controlplane.DepartedStrategy, uint64) {
 	return control.departed, control.refused
 }
+
 func (control *absentTestControl) CapabilityRefused() map[string]string {
 	return control.capability
 }
@@ -226,8 +237,8 @@ func TestTheAlertsOfAStrategyDeletedBeforeThisProcessSawItAreClosed(t *testing.T
 	fixture.link.mu.Lock()
 	reason := fixture.link.alerts["alert-1"].reason
 	fixture.link.mu.Unlock()
-	if reason != "策略已被停用或删除，告警关闭" {
-		t.Fatalf("the close reason %q is not the platform's own for a strategy gone without the writer saying how", reason)
+	if reason != "alarmd: strategy 10 absent" {
+		t.Fatalf("the close reason %q is not alarmd's own for a strategy gone without the writer saying how", reason)
 	}
 	closes := fixture.link.requests("/api/v1/alerts/close")
 	for _, field := range []string{`"bk_tenant_id":"system"`, `"event_source_id":"built_in_bk"`, `"labels.strategy_id":"10"`} {

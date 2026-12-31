@@ -228,3 +228,26 @@ type CrossPieceStore interface {
 	// item 3, point 4). Clearing what is already gone clears nothing.
 	ClearCrossPieceSplit(ctx context.Context, identity CrossPieceJudgedIdentity, pieces []CrossPieceIdentity) error
 }
+
+// AlertWindow is the single-level decision shared by the pieces of a
+// realtime plan. Compatibility includes the level and recovery policy.
+type AlertWindow struct {
+	Plan          PlanIdentity
+	Shard         ShardRef
+	At            EvaluationTime
+	Compatibility string
+	// Completed indexes from Progress, when an older peer has no marker.
+	Passed string
+}
+
+type AlertChoice struct {
+	Fingerprint, HighID string
+	// A claim alone cannot prove delivery. Only AcknowledgeAt publishes
+	// an actual sink acknowledgement. ReadACK returns its source time.
+	AcknowledgeAt int64
+	ReadACK       bool
+}
+
+type AlertWindowStore interface {
+	SelectAlerts(context.Context, AlertWindow, []AlertChoice, bool) (ids []string, complete bool, err error)
+}

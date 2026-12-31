@@ -125,8 +125,10 @@ func TestWithoutAStatementTheGraceRidesOutAFlapAndRemovesAfterIt(t *testing.T) {
 	if plans := harness.publishedPlans(graced.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
 		t.Fatalf("plans on the drop = %v, want 1002 kept under the grace", plans)
 	}
+	// ListedUnder: the change signal of the last read that listed it, which
+	// the list's in-place loss of 1002 did not move.
 	want := controlplane.ObjectDisposition{SourceID: "1002", Scope: "STRATEGY", Disposition: controlplane.DispositionPendingRemoval,
-		Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: dropped.Unix()}
+		Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: dropped.Unix(), ListedUnder: harness.signalled()}
 	if got := harness.strategyDisposition("1002"); got != want {
 		t.Fatalf("audit on the drop = %+v, want %+v", got, want)
 	}
@@ -186,7 +188,7 @@ func TestAnEmptyListRemovesEveryStrategy(t *testing.T) {
 			t.Fatalf("plans when the list was first found empty = %v, want both under the grace", plans)
 		}
 		want := controlplane.ObjectDisposition{SourceID: "1001", Scope: "STRATEGY", Disposition: controlplane.DispositionPendingRemoval,
-			Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: emptiedAt.Unix()}
+			Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: emptiedAt.Unix(), ListedUnder: harness.signalled()}
 		if got := harness.strategyDisposition("1001"); got != want {
 			t.Fatalf("audit when the list was first found empty = %+v, want %+v", got, want)
 		}

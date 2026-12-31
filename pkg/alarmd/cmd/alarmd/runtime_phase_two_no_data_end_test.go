@@ -160,8 +160,11 @@ func fieldNamesSeriesOf(_ *lifecycleFixture, field string, event contract.Trigge
 // A level written with disable_recovery ends nothing by itself: a host back
 // under the threshold is not recovered, and one that stopped reporting is not
 // ended on no data although the level is written recovery-nodata - the
-// switch wins, and no no-data end index is kept for the Plan. Turned off
-// again, the level recovers the host that came back.
+// switch wins. Its index is kept all the same, for the close of an alert whose
+// series is gone past the platform's tolerance (016 B16), which the platform's
+// close checker makes whatever the recovery switch says (checker/close.py
+// check_no_data): half an hour on, not within these rounds. Turned off again,
+// the level recovers the host that came back.
 func TestALevelWithRecoveryDisabledEndsNothingUntilTheSwitchIsOff(t *testing.T) {
 	strategy := lifecycleStrategy{revision: 7, noDataOff: true, statusSetter: "recovery-nodata", disableRecovery: true}
 	fixture := startLifecycleFixture(t, strategy, nil)
@@ -182,8 +185,8 @@ func TestALevelWithRecoveryDisabledEndsNothingUntilTheSwitchIsOff(t *testing.T) 
 	if got := append(recoveriesOf(fixture.thresholdEventsFor(lifecycleHostA)), recoveriesOf(fixture.thresholdEventsFor(lifecycleHostB))...); len(got) != 0 {
 		t.Fatalf("a level with recovery disabled ended %+v", got)
 	}
-	if keys := fixture.noDataEndKeys(); len(keys) != 0 {
-		t.Fatalf("index keys = %v, want none: no level ends on no data", keys)
+	if keys := fixture.noDataEndKeys(); len(keys) != 1 {
+		t.Fatalf("index keys = %v, want the Plan's one, kept for the close of a series gone", keys)
 	}
 
 	strategy.revision, strategy.disableRecovery = 8, false

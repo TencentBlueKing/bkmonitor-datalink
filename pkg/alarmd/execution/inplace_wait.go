@@ -59,6 +59,22 @@ type RetainedBytesReserver interface {
 	ReleaseRetainedBytes(bytes uint64)
 }
 
+// SettledSeriesConsumer is a QueryExecutionConsumer that holds room for the
+// series of a history the storage refused (017) before the first of them is
+// handed to it: they are handed on whole or not at all, for a Slot is judged
+// without that history as it was before there was a store, and never fails for
+// having it. A consumer that is not one has room for all of them.
+type SettledSeriesConsumer interface {
+	// SettledBytes is the most batch takes as it is consumed.
+	SettledBytes(batch SeriesExecutionBatch) uint64
+	// TakeSettled holds bytes of what the Slot's own reads left, and is
+	// false, holding none of them, when the Slot is to do without. A series
+	// consumed takes its bytes from what is held.
+	TakeSettled(bytes uint64) bool
+	// GiveSettled gives back bytes held and not consumed.
+	GiveSettled(bytes uint64)
+}
+
 // RetainedBytesBorrower is a cache that holds bytes of the retained pool only
 // while no Slot has reserved them. The pool's owner hands it room once, when
 // it takes the borrower on: what no Slot has reserved, which bounds what the

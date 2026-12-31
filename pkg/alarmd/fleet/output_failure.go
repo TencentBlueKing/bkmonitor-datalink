@@ -55,6 +55,7 @@ var outputFailureReading = map[string]struct {
 	observability.OutputFailureSinkNotOpen:    {DependencyKafka, ClassUnavailable},
 	observability.OutputFailureSnapshotStore:  {DependencyRedis, ClassUnavailable},
 	observability.OutputFailureClientRejected: {DependencyNone, ClassContract},
+	observability.OutputFailureBrokerTooOld:   {DependencyKafka, ClassConfig},
 }
 
 // outputNamedCodes are the codes the sink names a failure by when the code
@@ -67,8 +68,8 @@ var outputNamedCodes = map[string]bool{contract.ReasonOutputConversionRejected: 
 // outputFailureOf is the row's output failure when its failure is one and
 // is this round's evidence to read: the reference and its kind - from the
 // row, else unknown. A refusal the sink named always carries client_rejected
-// (the coordinator's event_acked line), so a refusal code needs no reading
-// of its own here.
+// or broker_too_old (the coordinator's event_acked line), so a refusal code
+// needs no reading of its own here.
 func outputFailureOf(anomaly Anomaly) (*FailureRef, string, bool) {
 	if anomaly.Failure == nil || anomaly.Failure.Stage != "output" {
 		return nil, "", false

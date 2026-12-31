@@ -67,8 +67,8 @@ func capacitySnapshotSource(
 		for _, value := range occupancy.HeldSeconds {
 			seconds += value
 		}
-		held += occupancy.LookbackInflight
-		seconds += occupancy.LookbackHeldSeconds
+		held += occupancy.LookbackInflight + occupancy.MissedInflight
+		seconds += occupancy.LookbackHeldSeconds + occupancy.MissedHeldSeconds
 		usage := config.ReadContainerUsage()
 		capacity := &fleet.Capacity{
 			PermitsHeld: held, PermitBudget: occupancy.Budget, PermitsPeak: occupancy.PeakHeld, PermitSeconds: seconds,

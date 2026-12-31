@@ -699,10 +699,13 @@ func testProductionPhaseTwoStrandedLatest(
 func TestProductionPhaseTwoBundleExecutesFullNonEmptySlotEndToEnd(t *testing.T) {
 	testProductionFullTargetFlow(t, false, false)
 }
+
 func TestTargetFlowProductionFullSequence(t *testing.T) { testProductionFullTargetFlow(t, true, false) }
+
 func TestSplitControlAndWorkerExecuteFullNonEmptySlotEndToEnd(t *testing.T) {
 	testProductionFullTargetFlow(t, false, true)
 }
+
 func testProductionFullTargetFlow(t *testing.T, diagnostic, split bool) {
 	address, redisClient := startPhaseTwoRedis(t)
 	ctx := context.Background()
@@ -1942,22 +1945,21 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 	if healthy.LastFullSlot != execution.EvaluationTime(base) || healthy.LastCompletionKind != execution.CompletionFull {
 		t.Fatalf("healthy Query Group Progress=%+v", healthy)
 	}
-	gapKeys, err := redisClient.Keys(ctx, cfg.Redis.StatePrefix+":gap:v2:*:*:1001:*").Result()
-	if err != nil || len(gapKeys) != 1 {
-		t.Fatalf("partial Query Group Guard keys=%v error=%v", gapKeys, err)
-	}
-	var guard struct {
-		Scopes []execution.GapScopeState `json:"scopes"`
-	}
-	if err := json.Unmarshal([]byte(redisClient.Get(ctx, gapKeys[0]).Val()), &guard); err != nil || len(guard.Scopes) != 1 ||
-		guard.Scopes[0].Status != execution.GapStatusGapped ||
-		guard.Scopes[0].ReasonCode != execution.ReasonCode(contract.ReasonQueryPartial) {
-		t.Fatalf("partial Query Group Guard=%+v error=%v", guard, err)
-	}
-	for _, event := range events.snapshot() {
-		if event.PlanRef.StrategyID == "1001" {
-			t.Fatalf("PARTIAL emitted an unproven event: %+v", event)
+	// What came is judged, and no marker keeps the round after from it.
+	eventsOf1001 := func() (count int) {
+		for _, event := range events.snapshot() {
+			if event.PlanRef.StrategyID == "1001" {
+				count++
+			}
 		}
+		return count
+	}
+	if keys, err := redisClient.Keys(ctx, cfg.Redis.StatePrefix+":gap:v2:*:*:1001:*").Result(); err != nil || len(keys) != 0 {
+		t.Fatalf("partial Query Group markers %v error %v, want none", keys, err)
+	}
+	sentInPart := eventsOf1001()
+	if sentInPart == 0 {
+		t.Fatal("what came of the PARTIAL round crosses the threshold and was not sent")
 	}
 
 	clock.Store(base + 1)
@@ -1978,15 +1980,18 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("runScheduledOnce(recovered sibling) error = %v", err)
 	}
+	// A period of a second leaves no time to ask for the round lost before it:
+	// this one is asked again a second later, and judged then without it.
+	clock.Store(base + 3)
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
+		t.Fatalf("runScheduledOnce(recovered sibling, asked again) error = %v", err)
+	}
 	recovered := loadPhaseTwoProgress(t, ctx, productionOwnership, queryGroupsByStrategy["1001"])
 	if recovered.LastFullSlot != execution.EvaluationTime(base+2) ||
 		recovered.LastCompletionKind != execution.CompletionFull || recovered.NextSlot != execution.EvaluationTime(base+3) {
 		t.Fatalf("recovered Query Group Progress=%+v", recovered)
 	}
-	foundRecoveredEvent := false
-	for _, event := range events.snapshot() {
-		foundRecoveredEvent = foundRecoveredEvent || event.PlanRef.StrategyID == "1001"
-	}
+	foundRecoveredEvent := eventsOf1001() > sentInPart
 	if !foundRecoveredEvent || fatal.Load() || len(bundle.runners) != 2 {
 		t.Fatalf("recovery event=%t fatal=%t runners=%d", foundRecoveredEvent, fatal.Load(), len(bundle.runners))
 	}
@@ -2050,6 +2055,11 @@ type recordingPhaseTwoEventSink struct {
 	events   []contract.TriggerEventV1
 	closed   bool
 	protocol *enginekafka.ProtocolNegotiation
+	// delay is how long each batch's write takes, in nanoseconds.
+	delay atomic.Int64
+	// refuse, set, is the error a batch is not written for, nil for one
+	// that is.
+	refuse func(events []contract.TriggerEventV1) error
 }
 
 func (s *recordingPhaseTwoEventSink) ConfigureStandardOutput(enginekafka.StandardEventConverter) error {
@@ -2138,8 +2148,10 @@ func (sink *selectiveRetryablePhaseTwoEventSink) snapshot() (map[string]int, map
 
 type retryablePhaseTwoEventError struct{ err error }
 
-func (err *retryablePhaseTwoEventError) Error() string              { return err.err.Error() }
-func (err *retryablePhaseTwoEventError) Unwrap() error              { return err.err }
+func (err *retryablePhaseTwoEventError) Error() string { return err.err.Error() }
+
+func (err *retryablePhaseTwoEventError) Unwrap() error { return err.err }
+
 func (err *retryablePhaseTwoEventError) RetryableOutputDependency() {}
 
 type recordingPhaseTwoQueryGroupRuntime struct {
@@ -2212,8 +2224,14 @@ func (sink *recordingPhaseTwoEventSink) WriteBatch(_ context.Context, events []c
 			return err
 		}
 	}
+	time.Sleep(time.Duration(sink.delay.Load())) // fixed-wait: how long the brokers take to acknowledge a batch
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
+	if sink.refuse != nil {
+		if err := sink.refuse(events); err != nil {
+			return err
+		}
+	}
 	sink.events = append(sink.events, events...)
 	return nil
 }

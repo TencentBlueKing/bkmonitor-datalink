@@ -12,6 +12,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -68,7 +69,7 @@ func ackedLine(t *testing.T, events []contract.TriggerEventV1, dropped []executi
 		}),
 	}}
 	plan := execution.PlanIdentity{StrategyID: "4101", BusinessID: "2"}
-	_ = coordinator.writeEvents(context.Background(), execution.OperationNormal, plan, events, dropped)
+	_ = coordinator.writeEvents(context.Background(), execution.OperationNormal, execution.DuePlan{Identity: plan}, events, dropped)
 	if acked == nil {
 		t.Fatal("no event_acked line")
 	}
@@ -141,6 +142,52 @@ func TestTheLineCountsTheSameWhetherTheRecoveriesTravelOrStayBehind(t *testing.T
 				if contract.DroppedAtSink(&event) {
 					t.Errorf("the sink still received %s under %s", event.EventKind, event.WireFormat)
 				}
+			}
+		})
+	}
+}
+
+// countedFailure is a sink's failure that says how many events it left.
+type countedFailure struct{ left int }
+
+func (countedFailure) Error() string { return "partitions failed" }
+
+func (failure countedFailure) OutputEventsUnwritten() int { return failure.left }
+
+// refusedSome is a sink's refusal of some of a batch's events, by their ids.
+type refusedSome []string
+
+func (refusedSome) Error() string { return "refused" }
+
+func (refused refusedSome) OutputNotWrittenEventIDs() []string { return refused }
+
+// A failed write leaves the events the sink says failed or refused, the
+// brokers having taken the others; and, where it does not say, all those with
+// a message.
+func TestAFailedWriteSaysHowManyEventsItLeft(t *testing.T) {
+	event := func(kind, format, record string) contract.TriggerEventV1 {
+		return contract.TriggerEventV1{WireFormat: format, EventKind: kind, LegacyOutput: &contract.LegacyEventContext{Configuration: &contract.FrozenLegacyOutput{}},
+			RecordRef: contract.TriggerRecordRefV1{RecordID: record}, PlanRef: contract.RuntimePlanRefV1{StrategyID: "4101"}, BusinessID: "2"}
+	}
+	events := []contract.TriggerEventV1{
+		event(contract.TriggerEventAbnormal, contract.WireFormatStandardRawEvent, "a"),
+		event(contract.TriggerEventRecovery, contract.WireFormatStandardRawEvent, "b"),
+		event(contract.TriggerEventAbnormal, contract.WireFormatPythonCompatible, "c"),
+		event(contract.TriggerEventRecovery, contract.WireFormatPythonCompatible, "no message"),
+	}
+	for name, test := range map[string]struct {
+		failure error
+		want    int64
+	}{
+		"written":                     {want: 0},
+		"one of a partition's failed": {failure: fmt.Errorf("publish batch: %w", countedFailure{left: 1}), want: 1},
+		"none said":                   {failure: countedFailure{}, want: 3},
+		"not counted":                 {failure: errors.New("no broker"), want: 3},
+		"two refused":                 {failure: refusedSome{"a", "b"}, want: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if line := ackedLine(t, events, nil, &reportingSink{refuseFirst: test.failure}); line.OutputUnwritten != test.want {
+				t.Fatalf("%d events left unwritten, want %d", line.OutputUnwritten, test.want)
 			}
 		})
 	}

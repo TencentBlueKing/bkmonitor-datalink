@@ -247,6 +247,15 @@ type QueryRangeFact struct {
 	AcceptedSeconds int64  `json:"accepted_seconds"`
 }
 
+// PartialRead is an object's latest completed Slot read in slices some of
+// which were answered short of whole: the round is degraded, what they did not
+// read not judged, the rest judged as usual.
+type PartialRead struct {
+	Slot        int64  `json:"slot"`
+	Slices      uint64 `json:"slices"`
+	ShortSlices uint64 `json:"short_slices"`
+}
+
 // QueryPhases is the object's latest completed Slot's physical queries split
 // at their answers' first byte: the wait before it (the query service
 // computing the query) and the body after (the answer carried, read and
@@ -946,6 +955,11 @@ type HistoryCoverage struct {
 	// not carry, the value has the wrong shape, or an algorithm declined it.
 	Unusable       uint32 `json:"unusable,omitempty"`
 	UnusableReason string `json:"unusable_reason,omitempty"`
+	// UnreadInputs is how many of Unusable had another input of the round
+	// that was not read, and UnreadReasons why, every reason, strongest
+	// first: the detection had the record and not what it compares it with.
+	UnreadInputs  uint32   `json:"unread_inputs,omitempty"`
+	UnreadReasons []string `json:"unread_reasons,omitempty"`
 	// Resumed and Constrained are the series this round handled without
 	// summarising a window for them: Resumed because their State was already
 	// applied at this Slot's version, so the round was bookkeeping and not an
@@ -1169,9 +1183,10 @@ const (
 	// The round ran, the query answered whole and carried no record at all:
 	// the whole object had no data that minute, not this series alone.
 	HoleAnsweredEmpty HoleCause = "ROUND_ANSWERED_EMPTY"
-	// The round's query did not answer whole -- partial, unavailable, or the
-	// Slot skipped without a query -- so the minute was never seen whole.
-	// This side's or its dependency's, and the reason names which.
+	// The round's query did not answer whole -- partial, unavailable, another
+	// input it needs beside the primary not read, or the Slot skipped without
+	// a query -- so the minute was never seen whole. This side's or its
+	// dependency's, and the reason names which.
 	HoleInputIncomplete HoleCause = "ROUND_INPUT_INCOMPLETE"
 	// A record arrived at that minute and the Level could not use it: the
 	// strategy's or the detection's, and the row's unusable reason says why.
@@ -1700,6 +1715,8 @@ type Anomaly struct {
 	AnswerTruncation *AnswerTruncation `json:"answer_truncation,omitempty"`
 	// SourceUnknownHeld is the held Levels on a KindSourceUnknownHeld row.
 	SourceUnknownHeld *SourceUnknownHeld `json:"source_unknown_held,omitempty"`
+	// TargetUnresolved is what the target on a KindTargetUnresolved row waits on.
+	TargetUnresolved *TargetUnresolved `json:"target_unresolved,omitempty"`
 	// NewAlertsBurst is the hour's opens on a KindNewAlertsBurst row.
 	NewAlertsBurst *NewAlertsBurst `json:"new_alerts_burst,omitempty"`
 	// MemoryGap is a short window reaching back before the first round this
@@ -1831,6 +1848,11 @@ type Anomaly struct {
 	// object's query runs under, the one that would have read its samples
 	// complete, and the samples.
 	ReadEarly *ReadEarlyFacts `json:"read_early,omitempty"`
+	// HistoryStore is on a row whose history the storage refused to read for
+	// its samples: where alarmd's own points in its place are.
+	HistoryStore *HistoryStoreFacts `json:"history_store,omitempty"`
+	// QueryParts is on the row of an object whose query is read in parts.
+	QueryParts *QueryPartsFacts `json:"query_parts,omitempty"`
 	// ReadHold is on rows of KindReadHeld: the hold alarmd reads the object
 	// with, the arrival age it was measured from, and the time_delay that
 	// would need none.
@@ -1849,6 +1871,9 @@ type Anomaly struct {
 	// this process has seen refused at state admission and not admitted
 	// since: the one refused most recently, with the store's sentence.
 	StateAdmissionRefusal *StateAdmissionRefusal `json:"state_admission_refusal,omitempty"`
+	// PartialRead is on every row of an object whose latest completed Slot
+	// read part of its slices short: how many of how many.
+	PartialRead *PartialRead `json:"partial_read,omitempty"`
 	// WireFormats is on every row of an object whose Plans this process has
 	// seen evaluate: the wire format each Plan's events are published as, by
 	// Plan, smallest strategy first, from the Plan's own evaluation line.
@@ -2179,6 +2204,12 @@ type Snapshot struct {
 	// by, as its record revision. Zero means the replica did not report it,
 	// which the aggregate keeps apart from any lag.
 	AppliedActivationRecordRevision uint64 `json:"applied_activation_record_revision,omitempty"`
+	// OutputUnwritten is the events this replica decided and cannot write, by
+	// cause (output_unwritten.go); absent when everything goes out.
+	OutputUnwritten []OutputUnwrittenFacts `json:"output_unwritten,omitempty"`
+	// PublishesStandard is whether this replica evaluated a strategy whose
+	// alerts are published as the standard raw event (Tracker.PublishesStandard).
+	PublishesStandard bool `json:"publishes_standard,omitempty"`
 	// ActiveCopy is the state of this replica's own copy of the link's
 	// active alerts, which gates RECOVERY envelopes and judges no-data ends.
 	ActiveCopy *ActiveCopyFacts `json:"active_copy,omitempty"`
@@ -2194,6 +2225,10 @@ type Snapshot struct {
 	// MetricsUnexported says this replica serves /metrics nowhere: its
 	// public surface is restricted and it has no internal listener.
 	MetricsUnexported bool `json:"metrics_unexported,omitempty"`
+	// TargetsUnresolved is this replica's strategies whose targets wait on a
+	// CMDB cache, by source and tenant (Tracker.TargetsUnresolved). Bounded,
+	// it rides in the summary's head, for the standing to count them.
+	TargetsUnresolved []TargetUnresolvedFacts `json:"targets_unresolved,omitempty"`
 	// CLIUnavailable says this replica is configured for a restricted public
 	// surface and its CLI did not come up, so the surface stayed open.
 	CLIUnavailable bool `json:"cli_unavailable,omitempty"`
@@ -2461,10 +2496,18 @@ type RebalanceFacts struct {
 	ShardAware *ShardAwareFacts `json:"shard_aware,omitempty"`
 	// RealtimeInput is the same round's realtime input gate (016 B7): open
 	// while every ready worker declares realtime-input.v1, the ready workers
-	// that do not by id. While it is closed every REAL_TIME item is read
+	// that do not by id. While one does not every REAL_TIME item is read
 	// polled, detected as ever, and counted
-	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}.
+	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}; with none
+	// ready the gate reads closed too, and an item read in process stays so.
 	RealtimeInput *RealtimeInputFacts `json:"realtime_input,omitempty"`
+	// SaltPieces is the same round's salt pieces gate (016 section 4): open
+	// while every ready worker declares salt-pieces.v1, the ready workers
+	// that do not by id. The source round, which splits a realtime group by
+	// salt, reads the same gate on its own read of the ready set, so the
+	// two may be a round apart; turning salt on for a table waits on it
+	// (rollout order, step 5).
+	SaltPieces *SaltPiecesFacts `json:"salt_pieces,omitempty"`
 	// SegmentSkip is the Leader's segment skip word for the page (014 B3
 	// stage 3), as the round's log line carries it.
 	SegmentSkip *observability.SegmentSkipFacts `json:"segment_skip,omitempty"`
@@ -2479,6 +2522,13 @@ type RealtimeInputFacts struct {
 	// to decode, or has let back after their hold to be read in process
 	// again (016 section 5.6, REALTIME_DECODE_FAILING), by cluster and topic.
 	DecodeFailing []RealtimeDecodeFailingFacts `json:"decode_failing,omitempty"`
+}
+
+// SaltPiecesFacts is the Leader's salt pieces gate for the page.
+type SaltPiecesFacts struct {
+	Admitted bool     `json:"admitted"`
+	Ready    int      `json:"ready"`
+	Unaware  []string `json:"unaware,omitempty"`
 }
 
 // RealtimeDecodeFailingFacts is a topic held to polling as failing to
@@ -2740,6 +2790,9 @@ type PlatformSettingField struct {
 	Source  string `json:"source"`
 	Enabled *bool  `json:"enabled,omitempty"`
 	Entries *int   `json:"entries,omitempty"`
+	// Value is a field's effective value where it is one short word: the
+	// default language alarmd writes its alert texts in.
+	Value string `json:"value,omitempty"`
 }
 
 // PlatformSettingFieldsFacts is the platform's settings as the deployment
@@ -2809,6 +2862,60 @@ type ActiveCopyFacts struct {
 	// target-scope name its readers know), which judges from this copy.
 	// Absent on a replica that does not run it.
 	TargetScopeClose *TargetScopeCloseFacts `json:"target_scope_close,omitempty"`
+	// RecoveriesHeld is the recoveries this replica holds for want of the
+	// link's answer; absent on a replica without a copy.
+	RecoveriesHeld *RecoveriesHeldFacts `json:"recoveries_held,omitempty"`
+}
+
+// RecoveriesHeldFacts is the recoveries a replica's gate holds until the link
+// says whether their alert is open. Held for one round is how the gate works;
+// Again counts those held longer, LinkActive the ones of them whose alert the
+// link's search found active: alerts that should have recovered. Samples
+// names the longest held, at most eight.
+type RecoveriesHeldFacts struct {
+	Held          int                    `json:"held"`
+	Again         int                    `json:"again"`
+	LinkActive    int                    `json:"link_active"`
+	OldestSeconds int64                  `json:"oldest_seconds"`
+	Samples       []RecoveriesHeldSample `json:"samples,omitempty"`
+}
+
+// RecoveriesHeldStanding is how long a recovery is held before the replica says so: a search refused or failed for
+// some passes, as after a start, is over well before.
+const RecoveriesHeldStanding = 10 * time.Minute
+
+// recoveriesHeldDegradations is the standing of a replica that holds recoveries past their round.
+func recoveriesHeldDegradations(replica string, facts *ActiveCopyFacts) []Degradation {
+	if facts == nil || facts.RecoveriesHeld == nil {
+		return nil
+	}
+	held := facts.RecoveriesHeld
+	if held.Again == 0 || held.OldestSeconds < int64(RecoveriesHeldStanding/time.Second) {
+		return nil
+	}
+	oldest := float64(held.OldestSeconds)
+	named := make([]string, 0, len(held.Samples))
+	for _, sample := range held.Samples {
+		named = append(named, fmt.Sprintf("strategy %s, alert %s since %s, %d rounds", sample.StrategyID, sample.Fingerprint,
+			sample.Since.UTC().Format(time.RFC3339), sample.Rounds))
+	}
+	text := fmt.Sprintf("%d recoveries held for the link's answer past the round it takes, the oldest for %s; the link has %d of their alerts "+
+		"active and has not said of the others, which may have none: %s",
+		held.Again, ageWords(oldest), held.LinkActive, strings.Join(named, "; "))
+	if more := held.Again - len(held.Samples); more > 0 {
+		text += fmt.Sprintf("; and %d more", more)
+	}
+	return []Degradation{{Kind: DegradationRecoveriesHeld, Replica: replica, Text: text, AgeSeconds: &oldest}}
+}
+
+// RecoveriesHeldSample is one recovery held past its round.
+type RecoveriesHeldSample struct {
+	TenantID    string    `json:"tenant_id"`
+	StrategyID  string    `json:"strategy_id"`
+	Fingerprint string    `json:"fingerprint"`
+	Since       time.Time `json:"since"`
+	Rounds      int       `json:"rounds"`
+	LinkActive  bool      `json:"link_active"`
 }
 
 // TargetScopeCloseFacts is what the superseded-identity close decided and holds:
@@ -2887,6 +2994,17 @@ const (
 	// output_kafka endpoint entry every snapshot; this is the line that reads
 	// it, since a replica holding nothing has no object row to be seen on.
 	DegradationOutputNotReady DegradationKind = "OUTPUT_NOT_READY"
+	// DegradationOutputUnwritten: the output is open and events this replica
+	// decided have not been written for OutputUnwrittenStanding, whatever the
+	// cause - a broker down, an account or a topic refused, a disk full. Each
+	// object's row says its own round failed; this says that alerts are not
+	// going out, since when, and whose.
+	DegradationOutputUnwritten DegradationKind = "OUTPUT_UNWRITTEN"
+	// DegradationOutputBrokerTooOld: strategies are to be published as the
+	// standard raw event and the brokers cannot carry it: every alert of
+	// theirs is lost, while the compatible ones go out and the replica reads
+	// ready. Said before the first is.
+	DegradationOutputBrokerTooOld DegradationKind = "OUTPUT_BROKER_TOO_OLD"
 	// DegradationViewPublishFailing: the Leader has been failing to publish
 	// its desired set past the bound. Workers that hold a view keep
 	// executing from it; a Worker that restarts meanwhile has none and
@@ -2951,6 +3069,34 @@ const (
 	// not configured, its cluster not configured, the frozen Plan not held.
 	// The text names them and why.
 	DegradationRealtimeHoldRefused DegradationKind = "REALTIME_HOLD_REFUSED"
+	// DegradationRealtimeStalled: the stream of a worker's realtime input
+	// falls short of its groups' periods now - the input stalled whole or in
+	// part (016 B13). Each such period is judged on the aggregation link, or,
+	// the link not answering, read PARTIAL. The text names the topics, how
+	// many groups, since when, and how many periods were judged and not.
+	DegradationRealtimeStalled DegradationKind = "REALTIME_STALLED"
+	// DegradationRealtimeIdentityMismatch: a worker confirmed tables whose
+	// series the stream and the aggregation link name differently - a label
+	// one side holds the other does not (016 B14). The polled and the
+	// realtime read of the table would open an alert of one series under two
+	// identities, and a stall read on the aggregation link delivers a series
+	// twice. The text names the tables, the side and the labels.
+	DegradationRealtimeIdentityMismatch DegradationKind = "REALTIME_IDENTITY_MISMATCH"
+	// DegradationCMDBIndexUnusable: a tenant's CMDB host index is empty, past
+	// its bound or never loaded, and something needed it: targets on hosts
+	// and topology admit nothing, no-data on hosts is not judged, and series
+	// are admitted without their host's state.
+	DegradationCMDBIndexUnusable DegradationKind = "CMDB_INDEX_UNUSABLE"
+	// DegradationTargetGroupsUnread: the refreshes of the dynamic groups
+	// targets name have failed for CMDBReadStanding: the groups held are
+	// served past them, and past their bound the targets do not resolve.
+	DegradationTargetGroupsUnread DegradationKind = "TARGET_GROUPS_UNREAD"
+	// DegradationRecoveriesHeld: the replica has held recoveries for
+	// RecoveriesHeldStanding and more than the one round it takes to ask the
+	// link: alerts that should have recovered and are still open. No object
+	// shows it, as each of its rounds completes, and before it did a gate that
+	// never let some go was found by reading its code.
+	DegradationRecoveriesHeld DegradationKind = "RECOVERIES_HELD"
 )
 
 // DegradationKinds is the closed set, for the page's wording table and the
@@ -2958,10 +3104,11 @@ const (
 var DegradationKinds = []DegradationKind{
 	DegradationActivationBehind, DegradationControlSourceStale, DegradationControlLeaderAbsent,
 	DegradationActiveCopyUnsupported, DegradationPlatformSettingsStale, DegradationSourceBlocked,
-	DegradationOutputNotReady, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
+	DegradationOutputNotReady, DegradationOutputUnwritten, DegradationOutputBrokerTooOld, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
 	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
-	DegradationRealtimeHoldRefused,
+	DegradationRealtimeHoldRefused, DegradationRealtimeStalled, DegradationRealtimeIdentityMismatch,
+	DegradationCMDBIndexUnusable, DegradationTargetGroupsUnread, DegradationRecoveriesHeld,
 }
 
 // endpointByRole is the entry under role in a replica's list, or nil.
@@ -3452,6 +3599,9 @@ type View struct {
 	// readHoldOf tells "holds nothing" from "not known" by.
 	readHoldsWhole    map[string]bool
 	readHoldAmbiguous map[string]bool
+	// realtimeOffChannel is what the workers read say of the realtime Query
+	// Groups judged off their channels, nil where none has a realtime input.
+	realtimeOffChannel *realtimeOffChannelReading
 	// PublishedVersion is the Activation record revision the control plane
 	// published, the version the replicas' acked_version columns are read
 	// against; absent when it could not be read.
@@ -3586,6 +3736,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 	setsComplete := true
 	readHoldAmbiguous := map[string]bool{}
 	view.readHoldAmbiguous = readHoldAmbiguous
+	publishStandard := map[string]bool{}
 	var dependenciesTakenAt time.Time
 
 	byReplica := make(map[string]Snapshot, len(snapshots))
@@ -3718,6 +3869,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		if snapshot.ActiveCopy != nil && snapshot.ActiveCopy.Unsupported {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationActiveCopyUnsupported, Replica: replica})
 		}
+		view.Degradations = append(view.Degradations, recoveriesHeldDegradations(replica, snapshot.ActiveCopy)...)
 		if snapshot.PlatformSettings != nil && snapshot.PlatformSettings.StaleBeyondBound {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationPlatformSettingsStale, Replica: replica})
 		}
@@ -3727,7 +3879,12 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		if snapshot.CLIUnavailable {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationCLIAuthUnavailable, Replica: replica})
 		}
+		view.Degradations = append(view.Degradations, outputUnwrittenDegradations(replica, snapshot.OutputUnwritten, now)...)
+		if snapshot.PublishesStandard {
+			publishStandard[replica] = true
+		}
 		view.Degradations = append(view.Degradations, realtimeDegradations(replica, snapshot.RealtimeWorker)...)
+		view.Degradations = append(view.Degradations, cmdbDegradations(replica, snapshot)...)
 		// The horizon every replica resolves from the same layers; the first
 		// counted replica that reports one speaks for the deployment, and
 		// its name travels with it so a disagreement can be traced.
@@ -3851,6 +4008,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		}
 		view.PerReplica = append(view.PerReplica, perReplica)
 	}
+	view.realtimeOffChannel = realtimeOffChannelReadingOf(counted, view.ownerOf, readHoldAmbiguous)
 	// Determined is what the replicas can speak for, and every object they can
 	// speak for is in exactly one of the four. Subtracting rather than counting
 	// healthy objects directly is deliberate: a healthy count built by its own
@@ -4028,6 +4186,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		view.Degradations = append(view.Degradations, Degradation{Kind: DegradationSourceBlocked,
 			Replica: view.SourceReplica, Stage: "catalog", Text: sourceBlockedText(view.Source)})
 	}
+	view.Degradations = append(view.Degradations, brokerTooOldDegradations(&view, publishStandard)...)
 	Settle(&view)
 	sortBuildGroups(view.Builds)
 	sortOutputProtocolGroups(view.OutputProtocols)

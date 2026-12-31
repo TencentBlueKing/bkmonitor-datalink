@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
@@ -43,7 +42,7 @@ func (runner *supplementingQueryGroup) Supplement(ctx context.Context, at execut
 	if runner.clock != nil && !errors.Is(runner.answers[0], scheduler.ErrSupplementFlightBusy) {
 		*runner.clock = runner.clock.Add(runner.took)
 	}
-	_, kept := access.KeptReadOf(ctx)
+	_, kept := execution.KeptReadOf(ctx)
 	runner.read = append(runner.read, kept)
 	if guard := scheduler.SupplementGuardOf(ctx); guard != nil && !guard() {
 		runner.answers = runner.answers[1:]

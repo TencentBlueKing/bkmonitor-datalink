@@ -49,12 +49,12 @@ func TestALetGoQueryGroupsStrategiesHaveTheirOpenAlertMissesLetGoOf(t *testing.T
 		}
 		return []fleet.StrategyRef{{StrategyID: "7", BusinessID: "2"}}
 	}
-	forget := forgetOpenAlertMissesOf(copy, strategiesFor)
+	forget := forgetOpenAlertMissesOf(copy, nil, strategiesFor)
 	forget(execution.QueryGroupIdentity("query-group-1"))
 	if forgotten := copy.Stats().MissesForgotten; forgotten != 1 {
 		t.Fatalf("let go of %d misses, want strategy 7's one", forgotten)
 	}
-	if forgetOpenAlertMissesOf(nil, strategiesFor) != nil {
+	if forgetOpenAlertMissesOf(nil, nil, strategiesFor) != nil {
 		t.Fatal("wired a forget without a copy")
 	}
 }

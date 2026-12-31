@@ -22,8 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -49,7 +52,7 @@ const (
 	// serviceInstancePublishedField is the same writer's publish time for
 	// the service instance hash, which it publishes in a group of its own on
 	// its own schedule. Not judged on: it is read only to know whether that
-	// hash has moved since the held index read it (Store.publishUnchanged).
+	// hash has moved since the held index read it (Store.Refresh).
 	serviceInstancePublishedField = "cache.cmdb_published_at.service_instance"
 	scanBatch                     = int64(1000)
 	// clusterBusinessCacheSuffix is the BCS cluster -> business hash the
@@ -92,6 +95,19 @@ type HostFacts struct {
 	// adds beside the host id. Empty on a record written before it did.
 	ModelID     string
 	ModelInstID string
+	// address is the tenant and ip_cloud key of the host's target address,
+	// empty when the writer put no whole one on it: how an ip_cloud target
+	// maps its hosts to the keys records are read by.
+	address hostAddress
+	read    recordRead
+}
+
+// recordRead is the record some facts were read from, by its text, and how
+// many of its topology nodes were refused: what a later load needs to file
+// the same facts again for the same text without reading it.
+type recordRead struct {
+	text         recordText
+	refusedNodes int32
 }
 
 // ServiceInstanceFacts is what enrichment knows about one service instance:
@@ -104,9 +120,12 @@ type ServiceInstanceFacts struct {
 	IP        string
 	CloudID   string
 	TopoNodes []string
+	read      recordRead
 }
 
-// Index is an immutable snapshot. Refreshes publish a new one; readers keep
+// Index is an immutable snapshot. The facts it holds are never changed once
+// filed, and an index read over another holds the other's facts for every
+// record that is the same in both. Refreshes publish a new one; readers keep
 // using the one they hold, so a refresh never leaves a half-built view visible.
 type Index struct {
 	byIdentity map[string]*HostFacts
@@ -139,15 +158,11 @@ type Index struct {
 	// the models those hosts carry.
 	byModelInstance map[string]*HostFacts
 	models          map[string]struct{}
-	// addressOf is, by host id, the tenant and ip_cloud key of every host
-	// the writer put a whole target address on: how an ip_cloud target maps
-	// its hosts to the keys records are read by. hostsAt is, by
-	// "tenant|ip|cloud", the hosts at that address and how many: an address
-	// two hosts of one tenant share names neither of them. Both hold only
-	// such hosts, so a cache whose writer puts no target address on its
-	// hosts costs nothing here.
-	addressOf         map[string]hostAddress
-	hostsAt           map[string]addressHosts
+	// hostsAt is the hosts at each target address and how many: an address
+	// two hosts of one tenant share names neither of them. It holds only
+	// hosts the writer put a whole target address on, so a cache whose
+	// writer puts none costs nothing here.
+	hostsAt           map[hostAddress]addressHosts
 	builtAt           time.Time
 	sourceRefreshedAt time.Time
 	// publishedAt is when the writer published what this index read, and
@@ -170,6 +185,9 @@ type Index struct {
 	// refused is what this load read of the host and service instance
 	// hashes and could not use.
 	refused RefusedRecords
+	// refusedInstanceNodes is how many of refused.TopoNodes the service
+	// instance hash's records had, so that hash can be read again alone.
+	refusedInstanceNodes int
 }
 
 // RefusedRecords is what one load read of the host and service instance
@@ -227,7 +245,9 @@ func (mapping businessMapping) stats() MappingStats {
 // not hold back the host index every strategy filters on. The load goes on
 // without it and says so; the store then carries the entries of the index
 // it replaces, so one failed read does not turn every mapped event into an
-// unmapped one, and the flag stays up until a read succeeds.
+// unmapped one, and the flag stays up until a read succeeds. It is tried
+// again at every refresh, alone when the hosts are not read again
+// (ReadUnreadMappings).
 //
 // missing says this load found no hash under the key. The writer cannot
 // state an empty mapping: it publishes a mapping by renaming a staging hash
@@ -492,6 +512,45 @@ func (index *Index) LookupServiceInstance(id string) (*ServiceInstanceFacts, boo
 type Reader struct {
 	client redis.Cmdable
 	prefix string
+	// loaded says a load has built an index. The first is waited on, by the
+	// replica's start or by a tenant's first Slot, and runs at full speed;
+	// every read after it runs beside the Slots and makes way for them.
+	loaded atomic.Bool
+	sleep  func(time.Duration)
+}
+
+// A read beside the Slots works for readSlice at a time and then sleeps
+// readRest. It has to sleep, not only yield: a goroutine that yields is run
+// again before the network is polled, so with one P a Redis answer another
+// goroutine waits for would still be found only when the runtime's monitor
+// looks, ten milliseconds apart. Half the P is what the read takes at most,
+// and it takes about twice as long for it, against a publish minutes apart.
+const (
+	readSlice = 2 * time.Millisecond
+	readRest  = 2 * time.Millisecond
+)
+
+// pacer makes a read that decodes many records give way. The zero pacer
+// never does.
+type pacer struct {
+	sleep   func(time.Duration) // nil: not paced
+	started time.Time
+}
+
+// arrive starts a slice: a page has just been read, and the goroutine was
+// off the P waiting for it.
+func (pace *pacer) arrive() {
+	if pace.sleep != nil {
+		pace.started = time.Now()
+	}
+}
+
+// step is called between records.
+func (pace *pacer) step() {
+	if pace.sleep != nil && time.Since(pace.started) >= readSlice {
+		pace.sleep(readRest)
+		pace.started = time.Now()
+	}
 }
 
 // NewReader builds a reader over the platform's CMDB cache. The prefix is the
@@ -506,7 +565,7 @@ func NewReader(client redis.Cmdable, prefix string) (*Reader, error) {
 	if prefix == "" {
 		return nil, fmt.Errorf("alarmd cmdbcache: a non-empty platform key prefix is required")
 	}
-	return &Reader{client: client, prefix: prefix}, nil
+	return &Reader{client: client, prefix: prefix, sleep: time.Sleep}, nil
 }
 
 func (reader *Reader) hostKey() string {
@@ -555,7 +614,20 @@ func (reader *Reader) namespaceBusinessKey() string {
 // the host cache is a single large hash shared with the platform, and a
 // blocking full read of it would stall every other reader.
 func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
+	return reader.LoadOver(ctx, now, nil)
+}
+
+// LoadOver is Load beside the index held, nil for none. It reads every hash
+// whole all the same; a record whose text is the one the held index read
+// under the same field is not decoded again, and the facts it had are filed
+// as they are. Between two publishes few hosts change, so the new index
+// costs its maps and the changed hosts, not every host a second time.
+func (reader *Reader) LoadOver(ctx context.Context, now time.Time, held *Index) (*Index, error) {
 	builder := newIndexBuilder(now)
+	builder.held = held
+	if reader.loaded.Load() {
+		builder.pace.sleep = reader.sleep
+	}
 	// The writer's publish time is read before the hashes: a publish between
 	// the two reads leaves the hashes newer than the time, so the facts read
 	// at most one round older than they are, never younger.
@@ -579,15 +651,16 @@ func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
 		serviceInstancePublished = parseEpochSeconds(value)
 	}
 
-	if err := reader.scan(ctx, reader.hostKey(), builder.addFields); err != nil {
+	if err := reader.scan(ctx, reader.hostKey(), builder.pages(builder.addFields)); err != nil {
 		return nil, fmt.Errorf("alarmd cmdbcache: scan host cache: %w", err)
 	}
 	// The service-instance cache is a second hash the same writer maintains
-	// beside the host one. It is read into the same snapshot so the two
-	// cannot be from different refreshes: an instance resolved against a
-	// host index older than itself would place it under a module the host
-	// has since left.
-	if err := reader.scan(ctx, reader.serviceInstanceKey(), builder.addServiceInstanceFields); err != nil {
+	// beside the host one, published on its own time. An instance resolved
+	// against a host index older than itself would place it under a module the
+	// host has since left, so it is read here after the hosts, and read alone
+	// (ReadServiceInstances) only beside hosts whose publish time has not
+	// moved: the ones held are still the ones the writer publishes.
+	if err := reader.scan(ctx, reader.serviceInstanceKey(), builder.pages(builder.addServiceInstanceFields)); err != nil {
 		return nil, fmt.Errorf("alarmd cmdbcache: scan service instance cache: %w", err)
 	}
 	// The topology cache is read for its field names only: the node set a
@@ -609,13 +682,18 @@ func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
 	// Python's fuller does. A missing hash maps no agent; one that cannot be
 	// read makes agent-named records' facts unavailable, not unknown.
 	builder.index.byAgent = make(map[string]string)
-	if err := reader.scan(ctx, reader.agentKey(), func(fields []string) {
+	if err := reader.scan(ctx, reader.agentKey(), builder.pages(func(fields []string) {
 		for i := 0; i+1 < len(fields); i += 2 {
+			builder.pace.step()
 			if agent, host := strings.TrimSpace(fields[i]), strings.TrimSpace(fields[i+1]); agent != "" && host != "" {
+				if facts := builder.seen[host]; facts != nil && facts.AgentID == agent {
+					// The host's own text for both, not a second one.
+					agent, host = facts.AgentID, facts.HostID
+				}
 				builder.index.byAgent[agent] = host
 			}
 		}
-	}); err != nil {
+	})); err != nil {
 		builder.index.byAgent, builder.index.agentsUnreadable = nil, true
 	}
 	index := builder.index
@@ -625,7 +703,59 @@ func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
 	}
 	index.publishedAt = published
 	index.serviceInstancePublishedAt = serviceInstancePublished
+	reader.loaded.Store(true)
 	return index, nil
+}
+
+// ReadServiceInstances is the held index with the service instance hash read
+// again and everything else as it is held: for a refresh that found the host
+// group where the held index has it. published is that hash's publish time
+// as read before it, zero when the writer says none.
+func (reader *Reader) ReadServiceInstances(ctx context.Context, held *Index, published time.Time) (*Index, error) {
+	builder := newIndexBuilder(held.builtAt)
+	builder.held = held
+	builder.pace.sleep = reader.sleep
+	if err := reader.scan(ctx, reader.serviceInstanceKey(), builder.pages(builder.addServiceInstanceFields)); err != nil {
+		return nil, fmt.Errorf("alarmd cmdbcache: scan service instance cache: %w", err)
+	}
+	index, read := *held, builder.index
+	index.serviceInstances, index.serviceInstancePublishedAt = read.serviceInstances, published
+	index.refused.ServiceInstances = read.refused.ServiceInstances
+	index.refused.TopoNodes += read.refusedInstanceNodes - held.refusedInstanceNodes
+	index.refusedInstanceNodes = read.refusedInstanceNodes
+	return &index, nil
+}
+
+// ReadUnreadMappings is the held index with the business mappings its load
+// could not read read again and everything else as it is held, and whether
+// any was read this time: for a refresh that found the host group, which the
+// mappings are published with, where the held index has it.
+func (reader *Reader) ReadUnreadMappings(ctx context.Context, held *Index) (*Index, bool) {
+	index, read := *held, false
+	again := func(mapping *businessMapping, key string, bound int) {
+		if !mapping.readFailed {
+			return
+		}
+		if now := reader.readMapping(ctx, key, bound); !now.readFailed {
+			*mapping, read = now, true
+		}
+	}
+	again(&index.clusterBusiness, reader.clusterBusinessKey(), MaxClusterBusinesses)
+	again(&index.namespaceBusiness, reader.namespaceBusinessKey(), MaxNamespaceBusinesses)
+	if !read {
+		return held, false
+	}
+	return &index, true
+}
+
+// ServiceInstancesPublished is whether the service instance hash is there.
+// Redis holds no empty hash: absent is no instance.
+func (reader *Reader) ServiceInstancesPublished(ctx context.Context) (bool, error) {
+	held, err := reader.client.Exists(ctx, reader.serviceInstanceKey()).Result()
+	if err != nil {
+		return false, fmt.Errorf("alarmd cmdbcache: look for the service instance cache: %w", err)
+	}
+	return held > 0, nil
 }
 
 // PublishMarks is what says, without reading the hashes, whether the cache
@@ -694,6 +824,97 @@ func (reader *Reader) scan(ctx context.Context, key string, consume func([]strin
 type indexBuilder struct {
 	index *Index
 	seen  map[string]*HostFacts
+	// read is the host of each record filed, by the record's text: the
+	// writer publishes one text under both of a host's fields, and the
+	// second is filed without being decoded. The text itself is not kept.
+	read map[recordText]*HostFacts
+	// held is the index the one built replaces, nil for none.
+	held   *Index
+	shared sharedText
+	pace   pacer
+}
+
+// sharedText is the text the facts of one build share. The topology nodes a
+// host sits on are those of every host in its modules, and its business,
+// state, model and cloud area those of most: each is held once.
+type sharedText struct {
+	names map[string]string
+	// nodes is each set of nodes by its text, and known the sets already
+	// in it, by their first node's place.
+	nodes map[string][]string
+	known map[*string]struct{}
+	key   []byte
+}
+
+func (shared *sharedText) name(text string) string {
+	if held, found := shared.names[text]; found {
+		return held
+	}
+	shared.names[text] = text
+	return text
+}
+
+func (shared *sharedText) nodesKey(nodes []string) []byte {
+	shared.key = shared.key[:0]
+	for _, node := range nodes {
+		shared.key = append(append(shared.key, node...), 0)
+	}
+	return shared.key
+}
+
+// set is nodes, in order, as the one set of them held.
+func (shared *sharedText) set(nodes []string) []string {
+	if len(nodes) == 0 {
+		return nodes
+	}
+	if held, found := shared.nodes[string(shared.nodesKey(nodes))]; found {
+		return held
+	}
+	for position, node := range nodes {
+		nodes[position] = shared.name(node)
+	}
+	shared.keep(nodes)
+	return nodes
+}
+
+// keep has the sets and names of facts taken from the held index shared by
+// the ones read beside them.
+func (shared *sharedText) keep(nodes []string, names ...string) {
+	if len(nodes) == 0 {
+		return
+	}
+	if _, found := shared.known[&nodes[0]]; found {
+		return
+	}
+	shared.known[&nodes[0]] = struct{}{}
+	if _, found := shared.nodes[string(shared.nodesKey(nodes))]; !found {
+		shared.nodes[string(shared.key)] = nodes
+	}
+	for _, node := range nodes {
+		shared.name(node)
+	}
+	for _, name := range names {
+		shared.name(name)
+	}
+}
+
+// recordText stands for a record's text: two independent 64-bit hashes of
+// it. Two of a million different texts share both with a chance of about one
+// in 10^27.
+type recordText [2]uint64
+
+var recordSeeds = [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}
+
+func recordTextOf(payload string) recordText {
+	return recordText{maphash.String(recordSeeds[0], payload), maphash.String(recordSeeds[1], payload)}
+}
+
+// pages is consume, told to start its slice as each page arrives.
+func (builder *indexBuilder) pages(consume func([]string)) func([]string) {
+	return func(fields []string) {
+		builder.pace.arrive()
+		consume(fields)
+	}
 }
 
 func newIndexBuilder(now time.Time) *indexBuilder {
@@ -703,9 +924,10 @@ func newIndexBuilder(now time.Time) *indexBuilder {
 			byIdentity: make(map[string]*HostFacts), byHostID: seen, serviceInstances: make(map[string]*ServiceInstanceFacts),
 			byNode: make(map[string][]*HostFacts), hostedNodes: make(map[string]struct{}), builtAt: now,
 			byModelInstance: make(map[string]*HostFacts), models: make(map[string]struct{}),
-			addressOf: make(map[string]hostAddress), hostsAt: make(map[string]addressHosts),
+			hostsAt: make(map[hostAddress]addressHosts),
 		},
-		seen: seen,
+		seen: seen, read: make(map[recordText]*HostFacts),
+		shared: sharedText{names: make(map[string]string), nodes: make(map[string][]string), known: make(map[*string]struct{})},
 	}
 }
 
@@ -738,21 +960,72 @@ func (builder *indexBuilder) addToNodes(facts *HostFacts) {
 // two is the writer's defect, so the field wins as the lookup key.
 func (builder *indexBuilder) addServiceInstanceFields(fields []string) {
 	for position := 0; position+1 < len(fields); position += 2 {
+		builder.pace.step()
 		identity, payload := fields[position], fields[position+1]
-		facts, refusedNodes, err := DecodeServiceInstanceRecord(identity, payload)
-		if err != nil {
-			builder.index.refused.serviceInstance()
-			continue
+		text := recordTextOf(payload)
+		facts := builder.held.serviceInstanceRead(identity, text)
+		if facts != nil {
+			builder.shared.keep(facts.TopoNodes, facts.CloudID)
+		} else {
+			read, refusedNodes, err := DecodeServiceInstanceRecord(identity, payload)
+			if err != nil {
+				builder.index.refused.serviceInstance()
+				continue
+			}
+			facts = read
+			facts.read = recordRead{text: text, refusedNodes: int32(refusedNodes)}
+			facts.CloudID, facts.TopoNodes = builder.shared.name(facts.CloudID), builder.shared.set(facts.TopoNodes)
 		}
-		builder.index.refused.topoNodes(refusedNodes)
+		builder.index.refused.topoNodes(int(facts.read.refusedNodes))
+		builder.index.refusedInstanceNodes += int(facts.read.refusedNodes)
+		if identity == facts.ID {
+			identity = facts.ID
+		}
 		builder.index.serviceInstances[identity] = facts
 	}
+}
+
+// hostRead and serviceInstanceRead are the facts this index read under a
+// field from a record of that text, nil when it read another there, or none.
+func (index *Index) hostRead(field string, text recordText) *HostFacts {
+	if index == nil {
+		return nil
+	}
+	if facts := index.byIdentity[field]; facts != nil && facts.read.text == text {
+		return facts
+	}
+	return nil
+}
+
+func (index *Index) serviceInstanceRead(field string, text recordText) *ServiceInstanceFacts {
+	if index == nil {
+		return nil
+	}
+	if facts := index.serviceInstances[field]; facts != nil && facts.read.text == text {
+		return facts
+	}
+	return nil
 }
 
 // addFields consumes an HSCAN page: alternating field and value.
 func (builder *indexBuilder) addFields(fields []string) {
 	for position := 0; position+1 < len(fields); position += 2 {
+		builder.pace.step()
 		identity, payload := fields[position], fields[position+1]
+		text := recordTextOf(payload)
+		if existing, read := builder.read[text]; read {
+			builder.identify(identity, existing)
+			continue
+		}
+		if facts := builder.held.hostRead(identity, text); facts != nil {
+			if existing := builder.seen[facts.HostID]; existing != nil {
+				builder.identify(identity, existing)
+				continue
+			}
+			builder.shared.keep(facts.TopoNodes, facts.BusinessID, facts.CloudID, facts.State, facts.ModelID, facts.address.tenant)
+			builder.file(identity, facts)
+			continue
+		}
 		wire, err := decodeWireHost(payload)
 		if err != nil {
 			// One malformed record must not blind the whole filter.
@@ -764,51 +1037,80 @@ func (builder *indexBuilder) addFields(fields []string) {
 		// shares one record - counting fields instead of hosts reports twice
 		// the fleet. The second is known by its host id before the rest of it
 		// is read, so its topology is not built only to be dropped.
-		hostID := numberText(wire.HostID)
-		if hostID != "" {
+		if hostID := numberText(wire.HostID); hostID != "" {
 			if existing, found := builder.seen[hostID]; found {
-				builder.index.byIdentity[identity] = existing
+				builder.identify(identity, existing)
+				builder.read[text] = existing
 				continue
 			}
 		}
 		facts, refusedNodes := hostFactsOf(wire)
-		builder.index.refused.topoNodes(refusedNodes)
-		if hostID != "" {
-			builder.seen[hostID] = facts
+		facts.read = recordRead{text: text, refusedNodes: int32(refusedNodes)}
+		shared := &builder.shared
+		facts.TopoNodes = shared.set(facts.TopoNodes)
+		facts.BusinessID, facts.CloudID, facts.State = shared.name(facts.BusinessID), shared.name(facts.CloudID), shared.name(facts.State)
+		facts.ModelID, facts.address.tenant = shared.name(facts.ModelID), shared.name(facts.address.tenant)
+		if facts.ModelInstID == facts.HostID {
+			facts.ModelInstID = facts.HostID
 		}
-		builder.index.hosts++
-		builder.index.byIdentity[identity] = facts
-		builder.addToNodes(facts)
-		if facts.ModelID != "" && facts.ModelInstID != "" && facts.HostID != "" {
-			builder.index.byModelInstance[facts.ModelID+"|"+facts.ModelInstID] = facts
-			builder.index.models[facts.ModelID] = struct{}{}
+		if facts.HostID != "" {
+			builder.read[text] = facts
 		}
-		builder.addAddress(wire, facts)
+		builder.file(identity, facts)
 	}
 }
 
-// addAddress records a host's tenant and target address, when the writer
-// put both on it whole: an address that does not read, like one missing
-// half, is no address, and the host cannot be an ip_cloud member.
-func (builder *indexBuilder) addAddress(wire wireHost, facts *HostFacts) {
-	tenant := strings.TrimSpace(wire.TenantID)
-	if wire.TargetAddress == nil || facts.HostID == "" || tenant == "" {
+// identify has a field name a host already filed, by the host's own text
+// where the field is one of its keys.
+func (builder *indexBuilder) identify(identity string, facts *HostFacts) {
+	switch identity {
+	case facts.HostID:
+		identity = facts.HostID
+	case facts.address.key:
+		identity = facts.address.key
+	}
+	builder.index.byIdentity[identity] = facts
+}
+
+// file puts a host not filed yet everywhere the index finds it by.
+func (builder *indexBuilder) file(identity string, facts *HostFacts) {
+	index := builder.index
+	index.hosts++
+	index.refused.topoNodes(int(facts.read.refusedNodes))
+	builder.identify(identity, facts)
+	builder.addToNodes(facts)
+	if facts.HostID == "" {
 		return
+	}
+	builder.seen[facts.HostID] = facts
+	if facts.ModelID != "" && facts.ModelInstID != "" {
+		index.byModelInstance[facts.ModelID+"|"+facts.ModelInstID] = facts
+		index.models[facts.ModelID] = struct{}{}
+	}
+	if facts.address != (hostAddress{}) {
+		at := index.hostsAt[facts.address]
+		at.count++
+		at.host = facts
+		if at.count > 1 {
+			at.host = nil
+		}
+		index.hostsAt[facts.address] = at
+	}
+}
+
+// addressOf is the tenant and ip_cloud key of a record's target address,
+// empty when the record has no whole one or names no host.
+func addressOf(wire wireHost, hostID string) hostAddress {
+	tenant := strings.TrimSpace(wire.TenantID)
+	if wire.TargetAddress == nil || hostID == "" || tenant == "" {
+		return hostAddress{}
 	}
 	ip, ipRead := contract.CanonicalIPv4(wire.TargetAddress.IP)
 	cloud, cloudRead := contract.CanonicalCloudArea(wire.TargetAddress.CloudID)
 	if !ipRead || !cloudRead {
-		return
+		return hostAddress{}
 	}
-	key := contract.IPCloudKey(ip, cloud)
-	builder.index.addressOf[facts.HostID] = hostAddress{tenant: tenant, key: key}
-	at := builder.index.hostsAt[tenant+"|"+key]
-	at.count++
-	at.host = facts
-	if at.count > 1 {
-		at.host = nil
-	}
-	builder.index.hostsAt[tenant+"|"+key] = at
+	return hostAddress{tenant: tenant, key: contract.IPCloudKey(ip, cloud)}
 }
 
 // HostAddress is the tenant and ip_cloud key of the host the id names, and
@@ -817,8 +1119,11 @@ func (index *Index) HostAddress(hostID string) (tenant, key string, found bool) 
 	if index == nil {
 		return "", "", false
 	}
-	address, found := index.addressOf[hostID]
-	return address.tenant, address.key, found
+	host := index.byHostID[hostID]
+	if host == nil || host.address == (hostAddress{}) {
+		return "", "", false
+	}
+	return host.address.tenant, host.address.key, true
 }
 
 // AddressHost is the host at an address of a tenant, and how many hosts of
@@ -828,7 +1133,7 @@ func (index *Index) AddressHost(tenant, key string) (*HostFacts, int) {
 	if index == nil {
 		return nil, 0
 	}
-	at := index.hostsAt[tenant+"|"+key]
+	at := index.hostsAt[hostAddress{tenant: tenant, key: key}]
 	return at.host, at.count
 }
 
@@ -897,9 +1202,17 @@ func decodeHost(payload string) (*HostFacts, error) {
 // decodeWireHost is the one step of reading a host record that can refuse
 // it. What follows it - the topology nodes - cannot fail.
 func decodeWireHost(payload string) (wireHost, error) {
+	var wire wireHost
+	// Unmarshal reads the text where it is; a Decoder first copies it into
+	// a buffer it grows to the record's size. They differ on text after the
+	// record, which only Unmarshal refuses: what it refuses, the Decoder
+	// reads again and decides.
+	if err := json.Unmarshal([]byte(payload), &wire); err == nil {
+		return wire, nil
+	}
+	wire = wireHost{}
 	decoder := json.NewDecoder(strings.NewReader(payload))
 	decoder.UseNumber()
-	var wire wireHost
 	if err := decoder.Decode(&wire); err != nil {
 		return wireHost{}, err
 	}
@@ -947,6 +1260,7 @@ func hostFactsOf(wire wireHost) (*HostFacts, int) {
 	if facts.CloudID == "" {
 		facts.CloudID = "0"
 	}
+	facts.address = addressOf(wire, facts.HostID)
 	return facts, refusedNodes
 }
 
@@ -1011,6 +1325,7 @@ func topoNodes(links map[string][]json.RawMessage) ([]string, int) {
 	for node := range nodes {
 		flat = append(flat, node)
 	}
+	sort.Strings(flat)
 	return flat, len(refused)
 }
 

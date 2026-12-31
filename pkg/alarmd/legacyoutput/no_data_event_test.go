@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 )
 
 const noDataStrategyDocument = `{"id":1001,"bk_biz_id":2,"update_time":1725000000,"name":"cpu usage","scenario":"os",
@@ -133,6 +134,23 @@ func TestASyntheticNoDataPointConvertsIntoTheBackendsObject(t *testing.T) {
 	}
 	if payload["alert_name"] != "[无数据] cpu usage" {
 		t.Fatalf("alert_name = %v, want the no-data prefix", payload["alert_name"])
+	}
+
+	// In English, the upstream catalog's translations of the same two (nodata.py:248, "[无数据] {alert_name}").
+	converter.Language = func() i18n.Language { return i18n.English }
+	english, err := converter.ConvertBatch(context.Background(), []contract.TriggerEventV1{event})
+	if err != nil || len(english) != 1 {
+		t.Fatalf("ConvertBatch() in English = %d events, %v", len(english), err)
+	}
+	var englishPayload map[string]any
+	if err := json.Unmarshal(english[0].Payload, &englishPayload); err != nil {
+		t.Fatal(err)
+	}
+	englishAnomaly := englishPayload["extra_info"].(map[string]any)["origin_alarm"].(map[string]any)["anomaly"].(map[string]any)["2"].(map[string]any)
+	if englishAnomaly["anomaly_message"] != "Current Metric (CPU使用率) 7 have no data reporting cycle" ||
+		englishPayload["description"] != "Current Metric (CPU使用率) 7 have no data reporting cycle" || englishPayload["alert_name"] != "[No Data] cpu usage" {
+		t.Fatalf("in English: anomaly_message %v, description %v, alert_name %v", englishAnomaly["anomaly_message"],
+			englishPayload["description"], englishPayload["alert_name"])
 	}
 }
 

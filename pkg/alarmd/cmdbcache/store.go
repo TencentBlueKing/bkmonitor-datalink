@@ -20,23 +20,58 @@ type indexLoader interface {
 	Load(ctx context.Context, now time.Time) (*Index, error)
 }
 
-// publishMarkReader is a loader that can say, without reading the hashes,
-// whether the writer has published since: Reader.ReadPublishMarks.
-type publishMarkReader interface {
+// groupReader is a loader that reads the writer's two groups apart: it can
+// say, without reading a hash, when each was published, and read the service
+// instance hash alone, onto a held index's hosts. Reader is one; a loader
+// that is not is loaded whole every refresh.
+type groupReader interface {
+	LoadOver(ctx context.Context, now time.Time, held *Index) (*Index, error)
 	ReadPublishMarks(ctx context.Context) (PublishMarks, error)
+	ReadServiceInstances(ctx context.Context, held *Index, published time.Time) (*Index, error)
+	ServiceInstancesPublished(ctx context.Context) (bool, error)
+	ReadUnreadMappings(ctx context.Context, held *Index) (*Index, bool)
 }
 
 // How a refresh read the cache, as ObserveRead is told: the whole cache read
-// into a new index; the publish time found where the held index has it and
-// the held index kept; or a read that failed and kept the held index.
+// into a new index; the service instance hash alone read, onto the hosts the
+// held index has; nothing read and the held index kept; or a read that
+// failed and kept the held index.
 const (
-	ReadFull      = "full"
-	ReadUnchanged = "unchanged"
-	ReadFailed    = "failed"
+	ReadFull             = "full"
+	ReadServiceInstances = "service_instances"
+	ReadUnchanged        = "unchanged"
+	ReadFailed           = "failed"
 )
 
-// ReadResults is the closed set ObserveRead is called with.
-var ReadResults = []string{ReadFull, ReadUnchanged, ReadFailed}
+// ReadResults is the closed set of results ObserveRead is called with.
+var ReadResults = []string{ReadFull, ReadServiceInstances, ReadUnchanged, ReadFailed}
+
+// Why a refresh read what it did, as ObserveRead is told beside the result.
+// The first six read every hash: no index is held; the writer published the
+// host group again; it publishes no time for that group; another writer's
+// refresh time is there, which may change the hashes in place; the held
+// index could not read the agent hash; the publish times could not be read.
+// The next two read the service instance hash alone: it was published again;
+// it is there, or was, with no publish time to say whether it moved. The
+// last reads nothing: that hash has no publish time and is not there, as it
+// was not when the held index was read. ReasonNone is a refresh that found
+// both groups published and where the held index has them.
+const (
+	ReasonFirst                  = "first"
+	ReasonPublished              = "published"
+	ReasonNoPublishTime          = "no_publish_time"
+	ReasonOtherWriter            = "other_writer"
+	ReasonAgentsUnreadable       = "agents_unreadable"
+	ReasonMarksUnreadable        = "marks_unreadable"
+	ReasonInstancesPublished     = "service_instances_published"
+	ReasonInstancesNoPublishTime = "service_instances_no_publish_time"
+	ReasonInstancesAbsent        = "service_instances_absent"
+	ReasonNone                   = "none"
+)
+
+// ReadReasons is the closed set of reasons ObserveRead is called with.
+var ReadReasons = []string{ReasonFirst, ReasonPublished, ReasonNoPublishTime, ReasonOtherWriter, ReasonAgentsUnreadable,
+	ReasonMarksUnreadable, ReasonInstancesPublished, ReasonInstancesNoPublishTime, ReasonInstancesAbsent, ReasonNone}
 
 // Store holds the index alarmd is currently filtering against and replaces it
 // wholesale on refresh.
@@ -54,7 +89,7 @@ type Store struct {
 	publishedMaxAge time.Duration
 	now             func() time.Time
 
-	observeRead func(result string)
+	observeRead func(result, reason string)
 	// publishedMaxAgeCap is the most the published bound may be derived to
 	// (derivePublishedBound); zero keeps it at publishedMaxAge.
 	publishedMaxAgeCap time.Duration
@@ -71,6 +106,13 @@ type Store struct {
 	derivedBound atomic.Int64
 	maxGap       atomic.Int64
 	lastJudged   string
+	// unusableSince is the refresh that found the index not one to decide
+	// on, the store's making for one never loaded, kept while the reason
+	// changes; unansweredAt when a caller last needed
+	// an answer the index could not be decided on for (NoteUnanswered), in
+	// Unix nanoseconds, zero when none has.
+	unusableSince time.Time
+	unansweredAt  atomic.Int64
 
 	mutex sync.RWMutex
 	index *Index
@@ -122,9 +164,9 @@ type StoreOptions struct {
 	PublishedMaxAge time.Duration
 	// Now is injectable so the age rules are testable without sleeping.
 	Now func() time.Time
-	// ObserveRead is told how each refresh read the cache (ReadResults).
-	// Nil observes nothing.
-	ObserveRead func(result string)
+	// ObserveRead is told how each refresh read the cache (ReadResults) and
+	// why (ReadReasons). Nil observes nothing.
+	ObserveRead func(result, reason string)
 	// PublishedMaxAgeCap, when set, derives the published bound from the
 	// writer's observed publish gaps (derivePublishedBound), between
 	// PublishedMaxAge and this cap. Zero holds the bound at PublishedMaxAge.
@@ -185,7 +227,7 @@ func NewStore(reader indexLoader, options StoreOptions) (*Store, error) {
 	}
 	return &Store{reader: reader, maxAge: options.MaxAge, publishedMaxAge: options.PublishedMaxAge, now: now,
 		observeRead: options.ObserveRead, publishedMaxAgeCap: options.PublishedMaxAgeCap,
-		onTransition: options.OnTransition, tenant: DefaultTenant, lastJudged: IndexNeverLoaded,
+		onTransition: options.OnTransition, tenant: DefaultTenant, lastJudged: IndexNeverLoaded, unusableSince: now(),
 		holdBound: identityHoldRefreshes * options.RefreshInterval}, nil
 }
 
@@ -490,43 +532,105 @@ func (store *Store) targetIndex() (*Index, string, error) {
 // indistinguishable from a target whose hosts have all gone; past the bound
 // the answers are facts nobody can vouch for, and no-data judges only on
 // facts that were there, as admission does on the same judgement.
-func (store *Store) HostIndexResolved() bool {
+//
+// hosts is how many hosts the caller is asking about: with some, an index
+// that may not be decided on is noted as one that was needed
+// (NoteUnanswered); with none, nothing was.
+func (store *Store) HostIndexResolved(hosts int) bool {
 	_, reason := store.Usable()
+	if reason != "" && hosts > 0 {
+		store.NoteUnanswered()
+	}
 	return reason == ""
 }
 
-// Refresh rebuilds the index once, unless the writer has not published since
-// the held index was read (publishUnchanged). A failed refresh leaves the
-// previous index in place and is recorded; it is not an error the caller has
-// to handle to keep running.
-func (store *Store) Refresh(ctx context.Context) error {
-	if store.publishUnchanged(ctx) {
-		store.mutex.Lock()
-		store.lastError = nil
-		store.unchanged++
-		store.loaded = true
-		store.mutex.Unlock()
-		store.observe(ReadUnchanged)
-		store.noteJudgement()
-		return nil
+// NoteUnanswered records that a caller needed the host index for a decision
+// and it could not be decided on: a target selector, a record that names a
+// host, no-data's host resolution. An index nothing asks - a tenant with no
+// hosts whose Plans name none - is empty and harms nothing; one that is asked
+// is a dependency down, and this is what tells the two apart.
+func (store *Store) NoteUnanswered() {
+	if store != nil {
+		store.unansweredAt.Store(store.now().UnixNano())
 	}
+}
+
+// Refresh brings the held index up to what the writer has published, and
+// reads only the group that moved.
+//
+// The writer publishes in two groups on two schedules: the host, agent,
+// topology and business mapping hashes together under the host and topology
+// time, and the service instance hash alone under a time of its own. Each
+// group is renamed into place, complete, in the same atomic step that writes
+// its time, so a hash changes only when its group's time does. Each group is
+// judged on its own time: a host time where the held index has it keeps the
+// hosts whatever the service instance time says, and is all that decides it
+// (hostsMustBeRead).
+//
+// The service instance hash without a time is a state, not a moment: a
+// writer whose instance group keeps failing never writes one, and neither
+// does one that has no such time. Nothing then says when that hash moves, so
+// it is looked at each refresh, for what looking costs: absent now and empty
+// in the held index, it is one EXISTS; there, or held, it is read again
+// alone. Neither reads a host, and both are named (ReadReasons), so a time
+// that is missing is never taken for one that did not move.
+//
+// A business mapping the held index could not read is read again each
+// refresh, alone, until it is read: kept on an unmoved publish time, the
+// clusters and namespaces it maps would go without their business until the
+// writer's next round.
+//
+// There is no periodic full read besides. Each way the time could stand
+// still is covered without one: a time that is gone reads as none and the
+// refresh reads in full; a writer that stopped publishing stopped changing
+// the hashes too, and the facts age on the publish time it left, which is
+// what staleness is judged on; two publishes cannot name the same second,
+// since one writer holds the publish lease and a round takes minutes. A
+// writer that changed the hashes without moving the time would be breaking
+// the one thing this rests on, and a timer would neither notice that nor
+// bound it.
+//
+// A failed refresh leaves the previous index in place and is recorded; it is
+// not an error the caller has to handle to keep running.
+func (store *Store) Refresh(ctx context.Context) error {
+	store.mutex.RLock()
+	held := store.index
+	store.mutex.RUnlock()
+	reader, _ := store.reader.(groupReader)
+	reason, marks := hostsMustBeRead(ctx, reader, held)
+	if reason != "" {
+		return store.refreshAll(ctx, reason)
+	}
+	if index, read := reader.ReadUnreadMappings(ctx, held); read {
+		store.mutex.Lock()
+		if store.identity == held {
+			store.identity = index
+		}
+		store.index = index
+		store.mutex.Unlock()
+		held = index
+	}
+	return store.refreshServiceInstances(ctx, reader, held, marks.ServiceInstance)
+}
+
+// refreshAll reads every hash into a new index.
+func (store *Store) refreshAll(ctx context.Context, reason string) error {
 	store.mutex.Lock()
 	if store.firstAttempt.IsZero() {
 		store.firstAttempt = store.now()
 	}
+	held := store.index
 	store.mutex.Unlock()
-	index, err := store.reader.Load(ctx, store.now())
-	store.mutex.Lock()
-	if err != nil {
-		store.lastError = err
-		store.mutex.Unlock()
-		store.observe(ReadFailed)
-		store.noteJudgement()
-		return err
+	load := store.reader.Load
+	if reader, over := store.reader.(groupReader); over {
+		load = func(ctx context.Context, now time.Time) (*Index, error) { return reader.LoadOver(ctx, now, held) }
 	}
-	store.loaded = true
+	index, err := load(ctx, store.now())
+	if err != nil {
+		return store.refreshFailed(err, reason)
+	}
+	store.mutex.Lock()
 	index.carryOptional(store.index)
-	store.index = index
 	store.notePublish(index.PublishedAt())
 	if index.Hosts() > 0 {
 		store.carried = carryRefused(index, store.identity, store.carried)
@@ -535,15 +639,81 @@ func (store *Store) Refresh(ctx context.Context) error {
 	if !index.agentsUnreadable && index.Hosts() > 0 {
 		store.identityAgents = index.byAgent
 	}
+	store.hold(index)
+	store.mutex.Unlock()
+	store.refreshed(ReadFull, reason)
+	return nil
+}
+
+// refreshServiceInstances brings the service instances up to date on hosts
+// that have not moved.
+func (store *Store) refreshServiceInstances(ctx context.Context, reader groupReader, held *Index, published time.Time) error {
+	reason := ReasonNone
+	switch {
+	case !published.IsZero() && published.Equal(held.serviceInstancePublishedAt):
+	case !published.IsZero():
+		reason = ReasonInstancesPublished
+	case held.ServiceInstances() > 0 || held.refused.ServiceInstances > 0:
+		reason = ReasonInstancesNoPublishTime
+	default:
+		there, err := reader.ServiceInstancesPublished(ctx)
+		if err != nil {
+			return store.refreshFailed(err, ReasonInstancesNoPublishTime)
+		}
+		reason = ReasonInstancesAbsent
+		if there {
+			reason = ReasonInstancesNoPublishTime
+		}
+	}
+	if reason == ReasonNone || reason == ReasonInstancesAbsent {
+		store.mutex.Lock()
+		store.lastError = nil
+		store.unchanged++
+		store.loaded = true
+		store.mutex.Unlock()
+		store.refreshed(ReadUnchanged, reason)
+		return nil
+	}
+	index, err := reader.ReadServiceInstances(ctx, held, published)
+	if err != nil {
+		return store.refreshFailed(err, reason)
+	}
+	store.mutex.Lock()
+	if store.identity == held {
+		// The same hosts: the identity moves with the index, so the one
+		// replaced, and the instances only it holds, can be let go.
+		store.identity = index
+	}
+	store.hold(index)
+	store.mutex.Unlock()
+	store.refreshed(ReadServiceInstances, reason)
+	return nil
+}
+
+// hold puts a newly read index in force. The caller holds the lock.
+func (store *Store) hold(index *Index) {
+	store.index = index
 	if index.ServiceInstances() > 0 {
 		store.identityInstances = carryRefusedInstances(index, store.identityInstances)
 	}
+	store.loaded = true
 	store.lastError = nil
 	store.refreshes++
+}
+
+func (store *Store) refreshFailed(err error, reason string) error {
+	store.mutex.Lock()
+	store.lastError = err
 	store.mutex.Unlock()
-	store.observe(ReadFull)
+	store.refreshed(ReadFailed, reason)
+	return err
+}
+
+func (store *Store) refreshed(result, reason string) {
+	if store.observeRead != nil {
+		store.observeRead(result, reason)
+	}
 	store.noteJudgement()
-	return nil
 }
 
 // noteJudgement tells OnTransition when the judgement on the held index has
@@ -555,6 +725,9 @@ func (store *Store) noteJudgement() {
 	reason := store.judge(index)
 	from := store.lastJudged
 	store.lastJudged = reason
+	if from == "" && reason != "" {
+		store.unusableSince = store.now()
+	}
 	store.mutex.Unlock()
 	if reason == from || store.onTransition == nil {
 		return
@@ -567,56 +740,38 @@ func (store *Store) noteJudgement() {
 	store.onTransition(transition)
 }
 
-// publishUnchanged is whether the held index can stand without reading the
-// cache again: the writer says when it published each hash the load reads,
-// says the same times it did when the held index was read, and is the only
-// writer.
-//
-// The writer publishes in two groups on two schedules: the host, agent,
-// topology and business mapping hashes together under the host and topology
-// time, and the service instance hash alone under a time of its own. Each
-// group is renamed into place, complete, in the same atomic step that writes
-// its time, so a hash changes only when its group's time does. Both times
-// have to be there and unmoved; a writer that publishes no time for the
-// service instance hash is read in full every refresh, as before, since
-// nothing would say when that hash moved. Reading every host each minute in
-// between found the same hosts. A second writer -- the one whose
-// refresh time is the other key -- may change the hashes in place without
-// moving the publish time, so with it present every refresh reads in full, as
-// it does for a writer that publishes no time at all.
-//
-// There is no periodic full read besides. Each way the time could stand
-// still is covered without one: a time that is gone reads as none and the
-// refresh reads in full; a writer that stopped publishing stopped changing
-// the hashes too, and the facts age on the publish time it left, which is
-// what staleness is judged on; two publishes cannot name the same second,
-// since one writer holds the publish lease and a round takes minutes. A
-// writer that changed the hashes without moving the time would be breaking
-// the one thing this rests on, and a timer would neither notice that nor
-// bound it.
-func (store *Store) publishUnchanged(ctx context.Context) bool {
-	marks, ok := store.reader.(publishMarkReader)
-	if !ok {
-		return false
+// hostsMustBeRead is why the host group has to be read again, empty when the
+// held index can stand for it, and then the publish marks that said so: the
+// writer says when it published the group, says the same time it did when
+// the held index was read, and is the only writer. A second writer -- the
+// one whose refresh time is the other key -- may change the hashes in place
+// without moving the publish time, so with it present every refresh reads in
+// full, as it does for a writer that publishes no time at all.
+func hostsMustBeRead(ctx context.Context, reader groupReader, held *Index) (string, PublishMarks) {
+	switch {
+	case held == nil:
+		return ReasonFirst, PublishMarks{}
+	case reader == nil || held.PublishedAt().IsZero():
+		return ReasonNoPublishTime, PublishMarks{}
+	case !held.SourceRefreshedAt().IsZero():
+		return ReasonOtherWriter, PublishMarks{}
+	case held.agentsUnreadable:
+		// Kept on an unmoved publish time, it would leave every
+		// agent-named record unplaced until the writer's next round.
+		return ReasonAgentsUnreadable, PublishMarks{}
 	}
-	store.mutex.RLock()
-	held := store.index
-	store.mutex.RUnlock()
-	// A held index whose agent hash could not be read is read again: kept
-	// on an unmoved publish time, it would leave every agent-named record
-	// unplaced until the writer's next round.
-	if held == nil || held.PublishedAt().IsZero() || !held.SourceRefreshedAt().IsZero() || held.agentsUnreadable {
-		return false
+	read, err := reader.ReadPublishMarks(ctx)
+	switch {
+	case err != nil:
+		return ReasonMarksUnreadable, PublishMarks{}
+	case read.OtherWriter:
+		return ReasonOtherWriter, PublishMarks{}
+	case read.HostTopo.IsZero():
+		return ReasonNoPublishTime, PublishMarks{}
+	case !read.HostTopo.Equal(held.PublishedAt()):
+		return ReasonPublished, PublishMarks{}
 	}
-	read, err := marks.ReadPublishMarks(ctx)
-	return err == nil && !read.OtherWriter && !held.serviceInstancePublishedAt.IsZero() &&
-		read.HostTopo.Equal(held.PublishedAt()) && read.ServiceInstance.Equal(held.serviceInstancePublishedAt)
-}
-
-func (store *Store) observe(result string) {
-	if store.observeRead != nil {
-		store.observeRead(result)
-	}
+	return "", read
 }
 
 // Health describes what the filter is currently deciding on.
@@ -644,9 +799,11 @@ type Health struct {
 	SourceAge      time.Duration
 	Degraded       bool
 	DegradedReason string
-	Refreshes      uint64
-	// Unchanged is how many refreshes found the writer's publish time where
-	// the held index has it and kept the index without reading the cache.
+	// Refreshes is how many refreshes read hosts or service instances into a
+	// new index.
+	Refreshes uint64
+	// Unchanged is how many refreshes found nothing published since the held
+	// index was read and kept it without reading a hash.
 	Unchanged uint64
 	// ClusterBusinessMapping and NamespaceBusinessMapping describe the BCS
 	// cluster and cluster + namespace -> business mappings the held index
@@ -662,6 +819,13 @@ type Health struct {
 	// degradation of the store: each such record is taken as absent, and an
 	// index whose every host was refused is index_empty.
 	Refused RefusedRecords
+	// DegradedSince is since when the index has not been one to decide on,
+	// whichever reasons it went through: the store's making for one never
+	// loaded, zero while it is usable.
+	DegradedSince time.Time
+	// UnansweredAt is when a caller last needed an answer the index could not
+	// be decided on for (NoteUnanswered), zero when none has.
+	UnansweredAt time.Time
 }
 
 func (store *Store) Health() Health {
@@ -672,9 +836,13 @@ func (store *Store) Health() Health {
 	defer store.mutex.RUnlock()
 	health := Health{Refreshes: store.refreshes, Unchanged: store.unchanged, PublishedBound: store.publishedBound(),
 		PublishMaxGap: time.Duration(store.maxGap.Load())}
+	if at := store.unansweredAt.Load(); at != 0 {
+		health.UnansweredAt = time.Unix(0, at)
+	}
 	if store.index == nil {
 		health.Degraded = true
 		health.DegradedReason = IndexNeverLoaded
+		health.DegradedSince = store.degradedSince()
 		return health
 	}
 	now := store.now()
@@ -694,7 +862,17 @@ func (store *Store) Health() Health {
 		health.SourceAge = now.Sub(source)
 	}
 	if reason := store.judge(store.index); reason != "" {
-		health.Degraded, health.DegradedReason = true, reason
+		health.Degraded, health.DegradedReason, health.DegradedSince = true, reason, store.degradedSince()
 	}
 	return health
+}
+
+// degradedSince is since when an index not usable now has not been: the
+// refresh that found it so, or now when its age crossed the bound since the
+// last refresh. Called with the lock held.
+func (store *Store) degradedSince() time.Time {
+	if store.lastJudged != "" {
+		return store.unusableSince
+	}
+	return store.now()
 }

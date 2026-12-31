@@ -32,16 +32,17 @@ type PlanSlotInput struct {
 	// worker resolved it to this Slot; both nil for a Plan without one.
 	Plan             *contract.TargetPlanV1
 	TargetResolution *TargetResolution
-	// AnswerTruncated is SlotInput.AnswerTruncated, forwarded.
-	AnswerTruncated  bool
-	Identity         execution.PlanNoDataIdentity
-	Snapshot         execution.NoDataMemorySnapshot
-	ApplyVersion     execution.ApplyVersion
-	ScheduleRevision execution.PlanScheduleRevision
-	EvaluationTime   int64
-	PeriodSeconds    int64
-	Completeness     execution.Completeness
-	Series           []map[string]string
+	// AnswerTruncated and RealtimeReadShort are SlotInput's, forwarded.
+	AnswerTruncated   bool
+	RealtimeReadShort bool
+	Identity          execution.PlanNoDataIdentity
+	Snapshot          execution.NoDataMemorySnapshot
+	ApplyVersion      execution.ApplyVersion
+	ScheduleRevision  execution.PlanScheduleRevision
+	EvaluationTime    int64
+	PeriodSeconds     int64
+	Completeness      execution.Completeness
+	Series            []map[string]string
 	// Present is the round's present set kept by the caller as its series
 	// landed (PresentSet), in place of Series, for a round judged one segment
 	// at a time (SegmentedRound). The round takes it over: its seen bits and
@@ -182,17 +183,18 @@ func NewPlanJudge(input PlanSlotInput) (*PlanJudge, error) {
 			input.Identity.Plan.StrategyID, input.Snapshot.Status, input.Snapshot.ReasonCode)
 	}
 	absence, outcome, err := newSlotJudgeWith(SlotInput{
-		CrossPiece:       input.CrossPiece,
-		Plan:             &contract.EvaluationPlanV2{NoData: input.NoData, TargetScope: input.Scope, TargetPlan: input.Plan},
-		EvaluationTime:   input.EvaluationTime,
-		PeriodSeconds:    input.PeriodSeconds,
-		Completeness:     input.Completeness,
-		Series:           input.Series,
-		KnownHosts:       input.KnownHosts,
-		HostsResolved:    input.HostsResolved,
-		OutOfBusiness:    input.OutOfBusiness,
-		TargetResolution: input.TargetResolution,
-		AnswerTruncated:  input.AnswerTruncated,
+		CrossPiece:        input.CrossPiece,
+		Plan:              &contract.EvaluationPlanV2{NoData: input.NoData, TargetScope: input.Scope, TargetPlan: input.Plan},
+		EvaluationTime:    input.EvaluationTime,
+		PeriodSeconds:     input.PeriodSeconds,
+		Completeness:      input.Completeness,
+		Series:            input.Series,
+		KnownHosts:        input.KnownHosts,
+		HostsResolved:     input.HostsResolved,
+		OutOfBusiness:     input.OutOfBusiness,
+		TargetResolution:  input.TargetResolution,
+		AnswerTruncated:   input.AnswerTruncated,
+		RealtimeReadShort: input.RealtimeReadShort,
 		// The Plan-level fact comes out of the record, never out of the groups:
 		// the round it describes is one where there are no groups left to
 		// derive it from.
@@ -290,6 +292,7 @@ func (judge *PlanJudge) finish() (PlanJudgement, []GroupJudgement, error) {
 	}
 	judgement := PlanJudgement{Outcome: judge.outcome, Facts: summary.Facts, CrossPiece: summary.CrossPiece}
 	partial := judge.outcome == OutcomeSkippedQueryNotFull || judge.outcome == OutcomeSkippedAnswerTruncated ||
+		judge.outcome == OutcomeSkippedRealtimeReadShort ||
 		judge.outcome == OutcomeSkippedTargetSelectorUnavailable || judge.outcome == OutcomeSkippedTargetMembersDropped
 	// judgedPresent: a last-seen the round wrote now, or the whole item
 	// present. With recovery enabled each such group also carries its

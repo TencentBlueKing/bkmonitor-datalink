@@ -83,7 +83,7 @@ func TestTheCapabilityHeldQueryGroupsAreOnTheFleetPage(t *testing.T) {
 		{QueryGroup: "qg-b", Missing: []string{ownership.CapabilityCrossPieceNoData, ownership.CapabilitySeriesHashPieces}},
 	}}
 	runtime.observeRebalance(context.Background(), scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{},
-		scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, ownership.CapabilityGate{}, observability.SegmentSkipFacts{},
+		scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, ownership.CapabilityGate{}, ownership.CapabilityGate{}, observability.SegmentSkipFacts{},
 		settlement, time.Now())
 	runtime.mu.Lock()
 	published := runtime.lastRebalance

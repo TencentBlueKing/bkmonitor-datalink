@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -387,6 +388,110 @@ func TestAPlanNamingADataLabelIsHeldToTheTablesItResolvesTo(t *testing.T) {
 		if test.table != "" && (len(said) != 1 || said[0].Table != test.table) {
 			t.Errorf("%s: said %+v, want skipped for %s", test.name, said, test.table)
 		}
+	}
+}
+
+// A name the publisher could not resolve as a data label it lists under __data_labels_refused__ (two spellings that
+// differ only in case, a dotless label named like a dotless table, a first segment empty). The query service reads a
+// dotted name as the label's tables and the table its first two segments name, and the publisher writes a dotted label
+// it resolves under the same field as that table, the union of both: such a name is read by its field like a table. A
+// refused one is held to every switchover of its tenant, as a dotless label not listed is - not read as a table with no
+// switchover. A refused name of another tenant's list changes nothing; a list that does not read is refused by name.
+func TestADottedNameThePublisherRefusesAsALabelIsHeldToItsTenant(t *testing.T) {
+	enable := `[{"applied":true,"from":1795759200,"kind":"enable","to":1795759320}]`
+	published := map[string]string{
+		"__data_labels__":                  `["tenant|k8s_cluster.bcs_k8s_00000"]`,
+		"__data_labels_refused__":          `["tenant|x.dup","tenant|.hidden","other|y.dup"]`,
+		"tenant|2_a.base":                  enable,
+		"tenant|k8s_cluster.bcs_k8s_00000": enable,
+	}
+	for _, test := range []struct {
+		name   string
+		query  execution.QueryPlanFacts
+		values map[string]string
+		table  string
+		heard  []string
+	}{
+		{"a dotted label listed, by its field", table("k8s_cluster.bcs_k8s_00000"), published, "tenant|k8s_cluster.bcs_k8s_00000", []string{RoundSkipped}},
+		{"a dotted name refused", table("x.dup"), published, "tenant|2_a.base", []string{RoundSkippedTenant}},
+		{"a dotted name refused, cased otherwise", table("X.Dup"), published, "tenant|2_a.base", []string{RoundSkippedTenant}},
+		{"a name refused with its first segment empty", table(".hidden"), published, "tenant|2_a.base", []string{RoundSkippedTenant}},
+		{"a dotted name another tenant's list refuses", table("y.dup"), published, "", nil},
+		{"a dotted table with no switchover", table("2_c.base"), published, "", nil},
+	} {
+		h := &heard{}
+		frozen := frozenOf(map[execution.PlanIdentity]struct {
+			query      execution.QueryPlanFacts
+			start, end int64
+		}{planA: {test.query, -120, -60}})
+		values := map[string]string{}
+		for field, value := range test.values {
+			values[field] = value
+		}
+		skips := skipsOver(t, values, h)
+		var said []Skip
+		skips.Skipped = func(skip Skip) { said = append(said, skip) }
+		got := skips.PlanSkips(context.Background(), execution.EvaluationTime(1_795_759_300), frozen, true)
+		if skipped := got[planA] != ""; skipped != (test.table != "") || !reflect.DeepEqual(h.results, test.heard) {
+			t.Errorf("%s: skipped %t, heard %v; want %t, %v", test.name, skipped, h.results, test.table != "", test.heard)
+			continue
+		}
+		if test.table != "" && (len(said) != 1 || said[0].Table != test.table) {
+			t.Errorf("%s: said %+v, want skipped for %s", test.name, said, test.table)
+		}
+	}
+
+	// A refused list that does not read is refused by name, and, none held before it, refuses nothing.
+	values := map[string]string{"__data_labels_refused__": `not a list`, "tenant|2_a.base": enable}
+	h := &heard{}
+	skips := skipsOver(t, values, h)
+	frozen := frozenOf(map[execution.PlanIdentity]struct {
+		query      execution.QueryPlanFacts
+		start, end int64
+	}{planA: {table("x.dup"), -120, -60}})
+	if got := skips.PlanSkips(context.Background(), execution.EvaluationTime(1_795_759_300), frozen, true); len(got) != 0 {
+		t.Errorf("a refused list that does not read: skipped %v, want nothing", got)
+	}
+	if health := skips.Reader.Health(context.Background(), time.Unix(1_795_759_300, 0)); !slices.Contains(health.Malformed, "__data_labels_refused__") {
+		t.Errorf("a refused list that does not read: malformed %v, want __data_labels_refused__ named", health.Malformed)
+	}
+}
+
+// The refused list is the publisher's latest: a name it no longer lists - the hash read again without the field, which
+// the publisher leaves out when it refuses none - is read by its field again, as a table. A list that does not read keeps
+// the one held, as a table's record that does not read keeps its own, and is refused by name: a name the publisher
+// refused is not let through for a read that went wrong.
+func TestTheRefusedListHeldIsTheLatestThatReads(t *testing.T) {
+	enable := `[{"applied":true,"from":1795759200,"kind":"enable","to":1795759320}]`
+	hash := &fakeHash{values: map[string]string{
+		"__schema__": "1", "__data_labels_refused__": `["tenant|x.dup"]`, "tenant|2_a.base": enable,
+	}}
+	clock := time.Unix(1_700_000_000, 0)
+	skips := &Skips{Reader: readerOf(hash, &clock, &heard{})}
+	frozen := frozenOf(map[execution.PlanIdentity]struct {
+		query      execution.QueryPlanFacts
+		start, end int64
+	}{planA: {table("x.dup"), -120, -60}})
+	heldToTenant := func() bool {
+		return skips.PlanSkips(context.Background(), execution.EvaluationTime(1_795_759_300), frozen, true)[planA] != ""
+	}
+	if !heldToTenant() {
+		t.Fatalf("listed refused: want x.dup held to its tenant's switchovers")
+	}
+
+	hash.values["__data_labels_refused__"] = `not a list`
+	clock = clock.Add(11 * time.Second)
+	if !heldToTenant() {
+		t.Errorf("a refused list that does not read: want the list held kept, x.dup still held to its tenant")
+	}
+	if health := skips.Reader.Health(context.Background(), clock); !slices.Contains(health.Malformed, "__data_labels_refused__") {
+		t.Errorf("a refused list that does not read: malformed %v, want __data_labels_refused__ named", health.Malformed)
+	}
+
+	delete(hash.values, "__data_labels_refused__")
+	clock = clock.Add(11 * time.Second)
+	if heldToTenant() {
+		t.Errorf("no longer refused: want x.dup read by its field again, a table with no switchover")
 	}
 }
 

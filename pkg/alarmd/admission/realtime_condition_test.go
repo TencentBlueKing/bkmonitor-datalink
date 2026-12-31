@@ -29,13 +29,18 @@ func condition(key, method string, values ...string) contract.RealtimeConditionV
 	return contract.RealtimeConditionV2{Key: key, Method: method, Values: values}
 }
 
-// Each method judges a label's value as the design's table writes it (016
-// section 5.1) - eq a value equal to one of the values, exactly; neq equal to
-// none; include and reg the whole value matching the values joined, not a
-// substring of it; exclude and nreg not - a missing label read as the empty
-// string. The values carry the metacharacters an exact match must take
-// literally.
-func TestEachRealtimeConditionMethodJudgesALabelAsTheTableSays(t *testing.T) {
+// Each method judges a label's value as the polled read of the same item does
+// (016 section 5.1). eq is a value equal to one of the values, exactly; neq
+// equal to none. include and reg are what the polled read sends as req, and
+// exclude and nreg as nreq: the values joined by | as UQ joins them
+// (query/structured/condition_field.go, ContainsToPromReg), rewritten by the
+// computing platform's PromQL service by the anchors of the joined text
+// (bkpromqlapi InfluxRegexOptimizer: ^ and $ both, kept; ^ alone, (x).*; $
+// alone, .*(x); neither, .*(x).*), then matched whole, as VictoriaMetrics
+// matches a label - so with no anchor it is a substring. A missing label
+// reads as the empty string. The values carry the metacharacters an exact
+// match must take literally.
+func TestEachRealtimeConditionMethodJudgesALabelAsThePolledReadDoes(t *testing.T) {
 	for _, cell := range []struct {
 		name      string
 		condition contract.RealtimeConditionV2
@@ -48,16 +53,39 @@ func TestEachRealtimeConditionMethodJudgesALabelAsTheTableSays(t *testing.T) {
 		{"eq the empty value", condition("ip", "eq", ""), map[string]bool{"": true, "192.0.2.1": false}},
 		{"neq values", condition("env", "neq", "test", "dev"),
 			map[string]bool{"prod": true, "test": false, "dev": false, "": true}},
-		{"include a whole-string expression", condition("module", "include", "db-.*", "cache"),
-			map[string]bool{"db-1": true, "cache": true, "a-cache": false, "cache-1": false, "": false}},
-		{"reg as include", condition("module", "reg", "db-[0-9]+"),
-			map[string]bool{"db-12": true, "db-x": false, "mydb-12": false}},
-		{"include that matches the empty value", condition("module", "include", "db-.*", ""),
-			map[string]bool{"": true, "db-1": true, "web": false}},
-		{"exclude", condition("module", "exclude", "db-.*"),
-			map[string]bool{"db-1": false, "web-1": true, "": true}},
-		{"nreg as exclude", condition("module", "nreg", "a|b"),
+		// No anchor: .*(x).* - a substring. For example, "1" matches both "01" and "10".
+		{"include, no anchor, a substring", condition("shard", "include", "1"),
+			map[string]bool{"1": true, "01": true, "10": true, "19": true, "2": false, "": false}},
+		{"include values, no anchor", condition("module", "include", "db-.*", "cache"),
+			map[string]bool{"db-1": true, "cache": true, "a-cache": true, "cache-1": true, "mydb-1": true, "web": false, "": false}},
+		// ^ alone: (x).* - a prefix.
+		{"reg, ^ alone, a prefix", condition("module", "reg", "^db-"),
+			map[string]bool{"db-1": true, "db-": true, "mydb-1": false, "": false}},
+		// $ alone: .*(x) - a suffix.
+		{"reg, $ alone, a suffix", condition("module", "reg", "-db$"),
+			map[string]bool{"my-db": true, "-db": true, "my-db-1": false}},
+		// ^ and $: as written, matched whole.
+		{"reg, ^ and $, whole", condition("module", "reg", "^db-[0-9]+$"),
+			map[string]bool{"db-12": true, "db-x": false, "xdb-12": false, "db-12x": false}},
+		// The anchors are the joined text's: ^a|b$ is kept, a or b exactly.
+		{"include values, the joined text anchored both ends", condition("module", "include", "^a", "b$"),
+			map[string]bool{"a": true, "b": true, "ab": false, "xa": false, "bx": false}},
+		// ^a|b is ^ alone: (^a|b).*, a value beginning with a or with b.
+		{"include values, the joined text anchored at its start", condition("module", "include", "^a", "b"),
+			map[string]bool{"ax": true, "bx": true, "xb": false}},
+		// A value ending in an escaped dollar ends in $ all the same: .*(a\$).
+		{"include, an escaped $ read as the end anchor", condition("module", "include", `a\$`),
+			map[string]bool{"xa$": true, "a$": true, "a$x": false, "a": false}},
+		{"include an empty value, every value", condition("module", "include", "db-.*", ""),
+			map[string]bool{"": true, "db-1": true, "web": true}},
+		{"exclude, no anchor, not a substring", condition("module", "exclude", "db"),
+			map[string]bool{"mydb1": false, "db": false, "web": true, "": true}},
+		{"exclude, ^ alone, not a prefix", condition("module", "exclude", "^db"),
+			map[string]bool{"db1": false, "mydb": true}},
+		{"nreg, ^ and $, not the whole", condition("module", "nreg", "^a|b$"),
 			map[string]bool{"a": false, "b": false, "ab": true, "": true}},
+		{"nreg, $ alone, not a suffix", condition("module", "nreg", "-db$"),
+			map[string]bool{"my-db": false, "my-db-1": true}},
 	} {
 		conditions := realtimeConditions(t, []contract.RealtimeConditionV2{cell.condition})
 		for value, want := range cell.passes {
@@ -78,7 +106,7 @@ func TestEachRealtimeConditionMethodJudgesALabelAsTheTableSays(t *testing.T) {
 // between groups, and within one. No group is every series.
 func TestRealtimeConditionGroupsAreOrsOfAnds(t *testing.T) {
 	conditions := realtimeConditions(t,
-		[]contract.RealtimeConditionV2{condition("env", "eq", "prod"), condition("module", "include", "db-.*")},
+		[]contract.RealtimeConditionV2{condition("env", "eq", "prod"), condition("module", "include", "^db-.*$")},
 		[]contract.RealtimeConditionV2{condition("ip", "eq", "192.0.2.9")},
 	)
 	for _, cell := range []struct {

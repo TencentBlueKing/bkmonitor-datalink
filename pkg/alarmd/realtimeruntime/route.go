@@ -78,7 +78,7 @@ func (runtime *Runtime) handleOn(kind string, on *readers, message realtimeinput
 						continue
 					}
 				}
-				runtime.observePoint(runtime.route(group, point))
+				runtime.observePoint(runtime.routeCounted(group, point))
 			}
 		}
 	}
@@ -119,6 +119,17 @@ func (runtime *Runtime) pieceOf(entry dispatched, point realtimeinput.Point) (*h
 	return piece, ""
 }
 
+// routeCounted is route, a point its space filter turned away counted by the group (noteScopeRejected), those
+// carrying the labels of no group of the filter whole apart, and reported scope_rejected either way.
+func (runtime *Runtime) routeCounted(group *heldGroup, point realtimeinput.Point) string {
+	outcome := runtime.route(group, point)
+	if outcome == PointScopeRejected || outcome == pointScopeLabelMissing {
+		runtime.noteScopeRejected(group.queryGroup, outcome == pointScopeLabelMissing)
+		outcome = PointScopeRejected
+	}
+	return outcome
+}
+
 // route is what became of point for group: filed for the Plans of it that read the point's metric and admit its
 // series, otherwise why the first of them did not.
 func (runtime *Runtime) route(group *heldGroup, point realtimeinput.Point) string {
@@ -149,7 +160,17 @@ func (runtime *Runtime) route(group *heldGroup, point realtimeinput.Point) strin
 // admission chain on facts the point has - when it names no host, or the host it names is in the CMDB cache. A host
 // the cache does not know yet may be known as the period closes, and its series is left to the Slot.
 func (runtime *Runtime) admit(plan *heldPlan, point realtimeinput.Point) string {
-	if !plan.conditions.Pass(func(key string) string { return labelValue(point, key) }) {
+	label := func(key string) string { return labelValue(point, key) }
+	if plan.scope != nil {
+		in, decided := plan.scope.Decides(func(key string) (string, bool) { return labelOf(point, key) })
+		switch {
+		case !decided:
+			return pointScopeLabelMissing
+		case !in:
+			return PointScopeRejected
+		}
+	}
+	if !plan.conditions.Pass(label) {
 		return PointConditionRejected
 	}
 	dimensions, err := realtimeperiod.PointDimensions(plan.facts, point)
@@ -165,6 +186,16 @@ func (runtime *Runtime) admit(plan *heldPlan, point realtimeinput.Point) string 
 		return PointTargetRejected
 	}
 	return ""
+}
+
+// labelOf is the value of point's label key, and whether the point has it.
+func labelOf(point realtimeinput.Point, key string) (string, bool) {
+	for _, label := range point.Labels {
+		if label.Name == key {
+			return label.Value, true
+		}
+	}
+	return "", false
 }
 
 // labelValue is the value of point's label key, empty for a label it does not have - as the provider's label

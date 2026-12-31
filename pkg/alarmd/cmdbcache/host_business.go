@@ -91,6 +91,7 @@ func (lookup *HostBusinessLookup) LookupHostBusiness(identity string) (string, b
 	}
 	index, unusable := store.Usable()
 	if unusable != "" {
+		store.NoteUnanswered()
 		return "", false
 	}
 	facts, found := index.Lookup(identity)
@@ -112,6 +113,7 @@ func (lookup *HostBusinessLookup) LookupAddressBusiness(tenantID, address string
 	// PlaceHostBusiness does.
 	index, unusable := store.Usable()
 	if unusable != "" && unusable != IndexStale {
+		store.NoteUnanswered()
 		return "", false
 	}
 	host, count := index.AddressHost(tenantID, address)
@@ -156,10 +158,10 @@ func (lookup *HostBusinessLookup) LookupNamespaceBusiness(clusterID, namespace s
 // resolved, because an empty host cache would put every host-scoped strategy
 // out of scope at once and that is never a real state here; nor is one past
 // its staleness bound, whose answers nobody can vouch for any more.
-func (lookup *HostBusinessLookup) HostIndexResolved() bool {
+func (lookup *HostBusinessLookup) HostIndexResolved(hosts int) bool {
 	store := lookup.store()
 	if store == nil {
 		return false
 	}
-	return store.HostIndexResolved()
+	return store.HostIndexResolved(hosts)
 }

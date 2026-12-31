@@ -186,6 +186,19 @@ func (runner *Runner) SupplementContract(ctx context.Context, at execution.Evalu
 	return slot.Contract, slot.Dispatch.OwnerFence, nil
 }
 
+// supplementRequest is a supplement of a frozen Slot (FreezeSupplement) over
+// the series of scope.
+func supplementRequest(slot FrozenSlot, scope execution.SupplementScope) execution.SlotExecutionRequest {
+	return execution.SlotExecutionRequest{
+		Contract: slot.Contract, DuePlanTargets: slot.DuePlanTargets.Clone(),
+		EarliestQueryDeadlineUnixMilli: slot.EarliestQueryDeadlineUnixMilli,
+		RecoveryUntilUnixMilli:         slot.RecoveryUntilUnixMilli,
+		KeepUntilUnixMilli:             slot.KeepUntilUnixMilli,
+		Operation:                      execution.OperationSupplement, AttemptNo: 1, OwnerFence: slot.Dispatch.OwnerFence,
+		ExpectedNextSlot: slot.ExpectedNextSlot, ContentScope: slot.Dispatch.ContentScope, Supplement: &scope,
+	}
+}
+
 // Supplement runs a supplement of the completed Slot at at over the series
 // of scope, under the Query Group's flight and its current fence.
 //
@@ -227,14 +240,7 @@ func (runner *Runner) Supplement(
 	if fence != slot.Dispatch.OwnerFence {
 		return execution.SupplementFacts{}, ErrSlotOwnershipChanged
 	}
-	request := execution.SlotExecutionRequest{
-		Contract: slot.Contract, DuePlanTargets: slot.DuePlanTargets.Clone(),
-		EarliestQueryDeadlineUnixMilli: slot.EarliestQueryDeadlineUnixMilli,
-		RecoveryUntilUnixMilli:         slot.RecoveryUntilUnixMilli,
-		KeepUntilUnixMilli:             slot.KeepUntilUnixMilli,
-		Operation:                      execution.OperationSupplement, AttemptNo: 1, OwnerFence: fence,
-		ExpectedNextSlot: slot.ExpectedNextSlot, ContentScope: slot.Dispatch.ContentScope, Supplement: &scope,
-	}
+	request := supplementRequest(slot, scope)
 	runner.session.NoteContentScope(slot.Dispatch.ContentScope)
 	// Not on the Runner's stage marker: a supplement is not a scheduled
 	// execution the watchdog watches, and its frozen Slot's deadline - long

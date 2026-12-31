@@ -87,7 +87,9 @@ func newSegmentShadowMetrics() segmentShadowMetrics {
 				"scripts all answered or not (a failed page's renewal time stays, and it is renewed whole next " +
 				"round); missing, member State keys a renewal found gone (not made again: they read " +
 				"MISSING_WARMING); over_budget, renewal scripts of at most 256 keys that ran past 2.5 ms by the " +
-				"server's clock; fallback_write, pages unrenewed for half their lifetime, whose members are written " +
+				"server's clock; script_unmeasured, renewal scripts that renewed their keys on a server whose clock " +
+				"stands still while a script runs (Redis 7.2.5; on 5.0.9 it moves): neither over_budget nor " +
+				"state_segment_renew_script_seconds says anything of them; fallback_write, pages unrenewed for half their lifetime, whose members are written " +
 				"whole - in the second stage counted only, every State being written; fallback_unrenewable, the same of " +
 				"a page no earlier round could have renewed - unrenewed for less than its Plan's interval past the " +
 				"quarter lifetime it falls due by - by design: a lifetime of two intervals or less (a Plan keeping one " +
@@ -100,7 +102,7 @@ func newSegmentShadowMetrics() segmentShadowMetrics {
 				"that ran (redis_script_total{script=\"state_segment_renew\",command=~\"eval|evalsha\",outcome=\"ok\"}, " +
 				"one per script, pipeline members included, over the same window), over " +
 				"every lifetime tier is the third stage's bar: over_budget is the script's own clock and a lower bound, " +
-				"the server's slow log the reading of its tail; fallback_unrenewable and fallback_stalled are not read in it.",
+				"the server's slow log the reading of its tail, and with script_unmeasured above zero the only one; fallback_unrenewable and fallback_stalled are not read in it.",
 		}, []string{"result"}),
 		skipFlagIgnored: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem: metricSubsystem, Name: "state_segment_skip_flag_ignored_total",
@@ -172,7 +174,13 @@ func newSegmentShadowMetrics() segmentShadowMetrics {
 		Help: "How long each state_segment_renew script that renewed its keys ran, by the server's clock as the " +
 			"script measures it, from its first TIME to its last: the same reading over_budget counts past 2.5 ms " +
 			"(state_segment_renewal_total), with no Redis call of its own. A script a stale fence refused ran no " +
-			"renewal and is not counted, so the count is the scripts that ran less those refusals. The script's " +
+			"renewal and is not counted, so the count is the scripts that ran less those refusals and less " +
+			"state_segment_renewal_total{result=\"script_unmeasured\"}: a server that holds its clock still while a " +
+			"script runs (Redis 7.2.5; 5.0.9 does not) gives no reading here, and an empty histogram is not a fast " +
+			"one. There, redis_script_duration_seconds{script=\"state_segment_renew\"} bounds each script from above " +
+			"by its pipeline's round trip, and the server's slow log times the script itself, once " +
+			"slowlog-log-slower-than is 2500 or less (its default, 10000, leaves 2.5 to 10 ms out); commandstats " +
+			"gives one mean over every script's evalsha. The script's " +
 			"clock misses what the server spends before its first line and after its last: against the server's " +
 			"slow log for the same 11,200 scripts of 1 to 256 keys on Redis 5.0.9, the slow log was longer by " +
 			"256 us at p99.99 and 262 us at most (delta_max). A script the slow log puts past 2.5 ms ran past " +

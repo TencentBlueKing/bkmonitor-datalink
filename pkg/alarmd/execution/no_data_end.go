@@ -23,10 +23,17 @@ import (
 // or is no longer open.
 
 // NoDataEndKey names one Plan's index: its identity under its State
-// generation, so a generation the Plan moved off is not read.
+// generation, so a generation the Plan moved off is not read, and its piece of
+// a split strategy. Each piece keeps its own index (016 B9): pieces sharing one
+// would end each other's series - a piece whose read was whole ending one a
+// piece with a read gap still holds - count their entries against one bound,
+// and end a series truly gone once a piece.
 type NoDataEndKey struct {
 	Plan            PlanIdentity
 	StateGeneration StateGeneration
+	// Shard is the Plan's piece; zero for a Plan not split, whose index keeps
+	// the name it always had.
+	Shard ShardRef
 }
 
 // NoDataEndEntry is one (series, level) whose alert is open: the alert's
@@ -80,6 +87,34 @@ type NoDataEndUpdate struct {
 // answers: "not in a set nobody has read yet" is not "closed".
 type OpenAlertJudge interface {
 	Holds(tenantID, strategyID, fingerprint string) (held, judged bool)
+}
+
+// OpenEpisodeWord is alarmd's own record of the alerts it opened, as a
+// round's stale closes ask it before they compute a fingerprint or ask the
+// consumer's set (016 B16 section 10): a memory lookup, no I/O. known false is
+// a record that cannot say, and the round tracks every series of the strategy
+// as before; known, open is the fingerprints of the strategy's open episodes,
+// none when it has none, and a series of a fingerprint not among them has no
+// alert its absence could close. open is not to be changed.
+type OpenEpisodeWord interface {
+	OpenEpisodes(tenantID, strategyID string) (open map[string]struct{}, known bool)
+}
+
+// OpenEpisodeForgetter takes the episodes of a strategy the consumer's set
+// judged not open out of alarmd's record, which otherwise holds them until a
+// close prunes them.
+type OpenEpisodeForgetter interface {
+	ForgetEpisodes(tenantID, strategyID string, fingerprints []string)
+}
+
+// OpenEpisodeDetails is what alarmd's record knows of an open episode a
+// round seeds an absent entry for (016 B16 section 7): the alert's dimensions
+// and the business it was raised under, as the link holds them. A round asks
+// for what it does not have and seeds on a later round; a memory lookup, no
+// I/O.
+type OpenEpisodeDetails interface {
+	EpisodeDetail(tenantID, strategyID, fingerprint string) (dimensions map[string]json.RawMessage, businessID string, ok bool)
+	WantEpisodeDetails(tenantID, strategyID string, fingerprints []string)
 }
 
 // OpenAlertLink is an open alert set that says whether any consumer's set

@@ -94,8 +94,10 @@ func NativeOperationsWith(handler http.Handler, options NativeOptions) []Operati
 								next[facet] = value
 							}
 						}
-						if p.Bool("paused") {
-							next["paused"] = true
+						for _, facet := range []string{"paused", "realtime_by_query"} {
+							if p.Bool(facet) {
+								next[facet] = true
+							}
 						}
 						out.Next = append(out.Next, Call{Operation: "strategy.board", Params: next,
 							Reason: "下一页；计算换过（约 30 秒）时答 reread，从第一页重读。"})
@@ -151,17 +153,18 @@ func NativeOperationsWith(handler http.Handler, options NativeOptions) []Operati
 			"分面计数按全集算；late_objects / late_strategies 是“N 个检测对象、M 条策略”迟到或超期，任一实例名单被截断时带 at_least 与原因，不是确数。"+
 			"与首屏计数同一次计算，由 Leader 算、30 秒内共用（generated_at、max_age_seconds）；游标绑定那次计算与那组筛选，换了计算或筛选都答 reread、从第一页重读。"+
 			"各分面可填逗号分隔的多个词；不含查询组、副本、修订号，研发细节用 diagnose.environment。", map[string]Field{
-			"state":       {Type: "string", Description: "检测状态词，逗号分隔多个；取自 fleet 词表（含 UNKNOWN）。", MinLength: 1, MaxLength: 512},
-			"action":      {Type: "string", Description: "处理方词，逗号分隔多个。", MinLength: 1, MaxLength: 256},
-			"capability":  {Type: "string", Description: "能力类别：supported、partial、unsupported_by_design、not_yet_supported，逗号分隔。", MinLength: 1, MaxLength: 256},
-			"punctuality": {Type: "string", Description: "按时：on_time、late、overdue、not_started、not_detecting、unknown，逗号分隔。", MinLength: 1, MaxLength: 256},
-			"urgency":     {Type: "string", Description: "紧急度：ACTION_NEEDED（需要处理）、OPTIONAL（可选优化）、NONE（无需处理）、UNKNOWN（状态未知），逗号分隔。", MinLength: 1, MaxLength: 128},
-			"strategy_id": text("只看这一条策略。", "用户给定或此前的看板行"),
-			"area":        text("能力方面（source、target、algorithm、output、config），与 capability 一起用：按该方面的处理结果筛，没有该方面记录的算支持，与总览能力矩阵同一算法。", "overview.get capability.matrix[].drill"),
-			"reason":      text("拒绝原因码：只看带这个码的策略。", "overview.get capability.reasons[].drill"),
-			"paused":      {Type: "boolean", Description: "true 只看暂停查询的策略（行上带 query_pause）；分面 paused 是它们的条数。", Source: "overview.get runtime.query_pause"},
-			"limit":       integer("每页行数；默认50，上限与 diagnose.environment 一页相同。分面总是按全集。", 1, fleet.BoardMaxRows),
-			"cursor":      text("上一页 next_call 的 cursor，不自行构造。", "上一页 next_call 的 cursor"),
+			"state":             {Type: "string", Description: "检测状态词，逗号分隔多个；取自 fleet 词表（含 UNKNOWN）。", MinLength: 1, MaxLength: 512},
+			"action":            {Type: "string", Description: "处理方词，逗号分隔多个。", MinLength: 1, MaxLength: 256},
+			"capability":        {Type: "string", Description: "能力类别：supported、partial、unsupported_by_design、not_yet_supported，逗号分隔。", MinLength: 1, MaxLength: 256},
+			"punctuality":       {Type: "string", Description: "按时：on_time、late、overdue、not_started、not_detecting、unknown，逗号分隔。", MinLength: 1, MaxLength: 256},
+			"urgency":           {Type: "string", Description: "紧急度：ACTION_NEEDED（需要处理）、OPTIONAL（可选优化）、NONE（无需处理）、UNKNOWN（状态未知），逗号分隔。", MinLength: 1, MaxLength: 128},
+			"strategy_id":       text("只看这一条策略。", "用户给定或此前的看板行"),
+			"area":              text("能力方面（source、target、algorithm、output、config），与 capability 一起用：按该方面的处理结果筛，没有该方面记录的算支持，与总览能力矩阵同一算法。", "overview.get capability.matrix[].drill"),
+			"reason":            text("拒绝原因码：只看带这个码的策略。", "overview.get capability.reasons[].drill"),
+			"paused":            {Type: "boolean", Description: "true 只看暂停查询的策略（行上带 query_pause）；分面 paused 是它们的条数。", Source: "overview.get runtime.query_pause"},
+			"realtime_by_query": {Type: "boolean", Description: "true 只看有实时检测对象因实时通道读不到、正在改用查询判的策略（行上带 realtime_by_query：几个、为什么、从什么时候开始）；分面 realtime_by_query 是它们的条数。", Source: "overview.get runtime.realtime_by_query"},
+			"limit":             integer("每页行数；默认50，上限与 diagnose.environment 一页相同。分面总是按全集。", 1, fleet.BoardMaxRows),
+			"cursor":            text("上一页 next_call 的 cursor，不自行构造。", "上一页 next_call 的 cursor"),
 		}, nil, fleet.BoardResponse{}, func(p Params) (string, url.Values) {
 			query := url.Values{"board": {"1"}, "limit": {strconv.Itoa(p.Int("limit", fleet.BoardDefaultRows))}}
 			for _, facet := range []string{"state", "action", "capability", "punctuality", "urgency", "strategy_id", "area", "reason", "cursor"} {
@@ -169,8 +172,10 @@ func NativeOperationsWith(handler http.Handler, options NativeOptions) []Operati
 					query.Set(facet, value)
 				}
 			}
-			if p.Bool("paused") {
-				query.Set("paused", "true")
+			for _, facet := range []string{"paused", "realtime_by_query"} {
+				if p.Bool(facet) {
+					query.Set(facet, "true")
+				}
 			}
 			return "/api/diagnose", query
 		}),
@@ -482,11 +487,13 @@ type capture struct {
 }
 
 func (w *capture) Header() http.Header { return w.header }
+
 func (w *capture) WriteHeader(status int) {
 	if w.status == 0 {
 		w.status = status
 	}
 }
+
 func (w *capture) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = 200

@@ -38,7 +38,17 @@ func TestARoundsRealtimeInputKeepsItsLastGoodRecords(t *testing.T) {
 	}
 	round := newRealtimeInputRound(client, prefix, nil, nil)
 	key := controlplane.RealtimeChannelKey{Tenant: "tenant-a", ResultTable: "system.cpu"}
+	// Before its first good read there is none to keep: the round says they are not read, a hash that is not this
+	// build's to read or a read that fails alike.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if input := round.read(cancelled); !input.ChannelsUnread || len(input.Channels) != 0 {
+		t.Fatalf("no read taken yet: %+v, want the records not read", input)
+	}
 	input := round.read(ctx)
+	if input.ChannelsUnread {
+		t.Fatal("a good read: the records are said not to be read")
+	}
 	if input.Admission.Admitted || len(input.Channels) != 1 || input.Channels[key].Topic != "inner_system_cpu" {
 		t.Fatalf("input %+v, want the record and the admission closed", input)
 	}
@@ -51,8 +61,8 @@ func TestARoundsRealtimeInputKeepsItsLastGoodRecords(t *testing.T) {
 	if err := client.Del(ctx, prefix+".realtime_channels").Err(); err != nil {
 		t.Fatal(err)
 	}
-	if input := round.read(ctx); len(input.Channels) != 0 {
-		t.Fatalf("a hash that is gone: %d records, want none", len(input.Channels))
+	if input := round.read(ctx); len(input.Channels) != 0 || input.ChannelsUnread {
+		t.Fatalf("a hash that is gone: %d records, not read %t, want none, read", len(input.Channels), input.ChannelsUnread)
 	}
 	if err := client.HSet(ctx, prefix+".realtime_channels", "__schema__", "1", "tenant-a|system.cpu", record).Err(); err != nil {
 		t.Fatal(err)

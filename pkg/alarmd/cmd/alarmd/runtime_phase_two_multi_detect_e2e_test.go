@@ -256,7 +256,7 @@ func TestAnItemDetectedOverTwoInputsRunsEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(message.Payload, &wire); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(wire.Content, "CPU=95% 且 Memory=86% at ") {
+	if !strings.HasPrefix(wire.Content, "CPU=95% 且 Memory=86%（") {
 		t.Errorf("content %q, want each input by its shown name, value and unit, joined by 且", wire.Content)
 	}
 	if unit, carried := wire.ExtraData["unit"]; carried {

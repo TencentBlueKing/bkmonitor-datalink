@@ -57,17 +57,23 @@ func (protection GapGuardProtection) String() string {
 type GapGuardConflictError struct {
 	Plan            execution.PlanIdentity
 	StateGeneration execution.StateGeneration
-	ApplyVersion    execution.ApplyVersion
-	Persisted       GapGuardProtection
-	Proposed        GapGuardProtection
+	// Shard is the marker's piece of a split strategy, zero for a Plan not split: two pieces are two markers.
+	Shard        execution.ShardRef
+	ApplyVersion execution.ApplyVersion
+	Persisted    GapGuardProtection
+	Proposed     GapGuardProtection
 }
 
 func (err *GapGuardConflictError) Error() string {
 	var text strings.Builder
 	text.WriteString(ErrGapGuardConflict.Error())
-	fmt.Fprintf(&text, " [plan=%s/%s/%s generation=%s apply_epoch=%d]",
+	fmt.Fprintf(&text, " [plan=%s/%s/%s generation=%s apply_epoch=%d",
 		err.Plan.TenantID, err.Plan.BusinessID, err.Plan.StrategyID,
 		err.StateGeneration, err.ApplyVersion.StateApplyEpoch)
+	if piece := gapPiece(err.Shard); piece != "" {
+		fmt.Fprintf(&text, " piece=%s", piece)
+	}
+	text.WriteString("]")
 	fmt.Fprintf(&text, " persisted(%s) proposed(%s)", err.Persisted, err.Proposed)
 	return text.String()
 }
@@ -79,7 +85,7 @@ func (err *GapGuardConflictError) Unwrap() error { return ErrGapGuardConflict }
 func (err *GapGuardConflictError) GapConflictEvidence() *observability.GapExtensionFacts {
 	return gapExtensionFacts(
 		execution.GapGuardSnapshot{MarkerRevision: err.Persisted.MarkerRevision, Scopes: err.Persisted.ScopeDetails},
-		execution.PlanGapMutation{Identity: execution.PlanGapIdentity{Plan: err.Plan}, Scopes: err.Proposed.MutationScopes})
+		execution.PlanGapMutation{Identity: execution.PlanGapIdentity{Plan: err.Plan, Shard: err.Shard}, Scopes: err.Proposed.MutationScopes})
 }
 
 // ReasonCode is the bounded name this refusal reports as.
@@ -105,7 +111,7 @@ func newGapGuardConflict(
 	plan execution.ActivatedPlan,
 ) error {
 	conflict := &GapGuardConflictError{
-		Plan: item.Identity.Plan, StateGeneration: item.Identity.StateGeneration, ApplyVersion: item.ApplyVersion,
+		Plan: item.Identity.Plan, StateGeneration: item.Identity.StateGeneration, Shard: item.Identity.Shard, ApplyVersion: item.ApplyVersion,
 		Persisted: GapGuardProtection{
 			ReasonCode: string(marker.ReasonCode), Scopes: len(marker.Scopes), MarkerRevision: marker.MarkerRevision,
 			ScopeDetails: append([]execution.GapScopeState(nil), marker.Scopes...),

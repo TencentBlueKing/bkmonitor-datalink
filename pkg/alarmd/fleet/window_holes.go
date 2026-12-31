@@ -29,7 +29,9 @@ const RecentRoundsKept = 16
 
 // primaryAnswer is what a round's primary query answered, in the readings
 // a hole's minute is told apart by: not recorded, whole with records, whole
-// with none, not whole.
+// with none, not whole, and whole while another input of the round was not
+// read - the week back of a year-on-year strategy - for every window the
+// round summarised or for some of them.
 type primaryAnswer uint8
 
 const (
@@ -37,6 +39,8 @@ const (
 	primaryWholeWithData
 	primaryWholeEmpty
 	primaryNotWhole
+	othersUnreadForAll
+	othersUnreadForSome
 )
 
 // answerOf reads a completion's primary facts into its answer.
@@ -53,8 +57,28 @@ func answerOf(primary *observability.PrimaryInputFacts) primaryAnswer {
 	}
 }
 
+// withOtherInputs is the answer once the round's other inputs are read into
+// it, and the reasons they were not read for. A Level whose other input was
+// not read keeps no point for the record it had, so the minute is short for a
+// series that was in the primary's answer. An input that answered with no
+// data is the data's, and a record the detection could not use is its own:
+// neither is counted as unread (HistoryCoverage.UnreadInputs).
+func (answer primaryAnswer) withOtherInputs(coverage *observability.HistoryCoverageFacts) (primaryAnswer, contract.InputFailures) {
+	if answer != primaryWholeWithData || coverage == nil || coverage.UnreadInputs == 0 {
+		return answer, 0
+	}
+	var unread contract.InputFailures
+	for _, reason := range coverage.UnreadReasons {
+		unread |= contract.InputFailureOf(reason)
+	}
+	if coverage.UnreadInputs >= coverage.Levels {
+		return othersUnreadForAll, unread
+	}
+	return othersUnreadForSome, unread
+}
+
 // answeredWhole is a round whose primary answered whole, with records or
-// without.
+// without, and whose other inputs were read.
 func (answer primaryAnswer) answeredWhole() bool {
 	return answer == primaryWholeWithData || answer == primaryWholeEmpty
 }
@@ -62,13 +86,15 @@ func (answer primaryAnswer) answeredWhole() bool {
 // roundMark is one remembered completion in sixteen bytes: the record minute
 // the round evaluated (zero when the round carried no record, then inferred
 // from the object's Slot offset when one is known), the completion's kind
-// and reason as indexes into roundWordTable, and what the primary answered.
+// and reason as indexes into roundWordTable, the reasons another input of it
+// was not read, and what the primary answered.
 // A window reaching back a day holds a day of rounds, so a round holds no
 // string and no pointer of its own.
 type roundMark struct {
 	end         int64
 	kind        uint16
 	reason      uint16
+	unread      contract.InputFailures
 	answer      primaryAnswer
 	endInferred bool
 }
@@ -116,7 +142,8 @@ func (table *roundWords) word(index uint16) string {
 }
 
 // kindWord and reasonWord are the round's words back from the table.
-func (mark roundMark) kindWord() string   { return roundWordTable.word(mark.kind) }
+func (mark roundMark) kindWord() string { return roundWordTable.word(mark.kind) }
+
 func (mark roundMark) reasonWord() string { return roundWordTable.word(mark.reason) }
 
 // rememberRound files one completion on the object's rounds, kept in minute
@@ -125,7 +152,8 @@ func (mark roundMark) reasonWord() string { return roundWordTable.word(mark.reas
 // windows start (HistoryCoverageFacts.WindowStart, the latest the worker
 // said), or the last RecentRoundsKept while it has said nothing.
 func rememberRound(state *queryGroupState, slot int64, kind, reason string, coverage *observability.HistoryCoverageFacts, primary *observability.PrimaryInputFacts) {
-	mark := roundMark{kind: roundWordTable.of(kind), reason: roundWordTable.of(reason), answer: answerOf(primary)}
+	answer, unread := answerOf(primary).withOtherInputs(coverage)
+	mark := roundMark{kind: roundWordTable.of(kind), reason: roundWordTable.of(reason), unread: unread, answer: answer}
 	if coverage != nil && coverage.End > 0 {
 		mark.end = coverage.End
 		if slot > 0 {
@@ -258,7 +286,18 @@ func windowRows(rounds []roundMark, facts *observability.HistoryCoverageFacts, s
 			if mark, found := roundAt(rounds, minute); found {
 				hole.Round, hole.Reason, hole.Inferred = mark.kindWord(), mark.reasonWord(), mark.endInferred
 				switch {
-				case mark.answer == primaryWholeWithData:
+				case mark.answer == othersUnreadForAll,
+					mark.answer == othersUnreadForSome && mark.unread&contract.InputFailureOf(window.GuardReason) != 0:
+					// Another input of the round was not read, for every
+					// window of it or for this one, whose guard is the one an
+					// unread input of its own raised: no point was kept for
+					// the minute, the series in the answer or not.
+					hole.Cause, hole.Reason = HoleInputIncomplete, mark.unread.Reasons()[0]
+					if mark.unread&contract.InputFailureOf(window.GuardReason) != 0 {
+						hole.Reason = window.GuardReason
+					}
+					row.HolesBy.InputIncomplete++
+				case mark.answer == primaryWholeWithData || mark.answer == othersUnreadForSome:
 					hole.Cause = HoleAnsweredWithoutSeries
 					row.HolesBy.AnsweredWithoutSeries++
 				case mark.answer == primaryWholeEmpty:

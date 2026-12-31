@@ -48,7 +48,7 @@ func TestAWindowsKeysLetGoOfTheirWitnessesCountedAsLanded(t *testing.T) {
 	for index, mutation := range mutations {
 		keys = append(keys, mutation.Identity)
 		if index > 0 {
-			unwritten += uint64(runtimeWitnessBytes(mutation.Identity, store.witnesses.groups[slot.QueryGroup].items[mutation.Identity]))
+			unwritten += uint64(runtimeWitnessBytes(mutation.Identity, store.witnesses.slots[slot].items[mutation.Identity]))
 		}
 	}
 	store.witnesses.mu.Unlock()

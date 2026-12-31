@@ -1,16 +1,28 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package legacyoutput
 
 import (
 	"context"
 	"encoding/json"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/redistest"
-	"github.com/go-redis/redis/v8"
 	"os"
 	"reflect"
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/go-redis/redis/v8"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/redistest"
 )
 
 type snapshotRecorder struct {
@@ -70,7 +82,10 @@ func TestLocalConverterMatchesPythonAdapter(t *testing.T) {
 		events = append(events, contract.TriggerEventV1{EventID: item.ID, TenantID: fixture.Params.Tenant, BusinessID: strconv.FormatInt(fixture.Params.Biz, 10), PlanRef: contract.RuntimePlanRefV1{StrategyID: strconv.FormatInt(strategy.ID, 10)}, EventKind: item.Kind, PrimaryLevelID: item.Level, RecordRef: contract.TriggerRecordRefV1{SourceTime: item.Time, Dimensions: item.Dimensions}, Observed: contract.TriggerObservedV1{Values: item.Values}, LegacyOutput: &contract.LegacyEventContext{Configuration: contract.FreezeLegacyOutput(&contract.LegacyOutputContext{Strategy: fixture.Params.Strategies[item.Key], DimensionFields: item.Fields, ItemID: strconv.FormatInt(item.Item, 10)}), AnomalyTimestamps: item.Times}})
 	}
 	store := &snapshotRecorder{}
-	converter := Converter{Store: store, Now: func() time.Time { return time.Unix(fixture.PythonTime, 0) }}
+	// The oracle's description is alarmd's own line as it was written in English (package i18n): the comparison is of
+	// the protocol, so the converter writes in English here.
+	converter := Converter{Store: store, Now: func() time.Time { return time.Unix(fixture.PythonTime, 0) },
+		Language: func() i18n.Language { return i18n.English }}
 	// The oracle was captured by calling Python's adapter directly, which will
 	// stamp any status it is handed. Python's trigger never hands it one: it
 	// builds every event from the anomaly list. So the recovery row records

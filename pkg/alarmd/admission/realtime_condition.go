@@ -30,8 +30,9 @@ type RealtimeConditions struct {
 }
 
 // realtimeCondition is one condition compiled: a label's value equal to one
-// of a set (eq, neq), or matching a whole-string expression (include,
-// exclude, reg, nreg), negated for neq, exclude and nreg.
+// of a set (eq, neq), or matching the expression the polled read's comes to
+// (include, exclude, reg, nreg: contract.RealtimeConditionV2.Pattern),
+// negated for neq, exclude and nreg.
 type realtimeCondition struct {
 	key     string
 	negated bool

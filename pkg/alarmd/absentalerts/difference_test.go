@@ -344,49 +344,88 @@ func marked(round Round, state string, revision int64) Round {
 	return round
 }
 
-// The fast path: a strategy missing under the writer's mark waits one round
-// and is closed on the next one that reads the same mark, long before the
-// implicit path's reads and with no second observation; the close names the
-// path and the mark. The implicit path and the fast path are counted apart.
-func TestAMarkedStrategyIsClosedOnTheRoundAfterItIsFirstReadMarked(t *testing.T) {
+// The fast path: a strategy missing under the writer's mark is decided on the
+// round that first reads it so, long before the implicit path's reads and
+// with no second observation; the close names the path and the mark. The
+// implicit path and the fast path are counted apart.
+func TestAMarkedStrategyIsClosedOnTheRoundThatFirstReadsItMarked(t *testing.T) {
 	for _, state := range []string{MarkDisabled, MarkDeleted} {
 		k := key("10")
 		tracker := NewTracker(100)
 		first := tracker.Round(marked(roundFor(set(k), nil), state, 4), testBounds())
-		if first.Counts.DepartedWaiting != 1 || len(first.Close) != 0 || first.Decisions[0].Path != PathDeparted {
-			t.Fatalf("%s: the first marked round closed or did not wait on the fast path: %+v", state, first)
+		if len(first.Close) != 1 || first.Counts.DepartedCloseDecided != 1 || first.Counts.CloseDecided != 0 ||
+			first.Counts.WithinGrace != 0 || first.Decisions[0].Path != PathDeparted {
+			t.Fatalf("%s: the first marked round did not decide on the fast path: %+v", state, first)
 		}
-		second := tracker.Round(marked(roundFor(set(k), nil), state, 4), testBounds())
-		if len(second.Close) != 1 || second.Counts.DepartedCloseDecided != 1 || second.Counts.CloseDecided != 0 {
-			t.Fatalf("%s: the second marked round did not decide on the fast path: %+v", state, second)
-		}
-		if got := second.Close[0]; got.Path != PathDeparted || got.Mark != (Mark{TenantID: "system", State: state, Revision: 4}) {
+		if got := first.Close[0]; got.Path != PathDeparted || got.Mark != (Mark{TenantID: "system", State: state, Revision: 4}) {
 			t.Fatalf("%s: the close does not carry its path and mark: %+v", state, got)
 		}
 	}
 }
 
-// Disabled and enabled again within a round: enabling removes the mark and
-// raises the revision, and the strategy is listed again. Nothing closes, and
-// when it is disabled once more the wait starts over from that mark. A mark
-// whose revision moved between two rounds waits again too.
-func TestAStrategyBackBeforeTheSecondMarkedRoundIsNotClosed(t *testing.T) {
+// A strategy listed again is no candidate, whatever its mark said, and a
+// strategy marked again is decided under the mark the round reads now: the
+// close carries that mark, which the caller reads once more just before it
+// sends (a mark that moved since is not closed on).
+func TestAMarkedStrategyIsDecidedUnderTheMarkTheRoundReads(t *testing.T) {
 	k := key("10")
 	tracker := NewTracker(100)
-	tracker.Round(marked(roundFor(set(k), nil), MarkDisabled, 4), testBounds())
+	if result := tracker.Round(marked(roundFor(set(k), nil), MarkDisabled, 4), testBounds()); len(result.Close) != 1 ||
+		result.Close[0].Mark.Revision != 4 {
+		t.Fatalf("disabled: not decided under its mark: %+v", result)
+	}
 	listed := roundFor(set(k), nil)
 	listed.SnapshotStrategies[k] = struct{}{}
+	listed.Marks = map[string]Mark{"10": {TenantID: "system", State: MarkDisabled, Revision: 4}}
 	if result := tracker.Round(listed, testBounds()); len(result.Close) != 0 || result.Counts.Candidates != 0 {
 		t.Fatalf("a strategy listed again was still a candidate: %+v", result)
 	}
-	if result := tracker.Round(marked(roundFor(set(k), nil), MarkDisabled, 6), testBounds()); len(result.Close) != 0 || result.Counts.DepartedWaiting != 1 {
-		t.Fatalf("disabled again: closed on its first marked round: %+v", result)
+	if result := tracker.Round(marked(roundFor(set(k), nil), MarkDeleted, 6), testBounds()); len(result.Close) != 1 ||
+		result.Close[0].Mark != (Mark{TenantID: "system", State: MarkDeleted, Revision: 6}) {
+		t.Fatalf("deleted after it came back: not decided under the mark read now: %+v", result)
 	}
-	if result := tracker.Round(marked(roundFor(set(k), nil), MarkDisabled, 8), testBounds()); len(result.Close) != 0 || result.Counts.DepartedWaiting != 1 {
-		t.Fatalf("a mark whose revision moved closed without waiting: %+v", result)
+}
+
+// A marked strategy is decided on its mark alone: one the bounded memory would
+// not hold, which the implicit path never closes, is decided all the same.
+func TestAMarkedStrategyPastTheMemoryBoundIsDecided(t *testing.T) {
+	tracker := NewTracker(1)
+	r := roundFor(set(key("10"), key("11")), nil)
+	r.Marks = map[string]Mark{"10": {TenantID: "system", State: MarkDisabled, Revision: 4},
+		"11": {TenantID: "system", State: MarkDeleted, Revision: 2}}
+	result := tracker.Round(r, testBounds())
+	if len(result.Close) != 2 || result.Counts.DepartedCloseDecided != 2 || tracker.Dropped() != 1 {
+		t.Fatalf("%+v (dropped %d), want both marked strategies decided, one of them not remembered", result, tracker.Dropped())
 	}
-	if result := tracker.Round(marked(roundFor(set(k), nil), MarkDisabled, 8), testBounds()); len(result.Close) != 1 {
-		t.Fatalf("the same mark on two rounds did not close: %+v", result)
+}
+
+// The fast path alone decides only the marked candidates, within the round's
+// bound: a ripe candidate without a mark, and a refused strategy the snapshot
+// still lists, are neither decided nor counted, however ripe.
+func TestTheFastPathAloneDecidesOnlyTheMarkedCandidates(t *testing.T) {
+	ripeKey, refusedKey := key("20"), key("21")
+	marked := []Key{key("10"), key("11"), key("12"), key("13"), key("14")}
+	roster := set(append([]Key{ripeKey, refusedKey}, marked...)...)
+	r := roundFor(roster, ripe(ripeKey))
+	r.Marks = map[string]Mark{"21": {TenantID: "system", State: MarkDisabled, Revision: 1}}
+	for _, k := range marked {
+		r.Marks[k.StrategyID] = Mark{TenantID: "system", State: MarkDeleted, Revision: 2}
+	}
+	r.SnapshotStrategies[refusedKey] = struct{}{}
+	r.Refused = map[string]string{"21": "capability"}
+	result := Departed(r, testBounds())
+	if result.Counts.Candidates != len(marked) || len(result.Decisions) != len(marked) || result.Counts.CloseDecided != 0 ||
+		result.Counts.WithinGrace != 0 || result.Counts.Unconfirmed != 0 {
+		t.Fatalf("%+v, want the five marked candidates alone", result.Counts)
+	}
+	if len(result.Close) != testBounds().MaxCloseStrategies || result.Counts.DepartedCloseDecided != testBounds().MaxCloseStrategies ||
+		result.Counts.Deferred != len(marked)-testBounds().MaxCloseStrategies {
+		t.Fatalf("%+v, want the bound decided and the rest deferred", result.Counts)
+	}
+	for _, absent := range result.Close {
+		if absent.Path != PathDeparted || absent.Key == ripeKey || absent.Key == refusedKey || absent.Mark.State != MarkDeleted {
+			t.Fatalf("closed %+v, want marked candidates on the fast path only", absent)
+		}
 	}
 }
 
@@ -398,8 +437,7 @@ func TestAMarkNotBelievedLeavesTheImplicitPath(t *testing.T) {
 		"other tenant":  {TenantID: "other", State: MarkDeleted, Revision: 4},
 		"unknown state": {TenantID: "system", State: "archived", Revision: 4},
 	} {
-		round := roundFor(set(k), map[Key]Absence{k: {Since: testNow, Observation: "observation-before", Reads: 2, TermReads: 2,
-			Mark: mark, MarkReads: 2}})
+		round := roundFor(set(k), map[Key]Absence{k: {Since: testNow, Observation: "observation-before", Reads: 2, TermReads: 2}})
 		round.Marks = map[string]Mark{"10": mark}
 		result := Compute(round, testBounds())
 		if len(result.Close) != 0 || result.Counts.WithinGrace != 1 || result.Decisions[0].Path != PathImplicit {
@@ -412,15 +450,16 @@ func TestAMarkNotBelievedLeavesTheImplicitPath(t *testing.T) {
 }
 
 // What an earlier term kept is restored, and none of it counts as read in
-// this term: the first round of the new term closes nothing, however ripe,
-// and the second closes on the kept reads - not after reading them all
-// again, which is what a release cost before the memory was kept - once this
-// term has itself read the implicit candidate under two observations.
+// this term: the first round of the new term closes no candidate without a
+// mark, however ripe, and the second closes it on the kept reads - not after
+// reading them all again, which is what a release cost before the memory was
+// kept - once this term has itself read it under two observations. A marked
+// candidate is decided on the new term's first round: the mark is read this
+// round, and the term guard is the implicit path's.
 func TestARestoredMemoryClosesOnTheNewTermsSecondRound(t *testing.T) {
 	implicit, departed := key("10"), key("11")
 	kept := ripe(implicit)
-	kept[departed] = Absence{Since: testNow.Add(-time.Hour), Observation: "observation-before", Reads: 1, TermReads: 1,
-		Mark: Mark{TenantID: "system", State: MarkDisabled, Revision: 4}, MarkReads: 1}
+	kept[departed] = Absence{Since: testNow.Add(-time.Hour), Observation: "observation-before", Reads: 1, TermReads: 1}
 	tracker := NewTracker(100)
 	tracker.Restore(kept)
 	round := func(observation string) Result {
@@ -429,8 +468,9 @@ func TestARestoredMemoryClosesOnTheNewTermsSecondRound(t *testing.T) {
 		r.Marks = map[string]Mark{"11": {TenantID: "system", State: MarkDisabled, Revision: 4}}
 		return tracker.Round(r, testBounds())
 	}
-	if first := round("observation-term-1"); len(first.Close) != 0 || first.Counts.WithinGrace != 1 || first.Counts.DepartedWaiting != 1 {
-		t.Fatalf("the new term closed on its first round: %+v", first)
+	if first := round("observation-term-1"); len(first.Close) != 1 || first.Close[0].Key != departed ||
+		first.Counts.WithinGrace != 1 || first.Counts.DepartedCloseDecided != 1 {
+		t.Fatalf("the new term's first round: %+v, want the marked candidate closed and the other within the grace", first)
 	}
 	second := round("observation-term-2")
 	if len(second.Close) != 2 || second.Counts.CloseDecided != 1 || second.Counts.DepartedCloseDecided != 1 {

@@ -10,13 +10,16 @@
 package metric
 
 import (
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+
+	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // The flow's own counts: what the overview's four stages read, kept as the
@@ -61,14 +64,19 @@ type flowMetrics struct {
 	// waited for each other, by the side waited on.
 	sharedFrameWait *prometheus.CounterVec
 	queryFailures   *prometheus.CounterVec
-	failures        map[string]prometheus.Counter
+	// queryRefusals is the refused queries by what they were refused for.
+	queryRefusals *prometheus.CounterVec
+	failures      map[string]prometheus.Counter
 	// pointsDropped is the points the answers' normalization let go, by
 	// reason, each reason built at zero.
 	pointsDropped *prometheus.CounterVec
 	// requestEnd is the requests sent, by how their end was asked.
-	requestEnd        *prometheus.CounterVec
-	decisionLag       prometheus.Histogram
-	outputRejectedAll prometheus.Counter
+	requestEnd *prometheus.CounterVec
+	// queriesInParts is the queries read in parts, by what they came to, and
+	// queryParts the requests for one, by result.
+	queriesInParts, queryParts *prometheus.CounterVec
+	decisionLag                prometheus.Histogram
+	outputRejectedAll          prometheus.Counter
 	// backend is the query backend's last answer and last failure, the
 	// dependency entry's health for the role (QueryBackendHealth).
 	backend *queryBackendBook
@@ -173,6 +181,15 @@ func newFlowMetrics(work *prometheus.CounterVec) flowMetrics {
 	for _, reason := range observability.PointDropReasons {
 		m.pointsDropped.WithLabelValues(reason)
 	}
+	m.queryRefusals = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_refusal_total",
+		Help: "Physical queries the provider refused, by what for, as the words of its answer say: VM_SAMPLE_LIMIT, more samples " +
+			"than the storage reads in one query; PROMQL_PARSE; INVALID_QUERY; QUERY_TOO_LONG; ANSWER_STATUS, a status code in a " +
+			"whole answer, on the query's line; UNRECOGNIZED, words no rule knows, HTTP_<status> on the line, whose trace id finds " +
+			"them at the provider. Adds up to access_query_answer_seconds_count{outcome=\"rejected\"}. Read UNRECOGNIZED after a " +
+			"storage is upgraded: its words are what the rules match. Closed set."}, []string{"class"})
+	for _, class := range execution.QueryRefusals {
+		m.queryRefusals.WithLabelValues(class)
+	}
 	m.requestEnd = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_request_end_total",
 		Help: "Query requests sent, by how their end was asked: trimmed, a second before the window's end - the provider " +
 			"takes its range's end in, and the point there is the next round's, let go as outside_range_after; every grid " +
@@ -184,6 +201,22 @@ func newFlowMetrics(work *prometheus.CounterVec) flowMetrics {
 			"its step may still answer it, let go as outside_range_after as before."}, []string{"outcome"})
 	for _, outcome := range observability.QueryRequestEndOutcomes {
 		m.requestEnd.WithLabelValues(outcome)
+	}
+	m.queriesInParts = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_in_parts_total",
+		Help: "Queries for the highest series read a part of them at a time, the storage having refused one for its samples " +
+			"(VM_SAMPLE_LIMIT) or not answered it in the time it had, by what they came to: answered, every part and one answer made of them; failed, a part not " +
+			"answered twice or refused, which leaves the query unanswered; at_most, a part refused for its samples with the " +
+			"query in as many parts as one is read in, which no later read changes."}, []string{"outcome"})
+	for _, outcome := range queryInPartsOutcomes {
+		m.queriesInParts.WithLabelValues(outcome)
+	}
+	m.queryParts = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_parts_total",
+		Help: "Requests sent for one part of a query read in parts (access_query_in_parts_total), by result: answered; " +
+			"transient, no answer for a reason of the moment, read once more; sample_limit, refused for its samples and cut " +
+			"smaller for the next round; failed, refused otherwise. Each is one request to the query service and holds one " +
+			"query permit."}, []string{"result"})
+	for _, result := range accessuq.PartResults {
+		m.queryParts.WithLabelValues(result)
 	}
 	m.backend = &queryBackendBook{}
 	m.failures = make(map[string]prometheus.Counter, len(queryFailureReasons))
@@ -213,6 +246,33 @@ func (r *Recorder) RecordPhysicalQuery(elapsed time.Duration, failure string) {
 	}
 	counter.Inc()
 	flow.backend.note(time.Now(), failure)
+}
+
+// What a query read in parts came to.
+const (
+	queryInPartsAnswered = "answered"
+	queryInPartsFailed   = "failed"
+	queryInPartsAtMost   = "at_most"
+)
+
+var queryInPartsOutcomes = []string{queryInPartsAnswered, queryInPartsFailed, queryInPartsAtMost}
+
+// RecordQueryInParts counts one query read in parts, and each request for one.
+func (r *Recorder) RecordQueryInParts(read accessuq.PartsRead) {
+	if r == nil {
+		return
+	}
+	outcome := queryInPartsFailed
+	switch {
+	case read.Most:
+		outcome = queryInPartsAtMost
+	case read.Read == read.Of:
+		outcome = queryInPartsAnswered
+	}
+	r.phaseTwo.flow.queriesInParts.WithLabelValues(outcome).Inc()
+	for _, result := range read.Results {
+		r.phaseTwo.flow.queryParts.WithLabelValues(result).Inc()
+	}
 }
 
 // RecordQueryRequestEnd counts one request sent by how its end was asked; an
@@ -258,6 +318,13 @@ func (r *Recorder) RecordPhysicalQueryAnswer(answer observability.PhysicalQueryA
 	flow.answerSeries.WithLabelValues(outcome).Observe(float64(answer.Series))
 	flow.answerRecords.WithLabelValues(outcome).Observe(float64(answer.Records))
 	flow.answerSeconds.WithLabelValues(outcome).Observe(answer.Elapsed.Seconds())
+	if outcome == observability.PhysicalQueryRejected {
+		refusal := answer.Refusal
+		if !slices.Contains(execution.QueryRefusals, refusal) {
+			refusal = execution.RefusalUnrecognized
+		}
+		flow.queryRefusals.WithLabelValues(refusal).Inc()
+	}
 	if answer.Answered {
 		flow.answerPhaseSeconds.WithLabelValues(outcome, QueryAnswerPhaseWait).Observe(answer.Wait.Seconds())
 		flow.answerPhaseSeconds.WithLabelValues(outcome, QueryAnswerPhaseBody).Observe(answer.Body.Seconds())

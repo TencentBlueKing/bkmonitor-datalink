@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package worker
 
 import (
@@ -48,6 +57,9 @@ const (
 	codeStreamedNamedInputFoldInvalid     = "STREAMED_NAMED_INPUT_FOLD_INVALID"
 	codeEvaluationFailed                  = "EVALUATION_FAILED"
 	codeEvaluationResultInvalid           = "EVALUATION_RESULT_INVALID"
+	// codeUnaggregatedIdentityNotUnique is a raw read (DataRequirement.UnaggregatedIdentity) that met two raw series of
+	// one identity: the strategy's agg_dimension does not name its series (016 B12 section 8).
+	codeUnaggregatedIdentityNotUnique = "UNAGGREGATED_IDENTITY_NOT_UNIQUE"
 )
 
 // contractCodes are the codes above: a query refused by one of them takes it
@@ -62,7 +74,7 @@ var contractCodes = []string{
 	codeRequirementQueryAmbiguous, codeRequirementQueryMissing, codeSeriesBeforeBegin, codeSeriesBatchInvalid,
 	codeSeriesBatchNotSingleSeries, codeSeriesBindingOutsideRequirements, codeSeriesBindingDuplicate, codeSeriesBindingMismatch,
 	codeSeriesRecordOutsideWindow, codeStreamedNamedInputDuplicate, codeStreamedNamedInputFoldInvalid, codeEvaluationFailed,
-	codeEvaluationResultInvalid,
+	codeEvaluationResultInvalid, codeUnaggregatedIdentityNotUnique,
 }
 
 var contractCodeSet = func() map[string]bool {
@@ -82,8 +94,10 @@ type queryContractError struct {
 	err      error
 }
 
-func (e *queryContractError) Error() string                  { return e.err.Error() }
-func (e *queryContractError) Unwrap() error                  { return e.err }
+func (e *queryContractError) Error() string { return e.err.Error() }
+
+func (e *queryContractError) Unwrap() error { return e.err }
+
 func (e *queryContractError) QueryFailure() (string, string) { return e.category, e.code }
 
 func completionContractError(code, text string) error {
@@ -96,6 +110,19 @@ func wrapCompletionContractError(code string, err error) error {
 
 func namedInputError(code, text string) error {
 	return &queryContractError{category: observability.QueryFailureCategoryNamedInput, code: code, err: errors.New(text)}
+}
+
+// detailedQueryContractError is a contract refusal that says more than its code in the bounded detail grammar, which
+// the query_completed line keeps when its free text is gone.
+type detailedQueryContractError struct {
+	*queryContractError
+	detail string
+}
+
+func (e *detailedQueryContractError) QueryFailureDetail() string { return e.detail }
+
+func namedInputDetailError(code, detail, text string) error {
+	return &detailedQueryContractError{queryContractError: namedInputError(code, text).(*queryContractError), detail: detail}
 }
 
 func wrapNamedInputError(code string, err error) error {
@@ -188,6 +215,11 @@ func (coordinator *SlotExecutionCoordinator) observeQueryFailure(ctx context.Con
 		if contractCategory(facts.Category) && contractCodeSet[facts.Code] {
 			reason = observability.ReasonCode(facts.Code)
 		}
+	}
+	// The query was answered: its attempt ended on a round missed before it.
+	var held *missedRoundHeldError
+	if errors.As(err, &held) {
+		reason = observability.ReasonMissedRoundsHeld
 	}
 	// How far the answer got before the query failed.
 	var sized interface {
@@ -290,6 +322,7 @@ func (coordinator *SlotExecutionCoordinator) observeQueryCompleted(
 		ReasonCode: reason, Duration: time.Since(started), DurationKnown: true,
 		QueryFailure: facts, QueryStatus: providerStatusFacts(completion), QueryCodec: providerCodecFacts(completion),
 		QueryUnavailable: providerUnavailableFacts(completion), QueryTruncation: providerTruncationFacts(completion),
+		QueryParts:  providerPartsFacts(completion),
 		QueryRanges: providerRangeFacts(completion), QueryPointsDropped: pointsDroppedFacts(completion),
 		RequestTargets:   providerRequestTargets(completion),
 		EvaluationResult: evaluationResult, EvaluationReason: evaluationReason,
@@ -455,6 +488,17 @@ func providerTruncationFacts(completion execution.QueryExecutionCompletion) []ob
 // own range.
 // pointsDroppedFacts is the points every physical query of the completion
 // let go in its normalization, by reason; nil when none.
+func providerPartsFacts(completion execution.QueryExecutionCompletion) []observability.QueryPartsFacts {
+	var facts []observability.QueryPartsFacts
+	for _, item := range completion.PhysicalQueries {
+		if parts := item.RouteFacts.Parts; parts != nil {
+			facts = append(facts, observability.QueryPartsFacts{Digest: string(item.PhysicalQuery), Of: parts.Of, Read: parts.Read,
+				SideBySide: parts.SideBySide, Again: parts.Again, NotRead: parts.Failed, AtMost: parts.Most})
+		}
+	}
+	return facts
+}
+
 func pointsDroppedFacts(completion execution.QueryExecutionCompletion) *observability.PointDrops {
 	var dropped observability.PointDrops
 	for _, item := range completion.PhysicalQueries {
@@ -624,8 +668,7 @@ func backendDidNotAnswer(routes execution.ProviderRouteFacts) bool {
 		default:
 			return false
 		}
-		timing := attempt.Timing
-		return timing.ElapsedMillis-timing.LocalMillis > timing.StartLateMillis+timing.LocalMillis
+		return !attempt.Timing.SentLate()
 	}
 	return false
 }
@@ -649,8 +692,7 @@ func timedOutSentLate(routes execution.ProviderRouteFacts) bool {
 		default:
 			return false
 		}
-		timing := attempt.Timing
-		return timing.ElapsedMillis-timing.LocalMillis <= timing.StartLateMillis+timing.LocalMillis
+		return attempt.Timing.SentLate()
 	}
 	return false
 }

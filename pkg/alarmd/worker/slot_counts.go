@@ -155,6 +155,7 @@ type SlotStepError struct {
 }
 
 func (e *SlotStepError) Error() string { return e.Err.Error() }
+
 func (e *SlotStepError) Unwrap() error { return e.Err }
 
 // inSlotStep is err failed in step; nil stays nil.
@@ -238,6 +239,7 @@ func ForgetQueryGroup(coordinator *SlotExecutionCoordinator, queryGroup executio
 	delete(coordinator.notEvaluatedLines.byGroup, queryGroup)
 	coordinator.notEvaluatedLines.mu.Unlock()
 	coordinator.segmentWriteFailures.forget(queryGroup)
+	coordinator.missedDone.forget(queryGroup)
 	coordinator.segmentDegradations.forget(queryGroup)
 	coordinator.segmentFallbackLines.forget(queryGroup)
 }

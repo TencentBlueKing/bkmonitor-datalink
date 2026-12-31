@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/readhold"
 )
 
 // countingSlotReadHolds answers one hold for every Slot, counting the asks that freeze it - SlotReadHold, which
@@ -111,5 +112,90 @@ func TestASlotsContractIsPeekedAsItWillBeFrozenWithoutWritingItsHold(t *testing.
 	}
 	if contract, err := peeking.PeekSlotContract(context.Background(), 150); !errors.Is(err, ErrProgressOffSchedule) {
 		t.Errorf("a Slot off its schedule peeked at %+v, err %v, want refused as off its schedule", contract, err)
+	}
+}
+
+// refusingReadHolds is read holds that refuse a peek with refused, nil for none.
+type refusingReadHolds struct {
+	countingSlotReadHolds
+	refused error
+}
+
+func (holds *refusingReadHolds) PeekSlotReadHold(execution.FrozenQueryGroupSchedule, execution.EvaluationTime) (time.Duration, error) {
+	holds.peeks++
+	return holds.hold, holds.refused
+}
+
+// unreadProgress is a Progress no read of which succeeds.
+type unreadProgress struct{ err error }
+
+func (progress unreadProgress) LoadProgress(context.Context, execution.ProgressIdentity) (execution.ProgressLoadResult, error) {
+	return execution.ProgressLoadResult{}, progress.err
+}
+
+// begunSlot is a Slot frozen under hold by a process gone since, and the Progress it left: the Slot begun and unfinished.
+func begunSlot(t *testing.T, catalog *fakeSlotCatalog, hold time.Duration) (FrozenSlot, execution.ProgressLoadResult) {
+	t.Helper()
+	source := newProductionSlotSourceForTest(t, catalog, foundProgress(120, 60), time.Unix(200, 0))
+	source.readHolds = &countingSlotReadHolds{hold: hold}
+	slot, due, _, err := source.Next(context.Background(), "query-group-1")
+	if err != nil || !due {
+		t.Fatalf("Next() due=%v error=%v", due, err)
+	}
+	load := foundProgress(slot.Contract.Slot.EvaluationTime, 60)
+	load.Progress.UnfinishedSlot = &execution.UnfinishedSlotProjection{Contract: slot.Contract, DuePlanTargets: slot.DuePlanTargets.Clone(),
+		EarliestQueryDeadlineUnixMilli: slot.EarliestQueryDeadlineUnixMilli, KeepUntilUnixMilli: slot.KeepUntilUnixMilli}
+	return slot, load
+}
+
+// A process that takes over a Query Group in the middle of a Slot runs that Slot first, under the hold it began with.
+// The Slot is peeked at the contract it began with, whether its read holds refuse to answer for the group or are at
+// another hold by then: a realtime group is held by the answer, and refused it would be held only once the Slot had
+// ended unread. Nothing is written for it.
+func TestASlotBegunByAProcessGoneIsPeekedAtTheContractItBeganWith(t *testing.T) {
+	catalog := &fakeSlotCatalog{t: t, schedules: []execution.FrozenQueryGroupSchedule{schedulerSchedule(t, 60, 60, nil, "snapshot-1", 1)}}
+	for hold, refused := range map[time.Duration]error{5 * time.Second: readhold.ErrNotSeeded, 0: readhold.ErrNotSeeded, 7 * time.Second: nil} {
+		began, load := begunSlot(t, catalog, hold)
+		source := sealingSlotSource(t, &sealingSlotCatalog{fakeSlotCatalog: catalog}, load, time.Unix(200, 0))
+		holds := &refusingReadHolds{countingSlotReadHolds: countingSlotReadHolds{hold: 9 * time.Second}, refused: refused}
+		source.readHolds = holds
+		peeked, err := source.PeekSlotContract(context.Background(), 120)
+		if err != nil || peeked != began.Contract {
+			t.Errorf("held %v: peeked %+v (%v), want the contract the Slot began with %+v", hold, peeked, err, began.Contract)
+		}
+		resumed, due, _, err := source.Next(context.Background(), "query-group-1")
+		if err != nil || !due || resumed.Contract != peeked {
+			t.Errorf("held %v: the Runner resumes %+v (due %v, %v), want what was peeked", hold, resumed.Contract, due, err)
+		}
+		if holds.froze != 0 {
+			t.Errorf("held %v: %d holds written, want none", hold, holds.froze)
+		}
+	}
+}
+
+// A peek refused stays refused, by why, for any Slot not begun: none of the group is, or another is. With the Progress
+// unread as well, both are said.
+func TestAPeekRefusedStaysRefusedForASlotNotBegun(t *testing.T) {
+	catalog := &fakeSlotCatalog{t: t, schedules: []execution.FrozenQueryGroupSchedule{schedulerSchedule(t, 60, 60, nil, "snapshot-1", 1)}}
+	_, begun := begunSlot(t, catalog, 5*time.Second)
+	for name, tc := range map[string]struct {
+		load execution.ProgressLoadResult
+		at   execution.EvaluationTime
+	}{
+		"no Slot begun":      {load: foundProgress(120, 60), at: 120},
+		"another Slot begun": {load: begun, at: 180},
+		"no Progress yet":    {load: missingProgress(), at: 120},
+	} {
+		source := sealingSlotSource(t, &sealingSlotCatalog{fakeSlotCatalog: catalog}, tc.load, time.Unix(200, 0))
+		source.readHolds = &refusingReadHolds{refused: readhold.ErrNotSeeded}
+		if contract, err := source.PeekSlotContract(context.Background(), tc.at); !errors.Is(err, readhold.ErrNotSeeded) {
+			t.Errorf("%s: peeked %+v (%v), want refused as the read holds refused it", name, contract, err)
+		}
+	}
+	unread := errors.New("fixture: Progress unread")
+	source := sealingSlotSource(t, &sealingSlotCatalog{fakeSlotCatalog: catalog}, begun, time.Unix(200, 0))
+	source.readHolds, source.progress = &refusingReadHolds{refused: readhold.ErrNotSeeded}, unreadProgress{unread}
+	if _, err := source.PeekSlotContract(context.Background(), 120); !errors.Is(err, readhold.ErrNotSeeded) || !errors.Is(err, unread) {
+		t.Errorf("the Progress unread: %v, want both reasons said", err)
 	}
 }

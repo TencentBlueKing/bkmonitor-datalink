@@ -287,6 +287,13 @@ type Evidence struct {
 	// Probation is a probation reread's finding: the group's lowering was
 	// wrong, and is undone whatever ArrivalAge says (Observe).
 	Probation bool
+	// ContentScope is the content the Slot's Segment declares, as its frozen
+	// schedule names it (execution.ScheduleSegmentFact.DeclaredContentScope):
+	// the write declares it as the Slot's own freeze did (SlotReadHold), so a
+	// finding learned after a cutover's promotion the lease has not yet been
+	// confirmed past is not refused as moved. Nil - evidence taken without its
+	// schedule - declares the content the lease was last confirmed under.
+	ContentScope *string
 }
 
 type EarlierEvidence struct {
@@ -294,6 +301,8 @@ type EarlierEvidence struct {
 	CandidateHold time.Duration
 	Observed      bool
 	Equal         bool
+	// ContentScope: as Evidence.ContentScope.
+	ContentScope *string
 }
 
 type entry struct {
@@ -783,6 +792,21 @@ func ready(state *entry) error {
 
 // persist publishes the new in-memory value only after the fenced CAS wins.
 // A conflict invalidates the entry for the caller's next batched reload.
+// evidenceOwner is the owner a Slot's evidence writes as: the lease's fence,
+// declaring the content of the Slot's Segment (declared) when the evidence
+// names it; nil when it does not, persist then writing as the lease.
+func (controller *Controller) evidenceOwner(qg execution.QueryGroupIdentity, declared *string) (*Owner, error) {
+	if declared == nil {
+		return nil, nil
+	}
+	owner, err := controller.options.Owner(qg)
+	if err != nil {
+		return nil, err
+	}
+	owner.ContentScope = *declared
+	return &owner, nil
+}
+
 func (controller *Controller) persist(ctx context.Context, qg execution.QueryGroupIdentity, state *entry, next Record, owner *Owner) error {
 	if owner == nil {
 		value, err := controller.options.Owner(qg)
@@ -917,9 +941,46 @@ func (controller *Controller) previousHold(old Inspection, predecessor Previous,
 	return bounded(PredecessorRecordOpen)
 }
 
-func (controller *Controller) seed(state *entry, predecessors map[execution.QueryGroupIdentity]Inspection) (Record, error) {
-	next, _, err := controller.seedWaiting(state, predecessors, 0)
-	return next, err
+func (controller *Controller) seed(state *entry, predecessors map[execution.QueryGroupIdentity]Inspection) (Record, seedCounts, error) {
+	next, counts, _, err := controller.seedWaiting(state, predecessors, 0)
+	return next, counts, err
+}
+
+// seedCounts is what a seed counts - each predecessor link's reason, the
+// arrival age it seeded from, a record of its own that did not decode - once
+// the seed takes effect: its record written, or kept here where no durable
+// record is needed. A seed computed and not taken - its write refused, a
+// peek - counts nothing: the round that takes it counts it once.
+type seedCounts struct {
+	predecessors []string
+	origin       string
+	corrupt      bool
+}
+
+// countFrozen counts a Slot's freeze that took effect: the seed it made of
+// the group's first Slot, and the bound it was frozen at - a hold cut to its
+// limit or to MaxHold - which a cutover's first Slot, the one whose write is
+// most often refused, meets most.
+func (controller *Controller) countFrozen(frozen frozenHold) {
+	controller.countSeed(frozen.counts)
+	if frozen.clamp != "" {
+		controller.counted(controller.clamped, frozen.clamp)
+	}
+}
+
+// countSeed counts a seed that took effect.
+func (controller *Controller) countSeed(counts seedCounts) {
+	for _, reason := range counts.predecessors {
+		controller.counted(controller.predecessors, reason)
+	}
+	if counts.origin != "" {
+		controller.counted(controller.seeds, counts.origin)
+	}
+	if counts.corrupt {
+		controller.statsMu.Lock()
+		controller.ownCorrupt++
+		controller.statsMu.Unlock()
+	}
 }
 
 // seedWaiting is seed for a Slot at waitAt that may wait on its
@@ -927,10 +988,11 @@ func (controller *Controller) seed(state *entry, predecessors map[execution.Quer
 // counted and nothing written, until the wait's end (awaitPredecessor). A
 // zero waitAt waits on nothing and answers the bound, as seed always did.
 func (controller *Controller) seedWaiting(state *entry, predecessors map[execution.QueryGroupIdentity]Inspection,
-	waitAt execution.EvaluationTime) (Record, *AwaitingPredecessorError, error) {
+	waitAt execution.EvaluationTime) (Record, seedCounts, *AwaitingPredecessorError, error) {
 	next := clone(state.record)
+	var counts seedCounts
 	if state.seeded {
-		return next, nil, nil
+		return next, counts, nil, nil
 	}
 	previous := state.spec.Previous
 	if inherited(next, state.spec) {
@@ -980,19 +1042,13 @@ func (controller *Controller) seedWaiting(state *entry, predecessors map[executi
 		}
 	}
 	if awaiting != nil {
-		return Record{}, awaiting, nil
+		return Record{}, seedCounts{}, awaiting, nil
 	}
-	for _, reason := range reasons {
-		controller.counted(controller.predecessors, reason)
-	}
-	if state.corrupt {
-		// The stored record did not decode: read as missing, the group
-		// relearns its hold, and its next write replaces the bytes. A
-		// deadline the record kept is lost with it, a risk overtaken counts.
-		controller.statsMu.Lock()
-		controller.ownCorrupt++
-		controller.statsMu.Unlock()
-	}
+	counts.predecessors = reasons
+	// The stored record did not decode: read as missing, the group relearns
+	// its hold, and its next write replaces the bytes. A deadline the record
+	// kept is lost with it, a risk overtaken counts.
+	counts.corrupt = state.corrupt
 	// A group with no record of its own starts where its data has been seen
 	// to land, not at the settling wait alone: with the wait at its floor, a
 	// group starting at no hold would read every source that lands later
@@ -1002,7 +1058,7 @@ func (controller *Controller) seedWaiting(state *entry, predecessors map[executi
 	if (len(state.raw) == 0 || state.corrupt) && next.ArrivalAgeMillis == 0 &&
 		state.spec.SeedArrivalAge > state.spec.Delay+state.spec.SettlingWait {
 		next.ArrivalAgeMillis, next.ArrivalAgeSeed = state.spec.SeedArrivalAge.Milliseconds(), state.spec.SeedOrigin
-		controller.counted(controller.seeds, state.spec.SeedOrigin)
+		counts.origin = state.spec.SeedOrigin
 	}
 	if next.ArrivalAgeMillis > 0 {
 		hold := max(0, next.ArrivalAgeMillis-state.spec.Delay.Milliseconds()-state.spec.SettlingWait.Milliseconds())
@@ -1024,7 +1080,7 @@ func (controller *Controller) seedWaiting(state *entry, predecessors map[executi
 			next.QuietSinceMillis = controller.options.Now().UnixMilli()
 		}
 	}
-	return next, nil, nil
+	return next, counts, nil, nil
 }
 
 // carries is a record holding anything a successor or a restart needs: a
@@ -1091,6 +1147,32 @@ func (controller *Controller) predecessorSnapshot(state *entry) (GroupSpec, map[
 	return spec, predecessors
 }
 
+// readUnreadPredecessors reads, once, the predecessors a seed of state would
+// find unread: not loaded, and not because their last read failed - forgotten
+// since they were read for the group's Segment, whatever forgot them. Their
+// records are there to be read; taken as unread the seed waits on them to its
+// wait's end and then reads the bound. One whose read fails here is left
+// failed, its Inspection saying so, and read as the bound as always. Before
+// the group's lock, as predecessorSnapshot reads.
+func (controller *Controller) readUnreadPredecessors(ctx context.Context, state *entry) {
+	state.mu.Lock()
+	spec := state.spec
+	needed := !state.seeded && !inherited(state.record, spec)
+	state.mu.Unlock()
+	if !needed {
+		return
+	}
+	var unread []execution.QueryGroupIdentity
+	for _, previous := range spec.Previous {
+		if inspection := controller.Inspect(previous.QueryGroup); !inspection.Loaded && !inspection.ReadFailed {
+			unread = append(unread, previous.QueryGroup)
+		}
+	}
+	if len(unread) > 0 {
+		_ = controller.RestoreBatch(ctx, unread)
+	}
+}
+
 // SlotReadHold is called before a new Slot is frozen. An unfinished Slot
 // bypasses it and keeps its own contract's hold.
 func (controller *Controller) SlotReadHold(ctx context.Context, schedule execution.FrozenQueryGroupSchedule, at execution.EvaluationTime, fence execution.OwnerFence) (time.Duration, error) {
@@ -1099,6 +1181,7 @@ func (controller *Controller) SlotReadHold(ctx context.Context, schedule executi
 	}
 	qg := schedule.Segment.QueryGroup
 	state := controller.group(qg)
+	controller.readUnreadPredecessors(ctx, state)
 	// Snapshot predecessor records before locking this group. Cross-group
 	// migrations must not acquire two entry locks in opposite order.
 	spec, predecessors := controller.predecessorSnapshot(state)
@@ -1111,13 +1194,14 @@ func (controller *Controller) SlotReadHold(ctx context.Context, schedule executi
 	if err != nil {
 		return 0, err
 	}
-	owner.Fence = fence
+	// The content the Slot's begin and every other write of it declare, the
+	// Segment's: the lease's was read when it was last confirmed, and after a
+	// promotion it has not been confirmed past it names the content the group
+	// left, which the fence refuses as moved.
+	owner.Fence, owner.ContentScope = fence, schedule.Segment.DeclaredContentScope()
 	frozen, err := controller.slotHoldOf(state, predecessors, schedule, at, true)
 	if err != nil {
 		return 0, err
-	}
-	if frozen.clamp != "" {
-		controller.counted(controller.clamped, frozen.clamp)
 	}
 	next, hold := frozen.next, frozen.hold
 	controller.noteQueryDurationLocked(state, &next)
@@ -1129,6 +1213,7 @@ func (controller *Controller) SlotReadHold(ctx context.Context, schedule executi
 		// alone does not make one either (query_duration.go).
 		if len(state.raw) == 0 && !carries(next) {
 			state.record, state.seeded = next, true
+			controller.countFrozen(frozen)
 			controller.endWaits(state)
 			return 0, nil
 		}
@@ -1137,6 +1222,9 @@ func (controller *Controller) SlotReadHold(ctx context.Context, schedule executi
 		}
 	}
 	state.seeded = true
+	// Only now the freeze took effect: a write refused counts nothing, and
+	// the round that writes it counts it once.
+	controller.countFrozen(frozen)
 	controller.endWaits(state)
 	if frozen.cutFrom > 0 && controller.options.OnLimitCut != nil {
 		period := int64(0)
@@ -1155,9 +1243,10 @@ func (controller *Controller) SlotReadHold(ctx context.Context, schedule executi
 // freezing it: the same check and the same computation as SlotReadHold, on a
 // working copy that is thrown away - no record written, no transition
 // pruned, no clamp counted. An expired range asks it of its last Slot only
-// to compare with its first. A group not seeded yet is refused: seeding
-// counts what it finds, and a question counts nothing; the caller then
-// freezes the Slot the ordinary way.
+// to compare with its first. A group not seeded yet is answered as its first
+// Slot here would be, unless that Slot may wait on a predecessor
+// (seedSettled): such a group is refused, and the caller then freezes the
+// Slot the ordinary way.
 func (controller *Controller) PeekSlotReadHold(schedule execution.FrozenQueryGroupSchedule, at execution.EvaluationTime) (time.Duration, error) {
 	if !schedule.Segment.Contains(at) || len(schedule.DuePlanRefs(at)) == 0 {
 		return 0, errors.New("alarmd readhold: invalid Slot schedule")
@@ -1169,7 +1258,7 @@ func (controller *Controller) PeekSlotReadHold(schedule execution.FrozenQueryGro
 	if err := controller.checkSlot(state, schedule, spec); err != nil {
 		return 0, err
 	}
-	if !state.seeded {
+	if !controller.seedSettled(state, predecessors) {
 		return 0, ErrNotSeeded
 	}
 	frozen, err := controller.slotHoldOf(state, predecessors, schedule, at, false)
@@ -1179,8 +1268,8 @@ func (controller *Controller) PeekSlotReadHold(schedule execution.FrozenQueryGro
 	return time.Duration(frozen.hold) * time.Millisecond, nil
 }
 
-// ErrNotSeeded refuses a question about a group whose first Slot has not
-// been frozen in this process.
+// ErrNotSeeded refuses a question about a group whose first Slot in this
+// process may wait on a predecessor.
 var ErrNotSeeded = errors.New("alarmd readhold: group not seeded")
 
 // checkSlot is what a Slot's schedule and the group's state must be for its
@@ -1209,6 +1298,9 @@ type frozenHold struct {
 	hold  int64
 	next  Record
 	clamp string
+	// counts is what seeding the group counts once the frozen record takes
+	// effect (seedCounts); nothing for a group seeded before.
+	counts seedCounts
 	// cutFrom is the hold of the Slot before when the limit cut this one
 	// more than a step below it, and 0 otherwise.
 	cutFrom int64
@@ -1216,17 +1308,17 @@ type frozenHold struct {
 
 // slotHoldOf computes, on a working copy of the group's record, the hold
 // Slot at is frozen with and the record freezing it leaves. It writes
-// nothing and changes no state but the copy; seeding counts what it finds
-// on a group's first Slot, which a caller that must count nothing avoids by
-// asking only a seeded group. The one computation both SlotReadHold and
-// PeekSlotReadHold run. Called with the group's lock held.
+// nothing, counts nothing and changes no state but the copy: what seeding a
+// group's first Slot counts is returned (frozenHold.counts), for the caller
+// whose record takes effect to count. The one computation both SlotReadHold
+// and PeekSlotReadHold run. Called with the group's lock held.
 func (controller *Controller) slotHoldOf(state *entry, predecessors map[execution.QueryGroupIdentity]Inspection,
 	schedule execution.FrozenQueryGroupSchedule, at execution.EvaluationTime, wait bool) (frozenHold, error) {
 	waitAt := execution.EvaluationTime(0)
 	if wait {
 		waitAt = at
 	}
-	next, awaiting, err := controller.seedWaiting(state, predecessors, waitAt)
+	next, counts, awaiting, err := controller.seedWaiting(state, predecessors, waitAt)
 	if err != nil {
 		return frozenHold{}, err
 	}
@@ -1296,7 +1388,7 @@ func (controller *Controller) slotHoldOf(state *entry, predecessors map[executio
 			next.PendingHoldMillis = nil
 		}
 	}
-	return frozenHold{hold: hold, next: next, clamp: clamp, cutFrom: cutFrom}, nil
+	return frozenHold{hold: hold, next: next, clamp: clamp, cutFrom: cutFrom, counts: counts}, nil
 }
 
 // CloseSchedule fixes the old hold and each Plan's last legal Slot before a
@@ -1328,7 +1420,7 @@ func (controller *Controller) CloseSchedule(ctx context.Context, schedule execut
 		}
 		return nil
 	}
-	next, err := controller.seed(state, predecessors)
+	next, counts, err := controller.seed(state, predecessors)
 	if err != nil {
 		return err
 	}
@@ -1338,21 +1430,29 @@ func (controller *Controller) CloseSchedule(ctx context.Context, schedule execut
 		// group has frozen its last Slot (previousHold); do not invent a
 		// durable zero h.
 		state.record, state.seeded = next, true
+		controller.countSeed(counts)
 		return nil
 	}
 	if reflect.DeepEqual(next, state.record) {
 		state.seeded = true
+		controller.countSeed(counts)
 		return nil
 	}
 	owner, err := controller.options.Owner(schedule.Segment.QueryGroup)
 	if err != nil {
 		return err
 	}
-	owner.Fence = fence
+	// The close declares what the Segment declares, as its Slots' writes do
+	// (SlotReadHold): a closed Segment declares no content. Declared from the
+	// lease, a cutover's close of its previous Segment (PrepareSchedule) after
+	// a promotion the lease was not yet confirmed past named the content left
+	// and was refused as moved, the round lost.
+	owner.Fence, owner.ContentScope = fence, schedule.Segment.DeclaredContentScope()
 	if err := controller.persist(ctx, schedule.Segment.QueryGroup, state, next, &owner); err != nil {
 		return err
 	}
 	state.seeded = true
+	controller.countSeed(counts)
 	return nil
 }
 
@@ -1529,7 +1629,11 @@ func (controller *Controller) Observe(ctx context.Context, evidence Evidence) er
 			}
 		}
 	}
-	if err := controller.persist(ctx, qg, state, next, nil); err != nil {
+	owner, err := controller.evidenceOwner(qg, evidence.ContentScope)
+	if err != nil {
+		return err
+	}
+	if err := controller.persist(ctx, qg, state, next, owner); err != nil {
 		return err
 	}
 	if finding != "" {
@@ -1591,7 +1695,11 @@ func (controller *Controller) EarlierRead(ctx context.Context, evidence EarlierE
 		}
 	}
 	moot := settleVerify(evidence.Contract.Slot.QueryGroup, &next, now)
-	if err := controller.persist(ctx, evidence.Contract.Slot.QueryGroup, state, next, nil); err != nil {
+	owner, err := controller.evidenceOwner(evidence.Contract.Slot.QueryGroup, evidence.ContentScope)
+	if err != nil {
+		return err
+	}
+	if err := controller.persist(ctx, evidence.Contract.Slot.QueryGroup, state, next, owner); err != nil {
 		return err
 	}
 	if moot {
@@ -1602,6 +1710,9 @@ func (controller *Controller) EarlierRead(ctx context.Context, evidence EarlierE
 
 // RenewDue reuses CAS with the same value once a day; untouched records expire
 // after seven days. A failed renewal changes no local state and is retryable.
+// It is no Slot's write, so it declares the content the lease was last
+// confirmed under: one refused as moved in a cutover's window is retried on
+// the next pass, the record's TTL being days.
 func (controller *Controller) RenewDue(ctx context.Context) error {
 	controller.mu.RLock()
 	groups := make(map[execution.QueryGroupIdentity]*entry, len(controller.groups))

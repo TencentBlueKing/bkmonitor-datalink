@@ -613,3 +613,115 @@ func TestAReturnedHashOfAnotherShapeIsRefusedByName(t *testing.T) {
 		t.Fatalf("a candidate entry that is no round read as %v, want it refused as unreadable", err)
 	}
 }
+
+// Inject the other piece's last high and seal after the first real Redis reply.
+type afterFirstAlertRead struct {
+	redisClient
+	between func()
+}
+
+func (r *afterFirstAlertRead) Eval(ctx context.Context, script string, keys []string, args ...interface{}) *redis.Cmd {
+	cmd := r.redisClient.Eval(ctx, script, keys, args...)
+	if cmd.Err() == nil && r.between != nil {
+		f := r.between
+		r.between = nil
+		f()
+	}
+	return cmd
+}
+
+func TestAlertWindowDoesNotCertifyAnEarlierEmptyBatch(t *testing.T) {
+	store, _ := crossPieceRedis(t)
+	ctx := context.Background()
+	p := crossPieceOf(0, 2)
+	a := execution.AlertWindow{Plan: p.Plan, At: 1798684380, Shard: p.Shard, Compatibility: "compatible"}
+	b := a
+	b.Shard = crossPieceOf(1, 2).Shard
+	backend, err := store.options.Router.Route(p.Plan.TenantID, p.Plan.StrategyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redisBackend := backend.Backend.(*RedisBackend)
+	lows := make([]execution.AlertChoice, 513)
+	for i := range lows {
+		lows[i].Fingerprint = fmt.Sprintf("%032x", i+1)
+	}
+	high := lows[0]
+	high.HighID = fmt.Sprintf("%064x", 71)
+	if _, complete, err := store.SelectAlerts(ctx, a, nil, true); err != nil || complete {
+		t.Fatalf("first seal %v %v", complete, err)
+	}
+	redisBackend.client = &afterFirstAlertRead{redisClient: redisBackend.client, between: func() {
+		if _, _, err := store.SelectAlerts(ctx, b, []execution.AlertChoice{high}, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, complete, err := store.SelectAlerts(ctx, b, nil, true); err != nil || !complete {
+			t.Fatalf("other seal %v %v", complete, err)
+		}
+	}}
+	first, complete, err := store.SelectAlerts(ctx, a, lows, false)
+	if err != nil || len(first) != len(lows) {
+		t.Fatalf("first read %d %v", len(first), err)
+	}
+	again, sealed, err := store.SelectAlerts(ctx, a, lows, false)
+	if err != nil || !sealed || len(again) != len(lows) || again[0] != high.HighID || again[512] != "" {
+		t.Fatalf("sealed view did not return high and unrelated low: %v %v", sealed, err)
+	}
+	t.Logf("first complete=%t high=%q; retry complete=%t high=%q", complete, first[0], sealed, again[0])
+	if complete && first[0] != high.HighID {
+		t.Error("last batch certified a stale miss for a fingerprint with a high")
+	}
+}
+
+func TestAlertWindowSeparatesOfferFromReceipt(t *testing.T) {
+	store, _ := crossPieceRedis(t)
+	ctx := context.Background()
+	split := crossPieceOf(0, 2)
+	w := execution.AlertWindow{Plan: split.Plan, Shard: split.Shard, At: 1798684380, Compatibility: "one"}
+	other := w
+	other.Shard = crossPieceOf(1, 2).Shard
+	high := execution.AlertChoice{Fingerprint: strings.Repeat("a", 32), HighID: strings.Repeat("1", 64)}
+	at := int64(w.At) - 60
+	send := func(w execution.AlertWindow, o execution.AlertChoice, want string) {
+		t.Helper()
+		r, _, err := store.SelectAlerts(ctx, w, []execution.AlertChoice{o}, false)
+		if err != nil || len(r) != 1 || r[0] != want {
+			t.Fatalf("got %v %v want %q", r, err, want)
+		}
+	}
+	probe := execution.AlertChoice{Fingerprint: high.Fingerprint, ReadACK: true}
+	send(w, high, high.HighID)
+	// The first batch may have landed. Its alias cannot replace it,
+	// nor can an acknowledgement for that alias prove the first landed.
+	alias := high
+	alias.HighID = strings.Repeat("2", 64)
+	send(other, alias, high.HighID)
+	alias.AcknowledgeAt = at
+	send(other, alias, high.HighID)
+	send(other, probe, "")
+	high.AcknowledgeAt = at
+	send(w, high, high.HighID)
+	send(other, probe, fmt.Sprint(at))
+	changed := other
+	changed.At += 60
+	send(changed, probe, "")
+	changed = other
+	changed.Compatibility = "two"
+	send(changed, probe, "")
+	changed = other
+	changed.Plan.TenantID = "other"
+	send(changed, probe, "")
+	if _, ok, err := store.SelectAlerts(ctx, w, nil, true); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+	// A legacy peer has advanced on a completed input. This fallback
+	// alone must never write a declaration on behalf of that peer.
+	passed := w
+	passed.Passed = "1"
+	if _, ok, err := store.SelectAlerts(ctx, passed, nil, false); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, ok, err := store.SelectAlerts(ctx, w, nil, false); err != nil || ok {
+		t.Fatal(ok, err)
+	}
+}

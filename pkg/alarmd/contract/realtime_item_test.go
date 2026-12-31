@@ -107,17 +107,26 @@ func TestARealtimePartHoldsWithItsMetricAndWellFormedConditions(t *testing.T) {
 	}
 }
 
-// A regular-expression condition is judged by its values joined as written
-// and anchored at both ends - a whole-string match, not a substring - and an
-// equality condition has no expression.
-func TestARealtimeConditionsPatternIsTheWholeStringMatch(t *testing.T) {
-	pattern, err := contract.RealtimeConditionV2{Key: "module", Method: contract.RealtimeConditionReg, Values: []string{"db-.*", "cache"}}.Pattern()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for value, want := range map[string]bool{"db-1": true, "cache": true, "a-cache": false, "cache-1": false, "": false} {
-		if got := pattern.MatchString(value); got != want {
-			t.Fatalf("%q matched %v, want %v", value, got, want)
+// A regular-expression condition's pattern is what the polled read's
+// expression comes to: its values joined by |, rewritten by the anchors of the
+// joined text as the computing platform's PromQL service rewrites it
+// (bkpromqlapi InfluxRegexOptimizer), and matched whole, as VictoriaMetrics
+// matches a label. An equality condition has no expression.
+func TestARealtimeConditionsPatternIsThePolledReadsExpression(t *testing.T) {
+	for values, want := range map[string]string{
+		"db-.*|cache": `^(?:.*(db-.*|cache).*)$`,
+		"^db-":        `^(?:(^db-).*)$`,
+		"-db$":        `^(?:.*(-db$))$`,
+		"^db-[0-9]+$": `^(?:^db-[0-9]+$)$`,
+		"^a|b$":       `^(?:^a|b$)$`,
+	} {
+		pattern, err := contract.RealtimeConditionV2{Key: "module", Method: contract.RealtimeConditionReg,
+			Values: strings.Split(values, "|")}.Pattern()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pattern.String() != want {
+			t.Fatalf("%q: pattern %s, want %s", values, pattern, want)
 		}
 	}
 	if pattern, err := (contract.RealtimeConditionV2{Key: "ip", Method: contract.RealtimeConditionEq, Values: []string{"a"}}).Pattern(); pattern != nil || err != nil {

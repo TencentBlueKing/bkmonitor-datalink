@@ -11,6 +11,7 @@ package uq
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -108,8 +109,9 @@ const rejectionTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 // 429 are the provider asking for time or less load, and 5xx is it failing:
 // all three stay QUERY_UNAVAILABLE.
 func TestAClientErrorIsTheQueryRefusedAsWritten(t *testing.T) {
-	body := `{"error":"vm query failed: cannot select more than 10000000 samples; reduce the time range; ` +
-		`condition password=Hunter9Secret header Authorization: Bearer abc123.def456","trace_id":"` + rejectionTraceID + `"}`
+	body := `{"trace_id":"` + rejectionTraceID + `","error":"cannot select more than -search.maxSamplesPerQuery=1000000000 samples; possible solutions: ` +
+		`increase the -search.maxSamplesPerQuery; reduce time range for the query; ` +
+		`condition password=Hunter9Secret header Authorization: Bearer abc123.def456"}`
 	client, _ := headerServer(t, http.StatusBadRequest, body)
 	completion, err := client.Execute(context.Background(), apmAttempt(t), &collectingSink{})
 	if err != nil {
@@ -129,7 +131,7 @@ func TestAClientErrorIsTheQueryRefusedAsWritten(t *testing.T) {
 			t.Fatalf("excerpt %q keeps %q", rejection.Excerpt, secret)
 		}
 	}
-	if !strings.Contains(rejection.Excerpt, "reduce the time range") {
+	if !strings.Contains(rejection.Excerpt, "reduce time range for the query") {
 		t.Fatalf("excerpt %q lost the provider's reason", rejection.Excerpt)
 	}
 
@@ -238,5 +240,61 @@ func TestAQueryPastTheStoresLengthIsFiledTooLong(t *testing.T) {
 	}
 	if rejection := completion.RouteFacts.Attempts[0].Rejection; rejection == nil || rejection.Class == execution.RejectionClassQueryTooLong {
 		t.Fatalf("rejection %+v, want another class than QUERY_TOO_LONG", rejection)
+	}
+}
+
+// The words each refusal is known by are the storages' own, as they reach
+// alarmd through what stands in front of them, and never words written here:
+// the sample limit's were, and no deployment's refusal ever matched them. A
+// case is a body a deployment answered with (addresses replaced), or the
+// sentence in the storage's source, said where it is from.
+func TestARefusalIsNamedByTheStoragesOwnWords(t *testing.T) {
+	for _, test := range []struct{ name, body, class string }{
+		{
+			"VictoriaMetrics cluster past -search.maxSamplesPerQuery, through the query platform",
+			"查询异常 VictoriaMetrics服务端samples超限，请减少查询的时间范围: error occured during search: cannot fetch query results from vmstorage nodes: " +
+				"cannot perform search on vmstorage vmstorage-3.vm.svc.example.test.:8401: cannot execute funcName=\"search_v7\" on vmstorage \"192.0.2.6:8401\": " +
+				"cannot process MetricBlock #12372: cannot select more than -search.maxSamplesPerQuery=1000000000 samples; possible solutions: " +
+				"increase the -search.maxSamplesPerQuery; reduce time range for the query; use more specific label filters in order to select fewer series",
+			execution.RejectionClassVMSampleLimit,
+		},
+		{
+			"VictoriaMetrics v1.93.0-cluster, app/vmselect/netstorage/netstorage.go",
+			"cannot select more than -search.maxSamplesPerQuery=1000000000 samples; possible solutions: to increase the -search.maxSamplesPerQuery; " +
+				"to reduce time range for the query; to use more specific label filters in order to select lower number of series",
+			execution.RejectionClassVMSampleLimit,
+		},
+		{"the query platform's own grammar check", "查询异常 服务内部错误: promql 语法检查失败", execution.RejectionClassPromQLParse},
+		{
+			"a parse error quoting a query that says samples and limit",
+			"1:41: parse error: unexpected identifier \"by\" in sum(rate(scrape_samples_limit_total[1m])) by",
+			execution.RejectionClassPromQLParse,
+		},
+		{
+			"a regular expression the storage does not take: the storage's own rewriting of three control characters in a row",
+			"查询异常 VictoriaMetrics HTTP API 调用异常: error occured during search: cannot fetch query results from vmstorage nodes: cannot perform search on " +
+				"vmstorage vmstorage-0.vm.svc.example.test.:8401: cannot execute funcName=\"search_v7\" on vmstorage \"192.0.2.10:8401\": cannot parse tag " +
+				"filter channel_id!~\"^(?s:.*)[\\x{1}\\x{2}\\x{3}]$\": cannot initialize tagFilter: invalid regexp \"^((?s:.*[\\x001-\\x03]))$\": " +
+				"error parsing regexp: invalid character class range: `1-\\x03`",
+			execution.RejectionClassInvalidQuery,
+		},
+		{"a refusal quoting a metric that says samples and limit", "no route for scrape_samples_limit_total", "HTTP_400"},
+		{
+			"another limit of the storage",
+			"the number of matching timeseries exceeds 300000; either narrow down the search or increase -search.maxUniqueTimeseries", "HTTP_400",
+		},
+	} {
+		body, err := json.Marshal(map[string]string{"trace_id": rejectionTraceID, "error": test.body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, _ := headerServer(t, http.StatusBadRequest, string(body))
+		completion, err := client.Execute(context.Background(), apmAttempt(t), &collectingSink{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rejection := completion.RouteFacts.Attempts[0].Rejection; rejection == nil || rejection.Class != test.class {
+			t.Errorf("%s: filed %+v, want %s", test.name, rejection, test.class)
+		}
 	}
 }

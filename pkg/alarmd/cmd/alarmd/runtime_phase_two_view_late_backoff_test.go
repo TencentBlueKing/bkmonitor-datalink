@@ -38,6 +38,7 @@ import (
 // re-read its long-period Query Groups' schedules hundreds of times a second
 // until their next Slot ran, at most an hour.
 func TestAWorkerWhoseViewArrivesLateReadsEachLongPeriodGroupOnceUntilItsSlot(t *testing.T) {
+	t.Parallel()
 	const groups = 12
 	address, client := startPhaseTwoRedis(t)
 	ctx, cancel := context.WithCancel(context.Background())

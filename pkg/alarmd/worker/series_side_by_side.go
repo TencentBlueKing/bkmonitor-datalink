@@ -160,14 +160,36 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	}
 	job.request = seriesRequest(evaluationHeader, inputs, job.loaded, stream.gaps, stream.hostOverlays[due.Identity][series],
 		primaryNamedOutputs(stream.namedOutputs, inputs))
-	// Told before the evaluation, so the strategy is in the copy's next read
-	// even if no record of this round asks about it. The constructor requires
-	// the port; the guard is for tests that build the struct.
+	// The constructor requires the port; the guard is for tests that build
+	// the struct.
 	if openAlerts := stream.coordinator.ports.OpenAlerts; openAlerts != nil {
-		openAlerts.TrackPlans(stream.header.Contract.Slot.QueryGroup, []execution.PlanIdentity{due.Identity})
 		job.request.OpenAlerts = openAlerts
+		job.request.AbsenceHeld = stream.absenceHeld[due.Identity]
 		if entry.closing {
 			job.request.OpenAlerts = oneTimeClose{}
+		} else if port, ok := openAlerts.(priorOpenings); ok && entry.kind() == execution.SeriesKindReal &&
+			due.CompiledPlan != nil && due.CompiledPlan.Realtime() != nil && due.CompiledPlan.Levels().Len() == 1 && port.Linked() {
+			if priorHigh(view) {
+				job.request.OpenAlerts = &priorGate{port: port, ctx: ctx, prior: view.History[len(view.History)-1].SourceTime}
+			} else if _, split := alertWindow(stream.request.Contract.Slot, due); split && stream.coordinator.ports.AlertWindows != nil {
+				// A different spelling of this identity can be the only
+				// series that crossed. Ask only for real recovery candidates.
+				for _, input := range inputs {
+					if low, ok := lastPrimaryPoint(input.Inputs); ok {
+						job.request.OpenAlerts = &priorGate{port: port, ctx: ctx, prior: low, peerOnly: true}
+						break
+					}
+				}
+			} else if !due.Shard.IsZero() && (stream.supplement != nil || stream.request.Operation == execution.OperationReplay) {
+				// A second low must not close an episode opened by a
+				// later, locally acknowledged high on another piece.
+				for _, input := range inputs {
+					if low, ok := lastPrimaryPoint(input.Inputs); ok {
+						job.request.OpenAlerts = &priorGate{port: port, ctx: ctx, prior: low, vetoOnly: true}
+						break
+					}
+				}
+			}
 		}
 	}
 	for _, input := range inputs {
@@ -236,7 +258,11 @@ func (stream *streamedExecution) evaluateSideBySide(ctx context.Context, jobs []
 		leave()
 		panic(*recovered)
 	}
+	priorErr := confirmPrior(ctx, jobs, evaluate, stream.coordinator.ports.AlertWindows, stream.request.Contract.Slot)
 	leave()
+	if priorErr != nil {
+		return priorErr
+	}
 	for _, job := range jobs {
 		if err := stream.finishSeriesEvaluation(ctx, job); err != nil {
 			return err

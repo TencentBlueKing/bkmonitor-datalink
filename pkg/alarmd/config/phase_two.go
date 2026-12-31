@@ -39,6 +39,9 @@ func validatePhaseTwoKafkaOutput(c KafkaConfig) error {
 		}
 		seenBrokers[broker] = struct{}{}
 	}
+	if err := c.secured("kafka"); err != nil {
+		return err
+	}
 	if err := validatePhaseTwoTopic("trigger_event.topic", c.TriggerEvent.Topic); err != nil {
 		return err
 	}

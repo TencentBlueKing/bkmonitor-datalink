@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package worker
 
 import (
@@ -31,7 +40,21 @@ type streamedExecution struct {
 	// consumes (015 C1: one Slot, several slices consumed side by side).
 	*slotStream
 
+	// missedEnded is when the missed rounds of the slice read last were
+	// judged, zero for a slice that asked for none (judgeMissedRounds).
+	missedEnded time.Time
+
 	streamed map[streamedInputKey]streamedInput
+	// unaggregatedSeen is, per identity, how many raw series this read of a
+	// primary reading its source's raw series under an identity of its own
+	// (DataRequirement.UnaggregatedIdentity) met, counted from the second:
+	// the read goes to its end and is refused at its completion
+	// UNAGGREGATED_IDENTITY_NOT_UNIQUE (016 B12 section 8). One entry per
+	// identity, each already a series of the read, so the series budget
+	// bounds it. unaggregatedFields are the identity's fields, as the first
+	// such requirement names them.
+	unaggregatedSeen   map[execution.SeriesIdentityDigest]int
+	unaggregatedFields []string
 	// shared is what the streamed bindings share with every series of their
 	// query, each kept once (streamedInput).
 	shared sharedBindings
@@ -168,6 +191,11 @@ type streamedExecution struct {
 	// whole, which it gives back as it hands them on: part of the input
 	// phase, settled to the aligned tables at the completion.
 	namedReserved uint64
+	// settledHeld is what is held for the series of a settled history not yet
+	// consumed, charged to the input phase; settledQuery is the query whose
+	// shared bindings are held for among them (SettledSeriesConsumer).
+	settledHeld  uint64
+	settledQuery execution.PhysicalQueryDigest
 }
 
 // slotStream is what a Slot's streamedExecution holds for the Slot as a
@@ -177,8 +205,15 @@ type streamedExecution struct {
 type slotStream struct {
 	// load is the Slot's loads of what it holds whole (loadSlot): run once
 	// for the Slot, by whichever slice's completion reaches them first.
-	load           slotLoad
-	queryEvidence  queryAvailabilityEvidence
+	load          slotLoad
+	queryEvidence queryAvailabilityEvidence
+	// missed is the round's missed rounds, nil for none, and missedHeld what
+	// is held for them beside the Slot's own (missedRoom).
+	missed     *missedRounds
+	missedHeld atomic.Uint64
+	// unplanned is the line of missed rounds that could not be planned, once
+	// for the Slot.
+	unplanned      sync.Once
 	coordinator    *SlotExecutionCoordinator
 	request        execution.SlotExecutionRequest
 	header         execution.InternalExecutionHeader
@@ -276,10 +311,18 @@ type slotStream struct {
 	noDataAbsenceStarts noDataAbsenceStarts
 	// noDataEnds is each Plan's no-data end index as this Slot read it.
 	noDataEnds map[execution.PlanIdentity]execution.NoDataEndLoaded
+	// noDataEndKeys is the keys of each one's entries (keepNoDataEnds).
+	noDataEndKeys map[execution.PlanIdentity]map[execution.NoDataEndEntryKey]struct{}
 	// noDataEndCarries is the entries each Plan's index took this Slot from
 	// the generation its activation carries it from.
 	noDataEndCarries map[execution.PlanIdentity]noDataEndCarry
-	effective        map[execution.ConsumerRef]strategy.EffectiveTimeFact
+	// noDataEndsUntaken is the Plans whose end index this Slot could not take up from their sources
+	// (carryPieceNoDataEnds): they consume no source this round (sourcesFact), and take them up next round.
+	noDataEndsUntaken map[execution.PlanIdentity]bool
+	// absenceHeld is, per Plan, the alerts its no-data end index as read holds a stale close's entry of
+	// (execution.EvaluationRequest.AbsenceHeld): set once the indexes are loaded, before any series is evaluated.
+	absenceHeld map[execution.PlanIdentity]map[string]struct{}
+	effective   map[execution.ConsumerRef]strategy.EffectiveTimeFact
 	// evaluated is the Slot's results: every Plan merged, its disposition,
 	// gap statements and coverage, without what a window holds of it
 	// (sliceWindow.results). It and summary change only under mergeMu.
@@ -432,6 +475,10 @@ type slotStream struct {
 	// supplement is set on a supplement execution and nil on every Slot.
 	// See supplement.go.
 	supplement *supplementRun
+	// noDataAbsent is the groups each Plan's loaded memory holds recorded
+	// absent by the Slot, for a supplement's series to be looked up in
+	// (absentByTheSlot).
+	noDataAbsent map[execution.PlanNoDataIdentity]*absentGroups
 	// slices is the Slot read slice by slice (sliceReading); nil for a Slot
 	// read whole.
 	slices *sliceReading
@@ -942,6 +989,19 @@ type preparedNamedInputIndex struct {
 		consumer    execution.ConsumerRef
 		requirement execution.RequirementID
 	}]strategy.SeriesFoldPolicy
+	// wholeOnly is the Plans judged on whole answers only
+	// (strategy.CompiledPlan.WholeAnswersOnly).
+	wholeOnly map[execution.PlanIdentity]struct{}
+}
+
+// judged is binding as its Plan judges it: a primary answered in part as the
+// records that came (execution.NamedInputBinding.JudgedInPart), unless the Plan
+// is judged on whole answers only.
+func (prepared *preparedNamedInputIndex) judged(binding execution.NamedInputBinding) execution.NamedInputBinding {
+	if _, whole := prepared.wholeOnly[binding.Consumer.Plan]; whole {
+		return binding
+	}
+	return binding.JudgedInPart()
 }
 
 func (stream *streamedExecution) Begin(ctx context.Context, header execution.InternalExecutionHeader) error {
@@ -1069,6 +1129,14 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 	if err != nil {
 		return fmt.Errorf("alarmd worker: invalid series batch: %w", err)
 	}
+	// Another raw series of an identity already read, for a primary reading its
+	// source's raw series under an identity of its own: counted and let go
+	// before it is charged, held or kept, the read's delivery still its own.
+	// The read is refused at its completion (016 B12 section 8).
+	if identity, again := stream.unaggregatedAgain(series, batch); again {
+		stream.countUnaggregated(series, identity)
+		return stream.accumulateDelivery(batch)
+	}
 	retained := streamedRetainedSize(batch)
 	// An overlay is kept until the series is evaluated, and charged as it is
 	// kept; a series without one is charged nothing more.
@@ -1078,10 +1146,15 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 	if _, held := stream.inputHolds[series]; !held {
 		retained += seriesBookkeepingBytes
 	}
-	if err := stream.admitSliceInput(ctx, batch, retained); err != nil {
-		return err
+	// A settled history's series has its room held already, and was judged by
+	// the slice's limit as that was taken (TakeSettled).
+	held := stream.useSettled(retained)
+	if held == 0 {
+		if err := stream.admitSliceInput(ctx, batch, retained); err != nil {
+			return err
+		}
 	}
-	if err := stream.reserveProvisional(ctx, batch.Delivery.Series, retained); err != nil {
+	if err := stream.reserveProvisional(ctx, batch.Delivery.Series, retained-held); err != nil {
 		return stream.nameUnsliceableRefusal(err)
 	}
 	stream.addSeries(int64(batch.Delivery.Series))
@@ -1144,21 +1217,101 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 			seriesByPlan[series] = struct{}{}
 		}
 	}
-	merged := false
+	return stream.accumulateDelivery(batch)
+}
+
+// accumulateDelivery adds a batch's delivery to its physical query's, which
+// the completion is validated against.
+func (stream *streamedExecution) accumulateDelivery(batch execution.SeriesExecutionBatch) error {
 	for index := range stream.delivered {
 		if stream.delivered[index].PhysicalQuery == batch.PhysicalQuery {
+			var err error
 			stream.delivered[index], err = execution.AccumulateSeriesDelivery(stream.delivered[index], batch.Delivery)
 			if err != nil {
 				return fmt.Errorf("alarmd worker: accumulate series delivery: %w", err)
 			}
-			merged = true
-			break
+			return nil
 		}
 	}
-	if !merged {
-		stream.delivered = append(stream.delivered, batch.Delivery)
-	}
+	stream.delivered = append(stream.delivered, batch.Delivery)
 	return nil
+}
+
+// unaggregatedAgain is whether the batch is another raw series of an identity
+// a primary reading its source's raw series under an identity of its own
+// (DataRequirement.UnaggregatedIdentity) already read, and that identity's
+// fields: every binding of it that primary's, a series already kept, with no
+// fold policy to merge it. A Plan reads its primary through a physical query
+// of its own, so a batch of one is that primary's alone; a batch whose
+// bindings are partly new, or partly another requirement's, is none, and is
+// refused by the duplicate as ever: the provider delivers a series' bindings
+// together.
+func (stream *streamedExecution) unaggregatedAgain(series execution.SeriesIdentityDigest, batch execution.SeriesExecutionBatch) ([]string, bool) {
+	var identity []string
+	for _, binding := range batch.Inputs {
+		key := struct {
+			consumer    execution.ConsumerRef
+			requirement execution.RequirementID
+		}{consumer: binding.Consumer, requirement: binding.RequirementID}
+		if _, kept := stream.streamed[streamedInputKey{consumer: binding.Consumer, series: series, requirement: binding.RequirementID}]; !kept {
+			return nil, false
+		}
+		if _, folds := stream.prepared.foldPolicies[key]; folds {
+			return nil, false
+		}
+		marked := stream.prepared.requirementByKey[key].UnaggregatedIdentity
+		if len(marked) == 0 {
+			return nil, false
+		}
+		identity = marked
+	}
+	return identity, identity != nil
+}
+
+// countUnaggregated counts another raw series of one identity: the first was
+// kept, so the count starts at two.
+func (stream *streamedExecution) countUnaggregated(series execution.SeriesIdentityDigest, identity []string) {
+	if stream.unaggregatedSeen == nil {
+		stream.unaggregatedSeen = make(map[execution.SeriesIdentityDigest]int)
+		stream.unaggregatedFields = identity
+	}
+	if stream.unaggregatedSeen[series] == 0 {
+		stream.unaggregatedSeen[series] = 1
+	}
+	stream.unaggregatedSeen[series]++
+}
+
+// unaggregatedDetail says what a refused raw read met in the failure detail
+// grammar: the identity's fields joined by dots, or how many where they do
+// not fit it, the identities met more than once, and the most raw series one
+// of them carried - dims=pod-identities=3-max_series=26.
+func unaggregatedDetail(fields []string, seen map[execution.SeriesIdentityDigest]int) string {
+	most := 0
+	for _, count := range seen {
+		most = max(most, count)
+	}
+	counts := fmt.Sprintf("-identities=%d-max_series=%d", len(seen), most)
+	dims := "dims=" + strings.Join(fields, ".")
+	if !detailWords(dims) || len(dims)+len(counts) > maxFailureDetailBytes {
+		dims = fmt.Sprintf("dims_n=%d", len(fields))
+	}
+	return dims + counts
+}
+
+// maxFailureDetailBytes is the failure detail's bound (observability's
+// validQueryFailureDetail).
+const maxFailureDetailBytes = 96
+
+// detailWords is whether text is of the failure detail grammar's characters
+// ([a-z0-9_=.-]); a field name of any other is counted, not named.
+func detailWords(text string) bool {
+	for index := 0; index < len(text); index++ {
+		char := text[index]
+		if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '_' || char == '=' || char == '.' || char == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // discardDependenciesWithoutPrimary lets go, at the completion, of every
@@ -1253,6 +1406,7 @@ func (stream *streamedExecution) releaseProvisional() {
 	stream.coordinator.releaseProvisional(stream.series, stream.retainedTotal())
 	stream.namedOutputs = nil
 	stream.series, stream.retainedByPhase, stream.namedReserved = 0, [retainPhaseCount]uint64{}, 0
+	stream.settledHeld, stream.settledQuery = 0, ""
 	stream.retainedInputNow.Store(0)
 	for phase := range stream.retainedNow {
 		stream.retainedNow[phase].Store(0)
@@ -1363,6 +1517,12 @@ func prepareNamedInputIndex(header execution.InternalExecutionHeader) (preparedN
 		}]strategy.SeriesFoldPolicy),
 	}
 	for _, due := range header.DuePlans {
+		if due.CompiledPlan.WholeAnswersOnly() {
+			if prepared.wholeOnly == nil {
+				prepared.wholeOnly = make(map[execution.PlanIdentity]struct{})
+			}
+			prepared.wholeOnly[due.Identity] = struct{}{}
+		}
 		for _, level := range due.CompiledPlan.Levels().All() {
 			consumer := execution.ConsumerRef{Plan: due.Identity, LevelID: level.Definition().LevelID, HasLevel: true}
 			prepared.consumersByPlan[due.Identity] = append(prepared.consumersByPlan[due.Identity], consumer)
@@ -1767,6 +1927,14 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	if err := completion.Validate(stream.header, stream.delivered); err != nil {
 		return wrapCompletionContractError(codeCompletionInvalid, err)
 	}
+	// A raw read that met two raw series of one identity: nothing of it is
+	// evaluated or written (016 B12 section 8). Each slice of a sliced read
+	// judges its own: an identity falls in one slice.
+	if len(stream.unaggregatedSeen) > 0 {
+		return namedInputDetailError(codeUnaggregatedIdentityNotUnique,
+			unaggregatedDetail(stream.unaggregatedFields, stream.unaggregatedSeen),
+			"alarmd worker: a raw read met two raw series of one identity: its agg_dimension does not name its series")
+	}
 	if err := stream.retainNamedOutputs(ctx, completion); err != nil {
 		return err
 	}
@@ -1783,17 +1951,32 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		}
 	}
 	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
+	// A slice the attempt's window left unread is no evidence of the backend
+	// (saysNothing).
+	silent := func(item classifiedPhysicalCompletion) bool {
+		return stream.slicing() && stream.slice.following && item.saysNothing()
+	}
 	completionBindings, bindingsErr := checkedCompletionBindings(&stream.prepared, stream.header.Contract.Slot.EvaluationTime, physical,
 		completion.CompletionBindings, func(binding execution.NamedInputBinding, item classifiedPhysicalCompletion) {
-			stream.addShared(func() {
-				stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
-				stream.queryEvidence.observeSentLate(binding, item.sentLate)
-			})
+			if stream.readInSlices() {
+				stream.addShared(func() { stream.queryEvidence.observeSlices(silent(item)) })
+			}
+			if !silent(item) {
+				stream.addShared(func() {
+					stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
+					stream.queryEvidence.observeSentLate(binding, item.sentLate)
+				})
+			} else {
+				stream.addShared(func() { stream.queryEvidence.noteFailure(binding, item.PhysicalQueryCompletion) })
+			}
 			stream.noteAnswerTruncation(binding, item.RouteFacts)
 			stream.noteNoDataWithheld(binding, item.RouteFacts)
 		})
 	if bindingsErr != nil {
 		return bindingsErr
+	}
+	for key, binding := range completionBindings {
+		completionBindings[key] = stream.prepared.judged(binding)
 	}
 	// Each series' binding is settled by its query's completion. What that
 	// changes is the same for every series of the query, so the settled
@@ -1805,7 +1988,9 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		if !ok || item.Ref != binding.ProviderResult {
 			return completionContractError(codeStreamedBindingMismatch, "alarmd worker: streamed binding differs from physical completion")
 		}
-		stream.addShared(func() { stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend) })
+		if !silent(item) {
+			stream.addShared(func() { stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend) })
+		}
 		stream.noteAnswerTruncation(binding, item.RouteFacts)
 		stream.noteNoDataWithheld(binding, item.RouteFacts)
 		switch item.Completeness {
@@ -1831,6 +2016,7 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 					changed.Disposition = execution.AccessDegraded
 					changed.ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
 					changed.PartialEvidence = item.PartialEvidence
+					changed = stream.prepared.judged(changed)
 				} else {
 					changed.Completeness = execution.CompletenessUnavailable
 					changed.DataState = execution.DataStateUnknown
@@ -1906,7 +2092,7 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	stream.discardDependenciesWithoutPrimary()
 	kept := make([]execution.NamedInputBinding, 0, len(completion.CompletionBindings))
 	for _, binding := range completion.CompletionBindings {
-		kept = append(kept, compactNamedInputBinding(binding))
+		kept = append(kept, compactNamedInputBinding(stream.prepared.judged(binding)))
 	}
 	// The order is taken; from here on a Plan's series are only counted.
 	// What this slice bound and kept is the ledger's, and what the stream
@@ -2009,6 +2195,7 @@ type slotLoad struct {
 // read whole - and its no-data ends. Every slice's series are evaluated
 // against them, so they are loaded once for the Slot, before any series is.
 func (stream *streamedExecution) loadSlot(ctx context.Context, prepared []preparedSeries) error {
+	stream.trackPlans(ctx)
 	if err := stream.loadGaps(ctx); err != nil {
 		return err
 	}
@@ -2019,6 +2206,25 @@ func (stream *streamedExecution) loadSlot(ctx context.Context, prepared []prepar
 		return err
 	}
 	return stream.loadNoDataEnds(ctx)
+}
+
+// trackPlans tells the open alert copy which Plans the Slot evaluates and how
+// often, before any of their series asks it. Every due Plan, whether or not
+// the round read a series of it: a strategy whose data comes now and then is
+// evaluated by this process all the while, and one told only of the rounds
+// with data would be taken for one another owner held in between.
+func (stream *streamedExecution) trackPlans(ctx context.Context) {
+	openAlerts := stream.coordinator.ports.OpenAlerts
+	if openAlerts == nil {
+		return
+	}
+	plans := make([]execution.TrackedPlan, 0, len(stream.header.DuePlans))
+	for _, due := range stream.header.DuePlans {
+		plans = append(plans, execution.TrackedPlan{Identity: due.Identity,
+			Period: time.Duration(due.ScheduleSpec.EvaluationIntervalSeconds) * time.Second,
+			Gated:  planWireFormat(due) == contract.WireFormatStandardRawEvent})
+	}
+	openAlerts.TrackPlans(ctx, stream.header.Contract.Slot.QueryGroup, plans)
 }
 
 // validateCompletionOnlyPlans validates the exact set of every due Plan the
@@ -2834,6 +3040,7 @@ func (reader seriesInputReader) completedBinding(
 		binding.View, _ = execution.NewDatasetView(binding.Dataset, nil)
 		binding.Disposition = execution.AccessDegraded
 		binding.ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
+		binding = reader.prepared.judged(binding)
 	case execution.CompletenessUnavailable:
 		binding.DataState = execution.DataStateUnknown
 		binding.Disposition = execution.AccessUnavailable
@@ -3249,6 +3456,7 @@ func (stream *streamedExecution) mergeEvaluatedSeries(
 	items []execution.StatePreflightItem,
 ) error {
 	defer stream.enter(slotPhaseMerge)()
+	stream.keepNoDataEnds(evaluated)
 	// A safe point: windows landed since give their bytes back before the
 	// window check reads what the Slot holds (windowed_pipeline.go).
 	if err := stream.takeLandings(ctx); err != nil {
@@ -3800,7 +4008,7 @@ func oneBindingARequirement(bindings []execution.NamedInputBinding, keep func(ex
 		if !seen {
 			order = append(order, binding.RequirementID)
 		}
-		if !seen || bindings[earlier].Completeness == execution.CompletenessFull && binding.Completeness != execution.CompletenessFull {
+		if !seen || !bindings[earlier].ShortOfWhole() && binding.ShortOfWhole() {
 			chosen[binding.RequirementID] = index
 		}
 	}
@@ -3892,6 +4100,9 @@ func (stream *streamedExecution) completionOnlyAlgorithmBindingFacts(
 func completionOnlyAlgorithmInputResult(
 	binding execution.NamedInputBinding,
 ) (observability.AlgorithmInputResult, observability.ReasonCode, bool) {
+	if binding.AnsweredInPart {
+		return observability.AlgorithmInputResultPartial, execution.ReasonAnsweredInPart, true
+	}
 	switch binding.Completeness {
 	case execution.CompletenessFull:
 		if binding.DataState == execution.DataStateEmpty && binding.Disposition == execution.AccessAvailable {
@@ -4271,6 +4482,14 @@ type classifiedPhysicalCompletion struct {
 	// sentLate is a timeout not counted against the backend because the
 	// query was sent late (timedOutSentLate).
 	sentLate bool
+}
+
+// saysNothing is whether the query, one of a slice after its Slot's first,
+// was ended by what the slices before it left of the attempt's window: sent
+// late in it, or asked of no one past it. The slices before it are what says
+// whether the backend answers.
+func (item classifiedPhysicalCompletion) saysNothing() bool {
+	return item.Completeness == execution.CompletenessUnavailable && !item.sourceBackend && (item.sentLate || len(item.RouteFacts.Attempts) == 0)
 }
 
 // oneTimeClose is the open alert set a no-data close is asked against when it

@@ -84,7 +84,7 @@ func TestASupplementReplaysItsKeptReadWithoutWaitingOrQuerying(t *testing.T) {
 	source, permits, provider := supplementSource(t, frozen, Config{})
 	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10", "192.0.2.11"}}, slot: contractRef.Slot}
 	consumer := &recordingConsumer{}
-	completion, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+	completion, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 	}, consumer)
 	if err != nil {
@@ -109,7 +109,7 @@ func TestASupplementWhoseKeptReadLacksTheSlotsQueryBeginsNothing(t *testing.T) {
 	source, permits, provider := supplementSource(t, frozen, Config{})
 	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot, keepsNone: true}
 	consumer := &recordingConsumer{}
-	_, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+	_, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 	}, consumer)
 	if !errors.Is(err, execution.ErrSupplementKeptReadAbsent) {
@@ -147,7 +147,7 @@ func TestASupplementReplayIsAdmittedAsTheSlotWas(t *testing.T) {
 	source, _, _ := supplementSource(t, frozen, Config{Admission: scopedChain()})
 	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10", "192.0.2.99"}}, slot: contractRef.Slot}
 	consumer := &recordingConsumer{}
-	completion, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+	completion, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 	}, consumer)
 	if err != nil {
@@ -168,7 +168,7 @@ func TestASupplementRefusesAnUntrustedKeptCompletion(t *testing.T) {
 	source, _, _ := supplementSource(t, frozen, Config{})
 	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot,
 		mutate: func(completion *execution.ProviderCompletion) { completion.PhysicalQuery = "another-query" }}
-	if _, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+	if _, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 	}, &recordingConsumer{}); err == nil {
 		t.Fatal("an untrusted kept completion was accepted")
@@ -186,7 +186,7 @@ func TestASupplementSetsAsideWhatItsSlotSetAside(t *testing.T) {
 	source, _, _ := supplementSource(t, frozen, Config{})
 	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot}
 	consumer := &recordingConsumer{}
-	completion, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+	completion, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 	}, consumer)
 	if err != nil {

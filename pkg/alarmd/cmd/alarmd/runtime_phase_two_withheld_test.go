@@ -142,3 +142,17 @@ func TestWithheldLinesSurviveAnAbsentObserver(t *testing.T) {
 		Dropped: 1,
 	})
 }
+
+// A removal's line carries what the record carries beyond its reason: the departure mark's evidence and the moment the
+// strategy was first found absent.
+func TestAWithheldLineCarriesTheRecordsDetailAndAbsence(t *testing.T) {
+	written := collectWithheldLines(controlplane.WithheldReport{Lines: []controlplane.ObjectDisposition{
+		{SourceID: "1002", Scope: "STRATEGY", Disposition: controlplane.DispositionRemoved, Reason: controlplane.ReasonDepartedMark,
+			Detail: "state=disabled departed_at=1700000060 listed_under=1699999970", AbsentSince: 1700000000, ListedUnder: 1699999970},
+	}})
+	if len(written) != 1 || written[0].SourceWithheld == nil ||
+		written[0].SourceWithheld.Detail != "state=disabled departed_at=1700000060 listed_under=1699999970" ||
+		written[0].SourceWithheld.AbsentSince != 1700000000 || written[0].SourceWithheld.Reason != "DEPARTED_MARK" {
+		t.Fatalf("lines = %+v, want one REMOVED DEPARTED_MARK with the mark's evidence and the absence", written)
+	}
+}

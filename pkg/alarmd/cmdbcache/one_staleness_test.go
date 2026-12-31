@@ -192,8 +192,8 @@ func TestEveryCallerReadsTheOneJudgementOnTheHostIndex(t *testing.T) {
 			}
 			// No-data's host resolution and attribution.
 			lookup := NewHostBusinessLookup(store)
-			if lookup.HostIndexResolved() != c.usable {
-				t.Errorf("HostIndexResolved = %v", lookup.HostIndexResolved())
+			if lookup.HostIndexResolved(1) != c.usable {
+				t.Errorf("HostIndexResolved = %v", lookup.HostIndexResolved(1))
 			}
 			if _, held := lookup.LookupHostBusiness("730001"); held != c.usable {
 				t.Errorf("LookupHostBusiness held = %v", held)

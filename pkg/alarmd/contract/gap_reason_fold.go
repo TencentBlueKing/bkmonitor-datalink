@@ -79,6 +79,32 @@ var GapReasonFoldOrder = []string{
 	ReasonQueryEmpty,
 }
 
+// InputFailures is a set of the reasons an input of a round was not read for:
+// GapReasonFoldOrder's, a bit each by rank, less QUERY_EMPTY, whose input
+// answered.
+type InputFailures uint16
+
+// InputFailureOf is the set of reason alone, empty for one that no input
+// fails for: a record the detection could not use.
+func InputFailureOf(reason string) InputFailures {
+	rank, listed := gapReasonRank(reason)
+	if !listed || reason == ReasonQueryEmpty {
+		return 0
+	}
+	return 1 << rank
+}
+
+// Reasons are the set's, strongest first; nil for none.
+func (failures InputFailures) Reasons() []string {
+	var reasons []string
+	for rank, reason := range GapReasonFoldOrder {
+		if failures&(1<<rank) != 0 {
+			reasons = append(reasons, reason)
+		}
+	}
+	return reasons
+}
+
 // FoldGapReason reduces the reasons of one gap scope's incomplete inputs to
 // the one its marker carries.
 //

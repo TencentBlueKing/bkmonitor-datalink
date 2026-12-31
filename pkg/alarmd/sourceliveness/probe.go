@@ -81,7 +81,7 @@ const (
 	// status is not an empty source.
 	ReasonStatus Reason = "status"
 	// ReasonPartial: some of the routes failed (QUERY_TS_PARTIAL, or the
-	// storage's is_partial).
+	// storage's is_partial), and those that answered had no data.
 	ReasonPartial Reason = "partial"
 	// ReasonTimeout: no answer in time: the probe ran out of its own bound,
 	// or had not come back when the round asked. The probe runs beside the
@@ -120,10 +120,18 @@ const (
 	// table as a broken one, and the probe cannot tell them apart, so an
 	// event strategy's no-data end goes ahead as configured.
 	ReasonEventSparse Reason = "event_sparse"
+	// ReasonRealtime: a Plan of a realtime Query Group, read from its table's
+	// topic rather than queried. Its facts carry no query to probe with (the
+	// control plane clears it, realtimeFacts), and the period's own series
+	// are read from the source itself: a series present in the round is the
+	// source alive (016 B16 sections 3.5 and 8), none present is a topic
+	// that may have stopped.
+	ReasonRealtime Reason = "realtime"
 )
 
 // UnsupportedReasons is the closed set of an unsupported source's reasons.
-var UnsupportedReasons = []Reason{ReasonPromQL, ReasonBKData, ReasonAPM, ReasonMultiTable, ReasonDataLabel, ReasonEventSparse}
+var UnsupportedReasons = []Reason{ReasonPromQL, ReasonBKData, ReasonAPM, ReasonMultiTable, ReasonDataLabel, ReasonEventSparse,
+	ReasonRealtime}
 
 // RefusalCode is the name an unsupported source is refused by.
 const RefusalCode = "SOURCE_LIVENESS_UNSUPPORTED"
@@ -263,6 +271,12 @@ func Derive(facts execution.QueryPlanFacts, lastRealPoint, judged, spanSeconds i
 	refuse := func(reason Reason) (Probe, Verdict, bool) {
 		return Probe{Kind: kind}, Verdict{Result: ResultUnsupported, Reason: reason}, false
 	}
+	if facts.Provider == execution.ProviderRealtime || facts.Realtime != nil {
+		// Before the query's own facts: a realtime Plan's are cleared, and
+		// would read as no facts at all - unknown on every round, its end
+		// held for good.
+		return refuse(ReasonRealtime)
+	}
 	if facts.PromQL != nil {
 		return refuse(ReasonPromQL)
 	}
@@ -341,10 +355,13 @@ type Answer struct {
 	Points int
 }
 
-// Classify is a probe's verdict on its answer. A status, a partial answer, a
-// failure or a timeout is unknown, whatever came with it; data is alive; an
-// empty answer without a status is unknown too in this version
-// (empty_without_status).
+// Classify is a probe's verdict on its answer. A status, a failure or a timeout
+// is unknown, whatever came with it; data is alive; an empty answer without a
+// status is unknown too in this version (empty_without_status).
+//
+// Data in a partial answer is alive too: the source has data, which is all the
+// probe asks. A storage that never answers whole would otherwise never let an
+// alert end.
 func Classify(answer Answer) Verdict {
 	switch {
 	case answer.Timeout:
@@ -352,6 +369,9 @@ func Classify(answer Answer) Verdict {
 	case answer.Err != nil:
 		return Verdict{Result: ResultUnknown, Reason: ReasonError}
 	case answer.Partial || strings.HasSuffix(answer.Status, "_PARTIAL"):
+		if answer.Points > 0 {
+			return Verdict{Result: ResultAlive}
+		}
 		return Verdict{Result: ResultUnknown, Reason: ReasonPartial}
 	case answer.Status != "":
 		return Verdict{Result: ResultUnknown, Reason: ReasonStatus}

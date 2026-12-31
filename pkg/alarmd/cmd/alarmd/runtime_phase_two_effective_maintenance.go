@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package main
 
 import (
@@ -96,6 +105,7 @@ var errMaintenanceBusy = errors.New("detection is executing this Query Group")
 type maintenanceCatalog interface {
 	CurrentPlans(context.Context, execution.QueryGroupIdentity, execution.EvaluationTime) (controlplane.MaintenancePlans, error)
 }
+
 type maintenanceRunner interface {
 	withMaintenance(context.Context, func(context.Context, func(context.Context) error) error) error
 	maintenanceLease() (contentScope string, timelineRevision uint64, accepting bool)
@@ -986,7 +996,7 @@ func (m *effectiveMaintenance) sendClose(ctx context.Context, qg execution.Query
 	key inactiveKey, since time.Time) (string, error) {
 	// Counted in flight on the Query Group's lifecycle, as a Slot is: a
 	// handover waits for the close before releasing the lease it is under.
-	lifecycle, owned := m.bundle.enterOwnedWork(qg)
+	lifecycle, owned := m.bundle.enterOwnedWork(qg, workClose)
 	if !owned {
 		err := fmt.Errorf("%w: %w", errClosePrecheck, errCloseNotHeld)
 		m.observe(ctx, qg, closeOutcomePrecheckFailed, err, 0)
@@ -995,7 +1005,7 @@ func (m *effectiveMaintenance) sendClose(ctx context.Context, qg execution.Query
 		delete(m.groups, qg)
 		return "", err
 	}
-	defer m.bundle.exitOwnedWork(lifecycle)
+	defer m.bundle.exitOwnedWork(lifecycle, workClose)
 	var checkedAt time.Time
 	inactiveNext := false
 	err := runner.withMaintenance(ctx, func(round context.Context, check func(context.Context) error) error {

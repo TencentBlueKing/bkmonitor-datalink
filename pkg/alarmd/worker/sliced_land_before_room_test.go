@@ -252,7 +252,7 @@ func TestASliceReadLastForItsSizeAtTwoConsumersWaitsForTheSlicesInFlightToLand(t
 	fixture, request := zzFixture(t, hosts, 40<<10, &slot, 0, func(_ int, slice execution.InputSlice) bool {
 		return cutBelow(slice, "z") && !cutBelow(slice, "zz") && !restOf(slice, "zz")
 	})
-	holdRestUntil(t, fixture, "zz", "zzz", 2)
+	holdRestUntil(t, fixture, "zz", "zzz", 1)
 	first := len(fixture.source.calls)
 	result, err := fixture.coordinator.Execute(context.Background(), request)
 	if reason, refused := worker.InputSliceRefusal(err); refused {

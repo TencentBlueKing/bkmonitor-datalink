@@ -10,6 +10,8 @@
 package worker
 
 import (
+	"context"
+
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -137,4 +139,186 @@ func (apply *slotApply) noteEarlyResumed(plan execution.PlanIdentity) {
 		apply.earlyResumed = make(map[execution.PlanIdentity]bool)
 	}
 	apply.earlyResumed[plan] = true
+}
+
+// oneCrossing reduces admitted single-level events of one Plan and Slot.
+// An early choice fixes the ID, even across output windows. A regular-only
+// crossing outranks a low in the same batch. Each series keeps its State.
+func (c *SlotExecutionCoordinator) oneCrossing(slot execution.SlotIdentity, due execution.DuePlan, accepted []execution.StateMutation, byState map[execution.StateKeyIdentity][]contract.TriggerEventV1) {
+	if len(byState) == 0 || due.RealtimeItem == nil || due.CompiledPlan == nil || due.CompiledPlan.Levels().Len() != 1 || planWireFormat(due) != contract.WireFormatStandardRawEvent {
+		return
+	}
+	var early, regular map[string]string
+	if c.ports.RealtimeSelected != nil {
+		early = c.ports.RealtimeSelected(slot, due.Identity, due.CompiledPlan.PlanRef().StateCompatibilityHash)
+	}
+	for _, m := range accepted {
+		for i := range byState[m.Identity] {
+			e := &byState[m.Identity][i]
+			if e.EventKind != contract.TriggerEventAbnormal || e.DedupeMD5 == "" || e.EvaluationTime != int64(slot.EvaluationTime) || len(e.LevelResults) != 1 || early[e.DedupeMD5] != "" {
+				continue
+			}
+			if regular == nil {
+				regular = make(map[string]string)
+			}
+			if regular[e.DedupeMD5] == "" {
+				regular[e.DedupeMD5] = e.EventID
+			}
+		}
+	}
+	if len(early) == 0 && len(regular) == 0 {
+		return
+	}
+	for _, m := range accepted {
+		events := byState[m.Identity]
+		for i := len(events) - 1; i >= 0; i-- {
+			e := &events[i]
+			if e.EvaluationTime != int64(slot.EvaluationTime) || len(e.LevelResults) != 1 {
+				continue
+			}
+			id := early[e.DedupeMD5]
+			if id == "" {
+				id = regular[e.DedupeMD5]
+			}
+			if id != "" && id != e.EventID {
+				events = append(events[:i], events[i+1:]...)
+			}
+		}
+		if len(events) != len(byState[m.Identity]) {
+			byState[m.Identity] = events
+		}
+	}
+}
+
+func alertWindow(slot execution.SlotIdentity, due execution.DuePlan) (execution.AlertWindow, bool) {
+	if due.RealtimeItem == nil || !execution.JudgesAbsenceAcrossPieces(due.Shard) || due.CompiledPlan == nil || due.CompiledPlan.Levels().Len() != 1 || planWireFormat(due) != contract.WireFormatStandardRawEvent {
+		return execution.AlertWindow{}, false
+	}
+	return execution.AlertWindow{Plan: due.Identity, Shard: due.Shard, At: slot.EvaluationTime, Compatibility: due.CompiledPlan.PlanRef().StateCompatibilityHash}, true
+}
+
+func (c *SlotExecutionCoordinator) selectPieceAlerts(ctx context.Context, slot execution.SlotIdentity, w execution.AlertWindow, landing []execution.StateMutation, events map[execution.StateKeyIdentity][]contract.TriggerEventV1) (map[execution.StateKeyIdentity]bool, error) {
+	var offers []execution.AlertChoice
+	var owners []execution.StateKeyIdentity
+	var choose bool
+	for _, m := range landing {
+		batch := events[m.Identity]
+		if len(batch) != 1 || batch[0].DedupeMD5 == "" || batch[0].EvaluationTime != int64(w.At) {
+			continue
+		}
+		offer := execution.AlertChoice{Fingerprint: batch[0].DedupeMD5}
+		if batch[0].EventKind == contract.TriggerEventAbnormal {
+			offer.HighID = batch[0].EventID
+			choose = true
+		}
+		owners = append(owners, m.Identity)
+		offers = append(offers, offer)
+	}
+	if len(offers) == 0 {
+		return nil, nil
+	}
+	// A high reserves the winner before the sink. This is the first
+	// unfenced write of the admitted Plan, even if another ID wins.
+	// Recoveries only read. A supplement entered under a full admission.
+	if choose {
+		cleared, err := c.beforeWrite(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := execution.EnterCommit(cleared, execution.SlotStageOutput); err != nil {
+			return nil, err
+		}
+		ctx = cleared
+	}
+	ids, complete, err := c.ports.AlertWindows.SelectAlerts(ctx, w, offers, false)
+	if err != nil {
+		return nil, err
+	}
+	if !complete && c.ports.PassedPieces != nil {
+		for _, o := range offers {
+			if o.HighID != "" {
+				continue
+			}
+			if w.Passed = c.ports.PassedPieces(ctx, slot, w.Plan); w.Passed != "" {
+				ids, complete, err = c.ports.AlertWindows.SelectAlerts(ctx, w, offers, false)
+				if err != nil {
+					return nil, err
+				}
+			}
+			break
+		}
+	}
+	var wait map[execution.StateKeyIdentity]bool
+	for i, offer := range offers {
+		if offer.HighID != "" {
+			if ids[i] != offer.HighID {
+				delete(events, owners[i])
+			}
+			continue
+		}
+		if !complete {
+			if wait == nil {
+				wait = map[execution.StateKeyIdentity]bool{}
+			}
+			wait[owners[i]] = true
+		}
+		if !complete || ids[i] != "" {
+			delete(events, owners[i])
+		}
+	}
+	return wait, nil
+}
+
+// Confirmation follows the sink and precedes State. A second piece can
+// clear a pending debounce count even when no active alert exists yet.
+func (c *SlotExecutionCoordinator) confirmPieceAlerts(ctx context.Context, slot execution.SlotIdentity, due execution.DuePlan, accepted []execution.StateMutation, byState map[execution.StateKeyIdentity][]contract.TriggerEventV1) error {
+	w, ok := alertWindow(slot, due)
+	if !ok || c.ports.AlertWindows == nil {
+		return nil
+	}
+	var ack []execution.AlertChoice
+	for _, m := range accepted {
+		for _, e := range byState[m.Identity] {
+			if e.EventKind == contract.TriggerEventAbnormal && e.DedupeMD5 != "" && e.EvaluationTime == int64(w.At) {
+				ack = append(ack, execution.AlertChoice{Fingerprint: e.DedupeMD5, HighID: e.EventID, AcknowledgeAt: e.RecordRef.SourceTime})
+			}
+		}
+	}
+	if len(ack) == 0 {
+		return nil
+	}
+	cleared, err := c.beforeWrite(ctx, true)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.ports.AlertWindows.SelectAlerts(cleared, w, ack, false)
+	return err
+}
+
+// Seals are a write step of their own, including for an empty piece.
+// A supplement has no Slot ledger and might have admitted no series.
+func (c *SlotExecutionCoordinator) sealAlertPieces(ctx context.Context, req execution.SlotExecutionRequest, plans []execution.DuePlan) error {
+	var cleared context.Context
+	for _, due := range plans {
+		w, ok := alertWindow(req.Contract.Slot, due)
+		if !ok {
+			continue
+		}
+		if cleared == nil {
+			if slotWritesFrom(ctx) == nil {
+				if err := c.ports.Admission.CheckOwnerFence(ctx, req.Contract, req.OwnerFence); err != nil {
+					return err
+				}
+			}
+			var err error
+			cleared, err = c.beforeCrossPieceWrite(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		if _, _, err := c.ports.AlertWindows.SelectAlerts(cleared, w, nil, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }

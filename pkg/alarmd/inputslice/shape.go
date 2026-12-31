@@ -73,6 +73,16 @@ func (shape Shape) IsZero() bool {
 	return true
 }
 
+// ByPrefix reports whether the shape is of a tree cut by prefix
+// (Tree.ByPrefix), one whose kept splits are for its slices' time.
+func (shape Shape) ByPrefix() bool {
+	if shape.IsZero() || len(shape.splits[0].children) == 0 {
+		return false
+	}
+	first := shape.splits[0].children[0]
+	return len(first) > 0 && first[len(first)-1].byPrefix
+}
+
 // Leaves is how many leaves the shape has.
 func (shape Shape) Leaves() int {
 	leaves := 1

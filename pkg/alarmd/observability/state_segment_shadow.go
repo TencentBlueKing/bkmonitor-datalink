@@ -141,7 +141,9 @@ func AllSegmentShadowSkips() []string {
 // (state_segment_renewal_total): renewed and failed, pages whose renewal
 // answered whole or did not - their time does not move on, and the page is
 // renewed whole next round; missing, member keys a renewal found gone;
-// over_budget, renewal scripts that ran longer than their 2.5 ms; and
+// over_budget, renewal scripts that ran longer than their 2.5 ms;
+// script_unmeasured, renewal scripts whose run time their server's clock did
+// not show, so that over_budget says nothing of them; and
 // fallback_write, pages unrenewed for half their lifetime, whose members
 // are written whole - in the second stage counted only, every State being
 // written; fallback_unrenewable, the same of a page no earlier round could
@@ -162,6 +164,7 @@ const (
 	SegmentRenewalFailed              = "failed"
 	SegmentRenewalMissing             = "missing"
 	SegmentRenewalOverBudget          = "over_budget"
+	SegmentRenewalUnmeasured          = "script_unmeasured"
 	SegmentRenewalFallbackWrite       = "fallback_write"
 	SegmentRenewalFallbackUnrenewable = "fallback_unrenewable"
 	SegmentRenewalFallbackStalled     = "fallback_stalled"
@@ -172,7 +175,8 @@ const (
 // the start.
 func AllSegmentRenewalResults() []string {
 	return []string{SegmentRenewalRenewed, SegmentRenewalFailed, SegmentRenewalMissing, SegmentRenewalOverBudget,
-		SegmentRenewalFallbackWrite, SegmentRenewalFallbackUnrenewable, SegmentRenewalFallbackStalled, SegmentRenewalOther}
+		SegmentRenewalUnmeasured, SegmentRenewalFallbackWrite, SegmentRenewalFallbackUnrenewable, SegmentRenewalFallbackStalled,
+		SegmentRenewalOther}
 }
 
 // Period classes, closed: the band a Plan's evaluation interval falls in, so

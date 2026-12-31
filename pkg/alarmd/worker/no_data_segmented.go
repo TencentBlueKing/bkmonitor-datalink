@@ -17,6 +17,7 @@ import (
 	"sort"
 	"unsafe"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/admission"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
@@ -211,7 +212,9 @@ type segmentedNoDataRound struct {
 	// read (nodata.HistoryHostCandidate).
 	history bool
 	hosts   execution.HostBusiness
-	absent  map[[sha256.Size]byte]string
+	// scope is the Plan's space filter (noDataScopeOf); a group out of it is named as a host of another business is.
+	scope  *admission.RealtimeScope
+	absent map[[sha256.Size]byte]string
 	// extra is what the round holds beside its delta - the absent names and
 	// the absence starts - and charged what it has reserved for both,
 	// against the share.
@@ -236,8 +239,11 @@ func (stream *streamedExecution) decideNoDataRound(
 		return noDataRound{outcome: nodata.OutcomeNone}, nil
 	}
 	// Its realtime channel not in effect: nothing of its no-data is judged
-	// or written, its open absences left as they are (016 section 5.4).
-	if stream.noDataWithheld[due.Identity] != "" {
+	// or written, its open absences left as they are (016 section 5.4). A
+	// channel in effect whose period was read short is another thing: the
+	// groups that are there are judged present below, and none absent.
+	withheld := stream.noDataWithheld[due.Identity]
+	if withheld != "" && withheld != execution.NoDataWithheldRealtimeReadShort {
 		return noDataRound{outcome: nodata.OutcomeSkippedRealtimeChannelPending}, nil
 	}
 	// A piece of a split strategy judges none of the groups spanning its
@@ -271,22 +277,23 @@ func (stream *streamedExecution) decideNoDataRound(
 	}
 	hosts := stream.noDataHosts[identity]
 	round, err := nodata.NewSegmentedRound(nodata.PlanSlotInput{
-		NoData:           config,
-		Scope:            due.CompiledPlan.TargetScope(),
-		Plan:             due.CompiledPlan.TargetPlan(),
-		TargetResolution: stream.targetResolutions[identity.Plan].absenceView(),
-		AnswerTruncated:  stream.answerTruncated[due.Identity],
-		Identity:         identity,
-		Snapshot:         snapshot,
-		ApplyVersion:     version,
-		ScheduleRevision: due.ScheduleRevision,
-		EvaluationTime:   int64(stream.header.Contract.Slot.EvaluationTime),
-		PeriodSeconds:    period,
-		Completeness:     completeness,
-		Present:          present,
-		KnownHosts:       hosts.Known,
-		HostsResolved:    hosts.Resolved,
-		OutOfBusiness:    hosts.OutOfBusiness,
+		NoData:            config,
+		Scope:             due.CompiledPlan.TargetScope(),
+		Plan:              due.CompiledPlan.TargetPlan(),
+		TargetResolution:  stream.targetResolutions[identity.Plan].absenceView(),
+		AnswerTruncated:   stream.answerTruncated[due.Identity],
+		RealtimeReadShort: withheld == execution.NoDataWithheldRealtimeReadShort,
+		Identity:          identity,
+		Snapshot:          snapshot,
+		ApplyVersion:      version,
+		ScheduleRevision:  due.ScheduleRevision,
+		EvaluationTime:    int64(stream.header.Contract.Slot.EvaluationTime),
+		PeriodSeconds:     period,
+		Completeness:      completeness,
+		Present:           present,
+		KnownHosts:        hosts.Known,
+		HostsResolved:     hosts.Resolved,
+		OutOfBusiness:     hosts.OutOfBusiness,
 		// Forwarded from the Plan, as compilation froze it: see the whole
 		// round's comment in noDataRoundFor's history.
 		TrackingHorizonSeconds: config.TrackingHorizonSeconds,
@@ -304,7 +311,7 @@ func (stream *streamedExecution) decideNoDataRound(
 		return noDataRound{}, outputFailed(err)
 	}
 	reading := &segmentedNoDataRound{stream: stream, due: due, identity: identity, source: identity, header: snapshot,
-		round: round, view: view, version: version, emit: emit}
+		round: round, view: view, version: version, emit: emit, scope: noDataScopeOf(due)}
 	if carried, carriedFrom := stream.noDataCarried[identity]; carriedFrom {
 		reading.source, reading.header = carried.Identity, carried
 	}
@@ -499,6 +506,10 @@ func (reading *segmentedNoDataRound) takePage(ctx context.Context, groups []exec
 // round resolved from the memory before judging it (resolveNoDataHosts), here
 // resolved group by group as the memory is read.
 func (reading *segmentedNoDataRound) resolveHost(group execution.NoDataGroupMemory) {
+	if outOfScope(reading.scope, group.GroupKey) {
+		reading.round.MarkOutOfBusiness(group.GroupKey)
+		return
+	}
 	if !reading.history || group.LastSeen == 0 {
 		return
 	}

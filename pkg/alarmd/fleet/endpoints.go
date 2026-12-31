@@ -82,7 +82,11 @@ type Endpoint struct {
 	// refuses every event with a header before any byte leaves, and on a live
 	// deployment that read for an afternoon as the broker being unavailable;
 	// the version was in the configuration the whole time and on no screen.
-	ProtocolVersion  string `json:"protocol_version,omitempty"`
+	ProtocolVersion string `json:"protocol_version,omitempty"`
+	// SASL is the mechanism the output's brokers are reached with, none for a cluster that asks for no user, and TLS
+	// whether over TLS. Present on the output role only; who the client says it is is not here.
+	SASL             string `json:"sasl,omitempty"`
+	TLS              *bool  `json:"tls,omitempty"`
 	HeadersSupported *bool  `json:"headers_supported,omitempty"`
 	// NegotiatedVersion is the protocol version the client actually speaks
 	// after asking the brokers what they accept, ProduceVersion the Produce
@@ -177,6 +181,14 @@ type WriterEvidence struct {
 	// them. Absent while it reads.
 	FailingSinceAgeSeconds *float64 `json:"failing_since_age_seconds,omitempty"`
 	FailingReason          string   `json:"failing_reason,omitempty"`
+	// Tenants is the host index the replica holds of each tenant, those it
+	// cannot decide on first and at most MaxCMDBTenantEvidence of the
+	// TenantsTotal: the facts above are the default tenant's alone. On the
+	// CMDB cache's entry only, as ScopeGroups is: the tenants whose dynamic
+	// groups, kept beside the host hash, are not being read, bounded alike.
+	Tenants      []TenantIndexEvidence `json:"tenants,omitempty"`
+	TenantsTotal int                   `json:"tenants_total,omitempty"`
+	ScopeGroups  []TenantGroupEvidence `json:"scope_groups,omitempty"`
 }
 
 // RefusedRecords is what the latest load of the CMDB caches read and could
@@ -197,9 +209,12 @@ const (
 	EndpointCMDBCache     = "cmdb_cache"
 	EndpointDynamicConfig = "dynamic_config"
 	EndpointTargetGroup   = "target_group"
-	EndpointOutputKafka   = "output_kafka"
-	EndpointQueryBackend  = "query_backend"
-	EndpointCompatOutput  = "compat_output_redis"
+	// EndpointSpaceRoute is the space route the Control Leader reads a realtime item's space filter from (016 B15):
+	// its last success and failure are its connection's, which on a client of its own is that read's alone.
+	EndpointSpaceRoute   = "space_route"
+	EndpointOutputKafka  = "output_kafka"
+	EndpointQueryBackend = "query_backend"
+	EndpointCompatOutput = "compat_output_redis"
 )
 
 // EndpointRoles is the closed list, in the order the page shows them: the
@@ -207,5 +222,5 @@ const (
 // consumer's, then where its work goes and where its queries go.
 var EndpointRoles = []string{
 	EndpointStateRedis, EndpointStrategyCache, EndpointCMDBCache, EndpointDynamicConfig, EndpointTargetGroup,
-	EndpointQueryBackend, EndpointOutputKafka, EndpointCompatOutput,
+	EndpointSpaceRoute, EndpointQueryBackend, EndpointOutputKafka, EndpointCompatOutput,
 }

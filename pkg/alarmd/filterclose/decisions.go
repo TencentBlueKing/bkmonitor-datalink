@@ -36,12 +36,6 @@ const (
 	DecisionDeleted  = "deleted"
 )
 
-// absentReason is the reason a strategy gone is closed with, the platform's
-// own sentence for a strategy disabled or deleted (bk-monitor upstream/master
-// 6086a88112 alarm_backends/service/alert/manager/checker/close.py:84-95).
-// The mark's state is in the decision word and the counts, not in the text.
-const absentReason = "策略已被停用或删除，告警关闭"
-
 // Absent closes every alert of a strategy no longer published (decision
 // absent, or disabled or deleted under the writer's mark) or refused for a
 // capability (unsupported). The expectation is every entry of the
@@ -59,11 +53,17 @@ func (closer *Closer) AbsentResult(ctx context.Context, scope Scope, decision st
 		closer.count(OutcomeFilterRefused, 1)
 		return only(OutcomeFilterRefused, jobTally{})
 	}
-	reason := fmt.Sprintf("alarmd: strategy %s %s", scope.StrategyID, decision)
+	// The reason is alarmd's machine-readable one, "alarmd: strategy N
+	// <decision>", which the alert center reads and words in the reader's
+	// language; it knows a strategy gone as absent. One disabled or deleted
+	// under the writer's mark is closed as absent too: the mark's state is in
+	// the decision word and the counts, not in the text.
+	word := decision
 	switch decision {
-	case DecisionAbsent, DecisionDisabled, DecisionDeleted:
-		reason = absentReason
+	case DecisionDisabled, DecisionDeleted:
+		word = DecisionAbsent
 	}
+	reason := fmt.Sprintf("alarmd: strategy %s %s", scope.StrategyID, word)
 	return closer.recorded(ctx, Job{Filter: filter, Decision: decision, Revision: revision, Reason: reason},
 		everyEntry, labelIs("strategy_id", scope.StrategyID))
 }
@@ -224,6 +224,16 @@ func currentDigests(plan editclose.Plan) []string {
 	return digests
 }
 
+// excludedDimensions are the labels the current Plans, grouping by every dimension, leave out of a series'
+// dimensions: a threshold alert of the current version carrying one was raised under another projection
+// (editclose.Decide).
+func excludedDimensions(plan editclose.Plan) []string {
+	if !plan.DynamicDimensions {
+		return nil
+	}
+	return plan.DynamicDimensionsExclude
+}
+
 // Edit closes the alerts an edit of their strategy orphaned. Each bucket of
 // alerts opened at an older version is found with one search (limit 1,
 // the buckets seen excluded), judged from that one alert's facts with
@@ -256,7 +266,7 @@ func (closer *Closer) Edit(ctx context.Context, input EditInput) (string, int) {
 	current := strconv.FormatInt(plan.Revision, 10)
 	driftLeft := maxGroupingDriftClosesPerTurn
 	input.driftLeft = &driftLeft
-	buckets, samples, complete, word := closer.enumerate(ctx, input.Scope, current, currentDigests(plan))
+	buckets, samples, complete, word := closer.enumerate(ctx, input.Scope, current, currentDigests(plan), excludedDimensions(plan))
 	if word != "" {
 		return word, 0
 	}
@@ -488,11 +498,11 @@ func editReason(scope Scope, decision, version string) string {
 // enumerate is the strategy's buckets other than the current version's,
 // each with the one alert that found it, and whether the walk reached its
 // end.
-func (closer *Closer) enumerate(ctx context.Context, scope Scope, current string, currentDigests []string) ([]Bucket, []linkdmanage.Alert, bool, string) {
+func (closer *Closer) enumerate(ctx context.Context, scope Scope, current string, currentDigests, excluded []string) ([]Bucket, []linkdmanage.Alert, bool, string) {
 	var buckets []Bucket
 	var samples []linkdmanage.Alert
 	for len(buckets) < maxBuckets {
-		filter, err := enumerationFilter(scope, current, currentDigests, buckets)
+		filter, err := enumerationFilter(scope, current, currentDigests, excluded, buckets)
 		if err == nil {
 			filter, err = activeOnly(filter)
 		}

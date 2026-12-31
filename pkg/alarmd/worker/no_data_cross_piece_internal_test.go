@@ -385,12 +385,14 @@ func TestAPlanCutBeyondTheSlotBudgetKeepsNoRoundOfItsPiece(t *testing.T) {
 }
 
 // A piece's record says why a round's period is incomplete by the round's outcome (016 B9 section 6.2, item 2): a
-// period read PARTIAL, an answer cut short, expected groups not resolved; any other skip kept no memory of the period.
+// period read PARTIAL or short of the series its group has, an answer cut short, expected groups not resolved; any other
+// skip kept no memory of the period.
 // Only a round judged whole is complete.
 func TestAPiecesRecordSaysWhyItsPeriodIsIncomplete(t *testing.T) {
 	want := map[nodata.SlotOutcome]string{
 		nodata.OutcomeEvaluated:                        "",
 		nodata.OutcomeSkippedQueryNotFull:              "partial",
+		nodata.OutcomeSkippedRealtimeReadShort:         "partial",
 		nodata.OutcomeSkippedAnswerTruncated:           "answer_truncated",
 		nodata.OutcomeSkippedTargetSelectorUnavailable: "roster_unresolved",
 		nodata.OutcomeSkippedTargetMembersDropped:      "roster_unresolved",

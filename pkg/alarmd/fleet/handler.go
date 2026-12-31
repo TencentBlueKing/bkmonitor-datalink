@@ -202,10 +202,14 @@ type HealthResponse struct {
 	// QueryCooldown is the paused objects by pool reason
 	// (HealthQueryCooldown): counts, not names, and not on the public
 	// summary.
-	QueryCooldown      *HealthQueryCooldown `json:"query_cooldown,omitempty"`
-	DemotionEntries    int                  `json:"demotion_entries"`
-	DemotionExtensions int                  `json:"demotion_extensions"`
-	DemotionExits      int                  `json:"demotion_exits"`
+	QueryCooldown *HealthQueryCooldown `json:"query_cooldown,omitempty"`
+	// realtimeByQuery is the overview's line of realtime objects judged on
+	// the query service; per_replica[].realtime_worker is where this route
+	// says it.
+	realtimeByQuery    *OverviewRealtimeByQuery
+	DemotionEntries    int `json:"demotion_entries"`
+	DemotionExtensions int `json:"demotion_extensions"`
+	DemotionExits      int `json:"demotion_exits"`
 	// DemotionRestored, DemotionHandovers and DemotionReentries: see View.
 	// Entries plus restored equal exits plus handovers plus the pool now.
 	DemotionRestored  int `json:"demotion_restored"`
@@ -1106,6 +1110,7 @@ func healthOf(view *View, part ReplicaPart, at time.Time) HealthResponse {
 		Impact:               part.Impact.Impact(),
 		DemotedDue:           view.DemotedDue, DemotedDueOldestSeconds: view.DemotedDueOldestSeconds,
 		QueryCooldown:      healthQueryCooldownOf(view, part.QueryPause),
+		realtimeByQuery:    overviewRealtimeByQueryOf(view),
 		DemotionEntries:    view.DemotionEntries,
 		DemotionExtensions: view.DemotionExtensions, DemotionExits: view.DemotionExits,
 		DemotionRestored: view.DemotionRestored, DemotionHandovers: view.DemotionHandovers,

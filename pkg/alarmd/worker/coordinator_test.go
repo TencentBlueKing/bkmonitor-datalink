@@ -133,8 +133,10 @@ func TestSlotExecutionCoordinatorObservesReadinessDeferralWithoutFailureOrSideEf
 
 type coordinatorReadinessDeferredError struct{ readyAt time.Time }
 
-func (err coordinatorReadinessDeferredError) Error() string               { return "readiness deferred" }
+func (err coordinatorReadinessDeferredError) Error() string { return "readiness deferred" }
+
 func (err coordinatorReadinessDeferredError) ReadinessReadyAt() time.Time { return err.readyAt }
+
 func (err coordinatorReadinessDeferredError) ReadinessDeferral() *observability.ReadinessDeferralFacts {
 	return &observability.ReadinessDeferralFacts{Requirement: "primary", PhysicalQuery: "physical-304",
 		ReadyAtUnixMilli: err.readyAt.UnixMilli(), Basis: observability.ReadinessBasisSettleWait}
@@ -895,9 +897,23 @@ func TestSlotExecutionCoordinatorSetsAsideAProvablePartialUnderAGuardHeldForAnot
 	}
 }
 
+// wholeAnswersOnlyPlan is the fixture's Plan of a strategy that is judged on
+// whole answers only.
+func wholeAnswersOnlyPlan(t *testing.T) *strategy.CompiledPlan {
+	t.Helper()
+	return compiledPlanWithTargetShapedForTest(t, "7", nil, func(plan *contract.EvaluationPlanV2) { plan.WholeAnswersOnly = true })
+}
+
+// A Plan judged on whole answers only takes nothing of an answer in part, the
+// series streamed before the completion said so included: no State read, no
+// event, its gap marked for the rounds after it.
 func TestSlotExecutionCoordinatorDiscardsProvisionalEffectsForPartialData(t *testing.T) {
 	fixture := newFixture(t, true, "")
 	fixture.ports.completionCompleteness = execution.CompletenessPartial
+	fixture.ports.shapeHeader = func(header *execution.InternalExecutionHeader) {
+		header.DuePlans = append([]execution.DuePlan(nil), header.DuePlans...)
+		header.DuePlans[0].CompiledPlan = wholeAnswersOnlyPlan(t)
+	}
 	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
 	if err != nil || !result.Completed || result.Result != observability.ResultDegraded ||
 		result.ReasonCode != execution.ReasonCode(contract.ReasonQueryPartial) {
@@ -927,6 +943,54 @@ func TestSlotExecutionCoordinatorDiscardsProvisionalEffectsForPartialData(t *tes
 	if result, err := whole.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal)); err != nil ||
 		result.PhysicalQueryLoss {
 		t.Fatalf("whole round: result=%+v error=%v, want no physical loss", result, err)
+	}
+}
+
+// Every other Plan is judged on the series that came, though each was streamed
+// as whole and the completion said only after them that some are missing: the
+// evaluation is handed them as answered in part, its event is sent and its
+// State written, and no gap is marked. The round is completed as one answered
+// in part all the same.
+func TestSlotExecutionCoordinatorJudgesWhatCameOfAnAnswerInPart(t *testing.T) {
+	fixture := newFixture(t, true, "")
+	fixture.ports.gapMissing = true
+	fixture.ports.completionCompleteness = execution.CompletenessPartial
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed || !result.PhysicalQueryLoss {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	if fixture.ports.stateLoadCalls == 0 || fixture.ports.eventCount != 1 || fixture.ports.stateApplyCalls == 0 {
+		t.Fatalf("state loads %d, events %d, State writes %d; want the series that came judged",
+			fixture.ports.stateLoadCalls, fixture.ports.eventCount, fixture.ports.stateApplyCalls)
+	}
+	if len(fixture.ports.gapMutations) != 0 {
+		t.Fatalf("gap mutations=%+v, want none", fixture.ports.gapMutations)
+	}
+	completion := fixture.ports.lastProgress.Completion
+	if completion.Kind != execution.CompletionPartialGap || completion.Primary == nil ||
+		completion.Primary.Completeness != execution.CompletenessPartial {
+		t.Fatalf("Progress=%+v", fixture.ports.lastProgress)
+	}
+}
+
+// An attempt that finds every series that came applied by the one before it,
+// whose commit failed, commits the round as answered in part: it judged nothing
+// itself, and the round is of a part all the same.
+func TestARoundAnsweredInPartIsCommittedByTheAttemptThatFindsItApplied(t *testing.T) {
+	fixture := newFixture(t, true, "")
+	fixture.ports.completionCompleteness, fixture.ports.alreadyApplied = execution.CompletenessPartial, true
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationReplay))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	if fixture.ports.eventCount != 0 || fixture.ports.stateApplyCalls != 0 {
+		t.Fatalf("events %d, State writes %d; want what was applied left as it is", fixture.ports.eventCount, fixture.ports.stateApplyCalls)
+	}
+	completion := fixture.ports.lastProgress.Completion
+	if completion.Kind != execution.CompletionPartialGap || completion.Result != observability.ResultDegraded ||
+		completion.ReasonCode != execution.ReasonAnsweredInPart || completion.Primary == nil ||
+		completion.Primary.Completeness != execution.CompletenessPartial {
+		t.Fatalf("completion=%+v, want the round DEGRADED for QUERY_PARTIAL", completion)
 	}
 }
 
@@ -1573,7 +1637,7 @@ type recordingPorts struct {
 	finalizationMode execution.FinalizationMode
 	evidence         *memoryEvidenceStore
 	openAlerts       map[string]bool
-	trackedPlans     []execution.PlanIdentity
+	trackedPlans     []execution.TrackedPlan
 	acknowledged     []contract.TriggerEventV1
 	openAlertCalls   []string
 	trace            *[]string
@@ -2096,6 +2160,10 @@ func (ports *recordingPorts) Evaluate(_ context.Context, request execution.Evalu
 			Scopes: []execution.GapScopeMutation{{Kind: execution.GapClear}},
 		})}
 	}
+	if request.Inputs[0].Inputs[0].AnsweredInPart {
+		// As the evaluator answers one: decided, and degraded for the part.
+		disposition, reason, result = execution.PlanDecidedDegraded, execution.ReasonAnsweredInPart, observability.ResultDegraded
+	}
 	event := validTriggerEventFor(recordID, seriesDigest)
 	if ports.eventSeriesDrift {
 		event.RecordRef.DimensionIdentityDigest = strings.Repeat("d", 64)
@@ -2328,7 +2396,7 @@ func (ports *recordingPorts) Contains(tenantID, strategyID, fingerprint string) 
 // was acknowledged as its windows are written, which a Slot cut into windows
 // does on two goroutines (014 next9 4): the production copy locks, and so do
 // these.
-func (ports *recordingPorts) TrackPlans(_ execution.QueryGroupIdentity, plans []execution.PlanIdentity) {
+func (ports *recordingPorts) TrackPlans(_ context.Context, _ execution.QueryGroupIdentity, plans []execution.TrackedPlan) {
 	last := ports.lastTrace()
 	ports.openAlertsMu.Lock()
 	defer ports.openAlertsMu.Unlock()
@@ -2400,11 +2468,15 @@ type outputRejectedTestError struct {
 func (err *outputRejectedTestError) Error() string {
 	return err.reason + ": " + err.detail + " (event evt-1, strategy 1001, business 2, format standard_raw_event)"
 }
-func (err *outputRejectedTestError) Unwrap() error                 { return err.err }
+
+func (err *outputRejectedTestError) Unwrap() error { return err.err }
+
 func (err *outputRejectedTestError) OutputRejectionReason() string { return err.reason }
+
 func (err *outputRejectedTestError) OutputFailureKind() string {
 	return observability.OutputFailureClientRejected
 }
+
 func (err *outputRejectedTestError) OutputRejectionDetail() string { return err.detail }
 
 // eventRejectionShape is the refusal the test sink states; kindless leaves
@@ -2421,9 +2493,12 @@ type outputRejectedKindlessTestError struct {
 	reason, detail string
 }
 
-func (err *outputRejectedKindlessTestError) Error() string                 { return err.reason + ": " + err.detail }
-func (err *outputRejectedKindlessTestError) Unwrap() error                 { return err.err }
+func (err *outputRejectedKindlessTestError) Error() string { return err.reason + ": " + err.detail }
+
+func (err *outputRejectedKindlessTestError) Unwrap() error { return err.err }
+
 func (err *outputRejectedKindlessTestError) OutputRejectionReason() string { return err.reason }
+
 func (err *outputRejectedKindlessTestError) OutputRejectionDetail() string { return err.detail }
 
 type retryableOutputTestError struct {
@@ -2431,10 +2506,13 @@ type retryableOutputTestError struct {
 	kind string
 }
 
-func (err *retryableOutputTestError) Error() string              { return err.err.Error() }
-func (err *retryableOutputTestError) Unwrap() error              { return err.err }
+func (err *retryableOutputTestError) Error() string { return err.err.Error() }
+
+func (err *retryableOutputTestError) Unwrap() error { return err.err }
+
 func (err *retryableOutputTestError) RetryableOutputDependency() {}
-func (err *retryableOutputTestError) OutputFailureKind() string  { return err.kind }
+
+func (err *retryableOutputTestError) OutputFailureKind() string { return err.kind }
 
 func (ports *recordingPorts) AdmitRuntime(_ context.Context, request execution.StateApplyRequest) (execution.StateAdmissionResult, error) {
 	ports.record("state_admission")
@@ -2554,6 +2632,7 @@ func isZeroProgressCommit(request execution.ProgressCommitRequest) bool {
 	return request.Identity == (execution.ProgressIdentity{}) && request.OwnerFence == (execution.OwnerFence{}) &&
 		request.ExpectedNextSlot == 0 && reflect.DeepEqual(request.Completion, execution.SlotCompletion{}) && request.Projection.IsZero()
 }
+
 func (ports *recordingPorts) fail(stage string) error {
 	if ports.failStage == stage {
 		if ports.failErr != nil {
@@ -2581,7 +2660,9 @@ func slotRequest(operation execution.Operation) execution.SlotExecutionRequest {
 	}
 }
 
-func frozenContract() execution.FrozenExecutionContractRef {
+// frozenContract is the fixtures' contract. Deriving it compiles their Plan,
+// and a sliced read asks for it once a series, so it is derived once.
+var frozenContract = sync.OnceValue(func() execution.FrozenExecutionContractRef {
 	plans, requirements := baseDuePlanAndRequirements()
 	digest, err := execution.DeriveDuePlanSetDigest(plans, requirements)
 	if err != nil {
@@ -2595,7 +2676,7 @@ func frozenContract() execution.FrozenExecutionContractRef {
 		ScheduleSegmentStart: 1_787_999_940,
 		DuePlanSetDigest:     digest,
 	}
-}
+})
 
 func planIdentity() execution.PlanIdentity {
 	return execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "7"}

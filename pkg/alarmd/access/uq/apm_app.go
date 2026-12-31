@@ -156,6 +156,9 @@ func (client *Client) executeCarryingAPMApp(callerCtx, ctx context.Context, atte
 	reserver, _ := sink.(execution.RetainedBytesReserver)
 	held := &apmHeldSeries{seen: map[string]struct{}{}, reserver: reserver}
 	defer held.release()
+	if attempt.Earlier != nil {
+		attempt.EarlierSeen = &earlierSeen{held: held}
+	}
 	completion, err := client.executeRequest(callerCtx, ctx, attempt, held, nil)
 	if client.observeAPM != nil {
 		client.observeAPM(APMCarriedResponse{Table: apmTableKind(attempt.Spec), Series: uint64(len(held.batches)), Bytes: held.bytes, NotUnique: held.repeated})
@@ -165,7 +168,7 @@ func (client *Client) executeCarryingAPMApp(callerCtx, ctx context.Context, atte
 	}
 	if held.repeated {
 		held.release()
-		attempt.NoAppCarry = true
+		attempt.NoAppCarry, attempt.EarlierSeen = true, nil
 		return client.executeRequest(callerCtx, ctx, attempt, sink, nil)
 	}
 	for index := range held.batches {

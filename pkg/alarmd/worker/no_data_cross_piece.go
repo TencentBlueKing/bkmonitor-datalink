@@ -589,6 +589,8 @@ func crossPieceIncompleteOf(outcome nodata.SlotOutcome) string {
 		return execution.CrossPieceIncompletePartial
 	case nodata.OutcomeSkippedAnswerTruncated:
 		return execution.CrossPieceIncompleteAnswerTruncated
+	case nodata.OutcomeSkippedRealtimeReadShort:
+		return execution.CrossPieceIncompletePartial
 	case nodata.OutcomeSkippedTargetSelectorUnavailable, nodata.OutcomeSkippedTargetMembersDropped:
 		return execution.CrossPieceIncompleteRosterUnresolved
 	}
@@ -602,6 +604,9 @@ type crossPieceRounds struct {
 	// inherited is the Plans whose round started from their sources' no-data memory (noDataInherited): their sources
 	// are consumed only once that memory is written (sourcesFact).
 	inherited map[execution.PlanIdentity]bool
+	// endsUntaken is the Plans whose end index was not taken up from their sources: not read this Slot
+	// (noDataEndsUntaken), or taken up and not written (applyPlanNoDataEnds). They consume no source (sourcesFact).
+	endsUntaken map[execution.PlanIdentity]bool
 }
 
 // crossPieceRounds is the stream's pieces' rounds, nil on a supplement.
@@ -609,7 +614,23 @@ func (stream *streamedExecution) crossPieceRounds() *crossPieceRounds {
 	if stream.supplement != nil {
 		return nil
 	}
-	return &crossPieceRounds{writes: stream.crossPieces, inherited: stream.noDataInherited}
+	untaken := make(map[execution.PlanIdentity]bool, len(stream.noDataEndsUntaken))
+	for plan := range stream.noDataEndsUntaken {
+		untaken[plan] = true
+	}
+	return &crossPieceRounds{writes: stream.crossPieces, inherited: stream.noDataInherited, endsUntaken: untaken}
+}
+
+// noteEndsUntaken records that a Plan's end index, taken up from its sources, was not written this Slot; nothing on a
+// Slot without rounds, a supplement, which takes nothing up.
+func (rounds *crossPieceRounds) noteEndsUntaken(plan execution.PlanIdentity) {
+	if rounds == nil {
+		return
+	}
+	if rounds.endsUntaken == nil {
+		rounds.endsUntaken = map[execution.PlanIdentity]bool{}
+	}
+	rounds.endsUntaken[plan] = true
 }
 
 type crossPiecesContextKey struct{}

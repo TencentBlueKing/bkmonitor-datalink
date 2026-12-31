@@ -166,7 +166,7 @@ func holdBucket(held time.Duration) string {
 
 // KeptRead is the late series of one physical query, as the provider
 // delivered them, and the query's completion restated for those series
-// alone. It is what access.KeptRead replays.
+// alone. It is what execution.KeptRead replays.
 type KeptRead struct {
 	digest     execution.PhysicalQueryDigest
 	batches    []execution.ProviderSeriesBatch
@@ -618,8 +618,12 @@ func (sink *keptSink) kept(spec execution.PhysicalQuerySpec, completion executio
 func (engine *Engine) slotRereadTimeout(slot *directedSlot) time.Duration {
 	engine.mu.Lock()
 	slices := max(len(slot.queries), 1)
+	var facts execution.QueryPlanFacts
+	if len(slot.queries) > 0 {
+		facts = slot.queries[0].spec.PlanFacts
+	}
 	engine.mu.Unlock()
-	return engine.rereadTimeout(slot.queryGroup) * time.Duration(slices)
+	return engine.rereadTimeout(slot.queryGroup, facts) * time.Duration(slices)
 }
 
 // rereadSlices reads every captured first read of a Slot's one physical

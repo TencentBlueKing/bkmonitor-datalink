@@ -21,6 +21,7 @@ type EventSource struct {
 	Brokers  []string
 	Topic    string
 	ClientID string
+	Security enginekafka.Security
 }
 
 // The bounds of an events read: messages scanned, and how long a partition
@@ -141,12 +142,15 @@ func ReadEvents(ctx context.Context, source EventSource, request EventsRequest) 
 		return EventsReceipt{}, err
 	}
 	config.Version = floor
+	if err := enginekafka.Secure(config, source.Security); err != nil {
+		return EventsReceipt{}, &Error{Code: CodeKafkaFailed, Message: "the event cluster: " + err.Error()}
+	}
 	negotiation, err := enginekafka.NegotiateProtocol(source.Brokers, source.Topic, config)
 	if err != nil {
 		return EventsReceipt{}, &Error{Code: CodeKafkaFailed, Message: "the event cluster did not answer: " + err.Error()}
 	}
 	config.Version = negotiation.Version()
-	client, err := sarama.NewClient(source.Brokers, config)
+	client, err := enginekafka.NewClient(source.Brokers, config)
 	if err != nil {
 		return EventsReceipt{}, &Error{Code: CodeKafkaFailed, Message: "the event cluster did not answer: " + err.Error()}
 	}

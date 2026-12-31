@@ -41,7 +41,7 @@ func TestAHostBasicItemIsReadInProcessOnlyWhereEveryWorkerReadsTheSource(t *test
 		channels[key] = channel
 	}
 	held := controlplane.RealtimeInputAdmission{Admitted: true, Known: true, BasereportUnaware: []string{"worker-2"}}
-	catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: held, Channels: channels}, realtimeNow, strategy)
+	catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: held, Channels: channels}), realtimeNow, strategy)
 	if notes := realtimeNotes(catalog); len(notes) != 1 || notes[controlplane.ReasonRealtimeInputHeld] != 1 {
 		t.Fatalf("held: notes %v, want one %s", notes, controlplane.ReasonRealtimeInputHeld)
 	}
@@ -52,7 +52,7 @@ func TestAHostBasicItemIsReadInProcessOnlyWhereEveryWorkerReadsTheSource(t *test
 		}
 	}
 	admitted := controlplane.RealtimeInputAdmission{Admitted: true, Known: true, BasereportAdmitted: true}
-	catalog = buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted, Channels: channels}, realtimeNow, strategy)
+	catalog = buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted, Channels: channels}), realtimeNow, strategy)
 	if len(catalog.QueryGroups) != 1 || catalog.QueryGroups[0].QueryPlan.Provider != execution.ProviderRealtime ||
 		catalog.QueryGroups[0].QueryPlan.Realtime.SourceKind != contract.RealtimeSourceBasereport {
 		t.Fatalf("admitted: groups %+v, dispositions %+v; want the item read in process from the host basic source",
@@ -91,7 +91,7 @@ func TestAHostBasicItemWhoseMetricIsNoFieldOfItsTopicIsPolled(t *testing.T) {
 		"another worker's schemas lack it":         {admission: admission(usage, controlplane.RealtimeMetricFieldsReport{Worker: "worker-b", Fields: []string{"idle"}}), polled: "worker-b"},
 		"a worker reports the topic with no field": {admission: admission(controlplane.RealtimeMetricFieldsReport{Worker: "worker-c", Fields: []string{}}), polled: "worker-c"},
 	} {
-		catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: test.admission, Channels: channels}, realtimeNow, strategy)
+		catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: test.admission, Channels: channels}), realtimeNow, strategy)
 		notes := realtimeNotes(catalog)
 		if test.polled == "" {
 			if len(notes) != 0 || len(catalog.QueryGroups) != 1 || catalog.QueryGroups[0].QueryPlan.Provider != execution.ProviderRealtime {
@@ -110,9 +110,9 @@ func TestAHostBasicItemWhoseMetricIsNoFieldOfItsTopicIsPolled(t *testing.T) {
 			}
 		}
 	}
-	plain := controlplane.RealtimeInput{Admission: admission(), Channels: channels}
-	lacking := controlplane.RealtimeInput{Admission: admission(controlplane.RealtimeMetricFieldsReport{Worker: "worker-b", Fields: []string{"idle"}}),
-		Channels: channels}
+	plain := routed(controlplane.RealtimeInput{Admission: admission(), Channels: channels})
+	lacking := routed(controlplane.RealtimeInput{Admission: admission(controlplane.RealtimeMetricFieldsReport{Worker: "worker-b", Fields: []string{"idle"}}),
+		Channels: channels})
 	if plain.KeyForTest() == lacking.KeyForTest() {
 		t.Fatal("a topic's metric fields reported keyed the same round as none")
 	}

@@ -12,14 +12,15 @@ package access
 import (
 	"context"
 	"errors"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // How a physical query failed, closed: the overview's pull stage counts
@@ -165,10 +166,36 @@ func queryAnswerOf(completion execution.ProviderCompletion, err error, elapsed t
 		}
 	case QueryFailureRefused, QueryFailureNotFound, QueryFailureSampleLimit:
 		answer.Outcome = observability.PhysicalQueryRejected
+		answer.Refusal = queryRefusalOf(completion, err)
 	default:
 		answer.Outcome = observability.PhysicalQueryUnavailable
 	}
 	return answer
+}
+
+// queryRefusalOf is what a refused query was refused for, by the class its
+// last failed attempt's body was known by. A body no rule knows is counted
+// as that, so a storage whose words change shows as a count that grows and
+// not as one more plain refusal.
+func queryRefusalOf(completion execution.ProviderCompletion, err error) string {
+	if err != nil {
+		return execution.RefusalAnswerStatus
+	}
+	attempts := completion.RouteFacts.Attempts
+	for index := len(attempts) - 1; index >= 0; index-- {
+		attempt := attempts[index]
+		if attempt.Result != execution.RouteAttemptFailed && attempt.ReasonCode == "" {
+			continue
+		}
+		if attempt.Rejection == nil {
+			return execution.RefusalAnswerStatus
+		}
+		if slices.Contains(execution.QueryRefusals, attempt.Rejection.Class) {
+			return attempt.Rejection.Class
+		}
+		break
+	}
+	return execution.RefusalUnrecognized
 }
 
 // queryTimeoutSourceOf is which branch filed a query's timeout: the error's

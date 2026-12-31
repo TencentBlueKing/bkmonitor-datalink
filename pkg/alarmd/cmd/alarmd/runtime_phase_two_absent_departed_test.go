@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package main
 
 import (
@@ -49,27 +58,21 @@ func (fixture *absentTestFixture) reason(id string) string {
 }
 
 // A strategy disabled or deleted under the writer's mark is closed on the
-// round after the first one that read it so - one round, not the implicit
-// path's three, and with no second observation - with the platform's own
-// sentence for a strategy disabled or deleted. The two paths are counted
+// round that reads it so - not after the implicit path's three, and with no
+// second observation - with alarmd's reason for a strategy gone, absent: the
+// mark's state is in the counts, not the text. The two paths are counted
 // apart.
-func TestAMarkedStrategyClosesOnTheNextRound(t *testing.T) {
+func TestAMarkedStrategyClosesOnTheRoundThatReadsItsMark(t *testing.T) {
 	for _, state := range []string{absentalerts.MarkDisabled, absentalerts.MarkDeleted} {
-		want := "策略已被停用或删除，告警关闭"
+		want := "alarmd: strategy 10 absent"
 		fixture := newAbsentFixture(t, []*fakeLinkdAlert{absentAlert("alert-1", "10")})
 		client := withMarks(t, fixture)
 		markStrategy(t, client, "10", state, 3)
-		ctx := context.Background()
-		fixture.loop.step(ctx)
-		if len(fixture.link.closed()) != 0 || fixture.loop.Stats()[absentalerts.OutcomeDepartedWaiting] != 1 {
-			t.Fatalf("%s: the first marked round closed, or did not wait: %+v", state, fixture.loop.Stats())
-		}
-		fixture.now = fixture.now.Add(absentCloseInterval)
-		fixture.loop.step(ctx)
+		fixture.loop.step(context.Background())
 		stats := fixture.loop.Stats()
 		if fixture.link.closed()["alert-1"] != 1 || stats[absentalerts.OutcomeDepartedCloseDecided] != 1 || stats[absentalerts.OutcomeCloseDecided] != 0 ||
 			stats[absentalerts.OutcomeWithinGrace] != 0 {
-			t.Fatalf("%s: the second marked round did not close on the fast path: %+v closed %+v", state, stats, fixture.link.closed())
+			t.Fatalf("%s: the first marked round did not close on the fast path: %+v closed %+v", state, stats, fixture.link.closed())
 		}
 		if got := fixture.reason("alert-1"); got != want {
 			t.Fatalf("%s: reason %q, want %q", state, got, want)
@@ -78,32 +81,16 @@ func TestAMarkedStrategyClosesOnTheNextRound(t *testing.T) {
 }
 
 // Disabled and enabled again before the close: enabling removes the mark,
-// raises the record's revision and lists the strategy again. Whether that
-// lands between the two marked rounds, or between the round's decision and
-// its close (the re-check reads the snapshot and the marks again), nothing
-// is closed, and each is counted by what the re-check found.
+// raises the record's revision and lists the strategy again. Landing between
+// the round's decision and its close (the re-check reads the snapshot and the
+// marks again), nothing is closed, and each is counted by what the re-check
+// found.
 func TestAStrategyEnabledAgainBeforeItsCloseIsNotClosed(t *testing.T) {
 	listing10 := func(fixture *absentTestFixture) {
 		fixture.control.snapshot = liveSnapshot("observation-one", fixture.now, 100)
 		fixture.control.snapshot.Strategies = append(fixture.control.snapshot.Strategies,
 			controlplane.DepartedStrategy{TenantID: "system", StrategyID: "10", BusinessID: 2})
 	}
-	t.Run("between the rounds", func(t *testing.T) {
-		fixture := newAbsentFixture(t, []*fakeLinkdAlert{absentAlert("alert-1", "10")})
-		client := withMarks(t, fixture)
-		markStrategy(t, client, "10", absentalerts.MarkDisabled, 3)
-		ctx := context.Background()
-		fixture.loop.step(ctx)
-		client.HDel(ctx, departedKey, "10")
-		listing10(fixture)
-		for i := 0; i < 4; i++ {
-			fixture.now = fixture.now.Add(absentCloseInterval)
-			fixture.loop.step(ctx)
-		}
-		if len(fixture.link.closed()) != 0 || fixture.loop.Difference()["candidates"] != 0 {
-			t.Fatalf("a strategy enabled again was closed or is still a candidate: %+v", fixture.link.closed())
-		}
-	})
 	for name, enable := range map[string]func(*absentTestFixture, *redis.Client){
 		"listed again": func(fixture *absentTestFixture, client *redis.Client) { listing10(fixture) },
 		"mark moved": func(fixture *absentTestFixture, client *redis.Client) {
@@ -117,8 +104,6 @@ func TestAStrategyEnabledAgainBeforeItsCloseIsNotClosed(t *testing.T) {
 			fixture := newAbsentFixture(t, []*fakeLinkdAlert{absentAlert("alert-1", "10")})
 			client := withMarks(t, fixture)
 			markStrategy(t, client, "10", absentalerts.MarkDisabled, 3)
-			ctx := context.Background()
-			fixture.loop.step(ctx)
 			reads := 0
 			fixture.loop.marks = marksHook{reader: fixture.loop.marks, before: func() {
 				// The second read of the round is the re-check.
@@ -126,8 +111,7 @@ func TestAStrategyEnabledAgainBeforeItsCloseIsNotClosed(t *testing.T) {
 					enable(fixture, client)
 				}
 			}}
-			fixture.now = fixture.now.Add(absentCloseInterval)
-			fixture.loop.step(ctx)
+			fixture.loop.step(context.Background())
 			stats := fixture.loop.Stats()
 			if len(fixture.link.closed()) != 0 || stats[absentalerts.OutcomeDepartedCloseDecided] != 1 {
 				t.Fatalf("closed %+v stats %+v, want decided and then held back", fixture.link.closed(), stats)
@@ -253,9 +237,9 @@ func TestTheNextTermClosesOnTheReadsTheLastOneKept(t *testing.T) {
 
 // A mark that appears on a strategy already missing for rounds - the writer
 // marked it late, or the strategy left for another reason and was then
-// disabled - still waits one round under that mark before it is closed: the
-// round in between is what lets it be enabled again.
-func TestAMarkThatAppearsLateStillWaitsARound(t *testing.T) {
+// disabled - closes it as disabled on the round that reads the mark, before
+// the implicit path's reads are done.
+func TestAMarkThatAppearsLateClosesOnTheRoundThatReadsIt(t *testing.T) {
 	fixture := newAbsentFixture(t, []*fakeLinkdAlert{absentAlert("alert-1", "10")})
 	client := withMarks(t, fixture)
 	ctx := context.Background()
@@ -265,14 +249,14 @@ func TestAMarkThatAppearsLateStillWaitsARound(t *testing.T) {
 	markStrategy(t, client, "10", absentalerts.MarkDisabled, 3)
 	fixture.now = fixture.now.Add(absentCloseInterval)
 	fixture.control.snapshot = liveSnapshot("observation-two", fixture.now, 100)
-	fixture.loop.step(ctx)
-	if len(fixture.link.closed()) != 0 || fixture.loop.Stats()[absentalerts.OutcomeDepartedWaiting] != 1 {
-		t.Fatalf("closed on the first round under a late mark: %+v", fixture.loop.Stats())
+	if len(fixture.link.closed()) != 0 {
+		t.Fatalf("closed within the implicit path's grace: %+v", fixture.loop.Stats())
 	}
-	fixture.now = fixture.now.Add(absentCloseInterval)
 	fixture.loop.step(ctx)
-	if fixture.link.closed()["alert-1"] != 1 || fixture.reason("alert-1") != "策略已被停用或删除，告警关闭" {
-		t.Fatalf("not closed as disabled on the next round: %+v", fixture.loop.Stats())
+	stats := fixture.loop.Stats()
+	if fixture.link.closed()["alert-1"] != 1 || fixture.reason("alert-1") != "alarmd: strategy 10 absent" ||
+		stats[absentalerts.OutcomeDepartedCloseDecided] != 1 || stats[absentalerts.OutcomeCloseDecided] != 0 {
+		t.Fatalf("not closed as disabled on the round that read the late mark: %+v", stats)
 	}
 }
 
@@ -347,8 +331,6 @@ func TestAStrategyEnabledAgainWhileAnEarlierCloseOfTheRoundRunsIsNotClosed(t *te
 	client := withMarks(t, fixture)
 	markStrategy(t, client, "10", absentalerts.MarkDisabled, 3)
 	markStrategy(t, client, "11", absentalerts.MarkDisabled, 3)
-	ctx := context.Background()
-	fixture.loop.step(ctx)
 	enabled := false
 	fixture.link.onClose = func() {
 		if enabled {
@@ -361,8 +343,7 @@ func TestAStrategyEnabledAgainWhileAnEarlierCloseOfTheRoundRunsIsNotClosed(t *te
 		fixture.control.snapshot.Strategies = append(fixture.control.snapshot.Strategies,
 			controlplane.DepartedStrategy{TenantID: "system", StrategyID: "11", BusinessID: 2})
 	}
-	fixture.now = fixture.now.Add(absentCloseInterval)
-	fixture.loop.step(ctx)
+	fixture.loop.step(context.Background())
 	closed, stats := fixture.link.closed(), fixture.loop.Stats()
 	if closed["alert-10"] != 1 || closed["alert-11"] != 0 || stats[absentalerts.OutcomeDepartedCloseDecided] != 2 ||
 		stats[absentalerts.OutcomeDepartedReappeared] != 1 {
@@ -429,11 +410,8 @@ func TestAReCheckThatCannotReadHoldsTheCloseCountedOnceARound(t *testing.T) {
 	client := withMarks(t, fixture)
 	markStrategy(t, client, "10", absentalerts.MarkDeleted, 3)
 	markStrategy(t, client, "11", absentalerts.MarkDeleted, 3)
-	ctx := context.Background()
-	fixture.loop.step(ctx)
 	fixture.loop.marks = recheckFails{fixture.loop.marks}
-	fixture.now = fixture.now.Add(absentCloseInterval)
-	fixture.loop.step(ctx)
+	fixture.loop.step(context.Background())
 	stats := fixture.loop.Stats()
 	if len(fixture.link.closed()) != 0 || stats[absentalerts.OutcomeDepartedCloseDecided] != 2 || stats[absentalerts.OutcomeMarksUnreadable] != 1 {
 		t.Fatalf("closed %+v stats %+v, want both held back and marks_unreadable counted once", fixture.link.closed(), stats)

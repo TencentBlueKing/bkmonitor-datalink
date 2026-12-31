@@ -46,7 +46,7 @@ func TestTheRefusedCandidatesAreOnTheLineAndThePageAndMarkedWhenTheyChange(t *te
 	for index, round := range rounds {
 		runtime.observeRebalance(context.Background(), scheduler.RebalancePlan{Owned: map[string]int{}, Refused: round.refused},
 			rebalanceOutcome{}, scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, ownership.CapabilityGate{},
-			observability.SegmentSkipFacts{}, scheduler.RoundSettlement{}, time.Now())
+			ownership.CapabilityGate{}, observability.SegmentSkipFacts{}, scheduler.RoundSettlement{}, time.Now())
 		line := lines[len(lines)-1]
 		if line.RefusedChanged != round.changed || !reflect.DeepEqual(line.Refused, round.refused) {
 			t.Fatalf("round %d: line refused %v changed %v, want %v changed %v", index, line.Refused, line.RefusedChanged,

@@ -139,7 +139,7 @@ func wantPieces(t *testing.T, name string, catalog controlplane.Catalog, unsplit
 // strategies are each judged in every piece.
 func TestARealtimeGroupIsSplitIntoThePiecesItsReadingsCallFor(t *testing.T) {
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
-	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref()), Pieces: everyWorkerSplits}
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref()), Pieces: everyWorkerSplits})
 	unsplit := buildRealtimeOver(t, input, nil, first.source(), second.source())
 	groups := realtimeGroupsOf(unsplit)
 	if len(groups) != 1 {
@@ -187,7 +187,7 @@ func TestASplitIsHeldWhileAReadyWorkerCannotTakeIt(t *testing.T) {
 		if test.noData {
 			sources[0] = detectingNoData(t, first)
 		}
-		input := controlplane.RealtimeInput{Admission: admitted(), Channels: channels, Pieces: test.pieces}
+		input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: channels, Pieces: test.pieces})
 		unsplit := buildRealtimeOver(t, input, nil, sources...)
 		groups := realtimeGroupsOf(unsplit)
 		detecting := false
@@ -232,7 +232,7 @@ func TestASplitIsHeldWhileAReadyWorkerCannotTakeIt(t *testing.T) {
 func TestASplitGroupWaitsForEveryPiecesReadingAndIsNeverJoinedBack(t *testing.T) {
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
 	sources := []controlplane.SourceStrategy{first.source(), second.source()}
-	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref()), Pieces: everyWorkerSplits}
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref()), Pieces: everyWorkerSplits})
 	unsplit := buildRealtimeOver(t, input, nil, sources...)
 	group := realtimeGroupsOf(unsplit)[0]
 	input.SeriesPlans = map[execution.QueryGroupIdentity]controlplane.SeriesPlanReading{group.Identity: {Observed: 150_000, Bound: 100_000}}
@@ -267,7 +267,7 @@ func TestASplitGroupWaitsForEveryPiecesReadingAndIsNeverJoinedBack(t *testing.T)
 // time up to the most, 64, and keep them there. A group that observed none keeps its one.
 func TestABoundOfZeroDoublesAGroupsPiecesAStepAtATime(t *testing.T) {
 	first := defaultRealtimeStrategy(1001)
-	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits}
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits})
 	unsplit := buildRealtimeOver(t, input, nil, first.source())
 	group := realtimeGroupsOf(unsplit)[0]
 	readEach := func(catalog controlplane.Catalog, reading controlplane.SeriesPlanReading) {
@@ -299,7 +299,7 @@ func TestABoundOfZeroDoublesAGroupsPiecesAStepAtATime(t *testing.T) {
 func TestASplitStrategyIsRetainedWithEveryPieceItWasPublishedAs(t *testing.T) {
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
 	sources := []controlplane.SourceStrategy{first.source(), second.source()}
-	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref()), Pieces: everyWorkerSplits}
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref(), second.ref()), Pieces: everyWorkerSplits})
 	unsplit := buildRealtimeOver(t, input, nil, sources...)
 	group := realtimeGroupsOf(unsplit)[0]
 	input.SeriesPlans = map[execution.QueryGroupIdentity]controlplane.SeriesPlanReading{group.Identity: {Observed: 150_000, Bound: 100_000}}
@@ -344,11 +344,11 @@ func newRealtimeSplitHarness(t *testing.T) *realtimeSplitHarness {
 	split := &realtimeSplitHarness{changeGateHarness: harness, pieces: everyWorkerSplits,
 		readings: func() map[execution.QueryGroupIdentity]controlplane.SeriesPlanReading { return nil }}
 	split.input = func(context.Context) controlplane.RealtimeInput {
-		return controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: true, Known: true},
+		return routed(controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: true, Known: true},
 			Channels: map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel{channel: {Key: channel, Topic: "inner_system_cpu",
 				KafkaCluster: "kafka-inner", SchemaVersion: 1, SourceKind: "plugin_flat", Phase: "Ok",
 				AppliedItems: []controlplane.RealtimeItemRef{item}, AppliedAt: harness.clock.Add(-time.Hour)}},
-			SeriesPlans: split.readings(), Pieces: split.pieces}
+			SeriesPlans: split.readings(), Pieces: split.pieces})
 	}
 	if err := harness.reconciler.ConfigureRealtimeInput(split.input); err != nil {
 		t.Fatal(err)
@@ -465,4 +465,49 @@ func TestAHeldSplitKeysTheRoundByItsGateNotItsWorkers(t *testing.T) {
 	if err != nil || result.Status != controlplane.SourceRefreshPublished || len(split.piecesOf(result.Publication)) != 4 {
 		t.Fatalf("the round the gates let the split through: (%+v, %v), want four pieces published", result, err)
 	}
+}
+
+// Warm pieces decide whether to split. Only their replacements need room at the cold bound.
+func TestColdBoundSizesOnlyNewHashPieces(t *testing.T) {
+	first := defaultRealtimeStrategy(1001)
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits, Now: saltRound})
+	unsplit := buildRealtimeOver(t, input, nil, first.source())
+	group := realtimeGroupsOf(unsplit)[0]
+	for _, tt := range []struct {
+		name                     string
+		observed, bound, initial uint64
+		want                     int
+	}{
+		{"warm at 80 percent", 80_000, 100_000, 48_865, 1},
+		{"new pieces start cold", 90_000, 100_000, 48_865, 4},
+		{"two cold pieces fit", 78_184, 90_000, 48_865, 2},
+		{"one over two cold pieces", 78_185, 90_000, 48_865, 4},
+		{"unknown share", 90_000, 100_000, 0, 2},
+		{"lower actual bound", 90_000, 20_000, 48_865, 8},
+		{"zero doubles once", 90_000, 0, 48_865, 2},
+	} {
+		input.Pieces.InitialBound = tt.initial
+		input.SeriesPlans = map[execution.QueryGroupIdentity]controlplane.SeriesPlanReading{group.Identity: {Observed: tt.observed, Bound: tt.bound}}
+		got := buildRealtimeOver(t, input, publishedAs(unsplit), first.source())
+		wantPieces(t, tt.name, got, group, tt.want, "1001")
+	}
+	input.Pieces.InitialBound = 48_865
+	input.SeriesPlans[group.Identity] = controlplane.SeriesPlanReading{Observed: 90_000, Bound: 100_000}
+	input.Pieces.PieceUnaware = []string{"old"}
+	held := buildRealtimeOver(t, input, publishedAs(unsplit), first.source())
+	wantPieces(t, "capability held", held, group, 1, "1001")
+	input.Pieces.PieceUnaware = nil
+	table := group.QueryPlan.TenantID + "|" + strings.ToLower(group.QueryPlan.Realtime.ResultTableID)
+	input.Salt = controlplane.RealtimeSaltInput{Known: true, Acks: true, Tables: map[string]controlplane.RealtimeSaltTable{table: saltedTable(2)}}
+	salted := buildRealtimeOver(t, input, publishedAs(unsplit), first.source())
+	if dim, n, _, _ := saltPiecesOf(t, salted); dim != execution.SaltDimension || n != 2 {
+		t.Fatalf("salt mode changed: %s %d", dim, n)
+	}
+	input.Salt = controlplane.RealtimeSaltInput{}
+	split := buildRealtimeOver(t, input, publishedAs(unsplit), first.source())
+	input.Pieces.InitialBound = 0
+	for _, piece := range realtimeGroupsOf(split) {
+		input.SeriesPlans[piece.Identity] = controlplane.SeriesPlanReading{Observed: 10, Bound: 100_000}
+	}
+	wantPieces(t, "no join after loss of the estimate", buildRealtimeOver(t, input, publishedAs(split), first.source()), group, 4, "1001")
 }

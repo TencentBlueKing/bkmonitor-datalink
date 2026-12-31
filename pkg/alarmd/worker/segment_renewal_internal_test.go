@@ -146,6 +146,27 @@ func TestMembersRenewedByTheirPageAloneStayFoundPastTheirLifetime(t *testing.T) 
 	if int64(len(rig.total.RenewScripts)) != rig.total.Renewals[observability.SegmentRenewalRenewed] {
 		t.Fatalf("%d script run times for %d renewed pages, want one each", len(rig.total.RenewScripts), rig.total.Renewals[observability.SegmentRenewalRenewed])
 	}
+	if unmeasured := rig.total.Renewals[observability.SegmentRenewalUnmeasured]; unmeasured != 0 {
+		t.Fatalf("%d scripts counted unmeasured, every one of them named its run time", unmeasured)
+	}
+}
+
+// On a server whose clock stands still while a script runs, the pages are
+// renewed as ever and every script is counted unmeasured: the round's facts
+// carry no run time, so the renewal script histogram stays empty rather than
+// filling with zeroes.
+func TestRenewalScriptsNotMeasuredReachTheFactsAsACountAndNoRunTime(t *testing.T) {
+	rig := newRenewalRig(t, 10*time.Minute)
+	rig.store.clockStill = true
+	for round := 0; round < 40; round++ {
+		rig.round(time.Minute, series(3))
+	}
+	renewed := rig.total.Renewals[observability.SegmentRenewalRenewed]
+	if renewed < 10 || rig.total.Renewals[observability.SegmentRenewalUnmeasured] != renewed ||
+		len(rig.total.RenewScripts) != 0 || rig.total.Renewals[observability.SegmentRenewalOverBudget] != 0 {
+		t.Fatalf("renewals %v with %d run times, want every renewed page's one script unmeasured and no run time",
+			rig.total.Renewals, len(rig.total.RenewScripts))
+	}
 }
 
 // A renewal that fails - any of its segments - leaves the page's renewal

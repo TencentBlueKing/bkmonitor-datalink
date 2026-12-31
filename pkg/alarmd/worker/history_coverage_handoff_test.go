@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 )
 
@@ -62,6 +63,10 @@ func TestEveryWindowCountReachesTheObservation(t *testing.T) {
 			}
 		case reflect.Bool:
 			field.SetBool(true)
+		case reflect.Uint16:
+			// The set of reasons an input was not read for, which leaves
+			// the worker as their words, compared below.
+			field.SetUint(uint64(contract.InputFailureOf(contract.ReasonQueryRejected) | contract.InputFailureOf(contract.ReasonQueryTimeout)))
 		default:
 			t.Fatalf("%s is neither a uint32 nor a string; a field of another kind needs a decision "+
 				"about how it crosses, not a silent skip", value.Type().Field(i).Name)
@@ -87,6 +92,12 @@ func TestEveryWindowCountReachesTheObservation(t *testing.T) {
 			continue
 		}
 		if name == "Windows" {
+			continue
+		}
+		if name == "UnreadReasons" {
+			if words := got.Interface(); !reflect.DeepEqual(words, []string{contract.ReasonQueryRejected, contract.ReasonQueryTimeout}) {
+				t.Errorf("%s crossed as %v, want both reasons, the stronger first", name, words)
+			}
 			continue
 		}
 		if !reflect.DeepEqual(got.Interface(), value.Field(i).Interface()) {

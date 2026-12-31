@@ -73,6 +73,46 @@ func TestAWithheldLineNamesTheStrategyTheDispositionAndTheReason(t *testing.T) {
 	}
 }
 
+// A strategy the writer's departure mark took out says so on its line: the
+// mark's evidence and, when it served part of the grace first, since when it
+// was absent. A line without them carries neither field.
+func TestAWithheldLineCarriesItsDetailAndItsAbsence(t *testing.T) {
+	t.Parallel()
+
+	var output bytes.Buffer
+	withheldObserver(t, &output).Observe(context.Background(), Observation{
+		Component: ComponentControlPlane, Stage: StageSourceWithheld, Result: ResultSuccess,
+		Trace: TraceFields{StrategyID: "1002", TerminalScope: "STRATEGY"},
+		SourceWithheld: &SourceWithheldFacts{Disposition: "REMOVED", Reason: "DEPARTED_MARK",
+			Detail: "state=disabled departed_at=1700000060 listed_under=1699999970", AbsentSince: 1700000000},
+	})
+	var event map[string]any
+	if err := json.Unmarshal(output.Bytes(), &event); err != nil {
+		t.Fatalf("decode withheld observation log: %v; log=%s", err, output.String())
+	}
+	if event["withheld_detail"] != "state=disabled departed_at=1700000060 listed_under=1699999970" ||
+		event["withheld_absent_since"] != float64(1700000000) {
+		t.Fatalf("withheld_detail = %#v, withheld_absent_since = %#v, want the mark and the absence; event=%#v",
+			event["withheld_detail"], event["withheld_absent_since"], event)
+	}
+
+	output.Reset()
+	withheldObserver(t, &output).Observe(context.Background(), Observation{
+		Component: ComponentControlPlane, Stage: StageSourceWithheld, Result: ResultSuccess,
+		Trace:          TraceFields{StrategyID: "1"},
+		SourceWithheld: &SourceWithheldFacts{Disposition: "REMOVED", Reason: "DEPARTED_MARK"},
+	})
+	event = nil
+	if err := json.Unmarshal(output.Bytes(), &event); err != nil {
+		t.Fatalf("decode withheld observation log: %v; log=%s", err, output.String())
+	}
+	for _, field := range []string{"withheld_detail", "withheld_absent_since"} {
+		if _, present := event[field]; present {
+			t.Fatalf("a line without it carries %s; event=%#v", field, event)
+		}
+	}
+}
+
 // The cut is a field, on the line that reports it.
 func TestAWithheldLineReportsWhatTheBudgetCut(t *testing.T) {
 	t.Parallel()

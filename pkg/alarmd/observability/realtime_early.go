@@ -99,6 +99,8 @@ const (
 	// RealtimeEarlySlotApplied: the period's Slot applied the series, and
 	// wrote its event, before the point was judged.
 	RealtimeEarlySlotApplied = "slot_applied"
+	// A previous crossing was already selected for this alert and period.
+	RealtimeEarlySameAlert = "same_alert"
 )
 
 // Why a point the early writer counted judge_failed or refused_no_lease went so
@@ -198,5 +200,5 @@ func RealtimeEarlySlotReadResults() []string {
 func RealtimeEarlyPointResults() []string {
 	return []string{RealtimeEarlyFired, RealtimeEarlyDeferredOpenPeriod, RealtimeEarlyNotAbnormal, RealtimeEarlyRefusedNoLease,
 		RealtimeEarlyStateUnread, RealtimeEarlyActivationNotSettled, RealtimeEarlyPlanRevised, RealtimeEarlyDimensionsConflict,
-		RealtimeEarlyJudgeFailed, RealtimeEarlyWriteFailed, RealtimeEarlyQueueFull, RealtimeEarlyNotAdmitted, RealtimeEarlySlotApplied}
+		RealtimeEarlyJudgeFailed, RealtimeEarlyWriteFailed, RealtimeEarlyQueueFull, RealtimeEarlyNotAdmitted, RealtimeEarlySlotApplied, RealtimeEarlySameAlert}
 }

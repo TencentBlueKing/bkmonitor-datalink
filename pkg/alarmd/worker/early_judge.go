@@ -23,6 +23,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
 // EarlyEvaluator judges a series' record early on the request its period's
@@ -203,44 +204,120 @@ func NewEarlyJudge(coordinator *SlotExecutionCoordinator, config EarlyJudgeConfi
 		shown: make(map[execution.QueryGroupIdentity]shownSlot), epoch: make(map[execution.QueryGroupIdentity]uint64)}, nil
 }
 
-// earlyNotWritten is a verdict writing nothing, for reason.
-func earlyNotWritten(reason string) realtimeperiod.EarlyVerdict {
-	return realtimeperiod.EarlyVerdict{NotWritten: reason}
+// earlyCandidate is one point of a batch on its way to its judgement: what
+// its delivery gave of it, and its State once read.
+type earlyCandidate struct {
+	holding    uint64
+	index      int
+	read       *earlyRead
+	due        execution.DuePlan
+	inputs     []execution.SeriesEvaluationInputRequest
+	bindings   []execution.NamedInputBinding
+	completion execution.QueryExecutionCompletion
+	item       execution.StatePreflightItem
+	view       execution.RuntimeStateView
 }
 
-// JudgeEarly judges request's point. A Plan the period's Slot is not frozen
-// with as the point was judged - another revision of its Levels' detection,
-// not due, or the Slot moved - is plan_revised; an activation the Slot would
-// write nothing under, or no event, activation_not_settled; a State that
-// cannot be read, state_unread; a series the delivery admits no record of,
+// JudgeEarly judges the points of requests, one group's of one period, each
+// answered in its place. A Plan the period's Slot is not frozen with as the
+// point was judged - another revision of its Levels' detection, not due, or
+// the Slot moved - is plan_revised; an activation the Slot would write
+// nothing under, or no event, activation_not_settled; a State that cannot be
+// read, state_unread; a series the delivery admits no record of,
 // not_admitted; one the Slot applied already, slot_applied; a result that
 // turns on an open period, deferred_open_period. Anything else that cannot
 // be judged is an error.
-func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.EarlyRequest) (realtimeperiod.EarlyVerdict, error) {
-	point := request.Point
-	slot, err := judge.periodSlot(ctx, point.QueryGroup, point.PeriodStart)
+//
+// What the points share is read once for them all, whatever their number: the
+// period's Slot, its Plans' targets and groups, their activations, the
+// group's markers and the effective time; and their States together, in the
+// store's bounded batches. All of it is read afresh each call but the Slot
+// (periodSlot) and what the group consumed (consumedOf): a change of an
+// activation, a marker or a State is seen by the next batch.
+func (judge *EarlyJudge) JudgeEarly(ctx context.Context, requests []realtimeperiod.EarlyRequest) []realtimeperiod.EarlyJudged {
+	answers := make([]realtimeperiod.EarlyJudged, len(requests))
+	if len(requests) == 0 {
+		return answers
+	}
+	all := func(answer realtimeperiod.EarlyJudged) []realtimeperiod.EarlyJudged {
+		for index := range answers {
+			answers[index] = answer
+		}
+		return answers
+	}
+	first := requests[0].Point
+	slot, err := judge.periodSlot(ctx, first.QueryGroup, first.PeriodStart)
 	if errors.Is(err, realtimeperiod.ErrPeriodSlotMoved) {
-		return earlyNotWritten(observability.RealtimeEarlyPlanRevised), nil
+		return all(earlyAnswer(observability.RealtimeEarlyPlanRevised))
 	}
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCausePeriodSlot, err)
+		return all(earlyUnjudged(observability.RealtimeEarlyCausePeriodSlot, err))
 	}
-	read := &earlyRead{judge: judge, plan: point.Plan, series: execution.SeriesIdentityDigest(request.Record.DimensionIdentity.Digest)}
+	shared := &earlySharedReads{}
+	var candidates []*earlyCandidate
+	for index, request := range requests {
+		candidate, answer := judge.deliverEarly(ctx, slot, request, shared)
+		if candidate == nil {
+			answers[index] = answer
+			continue
+		}
+		candidate.index = index
+		candidates = append(candidates, candidate)
+	}
+	candidates = judge.settledCandidates(ctx, candidates, shared, answers)
+	candidates = judge.unappliedCandidates(ctx, candidates, answers)
+	if len(candidates) == 0 {
+		return answers
+	}
+	// Prepared as the Slot's stream prepares them as it begins, and judged
+	// again at the decision as it judges them for each series.
+	decision := judge.config.Now().Unix()
+	effective, err := PrepareEffectiveTimeFacts(ctx, candidates[0].read.header, judge.coordinator.ports.EffectiveTime, decision)
+	for _, candidate := range candidates {
+		if err != nil {
+			answers[candidate.index] = earlyUnjudged(observability.RealtimeEarlyCauseEffectiveTime,
+				fmt.Errorf("alarmd worker: prepare an early point's EffectiveTime facts: %w", err))
+			continue
+		}
+		answers[candidate.index] = judge.evaluateEarly(ctx, candidate, requests[candidate.index].Open, effective, decision, shared.gaps)
+	}
+	return answers
+}
+
+// earlyAnswer is a point written nothing for, for reason.
+func earlyAnswer(reason string) realtimeperiod.EarlyJudged {
+	return realtimeperiod.EarlyJudged{Verdict: realtimeperiod.EarlyVerdict{NotWritten: reason}}
+}
+
+// earlyUnjudged is a point the judgement's step cause failed for
+// (realtimeperiod.EarlyStepFailed), which the writer counts the point under.
+func earlyUnjudged(cause string, err error) realtimeperiod.EarlyJudged {
+	return realtimeperiod.EarlyJudged{Err: realtimeperiod.EarlyStepFailed(cause, err)}
+}
+
+// deliverEarly delivers request's point as slot, its period's Slot, is
+// delivered the period, and builds its inputs; nil, and how the point was
+// answered, for one there is nothing to judge of.
+func (judge *EarlyJudge) deliverEarly(ctx context.Context, slot earlyPeriodSlot, request realtimeperiod.EarlyRequest,
+	shared *earlySharedReads) (*earlyCandidate, realtimeperiod.EarlyJudged) {
+	point := request.Point
+	read := &earlyRead{judge: judge, shared: shared, plan: point.Plan,
+		series: execution.SeriesIdentityDigest(request.Record.DimensionIdentity.Digest)}
 	completion, err := judge.config.Delivery.DeliverEarly(ctx, slot.contract, slot.plan, point, read)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseDelivery, err)
+		return nil, earlyUnjudged(observability.RealtimeEarlyCauseDelivery, err)
 	}
 	header := read.header
 	due, found := duePlanOf(header.DuePlans, point.Plan)
 	if !found {
-		return earlyNotWritten(observability.RealtimeEarlyPlanRevised), nil
+		return nil, earlyAnswer(observability.RealtimeEarlyPlanRevised)
 	}
 	revision, err := realtimeperiod.HeldRevision(due.CompiledPlan)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseRevision, err)
+		return nil, earlyUnjudged(observability.RealtimeEarlyCauseRevision, err)
 	}
 	if revision != point.Held.Revision {
-		return earlyNotWritten(observability.RealtimeEarlyPlanRevised), nil
+		return nil, earlyAnswer(observability.RealtimeEarlyPlanRevised)
 	}
 	// No record of the series admitted - access leaves out a record its
 	// targets or groups as resolved now do not take, and the period's Slot
@@ -248,13 +325,13 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	// completion's EMPTY templates alone, as a series absent from the
 	// period's.
 	if len(read.streamed) == 0 {
-		return earlyNotWritten(observability.RealtimeEarlyNotAdmitted), nil
+		return nil, earlyAnswer(observability.RealtimeEarlyNotAdmitted)
 	}
 	evaluationTime := header.Contract.Slot.EvaluationTime
 	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
 	completionBindings, err := checkedCompletionBindings(&read.prepared, evaluationTime, physical, completion.CompletionBindings, nil)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseBindings, err)
+		return nil, earlyUnjudged(observability.RealtimeEarlyCauseBindings, err)
 	}
 	reader := seriesInputReader{prepared: &read.prepared, streamed: read.streamed, evaluation: evaluationTime, attemptNo: read.attemptNo}
 	// Its streamed bindings whole against a query read short of whole are
@@ -262,89 +339,154 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 	// PARTIAL as it settled them (complete).
 	inputs, err := reader.seriesInputs(due, read.series, physical, completionBindings, completion.PhysicalQueries)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseInputs, err)
+		return nil, earlyUnjudged(observability.RealtimeEarlyCauseInputs, err)
 	}
 	var bindings []execution.NamedInputBinding
 	for _, input := range inputs {
 		bindings = append(bindings, input.Inputs...)
 	}
 	if len(inputs) == 0 || len(primaryIncompleteIn(bindings)) != 0 {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseInputs,
+		return nil, earlyUnjudged(observability.RealtimeEarlyCauseInputs,
 			errors.New("alarmd worker: an early point's inputs are not whole"))
-	}
-	ports := judge.coordinator.ports
-	settled, err := judge.activationSettled(ctx, header, due)
-	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseActivation, err)
-	}
-	if !settled.settled {
-		return earlyNotWritten(observability.RealtimeEarlyActivationNotSettled), nil
 	}
 	item, err := seriesStateItem(header.Contract, due, read.series, false)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseStateItem, err)
+		return nil, earlyUnjudged(observability.RealtimeEarlyCauseStateItem, err)
 	}
-	stateRequest := execution.StatePreflightRequest{Contract: header.Contract, Items: []execution.StatePreflightItem{item}, Unwitnessed: true}
-	loaded, err := ports.State.LoadRuntime(ctx, stateRequest)
+	return &earlyCandidate{holding: point.Held.Holding, read: read, due: due, inputs: inputs, bindings: bindings, completion: completion, item: item}, realtimeperiod.EarlyJudged{}
+}
+
+// settledCandidates is the candidates whose Plan's activation lets its Slot
+// write its events, the group's markers they were judged against left in
+// shared; the others answered.
+func (judge *EarlyJudge) settledCandidates(ctx context.Context, candidates []*earlyCandidate, shared *earlySharedReads,
+	answers []realtimeperiod.EarlyJudged) []*earlyCandidate {
+	if len(candidates) == 0 {
+		return nil
+	}
+	var plans []execution.DuePlan
+	asked := make(map[execution.PlanKey]bool)
+	for _, candidate := range candidates {
+		if key := candidate.due.Key(); !asked[key] {
+			asked[key] = true
+			plans = append(plans, candidate.due)
+		}
+	}
+	settlement, err := judge.activationSettled(ctx, candidates[0].read.header, plans)
+	shared.gaps = settlement.gaps
+	var settled []*earlyCandidate
+	for _, candidate := range candidates {
+		switch {
+		case err != nil:
+			answers[candidate.index] = earlyUnjudged(observability.RealtimeEarlyCauseActivation, err)
+		case !settlement.settled[candidate.due.Key()]:
+			answers[candidate.index] = earlyAnswer(observability.RealtimeEarlyActivationNotSettled)
+		default:
+			settled = append(settled, candidate)
+		}
+	}
+	return settled
+}
+
+// unappliedCandidates is the candidates whose State was read and their
+// period's Slot has not applied, their State on them; the others answered.
+func (judge *EarlyJudge) unappliedCandidates(ctx context.Context, candidates []*earlyCandidate,
+	answers []realtimeperiod.EarlyJudged) []*earlyCandidate {
+	if len(candidates) == 0 {
+		return nil
+	}
+	request := execution.StatePreflightRequest{Contract: candidates[0].read.header.Contract, Unwitnessed: true}
+	itemOf := make(map[execution.StateKeyIdentity]int, len(candidates))
+	for _, candidate := range candidates {
+		// Two points of one series and Plan - its group let go of and held
+		// again between them - read one State.
+		if _, asked := itemOf[candidate.item.Identity]; !asked {
+			itemOf[candidate.item.Identity] = len(request.Items)
+			request.Items = append(request.Items, candidate.item)
+		}
+	}
+	loaded, err := judge.coordinator.ports.State.LoadRuntime(ctx, request)
 	if err == nil {
-		loaded, err = execution.ClassifyStatePreflight(stateRequest, loaded)
+		loaded, err = execution.ClassifyStatePreflight(request, loaded)
 	}
-	if err != nil || len(loaded.Items) != 1 || loaded.Items[0].Status == execution.StateRetryableIO ||
-		loaded.Items[0].Status == execution.StateDeterministicInvalid {
-		return earlyNotWritten(observability.RealtimeEarlyStateUnread), nil
+	var unapplied []*earlyCandidate
+	for _, candidate := range candidates {
+		if err != nil {
+			answers[candidate.index] = earlyAnswer(observability.RealtimeEarlyStateUnread)
+			continue
+		}
+		view := loaded.Items[itemOf[candidate.item.Identity]]
+		if view.Status == execution.StateRetryableIO || view.Status == execution.StateDeterministicInvalid {
+			answers[candidate.index] = earlyAnswer(observability.RealtimeEarlyStateUnread)
+			continue
+		}
+		candidate.view, _ = carryHistory(candidate.due, view)
+		if execution.SupersededBy(candidate.view.PersistedApplyVersion, candidate.item.ApplyVersion) ||
+			candidate.view.VersionComparison == execution.ApplyVersionEqual {
+			// The period's Slot applied the series already, and wrote its event.
+			answers[candidate.index] = earlyAnswer(observability.RealtimeEarlySlotApplied)
+			continue
+		}
+		unapplied = append(unapplied, candidate)
 	}
-	view, _ := carryHistory(due, loaded.Items[0])
-	if execution.SupersededBy(view.PersistedApplyVersion, item.ApplyVersion) || view.VersionComparison == execution.ApplyVersionEqual {
-		// The period's Slot applied the series already, and wrote its event.
-		return earlyNotWritten(observability.RealtimeEarlySlotApplied), nil
-	}
-	// Prepared as the Slot's stream prepares them as it begins, and judged
-	// again at the decision as it judges them for each series.
-	decision := judge.config.Now().Unix()
-	effective, err := PrepareEffectiveTimeFacts(ctx, header, ports.EffectiveTime, decision)
+	return unapplied
+}
+
+// evaluateEarly evaluates candidate for every way the periods in open may
+// close, on the request its period's Slot evaluates the series by.
+func (judge *EarlyJudge) evaluateEarly(ctx context.Context, candidate *earlyCandidate, open []int64,
+	effective map[execution.ConsumerRef]strategy.EffectiveTimeFact, decision int64, gaps execution.GapLoadResult) realtimeperiod.EarlyJudged {
+	evaluationHeader, _, err := seriesEvaluationHeader(ctx, candidate.read.header, judge.coordinator.ports.EffectiveTime, effective, decision,
+		[]execution.StatePreflightItem{candidate.item}, candidate.inputs[0].Kind)
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEffectiveTime,
-			fmt.Errorf("alarmd worker: prepare an early point's EffectiveTime facts: %w", err))
+		return earlyUnjudged(observability.RealtimeEarlyCauseEvaluation, err)
 	}
-	evaluationHeader, _, err := seriesEvaluationHeader(ctx, header, ports.EffectiveTime, effective, decision,
-		[]execution.StatePreflightItem{item}, inputs[0].Kind)
-	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation, err)
-	}
-	for _, binding := range bindings {
+	for _, binding := range candidate.bindings {
 		if binding.Dataset != nil {
 			if _, err := binding.Dataset.MaterializeRecordIDs(); err != nil {
-				return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation,
+				return earlyUnjudged(observability.RealtimeEarlyCauseEvaluation,
 					fmt.Errorf("alarmd worker: derive an early point's record ids: %w", err))
 			}
 		}
 	}
-	evaluated := seriesRequest(evaluationHeader, inputs, execution.StatePreflightResult{Items: []execution.RuntimeStateView{view}},
-		settled.gaps, read.hostOverlay, primaryNamedOutputs(completionNamedOutputs(completion), inputs))
-	judged, err := judge.config.Evaluator.JudgeEarly(ctx, evaluated, openNotCommitted(request.Open, view))
+	evaluated := seriesRequest(evaluationHeader, candidate.inputs,
+		execution.StatePreflightResult{Items: []execution.RuntimeStateView{candidate.view}}, gaps, candidate.read.hostOverlay,
+		primaryNamedOutputs(completionNamedOutputs(candidate.completion), candidate.inputs))
+	judged, err := judge.config.Evaluator.JudgeEarly(ctx, evaluated, openNotCommitted(open, candidate.view))
 	if err != nil {
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation, err)
+		return earlyUnjudged(observability.RealtimeEarlyCauseEvaluation, err)
 	}
 	switch judged.Result {
 	case evaluation.EarlyAbnormal:
 		event, err := earlyAbnormalEvent(judged.Plan)
 		if err != nil {
-			return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvent, err)
+			return earlyUnjudged(observability.RealtimeEarlyCauseEvent, err)
 		}
-		return realtimeperiod.EarlyVerdict{Event: &event}, nil
+		verdict := realtimeperiod.EarlyVerdict{Event: &event, Ordered: event.DedupeMD5 != "" && planWireFormat(candidate.due) == contract.WireFormatStandardRawEvent}
+		// Equality of the new results doesn't prove that an earlier low
+		// cannot reset this fingerprint. A mixed event bypasses the pure
+		// recovery gate, so a negative lookup cannot exclude it.
+		// A cold holder can now confirm a prior high against a fresh
+		// search, even if the process had cached a stable negative.
+		if verdict.Ordered && len(open) == 1 && candidate.due.CompiledPlan.Levels().Len() == 1 && !priorHigh(candidate.view) {
+			if gate, ok := judge.coordinator.ports.OpenAlerts.(interface {
+				RecoveryExcluded(uint64, string, string, string, time.Time) bool
+			}); ok {
+				spec := candidate.due.ScheduleSpec
+				prior := int64(evaluationHeader.Contract.Slot.EvaluationTime) - spec.EvaluationIntervalSeconds
+				verdict.NoRecovery = gate.RecoveryExcluded(candidate.holding, event.TenantID, event.PlanRef.StrategyID, event.DedupeMD5, time.Unix(prior+spec.CompletionOffsetSeconds(), 0))
+			}
+		}
+		return realtimeperiod.EarlyJudged{Verdict: verdict}
 	case evaluation.EarlyDeferredOpenPeriod:
-		return earlyNotWritten(observability.RealtimeEarlyDeferredOpenPeriod), nil
+		return earlyAnswer(observability.RealtimeEarlyDeferredOpenPeriod)
 	case evaluation.EarlyNotAbnormal:
-		return earlyNotWritten(observability.RealtimeEarlyNotAbnormal), nil
+		return earlyAnswer(observability.RealtimeEarlyNotAbnormal)
 	default:
-		return realtimeperiod.EarlyVerdict{}, earlyStep(observability.RealtimeEarlyCauseEvaluation,
+		return earlyUnjudged(observability.RealtimeEarlyCauseEvaluation,
 			fmt.Errorf("alarmd worker: an early judgement came to %q", judged.Result))
 	}
 }
-
-// earlyStep names err as the failure of the early judgement's step cause
-// (realtimeperiod.EarlyStepFailed), which the writer counts the point under.
-func earlyStep(cause string, err error) error { return realtimeperiod.EarlyStepFailed(cause, err) }
 
 // periodSlot is the Slot that reads the group's period starting at start:
 // read once a period, the group's latest asked of kept.
@@ -388,30 +530,36 @@ func (judge *EarlyJudge) observeSlotRead(result string) {
 	}
 }
 
-// earlySettlement is whether a Plan's activation lets its Slot write it and
-// its events, with the group's markers it was judged against.
+// earlySettlement is the Plans whose activation lets their Slot write them
+// and their events, with the group's markers they were judged against.
 type earlySettlement struct {
-	settled bool
+	settled map[execution.PlanKey]bool
 	gaps    execution.GapLoadResult
 }
 
-// activationSettled judges due's activation as the Slot does before it
-// writes (readSlotActivations, judgeForced): an activation moved from the
+// activationSettled judges the activations of plans as the Slot does before
+// it writes (readSlotActivations, judgeForced): an activation moved from the
 // one frozen writes nothing; one forcing the Plan to warm up, short of its
 // marker, writes no event. No forced Plan is judged first-seen: that reads
 // the State of every series of the Plan (firstSeenPrepass), which one point
 // cannot; a Plan the Slot would judge first-seen only goes without its
 // early event, and none is written wrongly. The markers are the group's,
-// read without a witness, as the Slot's stream reads them (loadGaps).
+// read without a witness, as the Slot's stream reads them (loadGaps). Each
+// Plan is settled or not of its own.
 func (judge *EarlyJudge) activationSettled(ctx context.Context, header execution.InternalExecutionHeader,
-	due execution.DuePlan) (earlySettlement, error) {
-	plans := []execution.DuePlan{due}
+	plans []execution.DuePlan) (earlySettlement, error) {
 	activations, err := judge.coordinator.loadActivations(ctx, duePlanActivationRequest(header.Contract, plans))
 	if err != nil {
 		return earlySettlement{}, err
 	}
 	changed, _ := changedDuePlanActivations(plans, activations)
-	if len(changed) != 0 {
+	var standing []execution.DuePlan
+	for _, due := range plans {
+		if _, moved := changed[due.Key()]; !moved {
+			standing = append(standing, due)
+		}
+	}
+	if len(standing) == 0 {
 		return earlySettlement{}, nil
 	}
 	items, err := gapPreflightForHeader(header)
@@ -428,24 +576,28 @@ func (judge *EarlyJudge) activationSettled(ctx context.Context, header execution
 	}
 	// A piece's point stands under what its sources give it, as the Slot's
 	// stream has it (loadGaps); the judgment reads, and records nothing.
-	// Its reads are the Slot's to count, not the judgment's: each point
+	// Its reads are the Slot's to count, not the judgment's: each batch
 	// reads them again.
-	if gaps, err = takeUpPieceGaps(ctx, header.Contract, plans, items, gaps, pieceSourceReads{
+	if gaps, err = takeUpPieceGaps(ctx, header.Contract, standing, items, gaps, pieceSourceReads{
 		consumed: judge.consumedOf(header.Contract.Slot), load: judge.coordinator.ports.GapGuard.LoadGaps,
 		progress: judge.sourceProgress, now: judge.config.Now}); err != nil {
 		return earlySettlement{}, err
 	}
-	// A piece waiting for its sources to settle writes no early event: the
-	// point is its Slot's to judge once they do.
-	if marker, found := gaps.Find(due.GapIdentity()); found && marker.Status == execution.GapUnavailable &&
-		marker.ReasonCode == execution.ReasonCode(contract.ReasonPieceSourceUnsettled) {
-		return earlySettlement{}, nil
-	}
 	forced := unsatisfiedForcedWarmingActivations(activations, gaps, changed)
-	if still, _ := firstSeenActivations(forced, gaps, nil); len(still.Facts) != 0 {
-		return earlySettlement{}, nil
+	still, _ := firstSeenActivations(forced, gaps, nil)
+	settlement := earlySettlement{settled: make(map[execution.PlanKey]bool, len(standing)), gaps: gaps}
+	for _, due := range standing {
+		// A piece waiting for its sources to settle writes no early event: the
+		// point is its Slot's to judge once they do.
+		if marker, found := gaps.Find(due.GapIdentity()); found && marker.Status == execution.GapUnavailable &&
+			marker.ReasonCode == execution.ReasonCode(contract.ReasonPieceSourceUnsettled) {
+			continue
+		}
+		if _, warming := still.Find(due.Key()); !warming {
+			settlement.settled[due.Key()] = true
+		}
 	}
-	return earlySettlement{settled: true, gaps: gaps}, nil
+	return settlement, nil
 }
 
 // duePlanOf is the due Plan of identity among plans.
@@ -505,19 +657,28 @@ func earlyAbnormalEvent(plan execution.PlanEvaluationResult) (contract.TriggerEv
 	return found[0], nil
 }
 
+// earlySharedReads is what a batch's points read once between them: their
+// Plans' targets and groups as resolved for the first delivered, and the
+// group's markers.
+type earlySharedReads struct {
+	resolved    bool
+	targets     execution.TargetMemberships
+	scopeGroups execution.ScopeGroupMemberships
+	gaps        execution.GapLoadResult
+}
+
 // earlyRead is the delivery of an early point, as the Slot's stream takes
 // its period's (Begin, ConsumeSeries): the header and its named-input
 // index, its Plans' targets and groups resolved, and the bindings of the
 // point's series streamed.
 type earlyRead struct {
 	judge       *EarlyJudge
+	shared      *earlySharedReads
 	plan        execution.PlanIdentity
 	series      execution.SeriesIdentityDigest
 	began       bool
 	header      execution.InternalExecutionHeader
 	prepared    preparedNamedInputIndex
-	targets     execution.TargetMemberships
-	scopeGroups execution.ScopeGroupMemberships
 	streamed    map[streamedInputKey]streamedInput
 	attemptNo   uint32
 	hostOverlay map[string]json.RawMessage
@@ -531,10 +692,13 @@ func (read *earlyRead) Begin(ctx context.Context, header execution.InternalExecu
 	if err != nil {
 		return err
 	}
-	ports := read.judge.coordinator.ports
 	read.began, read.header, read.prepared = true, header, prepared
-	read.targets = targetMemberships(resolvedTargetPlans(ctx, ports.Targets, header, nil))
-	read.scopeGroups = resolvedScopeGroups(ctx, ports.ScopeGroups, header, nil)
+	if shared := read.shared; !shared.resolved {
+		ports := read.judge.coordinator.ports
+		shared.targets = targetMemberships(resolvedTargetPlans(ctx, ports.Targets, header, nil))
+		shared.scopeGroups = resolvedScopeGroups(ctx, ports.ScopeGroups, header, nil)
+		shared.resolved = true
+	}
 	read.streamed = make(map[streamedInputKey]streamedInput)
 	return nil
 }
@@ -568,9 +732,11 @@ func (read *earlyRead) ConsumeSeries(_ context.Context, batch execution.SeriesEx
 	return nil
 }
 
-func (read *earlyRead) ResolvedTargets() execution.TargetMemberships { return read.targets }
+func (read *earlyRead) ResolvedTargets() execution.TargetMemberships { return read.shared.targets }
 
-func (read *earlyRead) ResolvedScopeGroups() execution.ScopeGroupMemberships { return read.scopeGroups }
+func (read *earlyRead) ResolvedScopeGroups() execution.ScopeGroupMemberships {
+	return read.shared.scopeGroups
+}
 
 // consumedOf reads which of slot's group's Plans consumed their pieces'
 // sources, from its Progress, once for slot's period.

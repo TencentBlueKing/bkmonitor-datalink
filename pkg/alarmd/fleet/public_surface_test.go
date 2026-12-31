@@ -39,7 +39,7 @@ var publicHealthFields = map[string]bool{
 }
 
 var redactedHealthFields = map[string]bool{
-	"Impact": true, "StrategyLinkBase": true, "QueryCooldown": true, "PrunedSkips": true, "RetainedShare": true, "ReadEarly": true, "Workers": true,
+	"Impact": true, "StrategyLinkBase": true, "QueryCooldown": true, "realtimeByQuery": true, "PrunedSkips": true, "RetainedShare": true, "ReadEarly": true, "Workers": true,
 	"PrunedSkipsTotal": true, "RetainedShareTotal": true, "ReadEarlyTotal": true,
 	"Builds": true, "OutputProtocols": true, "Tracings": true, "Retentions": true, "OutputPath": true, "Cooling": true, "Degradations": true,
 	"Activation": true, "NoDataHorizon": true, "Load": true, "ActivationReplica": true, "Rebalance": true,

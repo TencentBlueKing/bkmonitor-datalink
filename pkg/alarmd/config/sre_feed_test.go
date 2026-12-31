@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
 )
 
@@ -33,7 +34,7 @@ func TestAFeedClusterTakesItsCredentialsFromFilesOnTheChannel(t *testing.T) {
 	}
 	cluster := cfg.SRE.Feed.Kafka
 	if !cfg.SRE.Feed.Configured() || cluster == nil || cluster.Username != "feeder" || cluster.Password != "test-password-2" ||
-		cluster.UsernameFile != "" || cluster.PasswordFile != "" || cluster.SASL != RealtimeSASLSCRAMSHA512 {
+		cluster.UsernameFile != "" || cluster.PasswordFile != "" || cluster.SASL != enginekafka.SASLSCRAMSHA512 {
 		t.Fatal("the feed cluster's credentials were not read from their files with the references cleared")
 	}
 	none, err := LoadWithRoles(writeConfig(t, credentialConfig(nil)), roles.Set{roles.Channel})

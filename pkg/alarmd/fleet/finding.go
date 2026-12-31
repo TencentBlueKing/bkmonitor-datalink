@@ -9,11 +9,11 @@
 
 package fleet
 
+// Aliased: a test helper in this package is named execution.
 import (
 	"sort"
 	"strings"
 
-	// Aliased: a test helper in this package is named execution.
 	routedetail "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
@@ -147,10 +147,11 @@ func checkOnCounts(anomaly Anomaly, schedule Schedule) (check Check, under bool,
 	}
 	// This deployment's own client refusing to write the round's events is
 	// the same kind of line: a refusal the client decided, repeated every
-	// round until the configuration or the converter changes. Read from the
-	// failure's kind, because the code it arrives under is the one the
-	// broker not answering also arrives under.
-	if _, kind, isOutput := outputFailureOf(anomaly); isOutput && kind == observability.OutputFailureClientRejected && failureThisRound(anomaly) {
+	// round until the configuration, the converter or the brokers' version
+	// changes. Read from the failure's kind, because the code it arrives
+	// under is the one the broker not answering also arrives under.
+	if _, kind, isOutput := outputFailureOf(anomaly); isOutput && failureThisRound(anomaly) &&
+		(kind == observability.OutputFailureClientRejected || kind == observability.OutputFailureBrokerTooOld) {
 		return CheckDefect, true, false
 	}
 	switch {
@@ -182,6 +183,8 @@ func checkOnCounts(anomaly Anomaly, schedule Schedule) (check Check, under bool,
 		return CheckAnswerTruncated, true, false
 	case anomaly.Kind == KindSourceUnknownHeld:
 		return CheckSourceUnknownHeld, true, false
+	case anomaly.Kind == KindTargetUnresolved:
+		return CheckDependencyDown, true, false
 	case anomaly.Kind == KindNewAlertsBurst:
 		return CheckNewAlertsBurst, true, false
 	case anomaly.Kind == KindNoDataMemoryRefused:
@@ -423,13 +426,22 @@ const gapRestoredWithoutCause = "RESTORED_WITHOUT_CAUSE"
 // The window words themselves never reach here: checkOf reads them through
 // windowCheck first, which decides every guarded shape. And a CONFIG_DRIFT
 // on a round whose revisions actually moved is this round's own drift, not
-// a carried one, however the window is guarded.
+// a carried one, however the window is guarded; nor is a query failure this
+// round met itself.
 func guardHeld(anomaly Anomaly) (held bool, line bool) {
 	coverage := anomaly.Coverage
 	if coverage == nil || coverage.Levels == 0 || coverage.Guarded == 0 || anomaly.CauseReason == "" {
 		return false, false
 	}
 	if anomaly.CauseReason == "CONFIG_DRIFT" && anomaly.ConfigChanged {
+		return false, false
+	}
+	// So is a guard whose reason is the query failure of this very round: a
+	// history read refused every round raises the guard again every round,
+	// and the window never fills because of it. Read as a window waiting to
+	// fill, strategies whose week-old read the storage refused for hours sat
+	// under SERIES_SPARSE, sent to the data owner for points nobody lost.
+	if anomaly.Failure != nil && anomaly.Failure.Code == anomaly.CauseReason && failureThisRound(anomaly) {
 		return false, false
 	}
 	if coverage.Short == 0 {
@@ -754,6 +766,9 @@ var codeChecks = map[string]verdict{
 	"INPUT_SLICE_VALUE_CONCENTRATED": lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_LEAVES_EXHAUSTED":   lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_QUERY_TOO_LONG":     lands(CheckPlanUnevaluable),
+	// Not a defect: the strategy reads its source's raw series under an agg_dimension that does not name them - a
+	// REAL_TIME item grouped by pod, a pod of 26 series - and its owner chooses the dimension (016 B12 section 8).
+	"UNAGGREGATED_IDENTITY_NOT_UNIQUE": lands(CheckPlanUnevaluable),
 	// A supplement whose kept read did not hold the Slot's planned query.
 	// Supplements never reach the tracker, so this records the decision:
 	// a defect until why the planned digest differed from the kept one is
@@ -776,8 +791,9 @@ var codeChecks = map[string]verdict{
 	"SNAPSHOT_UNAVAILABLE": storeDown(),
 	// A target read from the CMDB caches: in part is the caches as they
 	// stand - members dropped, nodes missing - and the round runs on what
-	// resolved; not at all is the caches unreadable. Target lines reach no
-	// round row, so these record the decision.
+	// resolved; not at all is the caches unreadable or not to be decided on,
+	// which a TARGET_UNRESOLVED row carries: its round completes like any
+	// other, having admitted nothing.
 	"TARGET_RESOLUTION_INCOMPLETE":  isNormal,
 	"TARGET_RESOLUTION_UNAVAILABLE": otherDown(),
 	"SNAPSHOT_RETRY_PENDING":        storeDown(),

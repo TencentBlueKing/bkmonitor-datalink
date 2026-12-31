@@ -200,6 +200,7 @@ func (c *PlanCompiler) compileUncached(ctx context.Context, request CompileReque
 		realtime:            cloneRealtimeItem(request.Plan.Realtime),
 		noData:              request.Plan.NoData,
 		globalBusiness:      request.Plan.GlobalBusiness,
+		wholeAnswersOnly:    request.Plan.WholeAnswersOnly,
 	}
 	compiled.effectiveRules, err = compileEffectiveRules(request.Plan.EffectiveTimeSnapshot, request.Plan.StrategyRef.TenantID)
 	if err != nil {
@@ -372,6 +373,16 @@ func cloneRealtimeItem(item *contract.RealtimeItemV2) *contract.RealtimeItemV2 {
 					condition.Values = append(make([]string, 0, len(condition.Values)), condition.Values...)
 				}
 				cloned.Conditions[index][at] = condition
+			}
+		}
+	}
+	if item.Scope != nil {
+		cloned.Scope = make([][]contract.RealtimeConditionV2, len(item.Scope))
+		for index, group := range item.Scope {
+			cloned.Scope[index] = make([]contract.RealtimeConditionV2, len(group))
+			for at, condition := range group {
+				condition.Values = append([]string(nil), condition.Values...)
+				cloned.Scope[index][at] = condition
 			}
 		}
 	}

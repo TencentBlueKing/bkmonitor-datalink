@@ -622,21 +622,34 @@ func TestRuntimeWitnessCacheScopesBySlotAndEvictsOldGroups(t *testing.T) {
 	if _, ok := cache.take(first, identity); ok {
 		t.Fatal("witness served twice")
 	}
+	// Two Slots of a query group at once: a round read in slices, and the one
+	// missed before it that its next slice is judged at. Whichever is read
+	// last, both find their own.
+	for _, order := range [][]execution.SlotIdentity{{first, second}, {second, first}} {
+		for _, slot := range order {
+			cache.remember(slot, identity, runtimeWitness{digest: fmt.Sprint(slot.EvaluationTime)})
+		}
+		for _, slot := range order {
+			if witness, ok := cache.take(slot, identity); !ok || witness.digest != fmt.Sprint(slot.EvaluationTime) {
+				t.Fatalf("Slot %d's write found %+v (%t) after the other Slot was read", slot.EvaluationTime, witness, ok)
+			}
+		}
+	}
+	// What an earlier Slot left goes as a later one's attempt ends.
 	cache.remember(first, identity, runtimeWitness{missing: true})
 	cache.remember(second, identity, runtimeWitness{digest: "d"})
-	if _, ok := cache.take(first, identity); ok {
-		t.Fatal("newer Slot did not replace the earlier witnesses of its query group")
+	cache.release(second)
+	if cache.total != 0 || len(cache.slots) != 0 {
+		t.Fatalf("total = %d in %d Slots after the later one's release, want none", cache.total, len(cache.slots))
 	}
-	if cache.total != 1 {
-		t.Fatalf("total = %d, want 1", cache.total)
-	}
+	cache.remember(second, identity, runtimeWitness{digest: "d"})
 
 	for index := 0; index < runtimeWitnessMaxGroups+5; index++ {
 		slot := execution.SlotIdentity{QueryGroup: execution.QueryGroupIdentity(fmt.Sprintf("group-%d", index)), EvaluationTime: 60}
 		cache.remember(slot, identity, runtimeWitness{missing: true})
 	}
-	if len(cache.groups) != runtimeWitnessMaxGroups || cache.total != runtimeWitnessMaxGroups {
-		t.Fatalf("groups=%d total=%d, want bounded at %d", len(cache.groups), cache.total, runtimeWitnessMaxGroups)
+	if len(cache.slots) != runtimeWitnessMaxGroups || cache.total != runtimeWitnessMaxGroups {
+		t.Fatalf("groups=%d total=%d, want bounded at %d", len(cache.slots), cache.total, runtimeWitnessMaxGroups)
 	}
 	if _, ok := cache.take(second, identity); ok {
 		t.Fatal("oldest group survived eviction")
@@ -644,6 +657,35 @@ func TestRuntimeWitnessCacheScopesBySlotAndEvictsOldGroups(t *testing.T) {
 	newest := execution.SlotIdentity{QueryGroup: execution.QueryGroupIdentity(fmt.Sprintf("group-%d", runtimeWitnessMaxGroups+4)), EvaluationTime: 60}
 	if _, ok := cache.take(newest, identity); !ok {
 		t.Fatal("newest group was evicted")
+	}
+}
+
+// A cache full of other Query Groups makes room for a missed round's
+// witnesses out of theirs: the round it is judged for has its own read already
+// and is written after, by witnesses the oldest there are by then.
+func TestRuntimeWitnessCacheKeepsTheRoundAMissedOneIsJudgedFor(t *testing.T) {
+	cache := newRuntimeWitnessCache()
+	identity := seriesIdentity(0)
+	missed := execution.SlotIdentity{QueryGroup: "q", EvaluationTime: 60}
+	round := execution.SlotIdentity{QueryGroup: "q", EvaluationTime: 120}
+	cache.remember(round, identity, runtimeWitness{digest: "round"})
+	other := func(index int) execution.SlotIdentity {
+		return execution.SlotIdentity{QueryGroup: execution.QueryGroupIdentity(fmt.Sprintf("group-%d", index)), EvaluationTime: 60}
+	}
+	for index := 1; index < runtimeWitnessMaxGroups; index++ {
+		cache.remember(other(index), identity, runtimeWitness{digest: "other"})
+	}
+	cache.remember(missed, identity, runtimeWitness{digest: "missed"})
+	if len(cache.slots) != runtimeWitnessMaxGroups {
+		t.Fatalf("%d Slots held, want bounded at %d", len(cache.slots), runtimeWitnessMaxGroups)
+	}
+	for slot, want := range map[execution.SlotIdentity]string{missed: "missed", round: "round"} {
+		if witness, ok := cache.take(slot, identity); !ok || witness.digest != want {
+			t.Errorf("Slot %d's write found %+v (%t), want its own witness", slot.EvaluationTime, witness, ok)
+		}
+	}
+	if _, ok := cache.take(other(1), identity); ok {
+		t.Error("the oldest of the other Query Groups kept its witness")
 	}
 }
 

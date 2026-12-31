@@ -210,6 +210,10 @@ type recoveryAttempt struct {
 	nextAt    time.Time
 	failures  uint32
 	probeUsed bool
+	// askAgain says an attempt ended for a reason a later read may answer
+	// (execution.TransientFailure), or with its events not written, the
+	// output away.
+	askAgain bool
 }
 
 func (runner *Runner) operationFor(
@@ -241,7 +245,7 @@ func (runner *Runner) operationFor(
 // the Query Group in its delayed queue instead of retrying on every tick.
 // There is deliberately no attempt-count cap here: the Slot is already time
 // bounded by recovery_until, after which the source finalizes it.
-func (runner *Runner) recordExecutionFailure(slot FrozenSlot, at time.Time) {
+func (runner *Runner) recordExecutionFailure(slot FrozenSlot, err error, at time.Time) {
 	if !runner.flights.recoveryEnabled {
 		return
 	}
@@ -249,8 +253,11 @@ func (runner *Runner) recordExecutionFailure(slot FrozenSlot, at time.Time) {
 		runner.attempt = &recoveryAttempt{contract: slot.Contract}
 	}
 	runner.attempt.failures++
+	away := execution.OutputAway(err)
+	runner.attempt.askAgain = runner.attempt.askAgain || away || execution.TransientFailure(err)
+	runner.noteOutputAway(slot, away)
 	runner.attempt.next = execution.OperationRetry
-	runner.attempt.nextAt = at.Add(retryDelay(runner.flights.limits, runner.queryGroup, runner.attempt.failures))
+	runner.attempt.nextAt = at.Add(runner.attemptDelay(slot))
 }
 
 func (runner *Runner) recordResult(
@@ -262,20 +269,59 @@ func (runner *Runner) recordResult(
 		return
 	}
 	if result.Completed || result.Result != observability.ResultRetrying {
+		if result.Completed && runner.attempt != nil && runner.attempt.contract == slot.Contract && runner.attempt.askAgain {
+			runner.heldUntil = at
+		}
 		runner.attempt = nil
+		if result.Completed && result.QueryFreeCause == "" {
+			runner.outputAwaySince, runner.completedHere = execution.FrozenExecutionContractRef{}, true
+		}
 		return
 	}
 	if runner.attempt == nil || runner.attempt.contract != slot.Contract {
 		runner.attempt = &recoveryAttempt{contract: slot.Contract}
 	}
 	runner.attempt.failures++
+	runner.attempt.askAgain = runner.attempt.askAgain || result.OutputAway
+	runner.noteOutputAway(slot, result.OutputAway)
 	if result.ReasonCode == execution.ReasonCode(contract.ReasonQueryPartial) && !runner.attempt.probeUsed {
 		runner.attempt.next = execution.OperationProbe
 		runner.attempt.probeUsed = true
 	} else {
 		runner.attempt.next = execution.OperationRetry
 	}
-	runner.attempt.nextAt = at.Add(retryDelay(runner.flights.limits, runner.queryGroup, runner.attempt.failures))
+	runner.attempt.nextAt = at.Add(runner.attemptDelay(slot))
+}
+
+// asksAgain says the Slot, given up, is one a later read may answer for: an
+// attempt at it ended for such a reason, or it was due while a Slot before it
+// was held by one. That one may be completed by its query in the end, and
+// those it kept waiting are too late by then without an attempt of their own.
+func (runner *Runner) asksAgain(slot FrozenSlot) bool {
+	if runner.attempt != nil && runner.attempt.contract == slot.Contract && runner.attempt.askAgain {
+		return true
+	}
+	expired := slot.ExpiredRange != nil || slot.Recovery.Disposition == ReplayExpired
+	return expired && int64(slot.Contract.Slot.EvaluationTime) <= runner.heldUntil.Unix()
+}
+
+// noteOutputAway keeps the first Slot an attempt found the output away at.
+func (runner *Runner) noteOutputAway(slot FrozenSlot, away bool) {
+	if away && runner.outputAwaySince == (execution.FrozenExecutionContractRef{}) {
+		runner.outputAwaySince = slot.Contract
+	}
+}
+
+// attemptDelay is how long the next attempt at slot waits. With the output
+// away since a Slot before it, as long as it ever does: each attempt asks for
+// the round's data and for the missed rounds' again, and beginning over at
+// every Slot would send several times the queries, most of them of no use.
+func (runner *Runner) attemptDelay(slot FrozenSlot) time.Duration {
+	limits := runner.flights.limits
+	if since := runner.outputAwaySince; since != (execution.FrozenExecutionContractRef{}) && since != slot.Contract {
+		return limits.RetryMaxDelay
+	}
+	return retryDelay(limits, runner.queryGroup, runner.attempt.failures)
 }
 
 func retryDelay(limits RecoveryLimits, queryGroup execution.QueryGroupIdentity, failures uint32) time.Duration {
@@ -526,7 +572,10 @@ func (coordinator *FlightCoordinator) dispatchQueryPermitsLocked() {
 		canRecovery := len(coordinator.recoveryWaiters) > 0
 		canNormal := len(coordinator.normalWaiters) > 0
 		if !canRecovery && !canNormal {
-			return
+			if !coordinator.grantMissedReadLocked() {
+				return
+			}
+			continue
 		}
 		// Recovery takes every other permit only while no normal waiter is
 		// about to miss its deadline. A replay burst (a handover's takeovers)

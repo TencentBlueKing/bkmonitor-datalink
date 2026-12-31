@@ -124,7 +124,9 @@ func (store clearedGaps) ApplyGap(ctx context.Context, request execution.GapGuar
 type clearedEvents struct{ execution.EventSink }
 
 func (sink clearedEvents) WriteBatch(ctx context.Context, events []contract.TriggerEventV1) error {
-	checkWrite(ctx, "events", true, true)
+	if len(events) > 0 {
+		checkWrite(ctx, "events", true, true)
+	}
 	return sink.EventSink.WriteBatch(ctx, events)
 }
 

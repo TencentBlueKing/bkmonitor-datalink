@@ -312,6 +312,10 @@ type StrategyPlanStanding struct {
 	// StrategyPlanConfigs for what it carries and what it refuses.
 	Config   *StrategyPlanConfigs `json:"config,omitempty"`
 	ReadHold *ReadHoldFacts       `json:"read_hold,omitempty"`
+	// RealtimeOffChannel is on a realtime Plan judged on the query service at
+	// present for its channel not being read (016 B17); absent on one judged
+	// in process and on one that is not realtime.
+	RealtimeOffChannel *RealtimeOffChannel `json:"realtime_off_channel,omitempty"`
 }
 
 // StrategyStandingOf composes the answer from the lookup and the fleet's
@@ -329,6 +333,7 @@ func StrategyStandingOf(strategyID, tenant, business, replica string, facts Stra
 			entry.Existence = objectExistence(plan.QueryGroup, view.expectation)
 			entry.Replica = view.ownerOf[plan.QueryGroup]
 			entry.ReadHold = view.readHoldOf(plan.QueryGroup)
+			entry.RealtimeOffChannel = view.realtimeOffChannelOf(plan.QueryGroup)
 			walkObjectRows("", "", plan.QueryGroup, view, now, func(row Anomaly) {
 				if len(entry.Rows) < MaxPageSize {
 					entry.Rows = append(entry.Rows, row)

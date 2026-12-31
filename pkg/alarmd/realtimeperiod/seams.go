@@ -130,9 +130,9 @@ const (
 
 // RealtimeGroupRef is a realtime Query Group as the crosscheck asks of it:
 // its identity, the tenant and business of its facts, its table, its
-// input's cluster and topic, and what its query header carries besides -
-// its space, whether it reads every business of its tenant, its timezone -
-// all from the group's own facts.
+// input's cluster and topic, what its query header carries besides - its
+// space, whether it reads every business of its tenant, its timezone - and
+// the piece it is of a split group, all from the group's own facts.
 type RealtimeGroupRef struct {
 	QueryGroup     execution.QueryGroupIdentity
 	TenantID       string
@@ -143,6 +143,13 @@ type RealtimeGroupRef struct {
 	SpaceScope     string
 	GlobalBusiness bool
 	Timezone       string
+	// Shard is the piece of a split group the facts query, zero for a
+	// group not split: a read of the aggregate path for a piece of a group
+	// split by salt asks for its salts alone.
+	Shard execution.ShardRef
+	// For an aggregate read of a missed period only. Use the same
+	// identity projection as ownPoints before retaining a whole series.
+	seriesFacts *execution.QueryPlanFacts
 }
 
 // ChannelCrosscheck asks the aggregate path whether the points of a
@@ -157,6 +164,99 @@ type ChannelCrosscheck interface {
 	// again, every metric reads PeriodPartialCrosscheckFailed.
 	PeriodPartial(ctx context.Context, group RealtimeGroupRef, metrics []string, periodStart int64,
 		partitions map[int32]realtimeinput.PartitionProgress, known bool, now time.Time) (reasons map[string]string, retryAt time.Time)
+}
+
+// PeriodPartialVMReadFailed is why the Plans of a group read a period
+// PARTIAL when its realtime input fell short and the aggregate path, asked
+// for the period, did not answer whole: failed, timed out, or answered in
+// part (016 B13).
+const PeriodPartialVMReadFailed = "vm_read_failed"
+
+// VMRead is what the aggregate path held of a realtime Query Group's period
+// (016 B13): every point of the group's items in [start, start + 60) it
+// holds, under the labels its storage holds the series under (the group's
+// dataset contract says which are of its identity, as for the polled read),
+// each point once. Complete is an answer whole; one that is not holds no
+// points, and Failure says why (VMReadFailures). Reserved is what holding
+// Points took of the retained bytes the read was given to reserve them
+// against, which whoever lets go of the points gives back.
+// Switchover says the period reaches into a salt switchover of the group's
+// table, where the aggregate path holds a series under its old labels and
+// its new at once (016 section 5.7): nothing read, nothing to judge on.
+type VMRead struct {
+	Points     []realtimeinput.Point
+	Complete   bool
+	Failure    string
+	Reserved   uint64
+	Switchover bool
+}
+
+// Why a read of the aggregate path did not answer whole (016 B13 section 8):
+// counted each read, a first read short of a permit read again at start +
+// 150, every other concluding its period as VMReadFailed.
+const (
+	// VMReadFailurePermit: no query permit of the process's by the read's
+	// deadline, or its queue full: the read is not sent.
+	VMReadFailurePermit = "permit_unavailable"
+	// VMReadFailureTimeout: the read's own deadline passed before it
+	// answered whole, or the query service said it ran out of time.
+	VMReadFailureTimeout = "timeout"
+	// VMReadFailureUnavailable: the query service did not answer - the
+	// request or the body failed in transport, or an error status.
+	VMReadFailureUnavailable = "unavailable"
+	// VMReadFailureRejected: the query service refused the read as written.
+	VMReadFailureRejected = "rejected"
+	// VMReadFailurePartial: the answer said it is partial, or not whether.
+	VMReadFailurePartial = "partial"
+	// VMReadFailureStatus: the answer named a status in place of series.
+	VMReadFailureStatus = "status"
+	// VMReadFailureLimit: the answer past the query client's response
+	// limits, a series of it or the whole.
+	VMReadFailureLimit = "response_limit"
+	// VMReadFailureRetained: holding a series it read was refused by the
+	// retained share of the Slot or the pool, as a polled series is.
+	VMReadFailureRetained = "retained_refused"
+	// VMReadFailureMalformed: not an answer to the read.
+	VMReadFailureMalformed = "malformed"
+	// VMReadFailureInvalid: the read could not be asked.
+	VMReadFailureInvalid = "invalid_request"
+)
+
+// VMReadFailures is the closed set of why a read of the aggregate path did
+// not answer whole.
+func VMReadFailures() []string {
+	return []string{VMReadFailurePermit, VMReadFailureTimeout, VMReadFailureUnavailable, VMReadFailureRejected,
+		VMReadFailurePartial, VMReadFailureStatus, VMReadFailureLimit, VMReadFailureRetained, VMReadFailureMalformed,
+		VMReadFailureInvalid}
+}
+
+// PeriodPartialSaltSwitchover is why the Plans of a group read a period
+// PARTIAL when its realtime input fell short and the period reaches into a
+// salt switchover of its table: the aggregate path is not read for it (016
+// B13 section 7).
+const PeriodPartialSaltSwitchover = "salt_switchover"
+
+// PeriodVMReader reads a period of a realtime Query Group from the
+// aggregate path (016 B13): asked of a period whose realtime input has
+// fewer series than the group's baseline, whose channel is not healthy, or
+// the first a worker closes after taking the group over. items are the
+// period's Plans' own, each once. ctx bears the read's own deadline. What
+// it keeps of the answer it reserves through reserver as it keeps it, a
+// series at a time, refused as a Slot's series are; nil reserves nothing.
+// A read that did not answer whole is the error, its VMRead naming why
+// and holding nothing reserved.
+type PeriodVMReader interface {
+	ReadPeriod(ctx context.Context, group RealtimeGroupRef, items []contract.RealtimeItemV2, periodStart int64,
+		reserver execution.RetainedBytesReserver) (VMRead, error)
+}
+
+// ChannelHealth is whether a realtime group's channel is healthy as a
+// period closes (016 B4 section 3, without asking the aggregate path):
+// the trigger that makes it not healthy - phase_not_ok or topic_silent -
+// or "" when it is.
+type ChannelHealth interface {
+	Unhealthy(ctx context.Context, group RealtimeGroupRef, partitions map[int32]realtimeinput.PartitionProgress, known bool,
+		now time.Time) string
 }
 
 // ChannelStates is what the channel records say of a realtime item as a

@@ -232,17 +232,17 @@ func TestACorruptOrLatePredecessorFreezesTheBoundAtOnce(t *testing.T) {
 }
 
 // A predecessor forgotten while the successor waits - released by this
-// Worker, its state dropped - is not one that failed to read: the successor
-// waits on, reads it again on its next round, and counts neither a second
-// wait nor an unreadable record. Never read again, the wait still ends, on the
-// bound for what the predecessor last read.
+// Worker, its state dropped - is not one that failed to read: the successor's
+// next round reads it again before its seed (readUnreadPredecessors), waits on
+// for what it reads, and counts neither a second wait nor an unreadable record.
+// Still open to the wait's end, it ends on the bound for what it read.
 func TestAForgottenPredecessorIsReadAgainNotTakenForUnreadable(t *testing.T) {
 	fixture := newWaitFixture(t, 10*time.Minute)
 	fixture.at(1231)
 	fixture.awaiting(PredecessorRecordOpen, 1_795_000)
 	fixture.c.Forget("old")
 	fixture.at(1236)
-	fixture.awaiting(AwaitingUnread, 1_795_000)
+	fixture.awaiting(PredecessorRecordOpen, 1_795_000)
 	fixture.counts(map[string]uint64{TransitionWaitWaiting: 1}, map[string]uint64{})
 
 	// Its owner, here again, closes it; the next round reads it.

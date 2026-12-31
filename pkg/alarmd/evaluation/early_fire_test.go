@@ -12,6 +12,7 @@ package evaluation
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -141,6 +142,57 @@ func TestAPointWhoseTriggerHoldsHoweverTheOpenPeriodClosesFiresEarly(t *testing.
 		if len(closing) != 1 || len(early) != 1 || early[0] != closing[0] {
 			t.Errorf("the open period closed %s: early events %v, the closing Slot's %v", closed, early, closing)
 		}
+	}
+}
+
+// An event written early counts the anomalies known by then and begins at the first of them: it is the event of the
+// open period closing without crossing, whole - its content, its count, when it began. However the period does close,
+// the event its Slot writes counts no fewer and begins no later, so nothing the early one said is taken back.
+func TestAnEventWrittenEarlyCountsTheAnomaliesKnownByThen(t *testing.T) {
+	plan := compiledWindow(t, 3, 2)
+	for name, test := range map[string]struct {
+		known, open int64
+	}{"the open period last": {earlyEarlier, earlyBefore}, "the open period first": {earlyBefore, earlyEarlier}} {
+		t.Run(name, func(t *testing.T) {
+			event := func(judged execution.PlanEvaluationResult) (contract.TriggerEventV1, contract.TriggerWindowEvidenceV1) {
+				t.Helper()
+				for _, state := range judged.StateResults {
+					for _, event := range state.Events {
+						if event.EventKind == contract.TriggerEventAbnormal && len(event.LevelResults) == 1 {
+							return event, event.LevelResults[0].DecisionWindow.Trigger
+						}
+					}
+				}
+				t.Fatal("no ABNORMAL event")
+				return contract.TriggerEventV1{}, contract.TriggerWindowEvidenceV1{}
+			}
+			known := committed(plan, "a", test.known, execution.LevelFactAnomalous)
+			judged := judgeEarly(t, earlyRequest(t, plan, "60", []execution.StateHistoryPoint{known}), test.open)
+			if judged.Result != EarlyAbnormal {
+				t.Fatalf("judged %q, want %q", judged.Result, EarlyAbnormal)
+			}
+			early, said := event(judged.Plan)
+			if said.ObservedAnomalies != 2 || said.AnomalyBeginTime != test.known {
+				t.Errorf("early: %d anomalies since %d, want the two known, since %d", said.ObservedAnomalies, said.AnomalyBeginTime, test.known)
+			}
+			for _, closed := range []execution.LevelFactResult{execution.LevelFactAnomalous, execution.LevelFactNormal, execution.LevelFactUnavailable} {
+				history := []execution.StateHistoryPoint{known, committed(plan, "d", test.open, closed)}
+				slices.SortFunc(history, func(left, right execution.StateHistoryPoint) int { return int(left.SourceTime - right.SourceTime) })
+				req := earlyRequest(t, plan, "60", history)
+				result, err := newEvaluator(t).Evaluate(context.Background(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				closing, window := event(result.Plans[0])
+				if window.ObservedAnomalies < said.ObservedAnomalies || window.AnomalyBeginTime > said.AnomalyBeginTime {
+					t.Errorf("the open period closed %s: %d anomalies since %d, the early event said %d since %d", closed,
+						window.ObservedAnomalies, window.AnomalyBeginTime, said.ObservedAnomalies, said.AnomalyBeginTime)
+				}
+				if closed == execution.LevelFactNormal && !reflect.DeepEqual(early, closing) {
+					t.Errorf("the open period closed without crossing: the early event\n%+v\nis not the closing one\n%+v", early, closing)
+				}
+			}
+		})
 	}
 }
 

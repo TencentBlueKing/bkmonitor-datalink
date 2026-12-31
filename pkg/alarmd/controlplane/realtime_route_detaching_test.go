@@ -40,7 +40,7 @@ func TestARealtimeItemOfATableBeingDetachedIsPolledAsItsChannelAbsent(t *testing
 		{"its items cleared, past the time they would be missing", detaching(), missing},
 		{"its items still named", detaching(strategy.ref()), realtimeNow},
 	} {
-		catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: cell.channels}, cell.now, strategy)
+		catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: cell.channels}), cell.now, strategy)
 		if notes := realtimeNotes(catalog); len(notes) != 1 || notes[controlplane.ReasonRealtimeChannelAbsent] != 1 {
 			t.Errorf("%s: notes %v, want one %s", cell.name, notes, controlplane.ReasonRealtimeChannelAbsent)
 		}

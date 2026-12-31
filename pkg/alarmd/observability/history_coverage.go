@@ -112,6 +112,10 @@ type HistoryCoverageFacts struct {
 	// arrive is never evaluated and never reaches a window at all.
 	Unusable       uint32 `json:"unusable,omitempty"`
 	UnusableReason string `json:"unusable_reason,omitempty"`
+	// UnreadInputs is how many of Unusable had an input of the round that was
+	// not read, and UnreadReasons every reason they were not, strongest first.
+	UnreadInputs  uint32   `json:"unread_inputs,omitempty"`
+	UnreadReasons []string `json:"unread_reasons,omitempty"`
 	// Windows names the worst of the short windows -- which series and Level,
 	// how full, which positions are empty -- worst first, at most
 	// MaxHistoryWindows of them. The counts above are the fold over every
@@ -210,6 +214,7 @@ const (
 	CoverageRejectShortFreshOverFresh    CoverageRejectionRule = "SHORT_FRESH_OVER_FRESH"
 	CoverageRejectUnusableOverLevels     CoverageRejectionRule = "UNUSABLE_OVER_LEVELS"
 	CoverageRejectUnusableReasonUnpaired CoverageRejectionRule = "UNUSABLE_REASON_UNPAIRED"
+	CoverageRejectUnreadInputsMismatch   CoverageRejectionRule = "UNREAD_INPUTS_MISMATCH"
 	CoverageRejectEmptyWithValidPoints   CoverageRejectionRule = "EMPTY_WITH_VALID_POINTS"
 	CoverageRejectWindowsOverShort       CoverageRejectionRule = "WINDOWS_OVER_SHORT"
 	CoverageRejectWindowsOverBound       CoverageRejectionRule = "WINDOWS_OVER_BOUND"
@@ -225,7 +230,7 @@ const (
 var CoverageRejectionRules = []CoverageRejectionRule{
 	CoverageRejectLevelsZero, CoverageRejectShortOverLevels, CoverageRejectEmptyOverShort, CoverageRejectGuardedOverLevels,
 	CoverageRejectFreshOverLevels, CoverageRejectShortFreshOverShort, CoverageRejectShortFreshOverFresh, CoverageRejectUnusableOverLevels,
-	CoverageRejectUnusableReasonUnpaired, CoverageRejectEmptyWithValidPoints, CoverageRejectWindowsOverShort, CoverageRejectWindowsOverBound,
+	CoverageRejectUnusableReasonUnpaired, CoverageRejectUnreadInputsMismatch, CoverageRejectEmptyWithValidPoints, CoverageRejectWindowsOverShort, CoverageRejectWindowsOverBound,
 	CoverageRejectWindowUnnamed, CoverageRejectWindowRequiredZero, CoverageRejectWindowNotShort, CoverageRejectWindowHoleArithmetic,
 	CoverageRejectWindowHoleListOverrun, CoverageRejectWindowGuardReasonFree,
 }
@@ -259,7 +264,7 @@ func (f HistoryCoverageFacts) reportsNothing() bool {
 		f.WorstValid == 0 && f.WorstRequired == 0 &&
 		f.Guarded == 0 && f.Fresh == 0 && f.ShortFresh == 0 &&
 		f.Abnormal == 0 && f.AbnormalOnIncomplete == 0 &&
-		f.Unusable == 0 && f.UnusableReason == "" &&
+		f.Unusable == 0 && f.UnusableReason == "" && f.UnreadInputs == 0 && len(f.UnreadReasons) == 0 &&
 		len(f.Windows) == 0 && f.End == 0 && f.WindowStart == 0 &&
 		len(f.MissingMinutes) == 0 && !f.MissingMinutesTruncated && f.ShortUnusable == 0 &&
 		f.Resumed == 0 && f.Constrained == 0 && f.Superseded == 0
@@ -276,7 +281,7 @@ func (f HistoryCoverageFacts) summarisedNothing() bool {
 		f.WorstValid == 0 && f.WorstRequired == 0 &&
 		f.Guarded == 0 && f.Fresh == 0 && f.ShortFresh == 0 &&
 		f.Abnormal == 0 && f.AbnormalOnIncomplete == 0 &&
-		f.Unusable == 0 && f.UnusableReason == "" &&
+		f.Unusable == 0 && f.UnusableReason == "" && f.UnreadInputs == 0 && len(f.UnreadReasons) == 0 &&
 		len(f.Windows) == 0 && f.End == 0 && f.WindowStart == 0 &&
 		len(f.MissingMinutes) == 0 && !f.MissingMinutesTruncated && f.ShortUnusable == 0
 }
@@ -350,6 +355,9 @@ func normalizeHistoryCoverageFacts(facts *HistoryCoverageFacts) (*HistoryCoverag
 	// not come from the evaluator: it records the first reason as it counts.
 	if (copied.Unusable == 0) != (copied.UnusableReason == "") {
 		return rejectCoverage(CoverageRejectUnusableReasonUnpaired)
+	}
+	if copied.UnreadInputs > copied.Unusable || (copied.UnreadInputs == 0) != (len(copied.UnreadReasons) == 0) {
+		return rejectCoverage(CoverageRejectUnreadInputsMismatch)
 	}
 	if copied.Short == 0 {
 		copied.WorstValid, copied.WorstRequired, copied.Empty = 0, 0, 0

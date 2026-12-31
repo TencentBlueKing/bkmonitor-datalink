@@ -12,6 +12,8 @@ package platformsettings
 import (
 	"reflect"
 	"testing"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 )
 
 // The keys are the protocol's formulas verbatim: prefix as given, the
@@ -85,10 +87,11 @@ func TestResolveAppliesTheProtocolFallbackRule(t *testing.T) {
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			got := Resolve(defaults, arm.platform, arm.deployment)
-			// No arm of this table states a horizon, so each resolves the
-			// contract's default; the horizon's own rule is tested apart.
+			// No arm of this table states a horizon or a language, so each
+			// resolves the defaults; their own rules are tested apart.
 			want := arm.want
 			want.NoDataTrackingHorizonSeconds, want.NoDataTrackingHorizonSource = DefaultNoDataTrackingHorizonSeconds, HorizonSourceDefault
+			want.DefaultLanguage = i18n.Chinese
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("Resolve() = %+v, want %+v", got, want)
 			}

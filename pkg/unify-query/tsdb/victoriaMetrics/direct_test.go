@@ -21,11 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/consul/api"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/consul"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/curl"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/mock"
@@ -325,4 +327,43 @@ func TestVMDirectCoverageByHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVMDirectConsulReload(t *testing.T) {
+	mock.Init()
+	ctx := metadata.InitHashID(context.Background())
+	reload := func(configs ...string) {
+		t.Helper()
+		var pairs api.KVPairs
+		for i, config := range configs {
+			pairs = append(pairs, &api.KVPair{Key: fmt.Sprintf("%s/%d", consul.GetStoragePath(), i), Value: []byte(config)})
+		}
+		rows, err := consul.FormatStorageInfo(pairs)
+		require.NoError(t, err)
+		stores := map[string]any{}
+		for id, row := range rows {
+			stores[id] = row
+		}
+		require.NoError(t, tsdb.ReloadTsDBStorage(ctx, stores, &tsdb.Options{}))
+	}
+	t.Cleanup(func() { reload() })
+	const first = `{"type":"victoria_metrics","address":"http://write.invalid:8480","username":"reader","password":"example","vm_query":{"bk_tenant_id":"a","storage_name":"shared","select_host":"read.invalid","select_port":8481,"coverage_by_host":{"read.invalid":["shared"]}}}`
+	const second = `{"type":"victoria_metrics","vm_query":{"bk_tenant_id":"b","storage_name":"shared","select_host":"other.invalid","coverage_by_host":false}}`
+	d := vmDSL{Cluster: "shared"}
+	reload(first, second)
+	a := d.storage("a", nil)
+	require.NotNil(t, a)
+	require.Equal(t, "reader", a.Username)
+	require.Equal(t, "example", a.Password)
+	require.Equal(t, 8481, a.VMQuery.SelectPort)
+	require.Equal(t, []string{"shared"}, a.VMQuery.CoverageByHost["read.invalid"])
+	require.Equal(t, "other.invalid", d.storage("b", nil).VMQuery.SelectHost)
+	require.Nil(t, d.storage("b", nil).VMQuery.CoverageByHost)
+	old := tsdb.StorageMapHash()
+	reload(strings.ReplaceAll(first, "read.invalid", "new.invalid"), second)
+	require.NotEqual(t, old, tsdb.StorageMapHash())
+	require.Equal(t, "new.invalid", d.storage("a", nil).VMQuery.SelectHost)
+	reload(`{"type":"victoria_metrics","address":"http://write.invalid:8480","username":"","password":""}`)
+	require.Nil(t, d.storage("a", nil))
+	require.Nil(t, d.storage("b", nil))
 }

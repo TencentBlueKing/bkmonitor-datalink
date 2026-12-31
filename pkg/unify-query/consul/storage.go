@@ -18,19 +18,15 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/internal/json"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/redis"
 )
 
 var storagePath = "storage"
 
-// Storage
-type Storage struct {
-	Address  string `json:"address"`
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Type     string `json:"type"`
-}
+// Storage 与 Redis 共用查询配置格式，保留独立类型以区分配置来源。
+type Storage redis.Storage
 
-// FormatESStorageInfo :
+// FormatStorageInfo 解析 Consul 存储配置。
 func FormatStorageInfo(kvPairs api.KVPairs) (map[string]*Storage, error) {
 	result := make(map[string]*Storage)
 	for _, kvPair := range kvPairs {

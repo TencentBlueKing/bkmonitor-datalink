@@ -34,7 +34,7 @@ import (
 // watched by this process until they end or it stops: stopping hands them
 // back for another process to take over.
 func channelSREOperations(cfg config.Config, binding ChannelBinding, client redis.UniversalClient) ([]obchannel.Operation, func(), error) {
-	secrets := sreDeploymentSecrets(cfg)
+	secrets := cfg.Secrets()
 	podReason := ""
 	pods, err := pod.NewInCluster(pod.Options{ModuleLabel: cfg.SRE.ModuleLabel, LiteralSecrets: secrets, MaxOutputBytes: int64(obchannel.MaxResponseBytes()),
 		FingerprintKeySource: func() []byte { return sreFingerprintKey(client, sreKeyPrefix(cfg, binding)+"fingerprint-key") }})
@@ -95,7 +95,8 @@ func channelFeedEvents(cfg config.Config, feeds *feed.Provider) *feed.EventSourc
 	if feeds == nil || len(cfg.Kafka.Brokers) == 0 {
 		return nil
 	}
-	return &feed.EventSource{Brokers: append([]string(nil), cfg.Kafka.Brokers...), Topic: cfg.Kafka.TriggerEvent.Topic, ClientID: "alarmd-feed-events"}
+	return &feed.EventSource{Brokers: append([]string(nil), cfg.Kafka.Brokers...), Topic: cfg.Kafka.TriggerEvent.Topic,
+		ClientID: "alarmd-feed-events", Security: cfg.Kafka.Security()}
 }
 
 // sreFingerprintKey is the deployment's fingerprint key: made once, by the
@@ -236,28 +237,6 @@ func sreRolloutSink(logger *observability.Logger, recorder *metric.Recorder) fun
 		}
 		logger.Warn("sre_rollout", record.State, 0, duration, attrs...)
 	}
-}
-
-func sreDeploymentSecrets(cfg config.Config) []string {
-	values := []string{cfg.CLI.AdminKey, cfg.PhaseTwo.Linkd.ControlPlane.JWTSecret, cfg.Redis.Password, cfg.Redis.SentinelPassword}
-	for _, connection := range []config.RedisConnectionConfig{cfg.RuntimeStoreRedis(), cfg.StrategySourceRedis(), cfg.CMDBCacheRedis(), cfg.Kafka.LegacyAdapter.ServiceRedis} {
-		values = append(values, connection.Password, connection.SentinelPassword)
-	}
-	if connection, ok := cfg.TargetGroupRedis(); ok {
-		values = append(values, connection.Password, connection.SentinelPassword)
-	}
-	if connection, ok := cfg.DynamicConfigRedis(); ok {
-		values = append(values, connection.Password, connection.SentinelPassword)
-	}
-	// The pod cache's connection keeps its own credentials; only its
-	// timeouts are taken from the runtime Redis.
-	if cache := cfg.Kafka.LegacyAdapter.PodCache; cache != nil {
-		values = append(values, cache.Connection.Password, cache.Connection.SentinelPassword)
-	}
-	if cluster := cfg.SRE.Feed.Kafka; cluster != nil {
-		values = append(values, cluster.Password)
-	}
-	return values
 }
 
 // channelNodes controls disposable runners through shared execution records.

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
 )
 
@@ -41,7 +42,7 @@ func TestARealtimeClusterTakesItsCredentialsFromFiles(t *testing.T) {
 	input := cfg.PhaseTwo.RealtimeInput
 	cluster := input.Clusters["kafka-inner-system"]
 	if cluster == nil || cluster.Username != "reader" || cluster.Password != "test-password-1" || cluster.UsernameFile != "" ||
-		cluster.PasswordFile != "" || cluster.SASL != RealtimeSASLSCRAMSHA512 || len(cluster.Brokers) != 2 {
+		cluster.PasswordFile != "" || cluster.SASL != enginekafka.SASLSCRAMSHA512 || len(cluster.Brokers) != 2 {
 		t.Fatal("the cluster's credentials were not read from their files with the references cleared")
 	}
 	if !input.Configured() || strings.Join(input.Names(), ",") != "kafka-inner-plain,kafka-inner-system" {
@@ -57,7 +58,7 @@ func TestARealtimeClusterTakesItsCredentialsFromFiles(t *testing.T) {
 }
 
 // A realtime cluster stated in a shape the Worker cannot reach it by refuses the load, naming the field: a mechanism
-// not stated or not one of the three, no broker or one not host:port, a broker twice, SCRAM without both credentials,
+// not stated or not one alarmd has, no broker or one not host:port, a broker twice, SCRAM without both credentials,
 // none with one, a name that is no KafkaChannel's. Credentials written inline are refused whatever the roles: they
 // are given by file only.
 func TestARealtimeClusterInAShapeTheWorkerCannotReachIsRefusedByField(t *testing.T) {
@@ -71,7 +72,9 @@ func TestARealtimeClusterInAShapeTheWorkerCannotReachIsRefusedByField(t *testing
 		names string
 	}{
 		{"no mechanism", roles.Set{roles.Worker}, realtimeCluster("inner", "brokers: [192.0.2.20:9092]"), field + ".sasl"},
-		{"another mechanism", roles.Set{roles.Worker}, realtimeCluster("inner", "brokers: [192.0.2.20:9092]", "sasl: plain"), field + ".sasl"},
+		{"another mechanism", roles.Set{roles.Worker}, realtimeCluster("inner", "brokers: [192.0.2.20:9092]", "sasl: gssapi"), field + ".sasl"},
+		{"a CA without tls", roles.Set{roles.Worker},
+			realtimeCluster("inner", "brokers: [192.0.2.20:9092]", "sasl: none", "tls: {ca_file: /etc/alarmd/secrets/kafka-ca}"), field + ".tls"},
 		{"no broker", roles.Set{roles.Worker}, realtimeCluster("inner", "sasl: none"), field + ".brokers"},
 		{"a broker not host:port", roles.Set{roles.Worker}, realtimeCluster("inner", "brokers: [kafka]", "sasl: none"), field + ".brokers"},
 		{"a broker's port past the last", roles.Set{roles.Worker},
@@ -140,8 +143,8 @@ func TestOnlyTheWorkerReadsTheRealtimeClustersCredentials(t *testing.T) {
 // (<prefix>.realtime_channels): one that does not would read the records of no prefix, and is refused naming it. A
 // Worker reading none needs no prefix.
 func TestAWorkerReadingRealtimeInputNamesTheStrategyCache(t *testing.T) {
-	input := RealtimeInputConfig{Clusters: map[string]*RealtimeClusterConfig{"inner": {Brokers: []string{"192.0.2.20:9092"},
-		SASL: RealtimeSASLNone}}}
+	input := RealtimeInputConfig{Clusters: map[string]*KafkaClusterConfig{"inner": {Brokers: []string{"192.0.2.20:9092"},
+		SASL: enginekafka.SASLNone}}}
 	if err := input.validate(true, ""); err == nil || !strings.Contains(err.Error(), "phase_two.control.strategy_cache_prefix") {
 		t.Fatalf("validate = %v, want refused naming phase_two.control.strategy_cache_prefix", err)
 	}

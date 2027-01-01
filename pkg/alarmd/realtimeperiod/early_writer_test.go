@@ -73,13 +73,30 @@ type earlyJudge struct {
 	verdict realtimeperiod.EarlyVerdict
 	err     error
 	asked   []realtimeperiod.EarlyRequest
+	// batches is how many points it was asked at a time; answer, when set,
+	// answers each point in verdict's place, and judging runs as a batch was
+	// judged.
+	batches []int
+	answer  func(realtimeperiod.EarlyRequest) realtimeperiod.EarlyJudged
+	judging func()
 }
 
-func (judge *earlyJudge) JudgeEarly(_ context.Context, request realtimeperiod.EarlyRequest) (realtimeperiod.EarlyVerdict, error) {
+func (judge *earlyJudge) JudgeEarly(_ context.Context, requests []realtimeperiod.EarlyRequest) []realtimeperiod.EarlyJudged {
 	judge.mu.Lock()
 	defer judge.mu.Unlock()
-	judge.asked = append(judge.asked, request)
-	return judge.verdict, judge.err
+	judge.asked = append(judge.asked, requests...)
+	judge.batches = append(judge.batches, len(requests))
+	answers := make([]realtimeperiod.EarlyJudged, len(requests))
+	for index, request := range requests {
+		answers[index] = realtimeperiod.EarlyJudged{Verdict: judge.verdict, Err: judge.err}
+		if judge.answer != nil {
+			answers[index] = judge.answer(request)
+		}
+	}
+	if judge.judging != nil {
+		judge.judging()
+	}
+	return answers
 }
 
 func (judge *earlyJudge) requests() []realtimeperiod.EarlyRequest {
@@ -121,7 +138,8 @@ func (sink *earlySink) batches() int {
 // error: by its reason.
 type leaseExpiring struct{}
 
-func (leaseExpiring) Error() string                { return "the lease would not outlast the batch" }
+func (leaseExpiring) Error() string { return "the lease would not outlast the batch" }
+
 func (leaseExpiring) OutputDeferralReason() string { return string(contract.ReasonOutputLeaseExpiring) }
 
 // abnormalVerdict is a verdict to write eventID's ABNORMAL event.
@@ -455,5 +473,71 @@ func TestAStoppedEarlyWriterJudgesNoneOfThePointsStillQueued(t *testing.T) {
 	writer.Run(ctx)
 	if len(judge.requests()) != 0 || len(heard) != 0 || len(buckets.Early()) != 1 {
 		t.Fatalf("judged %d, heard %v, %d queued: want the point left queued", len(judge.requests()), heard, len(buckets.Early()))
+	}
+}
+
+// The stock fixture checks two levels. Inject one confirmed crossing
+// and let the real bucket and writer handle the lease and notification.
+type earlySingleLevel struct{}
+
+func (earlySingleLevel) Crossed(context.Context, float64) ([]bool, error) { return []bool{true}, nil }
+
+type earlyWindowCounter struct{ calls int }
+
+func (s *earlyWindowCounter) SelectAlerts(_ context.Context, _ execution.AlertWindow, offers []execution.AlertChoice, seal bool) ([]string, bool, error) {
+	s.calls++
+	ids := make([]string, len(offers))
+	for i, o := range offers {
+		ids[i] = o.HighID
+	}
+	return ids, false, nil
+}
+
+func TestEarlyAlertWindowLosesLeaseDuringJudgment(t *testing.T) {
+	for _, expired := range []bool{true, false} {
+		t.Run(fmt.Sprint(expired), func(t *testing.T) {
+			plan := heldPlan(t, "7", "cpu_usage")
+			plan.Facts = pieceFacts(t, execution.SeriesHashShard(0, 2))
+			plan.Levels, plan.Judge = 1, earlySingleLevel{}
+			buckets := realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{EarlyQueue: 16})
+			if err := buckets.Hold(group, []realtimeperiod.HeldPlan{plan}, 1<<20, time.Unix(periodStart, 0)); err != nil {
+				t.Fatal(err)
+			}
+			now := earlyNow
+			lease := &earlyLeases{authority: earlyLease{deadline: earlyNow.Add(time.Second)}, held: true}
+			sink := &earlySink{leases: lease}
+			store := &earlyWindowCounter{}
+			judge := &earlyJudge{verdict: abnormalVerdict("high")}
+			judge.verdict.Event.DedupeMD5 = "alert"
+			judge.verdict.Event.WireFormat = contract.WireFormatStandardRawEvent
+			judge.judging = func() {
+				if expired {
+					now = now.Add(2 * time.Second)
+				}
+			}
+			results := make(chan string, 1)
+			writer, err := realtimeperiod.NewEarlyWriter(buckets, realtimeperiod.EarlyWriterConfig{Leases: lease, Judge: judge, Sink: sink, AlertWindows: store, Now: func() time.Time { return now }, Observe: func(result string) { results <- result }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); writer.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			add(t, buckets, planOf("7"), at("a", 95, periodStart, 10))
+			select {
+			case got := <-results:
+				t.Logf("expired=%t result=%s store=%d writes=%d", expired, got, store.calls, sink.batches())
+				if expired {
+					if got != observability.RealtimeEarlyRefusedNoLease || store.calls != 0 || sink.batches() != 0 {
+						t.Fatal("lost lease reserved or wrote")
+					}
+				} else if got != observability.RealtimeEarlyFired || store.calls != 2 || sink.batches() != 1 {
+					t.Fatal("valid lease did not choose and acknowledge")
+				}
+			case <-testwait.Expired(t):
+				t.Fatal("no judgment")
+			}
+		})
 	}
 }

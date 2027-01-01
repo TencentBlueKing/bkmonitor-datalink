@@ -42,7 +42,7 @@ const (
 	// the six the strategy page offers (contract.RealtimeConditionMethods).
 	ReasonRealtimeConditionUnsupported = "REALTIME_CONDITION_UNSUPPORTED"
 	// ReasonRealtimeConditionInvalid: a regular-expression condition whose
-	// values do not compile as the whole-string match it is judged by.
+	// values do not compile as the match it is judged by.
 	ReasonRealtimeConditionInvalid = "REALTIME_CONDITION_INVALID"
 	// ReasonRealtimeShapeUnsupported: functions, an expression over the query,
 	// more than one query config, or aggregation dimensions.
@@ -88,8 +88,9 @@ const (
 func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
-		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported, ReasonRealtimeRuleRefused,
-		ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing}
+		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported,
+		ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing, ReasonRealtimeSpaceRouteUnread, ReasonRealtimeSpaceTableAbsent,
+		ReasonRealtimeSpaceFilterUnsupported, ReasonRealtimeSpaceTablesUndecided}
 }
 
 // RealtimeChannelMissingAfter is how long after its strategy's update an item
@@ -104,12 +105,14 @@ const realtimeStaticThreshold = "Threshold"
 
 // RealtimeInputAdmission is whether a round's realtime items may be read in
 // process: every ready worker declares the realtime input (016 section 7).
-// The zero value admits none.
+// The zero value is no worker known: each item is read the way it was last
+// published, polled where it was not.
 type RealtimeInputAdmission struct {
 	// Admitted is RealtimeInputAdmitted: the capability gate open.
 	Admitted bool
-	// Known is whether the workers were read; Unaware are the ready workers
-	// that do not declare the input, named on the held note.
+	// Known is whether a ready worker was there to ask, false when none is
+	// ready or the registry was not read; Unaware are the ready workers that
+	// do not declare the input, named on the held note.
 	Known   bool
 	Unaware []string
 	// BasereportAdmitted is the host basic gate open: every ready worker declares the host basic source too
@@ -179,6 +182,10 @@ func (admission RealtimeInputAdmission) metricFieldsKey() string {
 type RealtimeInput struct {
 	Admission RealtimeInputAdmission
 	Channels  map[RealtimeChannelKey]RealtimeChannel
+	// ChannelsUnread is that no read of the channel records has been taken
+	// yet, which says nothing of what they hold: each item stays as it was
+	// last published, read in process from the topic it was (decided).
+	ChannelsUnread bool
 	// SeriesPlans are the realtime Query Groups' readings as each one's
 	// current owner reported them, by the identity the group has now - a
 	// piece's its own; a group with none is not in it (016 B9 section 11,
@@ -192,16 +199,37 @@ type RealtimeInput struct {
 	// switchovers and readings are judged at, one for the key and the Catalog alike.
 	Salt RealtimeSaltInput
 	Now  time.Time
+	// SpaceRoutes is the round's read of the space route, for the spaces the last build's REAL_TIME items of a
+	// strategy scoped to a space named (SourceReconciler.RealtimeSpaces): the filter each such item reads under
+	// (016 B15).
+	SpaceRoutes RealtimeSpaceRoutes
 
 	// pieces is the round's decision, made before its key (decided).
 	pieces realtimePieces
+	// publishedScopes is the filter each item read in process was last published with (decided): what it keeps
+	// reading under while the route is not read for it.
+	publishedScopes map[contract.RealtimeItemKey][][]contract.RealtimeConditionV2
 }
 
 // readsInProcess is whether the input may read an item in process at all:
-// admitted, with a channel record. Otherwise every item is polled, and no
-// group is split.
+// admitted, or no worker known to say otherwise, with a channel record, or
+// with none read yet.
+// Otherwise every item is polled, and no group is split.
 func (input RealtimeInput) readsInProcess() bool {
-	return input.Admission.Admitted && len(input.Channels) > 0
+	return (input.Admission.Admitted || !input.Admission.Known) && (len(input.Channels) > 0 || input.ChannelsUnread)
+}
+
+// admits is whether the item of key may be read in process as far as the
+// workers go. With none to ask it stays as it was last published: the workers
+// it was read in process for could, and one that cannot has it polled once it
+// is ready; one published polled - held, its topic failing to decode, its
+// field no metric - waits for a worker to say otherwise.
+func (input RealtimeInput) admits(key contract.RealtimeItemKey) bool {
+	if input.Admission.Admitted || input.Admission.Known {
+		return input.Admission.Admitted
+	}
+	_, inProcess := input.publishedScopes[key]
+	return inProcess
 }
 
 // decided is the input with the pieces the round splits the groups of
@@ -213,7 +241,43 @@ func (input RealtimeInput) decided(lastGood *PublishedSnapshot) (RealtimeInput, 
 		return RealtimeInput{}, err
 	}
 	input.pieces = pieces
+	input.publishedScopes = publishedRealtimeScopes(lastGood)
+	if input.ChannelsUnread {
+		input.Channels = publishedRealtimeChannels(lastGood)
+	}
 	return input, nil
+}
+
+// publishedRealtimeChannels is the channel records as far as lastGood, the last publication, tells them: each table it
+// has an item read in process of, with the topic the item was read from and the items read. An item of another table,
+// or one of these published polled, has none.
+func publishedRealtimeChannels(lastGood *PublishedSnapshot) map[RealtimeChannelKey]RealtimeChannel {
+	channels := map[RealtimeChannelKey]RealtimeChannel{}
+	if lastGood == nil {
+		return channels
+	}
+	for _, group := range lastGood.QueryGroups {
+		facts := group.QueryPlan.Realtime
+		if facts == nil {
+			continue
+		}
+		key := RealtimeChannelKey{Tenant: group.QueryPlan.TenantID, ResultTable: facts.ResultTableID}
+		channel, found := channels[key]
+		if !found {
+			channel = RealtimeChannel{Key: key, Topic: facts.Topic, KafkaCluster: facts.Cluster, SourceKind: facts.SourceKind,
+				Phase: RealtimeChannelPhaseOK}
+		}
+		for _, plan := range group.Plans {
+			if item := plan.Plan.Realtime; item != nil {
+				covered := RealtimeItemRef{StrategyID: item.Item.StrategyID, ItemID: item.Item.ItemID, QueryMD5: item.Item.QueryMD5}
+				if !slices.Contains(channel.AppliedItems, covered) {
+					channel.AppliedItems = append(channel.AppliedItems, covered)
+				}
+			}
+		}
+		channels[key] = channel
+	}
+	return channels
 }
 
 // realtimeCandidate is what a REAL_TIME item's document compiles to beside
@@ -275,6 +339,10 @@ func realtimeTable(config legacyQueryConfig) string {
 // realtimeTableUnnamed is the detail of a REAL_TIME item whose query names
 // neither a result table nor a data label: no channel is keyed by nothing.
 const realtimeTableUnnamed = "the query names no result table or data label"
+
+// realtimeChannelsUnreadDetail is the detail of a REAL_TIME item polled for
+// no read of the channel records taken yet, and never read in process.
+const realtimeChannelsUnreadDetail = "the channel records are not read yet"
 
 // compileRealtimeCandidate is the realtime candidate of item, nil when the
 // item is not a REAL_TIME one. polled is the item's Plan as polled;
@@ -414,6 +482,9 @@ type realtimeRoute struct {
 	reason    string
 	detail    string
 	missingAt time.Time
+	// scopeNarrowed is a filter this round introduces or narrows on a Plan whose no-data groups it cannot decide
+	// (realtimeScopeNarrowedNote), empty otherwise: the table it is on.
+	scopeNarrowed string
 }
 
 // route decides candidate's item for this round. polledFacts are its polled
@@ -424,6 +495,9 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: realtimeTableUnnamed}, nil
 	}
 	channel, recorded := input.Channels[RealtimeChannelKey{Tenant: identity.TenantID, ResultTable: candidate.resultTable}]
+	if _, inProcess := input.publishedScopes[candidate.key]; input.ChannelsUnread && !inProcess {
+		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: realtimeChannelsUnreadDetail}, nil
+	}
 	switch {
 	case !recorded:
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: candidate.resultTable}, nil
@@ -431,9 +505,9 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: candidate.resultTable + " detaching"}, nil
 	case candidate.reason != "":
 		return realtimeRoute{reason: candidate.reason, detail: candidate.detail}, nil
-	case !input.Admission.Admitted:
+	case !input.admits(candidate.key):
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeHeldDetail(input.Admission)}, nil
-	case channel.SourceKind == contract.RealtimeSourceBasereport && !input.Admission.BasereportAdmitted:
+	case channel.SourceKind == contract.RealtimeSourceBasereport && input.Admission.Known && !input.Admission.BasereportAdmitted:
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeBasereportHeldDetail(input.Admission)}, nil
 	}
 	if hold, failing := input.Admission.DecodeFailing[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]; failing &&
@@ -467,9 +541,25 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 	if err != nil {
 		return realtimeRoute{}, err
 	}
+	// The space's filter on the table, as the unified query puts it on the polled read (016 B15): one this round
+	// cannot have is a polled read.
+	space := RealtimeSpaceKey{Tenant: polledFacts.TenantID, Space: polledFacts.SpaceScope}
+	scope := input.scopeOf(candidate, space, polledFacts.GlobalBusiness)
+	if scope.reason != "" {
+		return realtimeRoute{reason: scope.reason, detail: scope.detail}, nil
+	}
+	plan, err := withRealtimeScope(candidate.plan, scope.scope)
+	if err != nil {
+		return realtimeRoute{}, err
+	}
+	route := realtimeRoute{realtime: true, plan: plan, facts: facts}
+	previous, published := input.publishedScopes[candidate.key]
+	if realtimeScopeNarrows(previous, published, scope.scope) && !realtimeScopeDecidesNoData(plan, scope.scope) {
+		route.scopeNarrowed = candidate.resultTable
+	}
 	// The Plan carries no query facts of its own: a threshold compiles no
 	// data requirement, so its Query Group's facts are the only input it has.
-	return realtimeRoute{realtime: true, plan: candidate.plan, facts: facts}, nil
+	return route, nil
 }
 
 // realtimeFieldLacking is the workers of reports whose topic's schemas do not read field as a metric: each worker
@@ -502,7 +592,7 @@ func realtimeFacts(polled execution.QueryPlanFacts, channel RealtimeChannel, res
 
 func realtimeHeldDetail(admission RealtimeInputAdmission) string {
 	if !admission.Known {
-		return "the workers' capabilities are not known"
+		return "no ready worker is known yet"
 	}
 	unaware := append([]string(nil), admission.Unaware...)
 	sort.Strings(unaware)
@@ -583,7 +673,7 @@ func (input RealtimeInput) key() string {
 	if err != nil {
 		digest = "undigestable:" + err.Error()
 	}
-	return input.Admission.key() + ":" + digest + ":" + input.pieces.key()
+	return input.Admission.key() + ":" + digest + ":" + input.pieces.key() + ":" + input.SpaceRoutes.key()
 }
 
 // earliestOf is the earlier of two moments, a zero one standing for none.

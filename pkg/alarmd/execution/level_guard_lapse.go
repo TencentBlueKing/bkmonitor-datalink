@@ -9,6 +9,8 @@
 
 package execution
 
+import "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+
 // LevelGuardLapsed says whether the guard a series' State holds for a Level
 // carries its reason no longer at the record at sourceTime: the Level was
 // last written with a fact of its own (LastProcessedEventTime - a record it
@@ -16,8 +18,9 @@ package execution
 // more than its required points (RequiredDetectHistoryPoints) times the
 // Plan's evaluation interval before it. A Level written every round never
 // lapses; one that could not be judged for that long - frozen, writing
-// nothing - says its own reason from then on, not the one a round long
-// outside its window raised.
+// nothing, or writing only that it could not be (LevelConnectorStrictAND) -
+// says its own reason from then on, not the one a round long outside its
+// window raised.
 //
 // A lapsed guard still holds the Level's completeness until its history
 // converges (a full window at the last processed record), so it releases no
@@ -34,8 +37,15 @@ func LevelGuardLapsed(due DuePlan, level RuntimeLevelStateView, sourceTime int64
 	step := int64(due.CompiledPlan.EvaluationSemantics().EvaluationInterval)
 	for _, compiled := range due.CompiledPlan.Levels().All() {
 		if compiled.Definition().LevelID == level.LevelID {
-			points := int64(compiled.RequiredDetectHistoryPoints())
-			return level.LastProcessedEventTime < sourceTime-points*step
+			oldest := sourceTime - int64(compiled.RequiredDetectHistoryPoints())*step
+			// A Level detected over several inputs writes the rounds it could
+			// not judge too, with the guard's reason: when it was last
+			// written does not say when the reason was given, the round that
+			// gave it does.
+			if raised := level.ReasonOrigin(); raised.Known() && compiled.Connector() == contract.LevelConnectorStrictAND && int64(raised.Slot) < oldest {
+				return true
+			}
+			return level.LastProcessedEventTime < oldest
 		}
 	}
 	return false

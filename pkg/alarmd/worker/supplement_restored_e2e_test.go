@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
@@ -90,9 +89,9 @@ func (rig *shadowRig) supplementRequest(evaluation execution.EvaluationTime) exe
 
 // supplementKept supplements the Slot at evaluation over every series read
 // keeps.
-func (rig *shadowRig) supplementKept(evaluation execution.EvaluationTime, read access.KeptRead) execution.SupplementFacts {
+func (rig *shadowRig) supplementKept(evaluation execution.EvaluationTime, read execution.KeptRead) execution.SupplementFacts {
 	rig.t.Helper()
-	result, err := rig.coordinator.Execute(access.WithKeptRead(context.Background(), read), rig.supplementRequest(evaluation))
+	result, err := rig.coordinator.Execute(execution.WithKeptRead(context.Background(), read), rig.supplementRequest(evaluation))
 	if err != nil || result.Supplement == nil {
 		rig.t.Fatalf("the supplement: %+v, %v", result, err)
 	}

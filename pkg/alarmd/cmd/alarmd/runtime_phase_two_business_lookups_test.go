@@ -59,7 +59,7 @@ func TestAttributionAndNoDataHostsReadTheirTenantsCMDBKeys(t *testing.T) {
 		t.Fatal("tenant-a's host was placed from the default tenant's keys")
 	}
 	hosts := execution.HostBusinessFor(tenantHostLookup{index}, "tenant-a")
-	if business, held := hosts.LookupHostBusiness("192.0.2.192|0"); !held || business != "7" || !hosts.HostIndexResolved() {
+	if business, held := hosts.LookupHostBusiness("192.0.2.192|0"); !held || business != "7" || !hosts.HostIndexResolved(1) {
 		t.Fatalf("tenant-a's no-data host = %q, %v; want 7 from a resolved index", business, held)
 	}
 }

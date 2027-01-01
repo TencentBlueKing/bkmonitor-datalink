@@ -116,3 +116,26 @@ func deriveQueryGroupIdentity(facts execution.QueryPlanFacts) (execution.QueryGr
 	digest, err := contract.DeriveCanonicalDigestV2("alarmd-query-group-identity-v1", queryGroupIdentityFactsOf(facts))
 	return execution.QueryGroupIdentity(digest), err
 }
+
+// RealtimePieceGroups returns the split's Progress keys in piece order.
+// The early writer needs every previous Slot finished, since the same
+// Linkd fingerprint can be generated on two different pieces.
+func RealtimePieceGroups(facts execution.QueryPlanFacts) ([]execution.ProgressIdentity, error) {
+	if facts.Shard == nil || !execution.JudgesAbsenceAcrossPieces(*facts.Shard) {
+		return nil, nil
+	}
+	split := execution.CrossPieceIdentity{Shard: *facts.Shard}
+	if err := split.Validate(); err != nil {
+		return nil, err
+	}
+	ids := make([]execution.ProgressIdentity, 0, split.Shard.Count)
+	for _, part := range split.Pieces() {
+		facts.Shard = &part.Shard
+		group, err := deriveQueryGroupIdentity(facts)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, execution.ProgressIdentity{QueryGroup: group})
+	}
+	return ids, nil
+}

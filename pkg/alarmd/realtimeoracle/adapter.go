@@ -25,8 +25,10 @@ import (
 // matchers per group a series passes by matching every one: each
 // condition's method compiled to the operator alarmd's metric dialect sends
 // unify-query (controlplane.MetricConditionOperator), the groups rendered by
-// unify-query's own AllConditions.VMString, and the selector it renders
-// parsed back by MetricsQL into its groups of label filters. Nil for no
+// unify-query's own AllConditions.VMString, the selector it renders parsed
+// back by MetricsQL into its groups of label filters, and each regular
+// expression among them rewritten as the computing platform's PromQL service
+// rewrites it before VictoriaMetrics reads it (platformMatcher). Nil for no
 // groups: every series.
 //
 // The one place a change of a signature on that path is adapted to: after
@@ -64,7 +66,7 @@ func uqSelector(groups [][]contract.RealtimeConditionV2) ([][]*labels.Matcher, e
 	for _, filters := range metric.LabelFilterss {
 		group := make([]*labels.Matcher, 0, len(filters))
 		for _, filter := range filters {
-			matcher, err := labels.NewMatcher(matchType(filter), filter.Label, filter.Value)
+			matcher, err := platformMatcher(filter)
 			if err != nil {
 				return nil, fmt.Errorf("realtimeoracle: label filter %+v: %w", filter, err)
 			}
@@ -73,6 +75,29 @@ func uqSelector(groups [][]contract.RealtimeConditionV2) ([][]*labels.Matcher, e
 		matchers = append(matchers, group)
 	}
 	return matchers, nil
+}
+
+// platformMatcher is the matcher VictoriaMetrics applies for a label filter
+// unify-query sends: an equality as written; a regular expression as the
+// computing platform's PromQL service rewrites it by whether it starts with ^
+// and whether it ends with $ before VictoriaMetrics matches the whole value -
+// the rewrite the realtime judgement reads its expressions by
+// (contract.RealtimeConditionV2.Pattern), called here on the expression
+// unify-query rendered rather than copied. An equality unify-query rendered as
+// a regular expression (several values of eq or neq) carries both anchors,
+// ^(...)$, and is kept as it is.
+func platformMatcher(filter metricsql.LabelFilter) (*labels.Matcher, error) {
+	value := filter.Value
+	if filter.IsRegexp {
+		rendered := contract.RealtimeConditionV2{Key: filter.Label, Method: contract.RealtimeConditionReg,
+			Values: []string{filter.Value}}
+		pattern, err := rendered.Pattern()
+		if err != nil {
+			return nil, err
+		}
+		value = pattern.String()
+	}
+	return labels.NewMatcher(matchType(filter), filter.Label, value)
 }
 
 // matchType is the label matcher a MetricsQL label filter is: = != =~ !~.

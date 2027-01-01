@@ -1040,7 +1040,8 @@ func TestAWorkerLeadingAsTheFallbackRunsTheDeletedStrategyClose(t *testing.T) {
 	rounds := func(process *electionProcess) float64 {
 		total := 0.0
 		for _, refusal := range absentalerts.Refusals {
-			total += counterValue(t, process.recorder, "alarmd_absent_strategy_round_total", map[string]string{"disposition": refusal})
+			total += counterValue(t, process.recorder, "alarmd_absent_strategy_round_total",
+				map[string]string{"trigger": absentalerts.TriggerTimer, "disposition": refusal})
 		}
 		return total
 	}

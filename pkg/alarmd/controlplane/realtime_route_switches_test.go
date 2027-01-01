@@ -83,10 +83,10 @@ func TestARealtimeItemsSwitchesAreCountedOnThePublicationAgainstTheOneBefore(t *
 	channel := controlplane.RealtimeChannelKey{Tenant: "tenant-a", ResultTable: "system.cpu"}
 	item := controlplane.RealtimeItemRef{StrategyID: decoded.ID, ItemID: decoded.Items[0].ID, QueryMD5: decoded.Items[0].QueryMD5}
 	if err := reconciler.ConfigureRealtimeInput(func(context.Context) controlplane.RealtimeInput {
-		return controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: admitted, Known: true},
+		return routed(controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: admitted, Known: true},
 			Channels: map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel{channel: {Key: channel, Topic: "inner_system_cpu",
 				KafkaCluster: "kafka-inner", SchemaVersion: 1, SourceKind: "plugin_flat", Phase: "Ok",
-				AppliedItems: []controlplane.RealtimeItemRef{item}, AppliedAt: clock.Add(-time.Hour)}}}
+				AppliedItems: []controlplane.RealtimeItemRef{item}, AppliedAt: clock.Add(-time.Hour)}}})
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -205,12 +205,15 @@ type RenewRequest struct {
 // gone; OverBudget, the segments that ran longer than RenewScriptBudget;
 // Elapsed, each segment's script that renewed its keys, how long it ran by
 // the server's clock as the script itself measured it - a script a stale
-// fence refused ran no renewal and names no time.
+// fence refused ran no renewal and names no time; Unmeasured, the scripts
+// that renewed their keys on a server whose clock stands still while a script
+// runs: they name no time either, and are in neither of the two before.
 type PlanRenewed struct {
 	Renewed    []bool
 	Missing    int
 	OverBudget int
 	Elapsed    []time.Duration
+	Unmeasured int
 }
 
 // RenewResult is each Plan's renewal, in request order.
@@ -234,8 +237,9 @@ const RenewKeys = 256
 
 // RenewScriptBudget is the longest a renewal script may run: half the 5 ms a
 // script may hold Redis, the other half left to a shared host's tail. A
-// segment over it is counted over_budget, and nothing else changes: K_max
-// changes with a release, not at run time.
+// segment over it is counted over_budget, where the server's clock measured
+// it (PlanRenewed.Unmeasured), and nothing else changes: K_max changes with a
+// release, not at run time.
 const RenewScriptBudget = 2500 * time.Microsecond
 
 // The words of the segments' reads, closed: a read served from the cache

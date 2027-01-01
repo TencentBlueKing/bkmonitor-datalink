@@ -8,7 +8,9 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,6 +204,154 @@ func TestAStopWaitsForTheSupplementMidSendBeforeReleasing(t *testing.T) {
 	}
 }
 
+// releaseContextRunner keeps how its lease's release was asked for: under a
+// context already over, the store is never asked and the lease is left to
+// expire.
+type releaseContextRunner struct {
+	*fakePhaseTwoQueryGroup
+	releasedUnder chan error
+}
+
+func (runner *releaseContextRunner) Release(ctx context.Context) error {
+	runner.releasedUnder <- ctx.Err()
+	return errors.Join(ctx.Err(), runner.fakePhaseTwoQueryGroup.Release(ctx))
+}
+
+// leaderOwnership holds the Control Leader lease, and keeps whether it was
+// given back.
+type leaderOwnership struct {
+	*fakePhaseTwoOwnership
+	leaderReleased atomic.Bool
+}
+
+func (owner *leaderOwnership) ReleaseControlLeader(ctx context.Context) error {
+	owner.leaderReleased.Store(ctx.Err() == nil)
+	return ctx.Err()
+}
+
+// stoppingWorker is a started Worker of two Query Groups, busy and idle, whose
+// releases tell under what context they were asked for.
+func stoppingWorker(t *testing.T) (bundle *phaseTwoWorkerBundle, owner *leaderOwnership, busy, idle *releaseContextRunner) {
+	t.Helper()
+	runner := func() *releaseContextRunner {
+		return &releaseContextRunner{fakePhaseTwoQueryGroup: newFakePhaseTwoQueryGroup(), releasedUnder: make(chan error, 2)}
+	}
+	busy, idle = runner(), runner()
+	owner = &leaderOwnership{fakePhaseTwoOwnership: &fakePhaseTwoOwnership{
+		assigned: []execution.QueryGroupIdentity{"query-group-busy", "query-group-idle"},
+		runners:  map[execution.QueryGroupIdentity]phaseTwoQueryGroupRuntime{"query-group-busy": busy, "query-group-idle": idle}}}
+	bundle = mustPhaseTwoWorkerBundle(t, validGoAccessRuntimeConfig(), newPhaseTwoApplicationHealth(),
+		&fakePhaseTwoControl{queryGroups: owner.assigned}, owner)
+	if err := bundle.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	return bundle, owner, busy, idle
+}
+
+// What a stop waits for before it releases its leases may not return in the
+// stop's time: brokers that do not answer hold a send, and a send does not
+// watch its context. Every lease of the process is still released while its
+// store can be asked, the Query Group's the work is on and the others': none
+// is left to expire, with its next owner kept out until it has. What did not
+// return is said, by what it was.
+func TestAStopReleasesItsLeasesWhenWorkOnThemDoesNotReturn(t *testing.T) {
+	for name, test := range map[string]struct {
+		hold func(*testing.T, *phaseTwoWorkerBundle) (letGo func())
+		said string
+	}{
+		"an early write": {said: "wait early write on 1 Query Groups: ", hold: func(t *testing.T, bundle *phaseTwoWorkerBundle) func() {
+			lifecycle, owned := bundle.enterOwnedWork("query-group-busy", workEarlyWrite)
+			if !owned {
+				t.Fatal("the busy Query Group is not held")
+			}
+			return func() { bundle.exitOwnedWork(lifecycle, workEarlyWrite) }
+		}},
+		"a maintenance's send": {said: "wait maintenance: ", hold: func(_ *testing.T, bundle *phaseTwoWorkerBundle) func() {
+			bundle.maintenanceWG.Add(1)
+			return bundle.maintenanceWG.Done
+		}},
+		"a Slot's send": {said: "wait in-flight: ", hold: func(_ *testing.T, bundle *phaseTwoWorkerBundle) func() {
+			bundle.inflightWG.Add(1)
+			return bundle.inflightWG.Done
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bundle, _, busy, idle := stoppingWorker(t)
+			defer test.hold(t, bundle)()
+			stop, cancel := context.WithTimeout(context.Background(), 2*time.Second) // fixed-wait: the stop's bound under test, the work never returning in it
+			defer cancel()
+			if err := bundle.Shutdown(stop); err == nil || !strings.Contains(err.Error(), test.said) {
+				t.Errorf("Shutdown() error = %v, want it to say %q", err, test.said)
+			}
+			for name, runner := range map[string]*releaseContextRunner{"busy": busy, "idle": idle} {
+				select {
+				case err := <-runner.releasedUnder:
+					if err != nil {
+						t.Errorf("the %s Query Group's release was asked for after the stop's time was over: %v", name, err)
+					}
+				default:
+					t.Errorf("the %s Query Group was not asked for its release", name)
+				}
+				if released := runner.releaseCount(); released != 1 {
+					t.Errorf("the %s Query Group was released %d times, want once", name, released)
+				}
+			}
+		})
+	}
+}
+
+// A Query Group whose send does not return keeps back its own lease alone: the
+// others' go before it is waited for.
+func TestAStopReleasesALeaseWithNoWorkOnItBeforeItWaitsForAnothers(t *testing.T) {
+	bundle, _, busy, idle := stoppingWorker(t)
+	lifecycle, owned := bundle.enterOwnedWork("query-group-busy", workEarlyWrite)
+	if !owned {
+		t.Fatal("the busy Query Group is not held")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- bundle.Shutdown(context.Background()) }()
+	select {
+	case <-idle.releasedUnder:
+	case <-testwait.Expired(t):
+		bundle.exitOwnedWork(lifecycle, workEarlyWrite)
+		t.Fatal("the idle Query Group's lease waited for the other's early write")
+	}
+	if released := busy.releaseCount(); released != 0 {
+		t.Errorf("the busy Query Group was released %d times with its early write under way", released)
+	}
+	bundle.exitOwnedWork(lifecycle, workEarlyWrite)
+	if err := <-stopped; err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+	if released := busy.releaseCount(); released != 1 {
+		t.Errorf("the busy Query Group was released %d times, want once its early write was back", released)
+	}
+}
+
+// A maintenance back only after the leases had to go, and within the stop's
+// time, leaves the Control Leader lease given back as one back at once does:
+// left to expire, the next Leader would be kept out until it had.
+func TestAStopGivesTheLeaderLeaseBackOnceASlowMaintenanceIsBack(t *testing.T) {
+	bundle, owner, busy, _ := stoppingWorker(t)
+	bundle.maintenanceWG.Add(1)
+	stop, cancel := context.WithTimeout(context.Background(), 4*time.Second) // fixed-wait: the stop's bound under test, half of which the maintenance outlasts
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- bundle.Shutdown(stop) }()
+	select {
+	case <-busy.releasedUnder:
+	case <-testwait.Expired(t):
+		t.Error("the leases waited for the maintenance")
+	}
+	bundle.maintenanceWG.Done()
+	if err := <-stopped; err != nil {
+		t.Errorf("Shutdown() error = %v", err)
+	}
+	if !owner.leaderReleased.Load() {
+		t.Error("the Control Leader lease was left to expire")
+	}
+}
+
 // An inactive-time close is the other send on the lease outside a Slot:
 // counted the same way, and refused, unsent, for a Query Group this replica
 // no longer holds.
@@ -244,22 +394,22 @@ func TestOwnedWorkStartsOnlyOnAHeldQueryGroupOfAReplicaNotStopping(t *testing.T)
 	lifecycle := &phaseTwoQueryGroupLifecycle{runner: newFakePhaseTwoQueryGroup()}
 	bundle := &phaseTwoWorkerBundle{runners: map[execution.QueryGroupIdentity]*phaseTwoQueryGroupLifecycle{queryGroup: lifecycle}}
 
-	first, ok := bundle.enterOwnedWork(queryGroup)
+	first, ok := bundle.enterOwnedWork(queryGroup, workEarlyWrite)
 	if !ok || first != lifecycle {
 		t.Fatal("work on a held Query Group was refused")
 	}
 	// A handover that began waiting with one piece of work in flight waits
 	// on the channel it was handed, and a second start must not replace it.
 	_, idle := bundle.slotsInFlight(lifecycle)
-	second, _ := bundle.enterOwnedWork(queryGroup)
+	second, _ := bundle.enterOwnedWork(queryGroup, workEarlyWrite)
 	if counted, _ := bundle.slotsInFlight(lifecycle); counted != 2 || idle == nil {
 		t.Fatalf("counted %d, want 2 with idle open", counted)
 	}
-	bundle.exitOwnedWork(first)
+	bundle.exitOwnedWork(first, workEarlyWrite)
 	if channelClosed(idle) {
 		t.Fatal("idle closed with work still counted")
 	}
-	bundle.exitOwnedWork(second)
+	bundle.exitOwnedWork(second, workEarlyWrite)
 	if !channelClosed(idle) {
 		t.Fatal("idle still open after the last work left")
 	}
@@ -267,14 +417,14 @@ func TestOwnedWorkStartsOnlyOnAHeldQueryGroupOfAReplicaNotStopping(t *testing.T)
 	bundle.mu.Lock()
 	bundle.draining = true
 	bundle.mu.Unlock()
-	if _, ok := bundle.enterOwnedWork(queryGroup); ok {
+	if _, ok := bundle.enterOwnedWork(queryGroup, workEarlyWrite); ok {
 		t.Fatal("work started on a draining replica")
 	}
 	bundle.mu.Lock()
 	bundle.draining = false
 	delete(bundle.runners, queryGroup)
 	bundle.mu.Unlock()
-	if _, ok := bundle.enterOwnedWork(queryGroup); ok {
+	if _, ok := bundle.enterOwnedWork(queryGroup, workEarlyWrite); ok {
 		t.Fatal("work started on a detached Query Group")
 	}
 	if counted, _ := bundle.slotsInFlight(lifecycle); counted != 0 {

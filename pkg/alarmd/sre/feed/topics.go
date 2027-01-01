@@ -16,6 +16,7 @@ import (
 	"github.com/Shopify/sarama"
 	"github.com/go-redis/redis/v8"
 
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 )
 
@@ -394,7 +395,7 @@ func (p *Provider) open() (session, error) {
 	config.Producer.RequiredAcks = sarama.WaitForLocal
 	config.Net.DialTimeout, config.Net.ReadTimeout, config.Net.WriteTimeout = dialTimeout, readTimeout, writeTimeout
 	config.Admin.Timeout, config.Producer.Timeout = brokerWaitBound, brokerWaitBound
-	client, err := sarama.NewClient(p.cluster.Brokers, config)
+	client, err := enginekafka.NewClient(p.cluster.Brokers, config)
 	if err != nil {
 		return session{}, &Error{Code: CodeKafkaFailed, Message: "the cluster did not answer: " + err.Error()}
 	}

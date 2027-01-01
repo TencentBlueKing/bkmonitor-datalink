@@ -392,3 +392,72 @@ func TestAPlacementNamesTheTimelineRevisionAndARecordThatSaysItIsLeftAlone(t *te
 			store.publishCalls, timelines.asked-asked)
 	}
 }
+
+func TestOutputHandoffRequiresEvidence(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	now := at.Unix()
+	const q = "piece"
+	fail := ownership.OutputPath{FailedGroups: map[string]ownership.OutputFailure{q: {Since: now - 9, Failed: now - 5, FirstSlot: 600}}}
+	good := ownership.OutputPath{ACK: now - 6, ACKSlot: 600}
+	holder := readyWorker("source", at)
+	holder.Output = map[string]ownership.OutputPath{"raw": fail}
+	router := NewRouter(profileEligibility("standard"))
+	peer := readyWorker("peer", at)
+	peer.Output = map[string]ownership.OutputPath{"raw": good}
+	t.Run("alone", func(t *testing.T) {
+		if router.outputReplacement(q, holder, []ownership.WorkerRegistration{holder}, at, nil).WorkerID != "" {
+			t.Fatal("moved without peer")
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		path ownership.OutputPath
+		want string
+	}{
+		{"healthy", good, "peer"},
+		{"opposite order", ownership.OutputPath{ACK: now - 10, ACKSlot: 600}, "peer"},
+		{"old evidence", ownership.OutputPath{ACK: now - 10, ACKSlot: 540}, ""},
+		{"common outage", fail, ""},
+		{"old worker", ownership.OutputPath{}, ""},
+		{"expired", ownership.OutputPath{ACK: now - 121, ACKSlot: 600}, ""},
+		{"future", ownership.OutputPath{ACK: now + 1, ACKSlot: 600}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := peer
+			w.Output = map[string]ownership.OutputPath{"raw": tc.path}
+			got := router.outputReplacement(q, holder, []ownership.WorkerRegistration{holder, w}, at, nil)
+			if got.WorkerID != tc.want {
+				t.Fatalf("got %q", got.WorkerID)
+			}
+		})
+	}
+	for _, tc := range []string{"other group", "different format", "declined", "ineligible", "not enough room", "first attempt", "not ready"} {
+		t.Run(tc, func(t *testing.T) {
+			w, h, g := peer, holder, execution.QueryGroupIdentity(q)
+			var projected *byteProjection
+			switch tc {
+			case "other group":
+				g = "other"
+			case "different format":
+				w.Output = map[string]ownership.OutputPath{"other": good}
+			case "declined":
+				w.Declined = []ownership.DeclinedQueryGroup{{QueryGroup: q, Stage: "output"}}
+			case "ineligible":
+				w.DeploymentProfile = "wrong"
+			case "not ready":
+				w.AssignmentReadiness = ownership.WorkerDraining
+			case "first attempt":
+				v := ownership.OutputPath{FailedGroups: map[string]ownership.OutputFailure{q: {Since: now - 9, Failed: now - 9}}}
+				h.Output = map[string]ownership.OutputPath{"raw": v}
+			case "not enough room":
+				projected = newByteProjection(map[execution.QueryGroupIdentity]string{q: h.WorkerID}, ByteReadings{Pool: map[string]uint64{w.WorkerID: 100}, Peak: map[execution.QueryGroupIdentity]uint64{q: 90}})
+			}
+			if router.outputReplacement(g, h, []ownership.WorkerRegistration{h, w}, at, projected).WorkerID != "" {
+				t.Fatal("moved")
+			}
+		})
+	}
+	if !outputUnavailable(q, holder, at) || !outputUnavailable("other", holder, at) || outputUnavailable(q, holder, at.Add(11*time.Minute)) {
+		t.Fatal("wrong return hold")
+	}
+}

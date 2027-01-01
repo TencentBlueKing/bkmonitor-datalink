@@ -24,7 +24,7 @@ func TestThePublishedContentSaysWhichQueryGroupsAreRealtime(t *testing.T) {
 	now := time.Unix(1700000700, 0).UTC()
 	realtime, polled := defaultRealtimeStrategy(101), defaultRealtimeStrategy(102)
 	// The channel has not applied the second item: it is read polled, in a queried Query Group of its own.
-	catalog := buildRealtimeCatalog(t, controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(realtime.ref())},
+	catalog := buildRealtimeCatalog(t, routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(realtime.ref())}),
 		now, realtime, polled)
 	want := map[execution.QueryGroupIdentity]bool{}
 	for _, group := range catalog.QueryGroups {

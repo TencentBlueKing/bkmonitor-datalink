@@ -394,7 +394,13 @@ func validateSeriesBindingAvailability(binding NamedInputBinding) error {
 		if binding.Disposition == AccessDegraded && len(binding.QualityFacts) == 0 && len(binding.Terminals) == 0 {
 			return errors.New("degraded FULL named input lacks localized quality evidence")
 		}
+		if binding.AnsweredInPart && binding.Role != InputRolePrimary {
+			return errors.New("only a PRIMARY named input is judged on a part")
+		}
 	case CompletenessPartial:
+		if binding.AnsweredInPart {
+			return errors.New("a named input judged on a part is FULL to its Plan")
+		}
 		if binding.Dataset == nil || binding.View == nil || !binding.View.Uses(binding.Dataset) ||
 			(binding.DataState != DataStateData && binding.DataState != DataStateEmpty) || binding.Disposition != AccessDegraded {
 			return errors.New("invalid PARTIAL named input")
@@ -408,6 +414,9 @@ func validateSeriesBindingAvailability(binding NamedInputBinding) error {
 			}
 		}
 	case CompletenessUnavailable:
+		if binding.AnsweredInPart {
+			return errors.New("a named input judged on a part is FULL to its Plan")
+		}
 		if binding.Dataset != nil || binding.View != nil || binding.DataState != DataStateUnknown ||
 			(binding.Disposition != AccessUnavailable && binding.Disposition != AccessTerminal) || binding.PartialEvidence != nil {
 			return errors.New("invalid UNAVAILABLE named input")
@@ -428,7 +437,7 @@ func validateSeriesBindingAvailability(binding NamedInputBinding) error {
 }
 
 // ValidateNamedInputCompletion verifies that a consumer binding belongs to its
-// physical completion. Exactly three consumer-local projections may differ
+// physical completion. Exactly four consumer-local projections may differ
 // from the shared physical result:
 //
 //   - the readiness-invalid Plan-local disposition narrows a healthy result;
@@ -440,7 +449,9 @@ func validateSeriesBindingAvailability(binding NamedInputBinding) error {
 //   - an UNAVAILABLE binding without a dataset is the only projection of an
 //     UNAVAILABLE completion, which may still carry the DataState and Delivery
 //     of series streamed before the provider failed so that delivery
-//     conservation holds.
+//     conservation holds;
+//   - a primary judged on the part that came is FULL to its Plan
+//     (NamedInputBinding.JudgedInPart).
 func ValidateNamedInputCompletion(binding NamedInputBinding, completion PhysicalQueryCompletion) error {
 	if completion.Ref == "" || completion.Ref != binding.ProviderResult ||
 		completion.PhysicalQuery != binding.Provenance.PhysicalQuery {
@@ -449,7 +460,7 @@ func ValidateNamedInputCompletion(binding NamedInputBinding, completion Physical
 	if completion.Completeness != binding.Completeness || completion.DataState != binding.DataState ||
 		!reflect.DeepEqual(completion.PartialEvidence, binding.PartialEvidence) {
 		if !readinessBudgetInvalidBinding(binding) && !emptyShareOfDataCompletion(binding, completion) &&
-			!unavailableProjection(binding, completion) {
+			!unavailableProjection(binding, completion) && !inPartProjection(binding, completion) {
 			return errors.New("named input differs from its physical query completion")
 		}
 	}
@@ -472,8 +483,13 @@ func readinessBudgetInvalidBinding(binding NamedInputBinding) bool {
 		binding.Completeness == CompletenessUnavailable && binding.DataState == DataStateUnknown &&
 		binding.Disposition == AccessUnavailable &&
 		(binding.ReasonCode == ReasonCode(contract.ReasonReadinessBudgetInvalid) ||
-			binding.ReasonCode == ReasonCode(contract.ReasonSaltSwitchover)) &&
+			SkippedForSaltSwitchover(binding.ReasonCode)) &&
 		binding.ImpactScope == ImpactPlan
+}
+
+// SkippedForSaltSwitchover says reason is a Plan's round not read for a table's salt switchover (016 section 5.7).
+func SkippedForSaltSwitchover(reason ReasonCode) bool {
+	return reason == ReasonCode(contract.ReasonSaltSwitchover)
 }
 
 // emptyShareOfDataCompletion reports whether binding is the EMPTY consumer

@@ -61,8 +61,8 @@ func (f *DecodeFailure) Unwrap() error { return f.Err }
 type Row struct {
 	Metric *string
 	Value  *float64
-	// EventTimeMs is dtEventTimeStamp, milliseconds for every source; the row's own `time` is not read, since plugins write it
-	// in seconds and the others in milliseconds.
+	// EventTimeMs is dtEventTimeStamp in milliseconds, one reported in seconds included (eventMillis); the row's own `time`
+	// is not read, since plugins write it in seconds and the others in milliseconds.
 	EventTimeMs *int64
 	Dimensions  *string
 	Target      *string
@@ -403,7 +403,7 @@ func rowOf(fields map[string]any, unions map[string]bool) Row {
 		case "value":
 			row.Value = floatOf(value)
 		case "dtEventTimeStamp":
-			row.EventTimeMs = longOf(value)
+			row.EventTimeMs = eventMillis(longOf(value))
 		case "dimensions":
 			row.Dimensions = stringOf(value)
 		case "target":
@@ -448,6 +448,17 @@ func floatOf(value any) *float64 {
 		return &widened
 	}
 	return nil
+}
+
+// eventMillis is a reported time in milliseconds: one of ten digits at most is in seconds, as Databus takes it when it
+// writes the row to VictoriaMetrics - a custom report may carry seconds, and its series is stored at the right time all the
+// same. One finer than milliseconds is not met: Databus drops the rows it is among before they are written for this reader.
+func eventMillis(reported *int64) *int64 {
+	if reported == nil || *reported <= 0 || *reported >= 10_000_000_000 {
+		return reported
+	}
+	millis := *reported * 1000
+	return &millis
 }
 
 func longOf(value any) *int64 {

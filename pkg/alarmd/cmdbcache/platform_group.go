@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -239,6 +240,31 @@ func (stores *PlatformGroupStores) held() []*GroupStore {
 		held = append(held, store)
 	}
 	return held
+}
+
+// TenantGroupHealth is one tenant's dynamic groups' health.
+type TenantGroupHealth struct {
+	Tenant string
+	Health GroupHealth
+}
+
+// Healths is every held tenant's groups' health, by tenant.
+func (stores *PlatformGroupStores) Healths() []TenantGroupHealth {
+	if stores == nil {
+		return nil
+	}
+	stores.mu.Lock()
+	held := make(map[string]*GroupStore, len(stores.tenants))
+	for tenant, store := range stores.tenants {
+		held[tenant] = store
+	}
+	stores.mu.Unlock()
+	healths := make([]TenantGroupHealth, 0, len(held))
+	for tenant, store := range held {
+		healths = append(healths, TenantGroupHealth{Tenant: tenant, Health: store.Health()})
+	}
+	sort.Slice(healths, func(i, j int) bool { return healths[i].Tenant < healths[j].Tenant })
+	return healths
 }
 
 // ResolveScopeGroup answers one group a Plan's target names, for one Slot,

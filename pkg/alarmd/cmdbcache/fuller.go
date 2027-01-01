@@ -91,6 +91,10 @@ func (fuller *HostTopologyFuller) Fill(dimensions map[string]json.RawMessage, fa
 		// facts are unavailable, by name, which the filters already hold:
 		// keep the alerts, leave the gap in the counter (decision-013 section
 		// 5.1 item 4).
+		if _, names := facts.HostNaming.LookupKey(); names || agent != "" {
+			// Only a record that names a host needed the index.
+			store.NoteUnanswered()
+		}
 		facts.MarkFactsUnavailable(admission.FactsUnavailableHostIndex)
 		return
 	}

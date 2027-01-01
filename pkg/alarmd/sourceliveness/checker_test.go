@@ -273,3 +273,28 @@ func TestANewSourcesAnswerIsKeptPastTheBound(t *testing.T) {
 	}
 	checker.Wait()
 }
+
+// A realtime Query Group's Plan is read from its table's topic: its facts carry no query - the control plane clears
+// it - and are refused by name, realtime, ending as an unsupported source does, with no probe sent; not read as no
+// facts at all, unknown on every round and its end held for good. Facts of a realtime Plan that still carried a query
+// are refused the same: the source the Plan reads is the topic, not the query.
+func TestARealtimePlansSourceIsUnsupportedWithoutAProbe(t *testing.T) {
+	querier := &scriptedQuerier{answer: sourceliveness.Answer{Points: 1}}
+	checker := newChecker(t, querier)
+	input := &execution.RealtimeInputFacts{ResultTableID: "system.cpu", Cluster: "kafka-inner", Topic: "inner_system_cpu",
+		SourceKind: "plugin_flat", PeriodSeconds: 60}
+	cleared := timeSeriesFacts("system.cpu")
+	cleared.Provider, cleared.QueryList, cleared.Realtime = execution.ProviderRealtime, nil, input
+	kept := timeSeriesFacts("system.cpu")
+	kept.Provider, kept.Realtime = execution.ProviderRealtime, input
+	for name, facts := range map[string]execution.QueryPlanFacts{"cleared": cleared, "kept": kept} {
+		verdict := checker.Judge(subject(1), facts, 1_700_124_000)
+		if verdict.Result != sourceliveness.ResultUnsupported || verdict.Reason != sourceliveness.ReasonRealtime || !verdict.Ends() {
+			t.Fatalf("%s: verdict %+v, want unsupported realtime, which ends", name, verdict)
+		}
+	}
+	checker.Wait()
+	if probes := querier.probes(); probes != 0 {
+		t.Fatalf("probes %d, want none", probes)
+	}
+}

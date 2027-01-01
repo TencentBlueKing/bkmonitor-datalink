@@ -101,12 +101,18 @@ func (backend *RedisBackend) WriteHashFields(ctx context.Context, key string, pu
 	return err
 }
 
-// NoDataEndKeyV2 names one Plan's no-data end index under its generation.
+// NoDataEndKeyV2 names one Plan's no-data end index under its generation. A
+// piece of a split strategy has its own under its own kind (shardedKind); a
+// Plan not split keeps the name it always had.
 func NoDataEndKeyV2(prefix string, key execution.NoDataEndKey) (string, error) {
 	if err := validatePlanIdentity(prefix, key.Plan, key.StateGeneration); err != nil {
 		return "", err
 	}
-	return executionKey(prefix, "nodata-end", key.Plan, key.StateGeneration, ""), nil
+	kind, suffix, err := shardedKind("nodata-end", key.Shard)
+	if err != nil {
+		return "", err
+	}
+	return executionKey(prefix, kind, key.Plan, key.StateGeneration, suffix), nil
 }
 
 // noDataEndField is an entry's field: the series and the level.

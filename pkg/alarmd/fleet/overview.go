@@ -394,6 +394,10 @@ type OverviewRuntime struct {
 	// leads to the board's paused selection; absent when the health route
 	// had none to say.
 	QueryPause *OverviewQueryPause `json:"query_pause,omitempty"`
+	// RealtimeByQuery is the realtime objects judged on the query service for
+	// their channels not being read, the line that leads to the board's
+	// realtime_by_query selection; absent when no worker has a realtime input.
+	RealtimeByQuery *OverviewRealtimeByQuery `json:"realtime_by_query,omitempty"`
 }
 
 type OverviewReplicaGroup struct {
@@ -458,6 +462,10 @@ var overviewStageOf = map[string]string{
 // listed is the evaluation's, which every other one ends up holding back.
 var overviewDegradationStage = map[DegradationKind]string{
 	DegradationActiveCopyUnsupported: "output",
+	DegradationRecoveriesHeld:        "output",
+	DegradationOutputUnwritten:       "output",
+	DegradationOutputBrokerTooOld:    "output",
+	DegradationCMDBIndexUnusable:     "pull",
 }
 
 // overviewOf projects the health route's answer, and the replicas'
@@ -532,7 +540,8 @@ func overviewOf(health HealthResponse, running map[StateWord]int, runningKnown b
 		overview.Resources.Scale.MergedQueries = overviewMeasured(float64(*health.Expected), "merged_queries")
 	}
 	overview.Tracing = overviewTracingOf(health.Tracings)
-	overview.Runtime = OverviewRuntime{Replicas: []OverviewReplica{}, Attention: []OverviewNotice{}, QueryPause: overviewQueryPauseOf(health)}
+	overview.Runtime = OverviewRuntime{Replicas: []OverviewReplica{}, Attention: []OverviewNotice{}, QueryPause: overviewQueryPauseOf(health),
+		RealtimeByQuery: health.realtimeByQuery}
 	for _, replica := range health.PerReplica {
 		resource := OverviewReplicaResource{Name: replica.Replica, MemoryRatio: overviewUnmeasured("ratio"),
 			LiveHeapBytes: overviewUnmeasured("bytes"), LiveHeapReservedBytes: overviewUnmeasured("bytes"),
@@ -647,6 +656,8 @@ func endpointState(endpoint Endpoint) string {
 	switch {
 	case !endpoint.Configured:
 		return OverviewNotConfigured
+	case writerDown(endpoint):
+		return OverviewAttention
 	case endpoint.LastFailureAgeSeconds != nil && (endpoint.LastSuccessAgeSeconds == nil || *endpoint.LastFailureAgeSeconds < *endpoint.LastSuccessAgeSeconds):
 		return OverviewAttention
 	case endpoint.LastSuccessAgeSeconds != nil || (endpoint.Ready != nil && *endpoint.Ready):

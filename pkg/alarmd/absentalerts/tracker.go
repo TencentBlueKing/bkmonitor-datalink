@@ -10,9 +10,9 @@ import (
 )
 
 // Tracker is the loop's memory between rounds: when each candidate was first
-// found missing from the snapshot, under which observation, how many rounds
-// have found it missing, and under which of the writer's marks. It holds
-// nothing else. The loop keeps a copy in the runtime Redis (Restore on a new
+// found missing from the snapshot, under which observation, and how many
+// rounds have found it missing. It holds nothing else: a marked strategy is
+// decided on the mark the round reads, with nothing remembered. The loop keeps a copy in the runtime Redis (Restore on a new
 // term, Absences after each round); the tracker itself only remembers.
 //
 // The memory is bounded, and what the bound refuses is counted: a candidate
@@ -41,9 +41,8 @@ func NewTracker(maxTracked int) *Tracker {
 // absence that a later round would read as long-standing. A strategy an
 // incomplete walk did not reach is forgotten the same way, which only
 // delays it. Each candidate already held counts one more read, confirmed
-// when this observation is not the one that first found it; marks is this
-// round's writer's marks by strategy id (markFor).
-func (tracker *Tracker) Note(candidates []Key, observation string, marks map[string]Mark, now time.Time) {
+// when this observation is not the one that first found it.
+func (tracker *Tracker) Note(candidates []Key, observation string, now time.Time) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	current := make(map[Key]struct{}, len(candidates))
@@ -64,9 +63,7 @@ func (tracker *Tracker) Note(candidates []Key, observation string, marks map[str
 		}
 		return ordered[i].StrategyID < ordered[j].StrategyID
 	})
-	round := Round{Marks: marks}
 	for _, key := range ordered {
-		mark, _ := markFor(round, key)
 		if absence, known := tracker.firstAbsent[key]; known {
 			absence.Reads++
 			if absence.TermReads == 0 {
@@ -75,11 +72,6 @@ func (tracker *Tracker) Note(candidates []Key, observation string, marks map[str
 				absence.Confirmed = true
 			}
 			absence.TermReads++
-			if mark == absence.Mark && mark != (Mark{}) {
-				absence.MarkReads++
-			} else {
-				absence.Mark, absence.MarkReads = mark, markReads(mark)
-			}
 			tracker.firstAbsent[key] = absence
 			continue
 		}
@@ -87,22 +79,14 @@ func (tracker *Tracker) Note(candidates []Key, observation string, marks map[str
 			tracker.dropped++
 			continue
 		}
-		tracker.firstAbsent[key] = Absence{Since: now, Observation: observation, Reads: 1, TermReads: 1, TermObservation: observation,
-			Mark: mark, MarkReads: markReads(mark)}
+		tracker.firstAbsent[key] = Absence{Since: now, Observation: observation, Reads: 1, TermReads: 1, TermObservation: observation}
 	}
-}
-
-func markReads(mark Mark) int {
-	if mark == (Mark{}) {
-		return 0
-	}
-	return 1
 }
 
 // Restore replaces the memory with what an earlier term kept, for a new
 // term's first round. Nothing restored counts as read in this term, so a
-// candidate is decided only after this term has itself read it missing on
-// two rounds, and none keeps its confirmation: this term confirms it again
+// candidate with no mark is decided only after this term has itself read it
+// missing on two rounds, and none keeps its confirmation: this term confirms it again
 // under two observations of its own. That costs a new leader up to one
 // source re-read after it takes over, and keeps it from closing on a
 // confirmation made before the strategy came back and left again while no
@@ -163,10 +147,10 @@ func (tracker *Tracker) Forget() {
 
 // Round is the whole decision with the tracker's memory in it: take the
 // difference, count the round's read of every candidate, then decide with
-// the memory as it now stands. A candidate is decided only once this term
-// has read it missing on two rounds, which is what makes a newly elected
-// leader unable to close anything on its first round, whatever an earlier
-// term kept.
+// the memory as it now stands. A candidate with no mark is decided only once
+// this term has read it missing on two rounds, which is what makes a newly
+// elected leader unable to close one on its first round, whatever an earlier
+// term kept; a marked one is decided on the mark this round reads.
 func (tracker *Tracker) Round(round Round, bounds Bounds) Result {
 	candidates, _, refusal := Candidates(round, bounds)
 	if refusal != RefusalNone {
@@ -175,7 +159,7 @@ func (tracker *Tracker) Round(round Round, bounds Bounds) Result {
 		// cannot mature a candidate into a close.
 		return Compute(round, bounds)
 	}
-	tracker.Note(candidates, round.SnapshotObservation, round.Marks, round.Now)
+	tracker.Note(candidates, round.SnapshotObservation, round.Now)
 	round.FirstAbsent = tracker.Absences()
 	return Compute(round, bounds)
 }

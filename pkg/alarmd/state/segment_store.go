@@ -771,6 +771,10 @@ func (store *ExecutionStore) RenewSegments(ctx context.Context, request segment.
 					renewedAt.Add(chunk.ttl-store.options.StateCacheReplayAge))
 			}
 			plan.Missing += outcome.missing
+			if outcome.elapsed <= 0 {
+				plan.Unmeasured++
+				continue
+			}
 			plan.Elapsed = append(plan.Elapsed, outcome.elapsed)
 			if outcome.elapsed > segment.RenewScriptBudget {
 				plan.OverBudget++

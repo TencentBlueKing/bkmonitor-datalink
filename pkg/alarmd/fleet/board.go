@@ -172,6 +172,10 @@ type BoardRow struct {
 	// when its targets are not known.
 	QueryPause           *QueryPause `json:"query_pause,omitempty"`
 	SameTargetStrategies *BoardCount `json:"same_target_strategies,omitempty"`
+	// RealtimeByQuery is its realtime objects judged on the query service for
+	// their channels not being read (strategyRealtimeByQueryOf), absent with
+	// none.
+	RealtimeByQuery *StrategyRealtimeByQuery `json:"realtime_by_query,omitempty"`
 	// pauseKey is the request target key SameTargetStrategies counts by
 	// (pauseTargetsKey). Not a page field.
 	pauseKey string
@@ -192,6 +196,10 @@ type BoardFacets struct {
 	Urgency     map[Urgency]int     `json:"urgency"`
 	// Paused is the strategies whose queries are paused (a QueryPause).
 	Paused int `json:"paused"`
+	// RealtimeByQuery is the strategies with realtime objects judged on the
+	// query service (realtimeByQueryFacetOf), absent where the deployment
+	// reads nothing in real time or the catalog could not be read.
+	RealtimeByQuery *BoardCount `json:"realtime_by_query,omitempty"`
 }
 
 // BoardCount is a count the page shows with how sure it is: AtLeast when a
@@ -217,6 +225,9 @@ type BoardFilter struct {
 	Reason string
 	// Paused selects the strategies whose queries are paused.
 	Paused bool
+	// RealtimeByQuery selects the strategies with realtime objects judged on
+	// the query service.
+	RealtimeByQuery bool
 }
 
 // BoardResponse is one page of the strategy board.
@@ -371,6 +382,7 @@ func buildBoard(id string, at time.Time, digest string, universe []string, decid
 		if row.QueryPause != nil {
 			index.facets.Paused++
 		}
+		row.RealtimeByQuery = decided.realtimeByQuery
 		row.areas, row.reasons = capabilityFactsOf(decided)
 		index.rows = append(index.rows, row)
 		index.views[row.StrategyID] = viewFactsOf(decided, due, waits)
@@ -461,6 +473,9 @@ func (filter BoardFilter) matches(row BoardRow) bool {
 	if filter.Paused && row.QueryPause == nil {
 		return false
 	}
+	if filter.RealtimeByQuery && row.RealtimeByQuery == nil {
+		return false
+	}
 	return true
 }
 
@@ -489,7 +504,7 @@ func (filter BoardFilter) key() string {
 		urgencies[string(word)] = true
 	}
 	return strings.Join([]string{words(states), words(actions), words(filter.Capability), words(punctualities), filter.StrategyID, filter.Area, filter.Reason, words(urgencies),
-		strconv.FormatBool(filter.Paused)}, ";")
+		strconv.FormatBool(filter.Paused), strconv.FormatBool(filter.RealtimeByQuery)}, ";")
 }
 
 // boardCursor binds a position to one computation and one selection: the

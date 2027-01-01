@@ -61,8 +61,8 @@ func saltPiecesOf(t *testing.T, catalog controlplane.Catalog) (string, int, int3
 func TestASplitGroupIsSplitBySaltWhereItsTableAllows(t *testing.T) {
 	first := defaultRealtimeStrategy(1001)
 	sources := []controlplane.SourceStrategy{first.source()}
-	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits,
-		Now: saltRound}
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits,
+		Now: saltRound})
 	unsplit := buildRealtimeOver(t, input, nil, sources...)
 	group := realtimeGroupsOf(unsplit)[0]
 	table := group.QueryPlan.TenantID + "|" + strings.ToLower(group.QueryPlan.Realtime.ResultTableID)
@@ -198,8 +198,8 @@ func TestASplitGroupIsSplitBySaltWhereItsTableAllows(t *testing.T) {
 func TestAGroupSplitBySaltKeepsItsPiecesWhileASoftConditionFailsThoughItsReadingsCallForMore(t *testing.T) {
 	first := defaultRealtimeStrategy(1001)
 	sources := []controlplane.SourceStrategy{first.source()}
-	input := controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits,
-		Now: saltRound}
+	input := routed(controlplane.RealtimeInput{Admission: admitted(), Channels: appliedChannel(first.ref()), Pieces: everyWorkerSplits,
+		Now: saltRound})
 	unsplit := buildRealtimeOver(t, input, nil, sources...)
 	group := realtimeGroupsOf(unsplit)[0]
 	table := group.QueryPlan.TenantID + "|" + strings.ToLower(group.QueryPlan.Realtime.ResultTableID)

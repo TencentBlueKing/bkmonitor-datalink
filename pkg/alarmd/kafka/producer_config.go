@@ -51,6 +51,7 @@ type DecisionSinkConfig struct {
 	ClientID        string
 	BrokerVersion   string
 	MaxMessageBytes int
+	Security        Security
 }
 
 // ValidateProducerOnly validates the output producer's coordinates.
@@ -121,8 +122,8 @@ func newDecisionProducerConfig(coordinates DecisionSinkConfig) (*sarama.Config, 
 	config.Producer.MaxMessageBytes = coordinates.MaxMessageBytes + decisionProducerMessageOverheadCap
 	config.Producer.Compression = sarama.CompressionNone
 	config.Producer.Partitioner = sarama.NewHashPartitioner
-	if err := config.Validate(); err != nil {
-		return nil, fmt.Errorf("kafka decision producer: validate sarama config: %w", err)
+	if err := Secure(config, coordinates.Security); err != nil {
+		return nil, fmt.Errorf("kafka decision producer: %w", err)
 	}
 	return config, nil
 }

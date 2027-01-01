@@ -130,7 +130,9 @@ func cliRedisOptions(connection config.RedisConnectionConfig, name string, retri
 // outlives the Pods it describes.
 func cliLifecycleOperation(client redis.UniversalClient, key string) obchannel.Operation {
 	return obchannel.Operation{ID: "lifecycle.get", Summary: "读取各副本最近的启动与停止记录（含停止原因、错误），以及同名副本两次启动之间没写停止的次数（OOM、SIGKILL 这类不干净退出）；Pod 被删后仍可读。" +
-		"停止记录的 drain 是停止时等在途 Slot 的结果：outcome（idle 没有在跑的、finished 都返回了、deadline 到停止时限取消了还在跑的、deadline_unreturned 取消后仍有没返回的）、waited 开始等时在跑几个、cancelled 到时限还在跑被取消几个、unreturned 取消后没返回几个、wait_ms 等了多久；deadline 与 deadline_unreturned 时这些 Slot 的事件可能已发出而状态写入被拒，下一任属主会再发一次。",
+		"停止记录的 drain 是停止时等在途 Slot 的结果：outcome（idle 没有在跑的、finished 都返回了、deadline 到停止时限取消了还在跑的、deadline_unreturned 取消后仍有没返回的）、waited 开始等时在跑几个、cancelled 到时限还在跑被取消几个、unreturned 取消后没返回几个、wait_ms 等了多久；deadline 与 deadline_unreturned 时这些 Slot 的事件可能已发出而状态写入被拒，下一任属主会再发一次。" +
+		"output_unapplied 是这个进程从启动到停止，发了事件而状态没写成的 Slot 数：写入被拒，或停止时限到了被取消（发到一半被取消的也算，事件到没到不知道）；下一任属主会把这些 Slot 的事件再发一次。" +
+		"取消后仍没返回的（drain 的 unreturned）结果比这条记录晚，不在里面。同名指标在进程停止前最后一次采集之后的增量只在这里有，没有这一项的是旧版本写的。",
 		EvidenceScope: "deployment", Fields: map[string]obchannel.Field{}, OutputSchema: obchannel.SchemaOf(lifecycleReading{}),
 		Limits: map[string]any{"entries": lifecycleRecordEntries, "redis_commands": 1},
 		Run: func(ctx context.Context, _ obchannel.Params) obchannel.Outcome {
@@ -349,8 +351,10 @@ type capturedResponse struct {
 	body   bytes.Buffer
 }
 
-func (c *capturedResponse) Header() http.Header         { return c.header }
+func (c *capturedResponse) Header() http.Header { return c.header }
+
 func (c *capturedResponse) Write(b []byte) (int, error) { return c.body.Write(b) }
+
 func (c *capturedResponse) WriteHeader(code int) {
 	if c.code == 0 {
 		c.code = code

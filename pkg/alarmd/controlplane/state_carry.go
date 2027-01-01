@@ -353,15 +353,12 @@ func decideNoDataCarry(from execution.StateGeneration, before, after noDataCarry
 	return carry, NoDataCarryCarried
 }
 
-// endsOnNoData is whether any Level of a compiled Plan ends its alert on no
-// data, which is what keeps a no-data end index for it.
+// endsOnNoData is whether any Level of a compiled Plan ends its alert on its
+// series' absence (strategy.CompiledPlan.TracksAbsence) - written to end on no
+// data, or closed once its series is gone (016 B16) - which is what keeps a
+// no-data end index for it.
 func endsOnNoData(plan *strategy.CompiledPlan) bool {
-	for _, level := range plan.Levels().All() {
-		if level.Recovery().MissingData == contract.RecoveryMissingDataEvaluateAsZero {
-			return true
-		}
-	}
-	return false
+	return plan.TracksAbsence()
 }
 
 // sameCanonical compares two values by their encoding, which orders map keys

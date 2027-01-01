@@ -48,10 +48,12 @@ func supplementSeries(t *testing.T, due execution.DuePlan, at int64, dimensions 
 // is a fact at the Slot the supplement does not decide against. A group
 // absent only after the Slot, or seen at it, is not; a memory that could not
 // be read is not known either way; and a series no-data does not track has
-// nothing recorded.
+// nothing recorded. A Slot that judged nothing recorded nothing either: what
+// its memory says of absence is of other rounds, and keeps no series from it.
 func TestASupplementReadsTheNoDataMemoryAsOfItsSlot(t *testing.T) {
 	due := noDataWiredPlan(t)
 	stream := noDataWiredStream(t, due, &emptyNoDataStore{})
+	stream.supplement = newSupplementRun(execution.SupplementScope{All: true})
 	at := int64(stream.header.Contract.Slot.EvaluationTime)
 	host := map[string]string{"bk_target_ip": "192.0.2.10", "bk_target_cloud_id": "0"}
 	group, tracked := nodata.Project(host, []string{"bk_target_ip", "bk_target_cloud_id"})
@@ -101,6 +103,12 @@ func TestASupplementReadsTheNoDataMemoryAsOfItsSlot(t *testing.T) {
 		if got := stream.noDataStandingAt(supplementSeries(t, due, at, tc.dimensions)); got != tc.want {
 			t.Fatalf("%s: standing %d, want %d", tc.name, got, tc.want)
 		}
+		judged := stream.supplement
+		stream.supplement = newSupplementRun(execution.SupplementScope{All: true, Unjudged: true})
+		if got := stream.noDataStandingAt(supplementSeries(t, due, at, tc.dimensions)); got != noDataNone {
+			t.Fatalf("%s, a Slot that judged nothing: standing %d, want none", tc.name, got)
+		}
+		stream.supplement = judged
 	}
 	// A Plan without no-data detection has nothing recorded, whatever the
 	// load holds.

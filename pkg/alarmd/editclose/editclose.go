@@ -163,7 +163,7 @@ var Decisions = []string{OutcomeCurrentRevision, OutcomeRevisionAhead, OutcomeRe
 
 // Notes is every word Decide returns as its note.
 var Notes = []string{OutcomeFactsMissing, OutcomeFactsUnknownSchema, OutcomePlanFactsMissing, OutcomeConditionRuleHeld,
-	OutcomeSnapshotUnreadable, NoteGroupingDrift}
+	OutcomeSnapshotUnreadable, NoteGroupingDrift, NoteExcludedLabel}
 
 // Closes reports whether a decision is a close.
 func Closes(decision string) bool {
@@ -183,12 +183,15 @@ type Plan struct {
 	// RecordFields are the dimensions the Plans' records carry beyond the
 	// grouping (controlplane.StrategyPlanFacts.RecordDimensionFields): the
 	// strategy still writes them, so an alert carrying one has not lost it.
-	RecordFields     []string
-	Levels           []contract.LevelDefinitionV2
-	LevelsWhole      bool
-	NoData           bool
-	NoDataDimensions []string
-	NoDataSuspended  bool
+	RecordFields []string
+	// DynamicDimensionsExclude are the labels Plans grouping by every dimension leave out of a series' dimensions and
+	// identity (the dataset contract's DynamicDimensionsExclude), sorted; nil for a fixed grouping.
+	DynamicDimensionsExclude []string
+	Levels                   []contract.LevelDefinitionV2
+	LevelsWhole              bool
+	NoData                   bool
+	NoDataDimensions         []string
+	NoDataSuspended          bool
 	// Facts is the Plans' strategy facts, nil where they have none.
 	Facts *contract.StrategyFactsV2
 }
@@ -203,6 +206,7 @@ func (plan Plan) Key() string {
 	b.WriteString(strings.Join(plan.DimensionFields, ","))
 	b.WriteString("|" + strings.Join(plan.RecordFields, ","))
 	b.WriteString("|" + strconv.FormatBool(plan.DynamicDimensions) + "|")
+	b.WriteString(strings.Join(plan.DynamicDimensionsExclude, ",") + "|")
 	for _, level := range plan.Levels {
 		b.WriteString(strconv.FormatUint(uint64(level.LevelID), 10) + ":" + level.LevelCode + ",")
 	}
@@ -259,6 +263,12 @@ var builtInLevels = map[string]uint32{"critical": 1, "warning": 2, "info": 3}
 // edit closes the revision orders.
 const NoteGroupingDrift = "grouping_drift"
 
+// NoteExcludedLabel is the note of a dimensions_changed decision on an alert of Plans grouping by every dimension
+// that carries a label those Plans now leave out (carriesExcludedDimension). The decision is certain - an event of
+// the current Plans never carries one - and every alert of the strategy is one at once after such a change, so no
+// all-or-nothing cap holds it back as NoteGroupingDrift's does; the caller counts it apart.
+const NoteExcludedLabel = "excluded_label"
+
 // OutcomeRevisionIncomparable is an alert, or a bucket of them, whose
 // revision is of the other scheme than the current Plans' (see
 // RevisionsComparable): which of the two is newer is not known, so the
@@ -301,6 +311,9 @@ func Decide(plan Plan, alert Alert) (decision, note string) {
 		if groupingDrifted(plan, alert) {
 			return OutcomeDimensionsChanged, NoteGroupingDrift
 		}
+		if carriesExcludedDimension(plan, alert) {
+			return OutcomeDimensionsChanged, NoteExcludedLabel
+		}
 		return OutcomeCurrentRevision, ""
 	case alert.Revision > plan.Revision:
 		return OutcomeRevisionAhead, ""
@@ -332,7 +345,8 @@ func Decide(plan Plan, alert Alert) (decision, note string) {
 		}
 		return OutcomeKept, note
 	}
-	if groupingChanged(facts, planGrouping(plan.Facts, false), alert.DimensionKeys, plan.DimensionFields, plan.RecordFields, plan.DynamicDimensions) {
+	if groupingChanged(facts, planGrouping(plan.Facts, false), alert.DimensionKeys, plan.DimensionFields, plan.RecordFields, plan.DynamicDimensions) ||
+		carriesExcludedDimension(plan, alert) {
 		return OutcomeDimensionsChanged, note
 	}
 	return levelVerdict(plan, alert.Severity), note
@@ -425,6 +439,33 @@ func driftedFrom(plan Plan, digest string, noData bool) bool {
 	}
 	current := planGrouping(plan.Facts, false)
 	return current != "" && current != digest
+}
+
+// carriesExcludedDimension reports whether a threshold alert of Plans grouping by every dimension carries a label
+// those Plans leave out of a series' dimensions and identity (Plan.DynamicDimensionsExclude): it was raised under
+// another projection - another identity, which no event of the current Plans reaches again - and no revision says
+// so, the labels left out being the compile's, not the strategy's. An event of the current Plans never carries one;
+// the dimensions alarmd adds itself (addedDimensions) are never taken for one.
+func carriesExcludedDimension(plan Plan, alert Alert) bool {
+	if !plan.DynamicDimensions || len(plan.DynamicDimensionsExclude) == 0 {
+		return false
+	}
+	if noData, known := alertFamily(alert); !known || noData {
+		return false
+	}
+	excluded := make(map[string]struct{}, len(plan.DynamicDimensionsExclude))
+	for _, name := range plan.DynamicDimensionsExclude {
+		excluded[name] = struct{}{}
+	}
+	for _, key := range alert.DimensionKeys {
+		if _, added := addedDimensions[key]; added {
+			continue
+		}
+		if _, left := excluded[key]; left {
+			return true
+		}
+	}
+	return false
 }
 
 // carriesDroppedDimension reports whether the alert has a dimension the

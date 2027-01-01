@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -211,6 +212,53 @@ func TestAFailedWriteAndAFullQueueAreCounted(t *testing.T) {
 	}
 }
 
+// What a worker acknowledged and had not written when its loop ended is in the
+// record once a Query Group is let go of: the next owner reads it there.
+func TestWhatIsQueuedIsWrittenBeforeAQueryGroupIsLetGoOf(t *testing.T) {
+	server := redistest.Start(t)
+	if server == nil {
+		t.Skip("no redis-server")
+	}
+	client := server.Client()
+	w := newWorker(t, client, &clock{at: time.Unix(1_800_000_000, 0)})
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	w.writer.Run(stopped)
+	first := []contract.TriggerEventV1{envelope(contract.TriggerEventAbnormal, 1), envelope(contract.TriggerEventAbnormal, 2)}
+	w.writer.Acknowledged(first, w.copy.Acknowledged(first))
+	// A Query Group released on a context that ended already is not a Redis
+	// that does not answer: the next one's Flush still waits.
+	w.writer.Flush(stopped)
+	second := []contract.TriggerEventV1{envelope(contract.TriggerEventRecovery, 1)}
+	w.writer.Acknowledged(second, w.copy.Acknowledged(second))
+	w.writer.Flush(context.Background())
+	if record := load(t, client); len(record.Entries) != 1 || record.Entries[0].Fingerprint != fp(2) || w.writer.Pending() != 0 {
+		t.Fatalf("record %+v, %d batches pending, want the second episode alone", record, w.writer.Pending())
+	}
+}
+
+// A Redis that takes the connection and answers nothing holds the Query
+// Groups let go of up for one wait together, not for one each.
+func TestARedisThatDoesNotAnswerIsWaitedForOnce(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	client := redis.NewClient(&redis.Options{Addr: silent.Addr().String()})
+	t.Cleanup(func() { _ = client.Close() })
+	w := newWorker(t, client, &clock{at: time.Unix(1_800_000_000, 0)})
+	started := time.Now()
+	for n := 1; n <= 20; n++ {
+		event := []contract.TriggerEventV1{envelope(contract.TriggerEventAbnormal, n)}
+		w.writer.Acknowledged(event, w.copy.Acknowledged(event))
+		w.writer.Flush(context.Background())
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("20 Query Groups let go of took %v, want about one wait of a second", took)
+	}
+}
+
 // The hash's start is written once, by the write that creates the hash: a
 // later write does not move it, the entries' count does not include it,
 // and a hash lost and created again starts at its new first write.
@@ -349,5 +397,102 @@ func TestASeriesNoLongerSeenIsLetGoAndOneStillOpenStays(t *testing.T) {
 	w.acknowledge(t, envelope(contract.TriggerEventAbnormal, 2))
 	if after := w.writer.Stats()[openepisodes.OutcomeReensured]; after != before+1 || w.writer.Remembered() != 2 {
 		t.Fatalf("the returning series was not written: reensured %d -> %d, remembered %d", before, after, w.writer.Remembered())
+	}
+}
+
+// No writer goroutine has had its turn between returning from ACK and
+// observing the store. Flush is the same operation used on planned release.
+func TestQueuedBeforeLetGo(t *testing.T) {
+	server := redistest.Start(t)
+	if server == nil {
+		t.Fatal("isolated redis-server required")
+	}
+	client := server.Client()
+	store, err := openepisodes.NewStore(client, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wr, err := openepisodes.NewWriter(store, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []contract.TriggerEventV1{envelope(contract.TriggerEventAbnormal, 1)}
+	wr.Acknowledged(events, events)
+	check := func(where string, n int64, count int) {
+		t.Helper()
+		rec := load(t, client)
+		t.Logf("%s pending=%d entries=%d", where, wr.Pending(), len(rec.Entries))
+		if wr.Pending() != n || len(rec.Entries) != count {
+			t.Fatal(where)
+		}
+	}
+	check("ACK returned", 1, 0)
+	wr.Flush(context.Background())
+	check("release", 0, 1)
+}
+
+func TestReleaseReensuresOnlyItsRecentOpenings(t *testing.T) {
+	server := redistest.Start(t)
+	if server == nil {
+		t.Fatal("isolated redis-server required")
+	}
+	c := server.Client()
+	store, err := openepisodes.NewStore(c, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1800000000, 0)
+	wr, err := openepisodes.NewWriter(store, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ack := func(h uint64, kind string, i int) {
+		ev := []contract.TriggerEventV1{envelope(kind, i)}
+		ev[0].UnsplitRealtime = true
+		wr.AcknowledgedBy(h, ev, ev)
+	}
+	ack(1, contract.TriggerEventAbnormal, 1)
+	now = now.Add(121 * time.Second)
+	ack(1, contract.TriggerEventAbnormal, 2)
+	ack(1, contract.TriggerEventRecovery, 2)
+	ack(2, contract.TriggerEventAbnormal, 3)
+	ack(1, contract.TriggerEventAbnormal, 4)
+	ack(1, contract.TriggerEventAbnormal, 5)
+	wr.Flush(ctx)
+	if err := store.Forget(ctx, key, []string{fp(1), fp(3), fp(4)}); err != nil {
+		t.Fatal(err)
+	}
+	expected := envelope(contract.TriggerEventAbnormal, 5)
+	expected.StrategyRef.Revision = 8
+	newer, ok := openepisodes.ChangeOf(expected, now.Add(time.Second))
+	if !ok {
+		t.Fatal("new opening")
+	}
+	if err := store.Forget(ctx, key, []string{fp(5)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Apply(ctx, []openepisodes.Change{newer}, nil); err != nil {
+		t.Fatal(err)
+	}
+	wr.ReensureBeforeRelease(1)
+	wr.Flush(ctx)
+	got := load(t, c)
+	if len(got.Entries) != 2 {
+		t.Fatalf("entries %+v", got.Entries)
+	}
+	for _, item := range got.Entries {
+		if !(item.Fingerprint == fp(4) && item.Version == "7" || item.Fingerprint == fp(5) && item.Version == "8") {
+			t.Fatalf("stale entry %+v", item)
+		}
+	}
+	wr.ReensureBeforeRelease(1)
+	if wr.Pending() != 0 {
+		t.Fatal("repeated release")
+	}
+	wr.ReensureBeforeRelease(2)
+	wr.Flush(ctx)
+	if n := len(load(t, c).Entries); n != 3 {
+		t.Fatalf("other holding has %d entries", n)
 	}
 }

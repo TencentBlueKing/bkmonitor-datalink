@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 )
 
 func decision(mutate func(*contract.TriggerEventV1)) *contract.TriggerEventV1 {
@@ -79,10 +80,16 @@ func twoLevelDecision() *contract.TriggerEventV1 {
 
 func convertRaw(t *testing.T, event *contract.TriggerEventV1) Event {
 	t.Helper()
+	return convertRawIn(t, i18n.English, event)
+}
+
+func convertRawIn(t *testing.T, language i18n.Language, event *contract.TriggerEventV1) Event {
+	t.Helper()
 	converter, err := NewConverter(nil)
 	if err != nil {
 		t.Fatalf("NewConverter() error = %v", err)
 	}
+	converter.Language = func() i18n.Language { return language }
 	written, err := converter.Convert(event)
 	if err != nil {
 		t.Fatalf("Convert() error = %v", err)
@@ -92,7 +99,13 @@ func convertRaw(t *testing.T, event *contract.TriggerEventV1) Event {
 
 func convert(t *testing.T, event *contract.TriggerEventV1) map[string]json.RawMessage {
 	t.Helper()
-	written := convertRaw(t, event)
+	return convertIn(t, i18n.English, event)
+}
+
+// convertIn is convert with the converter writing in language.
+func convertIn(t *testing.T, language i18n.Language, event *contract.TriggerEventV1) map[string]json.RawMessage {
+	t.Helper()
+	written := convertRawIn(t, language, event)
 	var message map[string]json.RawMessage
 	if err := json.Unmarshal(written.Payload, &message); err != nil {
 		t.Fatalf("decode written message: %v", err)
@@ -191,6 +204,7 @@ func TestARecoveryWrittenToCloseIsWrittenClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	converter.Language = inEnglish
 	converted, err := converter.Convert(event)
 	if err != nil {
 		t.Fatal(err)
@@ -211,20 +225,30 @@ func TestARecoveryWrittenToCloseIsWrittenClosed(t *testing.T) {
 
 // A level that no data ended says so in the platform's own words, recovered
 // or closed as it was written, not with the window line of an ordinary
-// recovery.
+// recovery: in Chinese recover.py:93's sentence, in English the upstream
+// catalog's translation of it.
 func TestARecoveryNoDataEndedSaysSo(t *testing.T) {
-	for end, want := range map[string]string{"": `"在恢复检测周期内无数据上报，告警已恢复"`, contract.RecoveryEndClose: `"在恢复检测周期内无数据上报，告警已关闭"`} {
-		message := convert(t, decision(func(event *contract.TriggerEventV1) {
+	for _, cell := range []struct {
+		language  i18n.Language
+		end, want string
+	}{
+		{i18n.Chinese, "", `"在恢复检测周期内无数据上报，告警已恢复"`},
+		{i18n.Chinese, contract.RecoveryEndClose, `"在恢复检测周期内无数据上报，告警已关闭"`},
+		{i18n.English, "", `"Number of data reporting in the restoration detection cycle, the alarm has Recover"`},
+		{i18n.English, contract.RecoveryEndClose, `"Number of data reporting in the restoration detection cycle, the alarm has Close"`},
+	} {
+		end, want := cell.end, cell.want
+		message := convertIn(t, cell.language, decision(func(event *contract.TriggerEventV1) {
 			event.EventKind = contract.TriggerEventRecovery
 			event.LevelResults[0].Result = contract.LevelResultRecovery
 			event.LevelResults[0].DecisionWindow.Recovery.EndedBy = contract.RecoveryEndedByNoData
 			event.LevelResults[0].DecisionWindow.Recovery.End = end
 		}))
 		if string(message["content"]) != want {
-			t.Fatalf("end %q: content = %s, want %s", end, message["content"], want)
+			t.Fatalf("%s end %q: content = %s, want %s", cell.language, end, message["content"], want)
 		}
 	}
-	ordinary := convert(t, decision(func(event *contract.TriggerEventV1) {
+	ordinary := convertIn(t, i18n.Chinese, decision(func(event *contract.TriggerEventV1) {
 		event.EventKind = contract.TriggerEventRecovery
 		event.LevelResults[0].Result = contract.LevelResultRecovery
 	}))
@@ -236,7 +260,7 @@ func TestARecoveryNoDataEndedSaysSo(t *testing.T) {
 // An absent series' RECOVERY no data ended: the platform's no-data words, no
 // value, resolved as it was written.
 func TestAnAbsentSeriesNoDataEndIsWrittenWithNoValue(t *testing.T) {
-	message := convert(t, decision(func(event *contract.TriggerEventV1) {
+	message := convertIn(t, i18n.Chinese, decision(func(event *contract.TriggerEventV1) {
 		event.EventKind = contract.TriggerEventRecovery
 		event.RecordRef.Absent = true
 		event.Observed.Values = map[string]json.RawMessage{}
@@ -474,6 +498,7 @@ func TestTheLabelsArePositiveIntegerNumbers(t *testing.T) {
 		}
 	}
 	converter, _ := NewConverter(nil)
+	converter.Language = inEnglish
 	if _, err := converter.Convert(decision(func(e *contract.TriggerEventV1) { e.BusinessID = "biz" })); err == nil {
 		t.Fatal("a business identity that is not a number was written")
 	}
@@ -506,6 +531,7 @@ func TestSeverityNamesTheBuiltInLevelsAndPassesOthersThrough(t *testing.T) {
 	}
 	unmapped := 0
 	converter, _ := NewConverter(func(uint32) { unmapped++ })
+	converter.Language = inEnglish
 	if _, err := converter.Convert(decision(func(e *contract.TriggerEventV1) {
 		e.LevelResults = append(e.LevelResults, contract.LevelResultV1{LevelID: 9, Result: contract.LevelResultAbnormal})
 	})); err != nil || unmapped != 1 {
@@ -535,6 +561,7 @@ func TestALevelCodeTheConsumerCannotCarryIsDerivedAndCounted(t *testing.T) {
 	}
 	unmapped := 0
 	converter, _ := NewConverter(func(uint32) { unmapped++ })
+	converter.Language = inEnglish
 	event, err := converter.Convert(decision(func(e *contract.TriggerEventV1) {
 		e.LevelResults = append(e.LevelResults, contract.LevelResultV1{LevelID: 9, LevelCode: long, Result: contract.LevelResultAbnormal})
 	}))
@@ -555,6 +582,7 @@ func TestALevelCodeTheConsumerCannotCarryIsDerivedAndCounted(t *testing.T) {
 // was never compiled - and it is a refusal, not a truncation.
 func TestMoreDecidedLevelsThanOneMessageCarriesIsRefused(t *testing.T) {
 	converter, _ := NewConverter(nil)
+	converter.Language = inEnglish
 	_, err := converter.Convert(decision(func(e *contract.TriggerEventV1) {
 		for id := uint32(4); len(e.LevelResults) <= MaxEvaluations; id++ {
 			e.LevelResults = append(e.LevelResults, contract.LevelResultV1{LevelID: id, Result: contract.LevelResultAbnormal})
@@ -780,6 +808,7 @@ func TestADecisionWithNoAlertIdentityIsRefused(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewConverter() error = %v", err)
 		}
+		converter.Language = inEnglish
 		if _, err := converter.Convert(decision(mutate)); err == nil {
 			t.Fatalf("%s: Convert() accepted a decision it cannot write", name)
 		}
@@ -806,4 +835,68 @@ func TestAHostIsASubjectOnlyByItsHostID(t *testing.T) {
 		e.Subject.Subject = contract.MonitorSubject{Type: contract.MonitorSubjectHost, ID: "42"}
 	}))
 	assertFields(t, message, map[string]string{"subject": `{"system":"cmdb","type":"host","id":"42"}`})
+}
+
+// inEnglish is the language the cases above were written against: the wording they assert is the English one.
+func inEnglish() i18n.Language { return i18n.English }
+
+// The title and the content are written in the platform's language as each event is converted: Chinese with no
+// language read, and for every value that names no other - traditional Chinese, which the product only labels,
+// included - English for one that names English. The wording is the platform's where it has a sentence (the window
+// line and the no-data lines are alarmd's own; see package i18n).
+func TestTheTitleAndContentAreWrittenInThePlatformsLanguage(t *testing.T) {
+	converted := func(language func() i18n.Language, event *contract.TriggerEventV1) map[string]json.RawMessage {
+		t.Helper()
+		converter, err := NewConverter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		converter.Language = language
+		written, err := converter.Convert(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var message map[string]json.RawMessage
+		if err := json.Unmarshal(written.Payload, &message); err != nil {
+			t.Fatal(err)
+		}
+		return message
+	}
+	named := func(value string) func() i18n.Language { return func() i18n.Language { return i18n.Language(value) } }
+	recovery := noDataDecision()
+	recovery.EventKind = contract.TriggerEventRecovery
+	recovery.Observed.Values[contract.NoDataPeriodFactField] = json.RawMessage("0")
+	for index := range recovery.LevelResults {
+		recovery.LevelResults[index].Result = contract.LevelResultRecovery
+	}
+	chinese := map[string]string{
+		"title":   `"策略 123 级别 2 触发"`,
+		"content": `"value=92.5%（2025-09-01T00:00:00Z）；窗口内 5 个点中有 3 个异常"`,
+	}
+	english := map[string]string{
+		"title":   `"Strategy 123 level 2 triggered"`,
+		"content": `"value=92.5% at 2025-09-01T00:00:00Z; 3 of 5 points in the window were anomalous"`,
+	}
+	for name, cell := range map[string]struct {
+		language func() i18n.Language
+		want     map[string]string
+	}{
+		"none read":        {nil, chinese},
+		"zh_hans":          {named("zh_hans"), chinese},
+		"zh-hant":          {named("zh-hant"), chinese},
+		"something else":   {named("ja"), chinese},
+		"en":               {named("en"), english},
+		"en-US":            {named("en-US"), english},
+		"EN with a space ": {named(" EN "), english},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertFields(t, converted(cell.language, decision(nil)), cell.want)
+		})
+	}
+	assertFields(t, converted(nil, noDataDecision()), map[string]string{"content": `"已经有5个周期无数据上报，截至 2025-09-01T00:00:00Z"`})
+	assertFields(t, converted(nil, recovery), map[string]string{"content": `"数据已重新上报，截至 2025-09-01T00:00:00Z"`})
+	countless := noDataDecision()
+	delete(countless.Observed.Values, contract.NoDataPeriodFactField)
+	assertFields(t, converted(nil, countless), map[string]string{"content": `"已经有若干个周期无数据上报，截至 2025-09-01T00:00:00Z"`})
+	assertFields(t, converted(named("en"), countless), map[string]string{"content": `"no data for an unknown number of periods, as of 2025-09-01T00:00:00Z"`})
 }

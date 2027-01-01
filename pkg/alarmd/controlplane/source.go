@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package controlplane
 
 import (
@@ -65,6 +74,22 @@ type ChangeSignalSource interface {
 // the set (SourceChangeSignal.HoldsLastGoodFor).
 type ActiveSetDigestSource interface {
 	ActiveStrategyIDsWithDigest(context.Context) ([]string, string, error)
+}
+
+// DepartedMarkSource is a StrategySource whose writer marks a strategy it
+// took out of the active set because the strategy was disabled or deleted
+// (DepartedMark). A reconciler asks for the marks of a round's absences only,
+// and only when the writer makes no statement that it holds the last good
+// document (SourceChangeSignal.HoldsLastGoodFor): under the statement an
+// absence is a removal already. DepartedMarksOf returns the marks found, by
+// id, the ids whose mark does not decode, and an error when the read fails.
+// StrategyRefreshedAt returns the second the writer's latest completed round
+// began, zero when the writer leaves none: a mark is taken only once a round
+// begun after it has completed (departedMarkResult), and the round asks for
+// it only when a mark waits on it.
+type DepartedMarkSource interface {
+	DepartedMarksOf(context.Context, []string) (map[string]DepartedMark, []string, error)
+	StrategyRefreshedAt(context.Context) (int64, error)
 }
 
 type StableObservation struct {

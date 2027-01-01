@@ -398,6 +398,16 @@ func TestAPlansHeldRevisionTakesInItsRealtimePart(t *testing.T) {
 			t.Errorf("%s: held at %q, the same as before", name, moved)
 		}
 	}
+	// The space filter is judged on the point stream too (016 B15): a route that changed is a part that changed, and
+	// none is the part as it was.
+	unscoped := revision(realtimePlanOf(t, "7", "cpu_usage", nil))
+	if scoped := revision(realtimeScopedPlanOf(t, "7", "cpu_usage",
+		contract.NormalizeRealtimeScope([]map[string]string{{"bk_biz_id": "2"}}))); scoped == unscoped {
+		t.Errorf("read under a space filter: held at %q, the same as with none", scoped)
+	}
+	if none := revision(realtimeScopedPlanOf(t, "7", "cpu_usage", nil)); none != unscoped {
+		t.Errorf("no space filter: held at %q, want %q as before", none, unscoped)
+	}
 }
 
 // A Plan held again whose thresholds are as they were but one of whose conditions changed is held at another revision,

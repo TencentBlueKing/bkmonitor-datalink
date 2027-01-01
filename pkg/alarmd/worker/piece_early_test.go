@@ -10,7 +10,6 @@
 package worker_test
 
 import (
-	"context"
 	"reflect"
 	"testing"
 
@@ -47,7 +46,7 @@ func TestAnEarlyJudgmentStandsAPieceUnderWhatItsSourcesGiveIt(t *testing.T) {
 	judgeUnder := func(step string) execution.GapGuardSnapshot {
 		t.Helper()
 		before := len(rig.early.requests)
-		if _, err := rig.judge.JudgeEarly(context.Background(), rig.request()); err != nil {
+		if _, err := judgeOne(rig.judge, rig.request()); err != nil {
 			t.Fatalf("%s: %v", step, err)
 		}
 		if len(rig.early.requests) != before+1 {

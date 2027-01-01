@@ -313,6 +313,19 @@ type ScheduleSegmentFact struct {
 	OutputContextRevisions []OutputContextRevision `json:",omitempty"`
 }
 
+// DeclaredContentScope is the content scope every fenced write of a Slot of
+// the Segment declares - its begin, State, Progress, the read hold its freeze
+// writes: the content the Segment names while it is open, which the
+// Assignment record holds as its scope or as the change pending to it; and
+// nothing for a closed Segment, whose writes the fence compares as it always
+// did.
+func (segment ScheduleSegmentFact) DeclaredContentScope() string {
+	if segment.End != nil {
+		return ""
+	}
+	return string(segment.ObjectDigest)
+}
+
 // OutputContextRef names the output context one Plan renders with.
 type OutputContextRef struct {
 	Plan   PlanIdentity

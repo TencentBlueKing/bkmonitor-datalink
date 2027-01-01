@@ -35,10 +35,12 @@ import (
 // windows runs its head, each window and its tail as Sequences of their own.
 // Keeping the steps here is what keeps the two from drifting apart.
 type slotApply struct {
-	coordinator *SlotExecutionCoordinator
-	request     execution.SlotExecutionRequest
-	header      execution.InternalExecutionHeader
-	loadedGaps  execution.GapLoadResult
+	waitingForAlerts bool
+	announced        bool
+	coordinator      *SlotExecutionCoordinator
+	request          execution.SlotExecutionRequest
+	header           execution.InternalExecutionHeader
+	loadedGaps       execution.GapLoadResult
 
 	activationRequest  execution.PlanActivationRequest
 	guardActivations   execution.PlanActivationResult
@@ -50,6 +52,9 @@ type slotApply struct {
 	forced execution.PlanActivationResult
 
 	retryPendingReason execution.ReasonCode
+	// outputAway is that a Plan's events were not written for the output's
+	// sake (SlotExecutionResult.OutputAway).
+	outputAway bool
 	// earlyWritten is the ABNORMAL events each Plan whose output was
 	// written wrote, by record id (noteWrittenAbnormal).
 	earlyWritten map[execution.PlanIdentity]map[string]string
@@ -600,9 +605,30 @@ func (apply *slotApply) applyPlanState(
 	// series' events are taken out where they are kept, so what is
 	// counted as sent below is what went to the sink.
 	eventsByState = coordinator.withoutManuallyClosed(planCtx, request.Operation, plan, landing, eventsByState)
+	coordinator.oneCrossing(request.Contract.Slot, due, landing, eventsByState)
+	if w, ok := alertWindow(request.Contract.Slot, due); ok && coordinator.ports.AlertWindows != nil && len(eventsByState) > 0 {
+		wait, err := coordinator.selectPieceAlerts(ctx, request.Contract.Slot, w, landing, eventsByState)
+		if err != nil {
+			return 0, err
+		}
+		if len(wait) > 0 {
+			apply.waitingForAlerts = true
+			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputWithheld, len(wait))
+			apply.withheldNoData[plan] = struct{}{}
+			k := 0
+			for i, m := range accepted {
+				if wait[m.Identity] {
+					continue
+				}
+				accepted[k], acceptedBytes[k] = m, acceptedBytes[i]
+				k++
+			}
+			accepted, acceptedBytes = accepted[:k], acceptedBytes[:k]
+		}
+	}
 	events, withoutMessage := outputsOf(landing, eventsByState, withoutMessageByState)
-	sortTriggerEvents(events)
-	if err := coordinator.writeEvents(ctx, request.Operation, plan, events, withoutMessage); err != nil {
+	prepareTriggerEvents(due, events)
+	if err := coordinator.writeEvents(ctx, request.Operation, due, events, withoutMessage); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
 			// The sink wrote the batch but for some events it would
 			// not represent, and withheld the other events of their
@@ -632,6 +658,7 @@ func (apply *slotApply) applyPlanState(
 			if apply.retryPendingReason == "" {
 				apply.retryPendingReason = reason
 			}
+			apply.outputAway = true
 			apply.withheldNoData[plan] = struct{}{}
 			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputWithheld, len(accepted)+len(leaving))
 			held.release()
@@ -653,12 +680,16 @@ func (apply *slotApply) applyPlanState(
 			held.release()
 			return planOutputWithheld, nil
 		} else {
+			if outputCutShort(err) {
+				coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
+			}
 			if !isRetryableOutputDependency(err) {
 				return 0, err
 			}
 			if apply.retryPendingReason == "" {
 				apply.retryPendingReason = execution.ReasonCode(contract.ReasonOutputACKUnknown)
 			}
+			apply.outputAway = apply.outputAway || outputAway(err)
 			// Event acknowledgement is Plan-local. Keep the Slot retryable and
 			// continue healthy sibling Plans, but do not apply this Plan's State
 			// or advance Progress until the stable event identity is replayed.
@@ -671,6 +702,9 @@ func (apply *slotApply) applyPlanState(
 	// The members the round leaves unwritten - after the events, which they
 	// have none of - keep their State as it was, read through the segment;
 	// the census counts them not written.
+	if err := coordinator.confirmPieceAlerts(ctx, request.Contract.Slot, due, accepted, eventsByState); err != nil {
+		return 0, err
+	}
 	// What this Plan wrote, against the events written early for it.
 	apply.noteWrittenAbnormal(plan, accepted, eventsByState)
 	apply.noteLeftMembers(due, landing, accepted, leaving, decided)
@@ -847,10 +881,23 @@ func (apply *slotApply) complete(
 	coordinator.observeSourceHeldUnindexed(ctx, request, header)
 	if apply.retryPendingReason != "" {
 		return execution.SlotExecutionResult{
-			Completed: false, Result: observability.ResultRetrying, ReasonCode: apply.retryPendingReason,
+			Completed: false, Result: observability.ResultRetrying, ReasonCode: apply.retryPendingReason, OutputAway: apply.outputAway,
 		}, nil
 	}
+	if !apply.announced && coordinator.ports.AlertWindows != nil && !query.short && !query.inPart && !query.unanswered && apply.deterministicTerminalReason == "" {
+		if err := coordinator.sealAlertPieces(ctx, request, header.DuePlans); err != nil {
+			return execution.SlotExecutionResult{}, err
+		}
+	}
+	if apply.waitingForAlerts && (query.short || query.inPart || query.unanswered) {
+		if coordinator.ports.KeepShort != nil {
+			coordinator.ports.KeepShort(request.Contract.Slot)
+		}
+	} else if apply.waitingForAlerts {
+		return execution.SlotExecutionResult{Result: observability.ResultRetrying, ReasonCode: execution.ReasonCode(contract.ReasonQueryNotReady)}, nil
+	}
 	apply.reportEarlyMismatches(query)
+	noteRoundFailure(ctx, query)
 	primary, err := execution.DeriveStreamingPrimaryInputFact(header, bindings)
 	if err != nil {
 		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: derive PRIMARY input fact: %w", err)
@@ -882,6 +929,10 @@ func (apply *slotApply) complete(
 		}
 		completion.Result = evaluatedResult
 		completion.ReasonCode = evaluatedReason
+		if completion.Kind == execution.CompletionPartialGap && evaluatedResult == observability.ResultSuccess {
+			// What came of an answer in part was judged as a whole one is.
+			completion.Result, completion.ReasonCode = observability.ResultDegraded, execution.ReasonAnsweredInPart
+		}
 	}
 	// What the Slot says of its Plans' sources goes with whichever completion
 	// commits: the Plans that consumed theirs did whatever became of the
@@ -958,6 +1009,18 @@ func (apply *slotApply) complete(
 	coordinator.markOutOfHours(ctx, header, &attribution.Coverage)
 	result, err := coordinator.commitProgress(ctx, request, completion, attribution)
 	if err == nil && result.Completed {
+		if done := coordinator.ports.RealtimeCommitted; done != nil && len(header.Requirements) > 0 && request.Operation != execution.OperationSupplement && completion.Kind != execution.CompletionTerminal {
+			first := header.Requirements[0]
+			if header.QueryFacts[first.LogicalQueryRef].Provider == execution.ProviderRealtime {
+				slot := request.Contract.Slot
+				var previous *execution.MissedRounds
+				if r := request.Reask; r != nil {
+					previous = &execution.MissedRounds{From: r.First, Rounds: r.Total, PartJudged: r.PartJudged}
+				}
+				missed := execution.MovedMissedRounds(previous, slot.EvaluationTime, completion.Primary, missedRoundsMove(ctx, request, completion))
+				done(ctx, slot.QueryGroup, first.AbsoluteWindow(slot.EvaluationTime).Start, missed != nil)
+			}
+		}
 		result.QueryAvailability, result.QueryUnavailableReason = query.availability(), query.unavailableReason()
 		result.QueryUnavailableTargets = query.unavailableTargets()
 		result.QueryUnknownReason = query.unknownReason()
@@ -974,4 +1037,96 @@ func sortedPlanResults(evaluated execution.EvaluationResult) []execution.PlanEva
 		return lessPlanIdentity(planResults[left].Plan, planResults[right].Plan)
 	})
 	return planResults
+}
+
+// Declare a fully evaluated piece with no highs BEFORE entering the
+// sequencer. Pieces on the same Worker may share Plan gap keys. Waiting
+// under those keys would prevent another piece from declaring its result.
+// No state, event or cursor is applied here. All offers are checked again
+// in the normal write path, including after an incomplete or stale probe.
+func (c *SlotExecutionCoordinator) declareQuietPiece(ctx context.Context, req execution.SlotExecutionRequest, due []execution.DuePlan, result execution.EvaluationResult, q queryAvailabilityEvidence, began time.Time) (bool, error) {
+	slot := req.Contract.Slot
+	if c.ports.AlertWindows == nil || q.short || q.unanswered || q.inPart || q.sliced || began.IsZero() || req.Operation != execution.OperationNormal || req.Reask != nil || len(result.Plans) == 0 || len(result.Plans) != len(due) {
+		return false, nil
+	}
+	for _, d := range due {
+		if _, ok := alertWindow(slot, d); !ok {
+			return false, nil
+		}
+	}
+	var first execution.PlanIdentity
+	for i := range result.Plans {
+		plan := &result.Plans[i]
+		if plan.Disposition != execution.PlanDecided {
+			return false, nil
+		}
+		for j := range plan.StateResults {
+			r := &plan.StateResults[j]
+			for k := range r.Events {
+				if r.NoData || r.Events[k].EventKind != contract.TriggerEventRecovery {
+					return false, nil
+				}
+				if first == (execution.PlanIdentity{}) {
+					first = plan.Plan
+				}
+			}
+		}
+	}
+	if first == (execution.PlanIdentity{}) {
+		return false, nil
+	}
+	for _, d := range due {
+		if err := c.admit(ctx, req, d); err != nil {
+			// A layout change can deactivate a Plan here. Let normal
+			// activation handling classify it under the sequencer.
+			return false, nil
+		}
+	}
+	checked, err := c.beforeCrossPieceWrite(ctx)
+	if err != nil {
+		return false, err
+	}
+	var probe execution.AlertWindow
+	for _, d := range due {
+		w, _ := alertWindow(slot, d)
+		_, complete, err := c.ports.AlertWindows.SelectAlerts(checked, w, nil, true)
+		if err != nil {
+			return false, err
+		}
+		if !complete && d.Identity == first {
+			probe = w
+		}
+	}
+	if probe.Plan != first {
+		return true, nil
+	}
+	// Spend at most a quarter of this attempt's elapsed time on
+	// readiness probes, never over one second. Leave the part reserved
+	// for other groups available: don't wait when it is already in use.
+	budget := min(time.Second, time.Since(began)/4)
+	if budget < 20*time.Millisecond {
+		return true, nil
+	}
+	wait, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	for pause := 20 * time.Millisecond; budget >= pause; pause = min(240*time.Millisecond, pause*2) {
+		c.reservations.mu.Lock()
+		busy := c.reservations.retainedBytes >= c.qgShareBytes()
+		c.reservations.mu.Unlock()
+		if busy {
+			break
+		}
+		budget -= pause
+		select {
+		case <-wait.Done():
+			return true, ctx.Err()
+		case <-time.After(pause):
+		}
+		// A failed probe proves nothing. The actual offer still has to
+		// read the piece count and winner in one call before delivery.
+		if _, ready, err := c.ports.AlertWindows.SelectAlerts(wait, probe, nil, false); err != nil || ready {
+			return true, ctx.Err()
+		}
+	}
+	return true, nil
 }

@@ -144,8 +144,15 @@ func TestALostRunnersLateReleaseLeavesItsSuccessorRunning(t *testing.T) {
 	bundle.mu.RLock()
 	lost := bundle.runners[queryGroup]
 	bundle.mu.RUnlock()
+	var forgotten []execution.QueryGroupIdentity
+	bundle.dependencies.ForgetOpenAlertMisses = func(queryGroup execution.QueryGroupIdentity) { forgotten = append(forgotten, queryGroup) }
 	if !bundle.detachQueryGroup(queryGroup, lost, lookback.ForgottenLeaseLost) {
 		t.Fatal("the Runner was not detached")
+	}
+	// Another owner may open alerts of it before it is back: what was judged
+	// missed of them is let go of, as of one moved away.
+	if len(forgotten) != 1 || forgotten[0] != queryGroup {
+		t.Fatalf("let go of the misses of %v, want the lost Query Group's", forgotten)
 	}
 	// Its lease lapses - the deadline is kept on Redis's own clock, so it is
 	// moved there - and the next reconcile opens the Query Group again here.

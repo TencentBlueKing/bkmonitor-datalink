@@ -77,6 +77,22 @@ func TestResolvedEndpointsNameSharingAndCarryNoCredential(t *testing.T) {
 	if dynamic := byRole[fleet.EndpointDynamicConfig]; dynamic.Configured || dynamic.Address != "" {
 		t.Errorf("an unrendered dynamic config reads as configured: %+v", dynamic)
 	}
+	if route := byRole[fleet.EndpointSpaceRoute]; route.Configured || route.Address != "" {
+		t.Errorf("an unrendered space route reads as configured: %+v", route)
+	}
+	// Rendered, the row names its connection, its hash's key as the prefix, and the role whose client it is read on.
+	routeKey := "space_route_hash"
+	cfg.PlatformCache.SpaceRoute, cfg.PlatformCache.SpaceRouteKey = &cache, &routeKey
+	sharing.spaceRouteSharedWith = fleet.EndpointStrategyCache
+	for _, entry := range resolveEndpoints(cfg, sharing) {
+		if entry.Role != fleet.EndpointSpaceRoute {
+			continue
+		}
+		if !entry.Configured || entry.DB == nil || *entry.DB != 0 || entry.Prefix != routeKey ||
+			entry.SharedWith != fleet.EndpointStrategyCache {
+			t.Errorf("rendered space route = %+v", entry)
+		}
+	}
 	if kafka := byRole[fleet.EndpointOutputKafka]; kafka.Address != "kafka-0:9092,kafka-1:9092" || kafka.Prefix != "0bkmonitor_backend_event" || !kafka.Configured {
 		t.Errorf("kafka = %+v", kafka)
 	}
@@ -104,10 +120,12 @@ func TestResolvedEndpointsNameSharingAndCarryNoCredential(t *testing.T) {
 // Which hook record each role reads: its own client where it has one, the
 // client of the role it shares a connection with where it does not.
 func TestRedisClientForRoleFollowsTheSharing(t *testing.T) {
-	shared := endpointSharing{runtimeIsSource: true, cmdbSharedWith: fleet.EndpointStateRedis, dynamicSharedWith: fleet.EndpointCMDBCache}
+	shared := endpointSharing{runtimeIsSource: true, cmdbSharedWith: fleet.EndpointStateRedis, dynamicSharedWith: fleet.EndpointCMDBCache,
+		spaceRouteSharedWith: fleet.EndpointStateRedis}
 	for role, want := range map[string]string{
 		fleet.EndpointStrategyCache: "source", fleet.EndpointStateRedis: "source", fleet.EndpointCMDBCache: "source",
-		fleet.EndpointDynamicConfig: "source", fleet.EndpointCompatOutput: "legacy_output", fleet.EndpointOutputKafka: "",
+		fleet.EndpointDynamicConfig: "source", fleet.EndpointSpaceRoute: "source", fleet.EndpointCompatOutput: "legacy_output",
+		fleet.EndpointOutputKafka: "",
 	} {
 		if got := shared.redisClientForRole(role); got != want {
 			t.Errorf("shared %s -> %q, want %q", role, got, want)
@@ -116,6 +134,7 @@ func TestRedisClientForRoleFollowsTheSharing(t *testing.T) {
 	separate := endpointSharing{}
 	for role, want := range map[string]string{
 		fleet.EndpointStateRedis: "runtime", fleet.EndpointCMDBCache: "cmdb", fleet.EndpointDynamicConfig: "dynamic_config",
+		fleet.EndpointSpaceRoute: "space_route",
 	} {
 		if got := separate.redisClientForRole(role); got != want {
 			t.Errorf("separate %s -> %q, want %q", role, got, want)
@@ -384,6 +403,19 @@ func TestTheOutputRoleReadsTheBrokersAnswerNotTheConfiguration(t *testing.T) {
 	}
 	if entry.HeadersSupported != nil || entry.NegotiatedVersion != "" || entry.ProduceVersion != nil {
 		t.Fatalf("static entry claims to know what the brokers speak: %+v", entry)
+	}
+	if entry.SASL != "none" || entry.TLS == nil || *entry.TLS {
+		t.Fatalf("a PLAINTEXT output reads as sasl %q, tls %v", entry.SASL, entry.TLS)
+	}
+	secured := cfg
+	secured.Kafka.SASL, secured.Kafka.Username, secured.Kafka.Password = "scram-sha-512", "demo-user", "demo-password"
+	secured.Kafka.TLS.Enabled = true
+	reached := outputKafkaEndpoint(secured)
+	if reached.SASL != "scram-sha-512" || reached.TLS == nil || !*reached.TLS {
+		t.Fatalf("an authenticated output over TLS reads as sasl %q, tls %v", reached.SASL, reached.TLS)
+	}
+	if text, err := json.Marshal(reached); err != nil || strings.Contains(string(text), "demo-user") || strings.Contains(string(text), "demo-password") {
+		t.Fatalf("the entry carries who the client says it is: %s, %v", text, err)
 	}
 	bad := cfg
 	bad.Kafka.BrokerVersion = "not-a-version"

@@ -114,7 +114,7 @@ func TestACompileContentKeyNamesTheObjectThePlansOwnContextAndThePlan(t *testing
 func TestEveryCompiledPlanFieldComesFromAnObjectTheContentKeyNames(t *testing.T) {
 	fromGroupObject := []string{
 		"EffectiveTimeSnapshot", "InputProjection", "NoData", "OutputIdentity", "PlanID", "Realtime", "StrategyIR",
-		"TargetPlan", "TargetScope", "TerminalReasonCode",
+		"TargetPlan", "TargetScope", "TerminalReasonCode", "WholeAnswersOnly",
 	}
 	fromOutputContext := []string{
 		"GlobalBusiness", "LegacyOutput", "SignalType", "SourceCompatibility", "StrategyFacts", "StrategyRef", "SubjectFacts", "WireFormat",

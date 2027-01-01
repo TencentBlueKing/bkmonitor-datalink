@@ -53,6 +53,7 @@ type harness struct {
 	requestMu                    sync.Mutex
 	requests                     []string
 }
+
 type step struct {
 	Name       string   `json:"name"`
 	Command    []string `json:"command"`
@@ -332,13 +333,21 @@ func (h *harness) profileToken() string {
 	}
 	var profiles struct {
 		Profiles map[string]struct {
-			AccessToken string `json:"access_token"`
+			EnvironmentID string `json:"environment_id"`
+			AccessToken   string `json:"access_token"`
 		} `json:"profiles"`
 	}
-	if json.Unmarshal(raw, &profiles) != nil || profiles.Profiles[environment].AccessToken == "" {
-		h.t.Fatal("profile did not contain test session")
+	if json.Unmarshal(raw, &profiles) != nil {
+		h.t.Fatal("login wrote an invalid profile")
 	}
-	return profiles.Profiles[environment].AccessToken
+	// Keyed by its name, which a login not given one takes from the deployment.
+	for _, profile := range profiles.Profiles {
+		if profile.EnvironmentID == environment && profile.AccessToken != "" {
+			return profile.AccessToken
+		}
+	}
+	h.t.Fatal("profile did not contain test session")
+	return ""
 }
 
 func (h *harness) run(name string, want int, stdin string, args ...string) map[string]any {
@@ -418,11 +427,14 @@ func (h *harness) requestCount() int {
 	defer h.requestMu.Unlock()
 	return len(h.requests)
 }
+
 func containsJSON(value any, want string) bool {
 	raw, _ := json.Marshal(value)
 	return strings.Contains(string(raw), want)
 }
+
 func textField(value map[string]any, key string) string { text, _ := value[key].(string); return text }
+
 func dirParent(t *testing.T, path string) string {
 	t.Helper()
 	if err := os.MkdirAll(path, 0700); err != nil {
@@ -472,6 +484,7 @@ func (h *harness) report() {
 	_ = os.WriteFile(filepath.Join(h.dir, "report.json"), append(data, '\n'), 0600)
 	h.t.Logf("blackbox report: %s", filepath.Join(h.dir, "report.json"))
 }
+
 func fileDigest(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -480,6 +493,7 @@ func fileDigest(path string) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
+
 func gitHead(path string) string {
 	command := exec.Command("git", "rev-parse", "HEAD")
 	command.Dir = path

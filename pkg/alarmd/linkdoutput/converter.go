@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 )
 
 // The two actions this process produces, out of the consumer's three.
@@ -214,6 +215,9 @@ type Converter struct {
 	// alert over a naming gap - but it arrives at the consumer under a default
 	// severity, and that is the only place the gap is visible.
 	onUnmappedSeverity func(level uint32)
+	// Language is the language the title and the content are written in, read as each event is converted; nil is
+	// Chinese (i18n.Provider).
+	Language i18n.Provider
 }
 
 // labelBusiness is the business an alert is filed under: the business a
@@ -284,9 +288,10 @@ func (converter *Converter) Convert(event *contract.TriggerEventV1) (Event, erro
 		additional = additionalDimensions(event.Subject.Subject.Additional, dimensions)
 	}
 	noData := isNoDataEvent(event.RecordRef.Dimensions)
+	language := converter.Language.Current()
 	message := wireEvent{
 		TenantID: event.TenantID, EventID: event.EventID, AlertID: event.DedupeMD5,
-		Title: title(event, primary, action), Content: content(event, primary, noData),
+		Title: title(language, event, primary, action), Content: content(language, event, primary, noData),
 		Evaluations: evaluations, Dimensions: dimensions, Subject: subject,
 		// The data point, and the round that judged it. Neither is the clock:
 		// a replayed Slot would otherwise claim its anomaly happened now, and
@@ -372,6 +377,11 @@ func (converter *Converter) Convert(event *contract.TriggerEventV1) (Event, erro
 // that produced it refuses an all-NORMAL result - so an empty list here is a
 // contract violation, not a message.
 func (converter *Converter) evaluations(event *contract.TriggerEventV1) ([]wireEvaluation, error) {
+	if staleClosed(event) {
+		// The series' absence ends the alert, not a level: closed at every
+		// level, in the one evaluation the link reserves for it.
+		return []wireEvaluation{{Severity: SeverityAll, Action: ActionClosed, ActionReason: StaleCloseReason(event.StrategyRef.StrategyID)}}, nil
+	}
 	evaluations := make([]wireEvaluation, 0, len(event.LevelResults))
 	seen := make(map[string]struct{}, len(event.LevelResults))
 	for _, level := range event.LevelResults {
@@ -407,6 +417,20 @@ func (converter *Converter) evaluations(event *contract.TriggerEventV1) ([]wireE
 		return nil, reject(RuleTooManyLevels, fmt.Errorf("alarmd linkdoutput: %d decided levels exceed the %d evaluations one message carries", len(evaluations), MaxEvaluations))
 	}
 	return evaluations, nil
+}
+
+// staleClosed is an absent series' RECOVERY its absence ended
+// (contract.RecoveryEndedBySeriesAbsent): a close of its alert at every level.
+func staleClosed(event *contract.TriggerEventV1) bool {
+	if event.EventKind != contract.TriggerEventRecovery || !event.RecordRef.Absent || event.StrategyRef == nil {
+		return false
+	}
+	for _, level := range event.LevelResults {
+		if level.DecisionWindow.Recovery.EndedBy == contract.RecoveryEndedBySeriesAbsent {
+			return true
+		}
+	}
+	return false
 }
 
 func actionFor(kind string) (string, error) {
@@ -664,17 +688,11 @@ func wireTime(epochSeconds int64) string {
 // title and content are a plain statement of the decision. They are a starting
 // point the consumer enriches with the strategy and the resource, so they name
 // only what this process established, and never guess a metric's meaning.
-func title(event *contract.TriggerEventV1, primary contract.LevelResultV1, action string) string {
-	return fmt.Sprintf("Strategy %d level %d %s", event.StrategyRef.StrategyID, primary.LevelID, action)
+func title(language i18n.Language, event *contract.TriggerEventV1, primary contract.LevelResultV1, action string) string {
+	return i18n.Title(language, event.StrategyRef.StrategyID, primary.LevelID, action)
 }
 
-// The content of a level that no data ended, as the platform writes it.
-const (
-	noDataEndRecovered = "在恢复检测周期内无数据上报，告警已恢复"
-	noDataEndClosed    = "在恢复检测周期内无数据上报，告警已关闭"
-)
-
-func content(event *contract.TriggerEventV1, primary contract.LevelResultV1, noData bool) string {
+func content(language i18n.Language, event *contract.TriggerEventV1, primary contract.LevelResultV1, noData bool) string {
 	window := primary.DecisionWindow.Trigger
 	if noData {
 		// A recovery is the group reporting again, which is what this point
@@ -683,45 +701,40 @@ func content(event *contract.TriggerEventV1, primary contract.LevelResultV1, noD
 		// The envelope only goes out while the consumer holds an open alert
 		// on the series, so "again" is the case it is sent in.
 		if event.EventKind == contract.TriggerEventRecovery {
-			return fmt.Sprintf("data reported again, as of %s", wireTime(event.RecordRef.SourceTime))
+			return i18n.DataAgainContent(language, wireTime(event.RecordRef.SourceTime))
 		}
-		return fmt.Sprintf(
-			"no data for %s periods, as of %s",
-			noDataPeriods(event.Observed), wireTime(event.RecordRef.SourceTime),
-		)
+		return i18n.NoDataContent(language, noDataPeriods(event.Observed), wireTime(event.RecordRef.SourceTime))
 	}
 	// A level that no data ended says so, in the words the platform's own
 	// recovery check uses (recover.py:191-197): the point it was decided on
 	// is the zero that is no observation, and the window line would read as
 	// an ordinary recovery.
 	if event.EventKind == contract.TriggerEventRecovery && primary.DecisionWindow.Recovery.EndedBy == contract.RecoveryEndedByNoData {
-		if primary.DecisionWindow.Recovery.End == contract.RecoveryEndClose {
-			return noDataEndClosed
-		}
-		return noDataEndRecovered
+		return i18n.NoDataEndContent(language, primary.DecisionWindow.Recovery.End == contract.RecoveryEndClose)
+	}
+	if staleClosed(event) {
+		return i18n.StaleCloseContent(language)
 	}
 	values := renderedValues(event.Observed)
-	if inputs := renderedInputs(event.DetectionSnapshot); inputs != "" {
+	if inputs := renderedInputs(language, event.DetectionSnapshot); inputs != "" {
 		values = inputs
 	}
 	if values == "" {
-		values = "no value"
+		values = i18n.NoValue(language)
 	}
-	return fmt.Sprintf(
-		"%s at %s; %d of %d points in the window were anomalous",
-		values, wireTime(event.RecordRef.SourceTime), window.ObservedAnomalies, window.WindowSize,
-	)
+	return i18n.WindowContent(language, values, wireTime(event.RecordRef.SourceTime), window.ObservedAnomalies, window.WindowSize)
 }
 
 // noDataPeriods is how many periods the group has been silent, as the absence
-// evaluation counted it and carried it on the point. It is not recomputed here
-// from anything: this process would have to know the period and the clock to do
-// that, and the number would then disagree with the one that was detected on.
+// evaluation counted it and carried it on the point; "" when it carried none.
+// It is not recomputed here from anything: this process would have to know the
+// period and the clock to do that, and the number would then disagree with the
+// one that was detected on.
 func noDataPeriods(observed contract.TriggerObservedV1) string {
 	if raw, carried := observed.Values[contract.NoDataPeriodFactField]; carried {
 		return string(raw)
 	}
-	return "an unknown number of"
+	return ""
 }
 
 // renderedInputs is the decided record of an item detected over several
@@ -730,7 +743,7 @@ func noDataPeriods(observed contract.TriggerObservedV1) string {
 // Read off the event's snapshot, which alone carries the names; "" for an
 // event of one query, or one whose snapshot was dropped - its values are
 // then named by their references.
-func renderedInputs(snapshot json.RawMessage) string {
+func renderedInputs(language i18n.Language, snapshot json.RawMessage) string {
 	if len(snapshot) == 0 {
 		return ""
 	}
@@ -747,7 +760,7 @@ func renderedInputs(snapshot json.RawMessage) string {
 		}
 		parts = append(parts, input.DisplayName+"="+trimmedDecimal(string(input.Value))+unitSuffix(input.Unit))
 	}
-	return strings.Join(parts, " 且 ")
+	return i18n.InputsJoined(language, parts)
 }
 
 // unitSuffix is how the content writes the unit a judged value is in (a

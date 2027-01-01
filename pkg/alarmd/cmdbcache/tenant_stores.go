@@ -8,6 +8,7 @@ package cmdbcache
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -179,6 +180,34 @@ func (stores *TenantStores) Refresh(ctx context.Context) error {
 		}
 	}
 	return err
+}
+
+// TenantHealth is one tenant's index health.
+type TenantHealth struct {
+	Tenant string
+	Health Health
+}
+
+// Healths is every held tenant's health, the default tenant's first and the
+// others by name. Default's alone said nothing of another tenant's index,
+// which every Plan of that tenant decides on.
+func (stores *TenantStores) Healths() []TenantHealth {
+	if stores == nil {
+		return nil
+	}
+	stores.mu.Lock()
+	held := make([]*Store, 0, len(stores.tenants))
+	for _, store := range stores.tenants {
+		held = append(held, store)
+	}
+	stores.mu.Unlock()
+	sort.Slice(held, func(i, j int) bool { return held[i].tenant < held[j].tenant })
+	healths := make([]TenantHealth, 0, len(held)+1)
+	healths = append(healths, TenantHealth{Tenant: DefaultTenant, Health: stores.base.Health()})
+	for _, store := range held {
+		healths = append(healths, TenantHealth{Tenant: store.tenant, Health: store.Health()})
+	}
+	return healths
 }
 
 // Tenants is how many tenants other than the default have a store.

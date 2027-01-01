@@ -52,7 +52,7 @@ type StoreCallRun struct {
 // one caller name and times out on a large store, not a failing one.
 var storeOwnCallers = map[string]struct{}{
 	redisfailure.CallerControlPlane: {}, redisfailure.CallerOwnership: {}, redisfailure.CallerRuntimeState: {},
-	redisfailure.CallerQueryCooldown: {}, redisfailure.CallerFleet: {},
+	redisfailure.CallerQueryCooldown: {}, redisfailure.CallerFleet: {}, redisfailure.CallerHistoryStore: {},
 	redisfailure.CallerLeaseConfirmation: {}, redisfailure.CallerEffectiveMaintenance: {},
 	redisfailure.CallerCatalogTimelineRenewal: {}, redisfailure.CallerCatalogObjectRenewal: {},
 	redisfailure.CallerCatalogContextRenewal: {},

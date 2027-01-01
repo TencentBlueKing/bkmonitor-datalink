@@ -187,7 +187,7 @@ func TestAPrefixSplitWritesLiteralPrefixes(t *testing.T) {
 		2:  {Dimension: "pod", Pattern: "^0(?s:.*)$"},
 		13: {Dimension: "pod", Pattern: "^_(?s:.*)$"},
 		39: {Dimension: "pod", Pattern: "^z(?s:.*)$"},
-		40: {Dimension: "pod", Negated: true, Pattern: `^[\-.0-9:_a-z](?s:.*)$`},
+		40: {Dimension: "pod", Negated: true, Pattern: `^[-.0-9:_a-z](?s:.*)$`},
 	} {
 		if conditions := pending[index].Slice.Conditions; len(conditions) != 1 || conditions[0] != want {
 			t.Errorf("slice %d is %+v, want %+v", index, conditions, want)
@@ -201,7 +201,7 @@ func TestAPrefixSplitWritesLiteralPrefixes(t *testing.T) {
 	}
 	rest := children[len(children)-1].Slice.Conditions
 	if len(rest) != 2 || rest[0] != (execution.InputSliceCondition{Dimension: "pod", Pattern: "^5(?s:.*)$"}) ||
-		rest[1] != (execution.InputSliceCondition{Dimension: "pod", Negated: true, Pattern: `^5[\-.0-9:_a-z](?s:.*)$`}) {
+		rest[1] != (execution.InputSliceCondition{Dimension: "pod", Negated: true, Pattern: `^5[-.0-9:_a-z](?s:.*)$`}) {
 		t.Fatalf("the rest of 5 is %+v", rest)
 	}
 	assertPartition(t, leavesOf(tree), append(awkward("pod"), series{"pod": "5a"}, series{"pod": "5"}, series{"pod": "5A"}))

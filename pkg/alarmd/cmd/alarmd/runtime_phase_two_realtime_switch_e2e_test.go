@@ -47,6 +47,8 @@ const (
 	switchCluster   = "kafka-inner"
 	switchStrategy  = "101"
 	switchThreshold = 80
+	// switchSecondMetric is a metric of the switch's table beside usage.
+	switchSecondMetric = "memory"
 )
 
 // switchReader is the realtime topic's reader as the Worker opens it: the case hands it the messages, and it reports
@@ -62,12 +64,16 @@ type switchReader struct {
 	offset     int64
 	maxEventMs int64
 	behind     bool
+	// gap is the stretch of the topic the reader could not read, as it reports one.
+	gap *realtimeinput.CoverageGap
 	// hostBasic has each message be a host basic table's, one wide row a host, read by the decoder the reader was
 	// opened with: the rows handed over are what it decodes.
 	hostBasic bool
 	decode    realtimeinput.Decoder
 	// disks has each host be a disk of one target (realtimeSwitchSeries).
 	disks bool
+	// metrics are the metrics each host reports, each of them the value handed over.
+	metrics []string
 }
 
 // fallBehind has the reader report its partition behind its high watermark from now on.
@@ -75,6 +81,13 @@ func (reader *switchReader) fallBehind() {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
 	reader.behind = true
+}
+
+// catchUp has the reader report its partition read to its high watermark again, missing gap of it, nil for none.
+func (reader *switchReader) catchUp(gap *realtimeinput.CoverageGap) {
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	reader.behind, reader.gap = false, gap
 }
 
 // Register places no partition for a group taken over: each is placed by from and read for it, no catch-up opened.
@@ -86,13 +99,18 @@ func (reader *switchReader) Register(add func()) map[int32]realtimeinput.Positio
 func (reader *switchReader) Progress(time.Time, time.Duration) map[int32]realtimeinput.PartitionProgress {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
-	return map[int32]realtimeinput.PartitionProgress{0: {MaxEventTimeMs: reader.maxEventMs, CaughtUp: !reader.behind, Ready: true}}
+	return map[int32]realtimeinput.PartitionProgress{0: {MaxEventTimeMs: reader.maxEventMs, CaughtUp: !reader.behind, Ready: true,
+		Gap: reader.gap}}
 }
 
-func (reader *switchReader) RefreshPartitions() error     { return nil }
-func (reader *switchReader) ForgetDecodeGaps(time.Time)   {}
-func (reader *switchReader) ListedPartitions() int32      { return 1 }
+func (reader *switchReader) RefreshPartitions() error { return nil }
+
+func (reader *switchReader) ForgetDecodeGaps(time.Time) {}
+
+func (reader *switchReader) ListedPartitions() int32 { return 1 }
+
 func (reader *switchReader) SetPartitions(map[int32]bool) {}
+
 func (reader *switchReader) DecodeFailing(time.Time) (realtimeinput.DecodeFailing, bool) {
 	return realtimeinput.DecodeFailing{}, false
 }
@@ -108,23 +126,25 @@ func (reader *switchReader) point(value float64, eventMs int64) {
 		reader.maxEventMs = eventMs
 	}
 	handle, hosts, vmLabels := reader.handle, reader.hosts, reader.vmLabels
-	hostBasic, decode, disks := reader.hostBasic, reader.decode, reader.disks
+	hostBasic, decode, disks, metrics := reader.hostBasic, reader.decode, reader.disks, reader.metrics
 	reader.mu.Unlock()
 	if hostBasic {
 		rows, err := decode.Decode(hostBasicSwitchMessage(hosts, value, eventMs))
 		handle(realtimeinput.Message{Partition: 0, Offset: offset, CreateTime: time.UnixMilli(eventMs), Rows: rows, Err: err})
 		return
 	}
-	rows := make([]realtimeinput.Row, 0, len(hosts))
+	rows := make([]realtimeinput.Row, 0, len(hosts)*len(metrics))
 	for _, host := range hosts {
-		metric, dimensions, value, eventMs := "usage", `{"host":"`+host+`"}`, value, eventMs
+		dimensions, value, eventMs := `{"host":"`+host+`"}`, value, eventMs
 		if vmLabels {
 			dimensions = `{"host":"` + host + `","bk_cmdb_level":"","bk_supplier_id":0}`
 		}
 		if disks {
 			dimensions = `{"disk_name":"` + host + `","model_id":"cw-Host","model_inst_id":"8"}`
 		}
-		rows = append(rows, realtimeinput.Row{Metric: &metric, Value: &value, EventTimeMs: &eventMs, Dimensions: &dimensions})
+		for _, metric := range metrics {
+			rows = append(rows, realtimeinput.Row{Metric: &metric, Value: &value, EventTimeMs: &eventMs, Dimensions: &dimensions})
+		}
 	}
 	handle(realtimeinput.Message{Partition: 0, Offset: offset, CreateTime: time.UnixMilli(eventMs), Rows: rows})
 }
@@ -142,10 +162,12 @@ type realtimeSwitchFull struct {
 	sink    *recordingPhaseTwoEventSink
 	metrics *metric.Recorder
 	polled  atomic.Value // float64: the value the query service answers
+	failing atomic.Bool  // the query service answers nothing: 503
 	reader  atomic.Pointer[switchReader]
 	// hosts are the item's series, one per host; vmLabels has the query service answer each series with the labels
 	// VictoriaMetrics adds to a series as an unaggregated query returns it, beside the series' own.
 	hosts    []string
+	hostsMu  sync.Mutex
 	vmLabels bool
 	// hostBasic has the table's channel be a host basic table's, its reader handing over host basic messages.
 	hostBasic bool
@@ -154,9 +176,20 @@ type realtimeSwitchFull struct {
 	disks bool
 	// salted has the query service answer each series of vmLabels with the salt label too, as a salted table's.
 	salted atomic.Bool
+	// bkdb has the query service answer each series of vmLabels with __bk_db__ too, as the computing platform's
+	// VictoriaMetrics answers.
+	bkdb bool
+	// zone has the query service answer each series of vmLabels with zone too: a label the storage holds and the
+	// cleaned stream does not, outside the dataset contract's list.
+	zone bool
 	// lines are the Worker's observations that are not a success, for the diagnosis.
 	linesMu sync.Mutex
 	lines   []observability.Observation
+	// openWorker opens and starts a Worker process of the ID given, on what the first runs on, as full's Worker: its
+	// metrics and its reader are its own.
+	openWorker func(id string)
+	// killed are the Workers a case let go of as killed: nothing they do after is the case's.
+	killed map[*phaseTwoWorkerBundle]bool
 }
 
 // switchStrategyDocument is the full-flow fixture strategy as a REAL_TIME item over 80 that triggers on two of five
@@ -203,16 +236,33 @@ type realtimeSwitchSeries struct {
 	hosts               []string
 	vmLabels, hostBasic bool
 	disks               bool
+	bkdb                bool
+	zone                bool
+	// metrics are the metrics each host reports, usage alone where empty; the query service answers any it is asked for,
+	// switchSecondMetric with one more than the rest.
+	metrics []string
+	// everyRole has one process take every role, as a deployment of one Pod runs it: the Worker is the Control process.
+	everyRole bool
+	// configure changes the configuration both processes open with, nil for none.
+	configure func(full *realtimeSwitchFull, cfg *config.Config)
+	// opened is given the Worker before it starts, external its external dependencies before it opens.
+	opened   func(*phaseTwoWorkerBundle)
+	external func(*phaseTwoProductionExternalDependencies)
 }
 
 // openRealtimeSwitchFullOver opens the pipeline over document as the strategy and series as what is read.
 func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, answers realtimeSwitchSeries) *realtimeSwitchFull {
 	t.Helper()
 	hosts, vmLabels, hostBasic := answers.hosts, answers.vmLabels, answers.hostBasic
+	metrics := answers.metrics
+	if len(metrics) == 0 {
+		metrics = []string{"usage"}
+	}
 	address, redisClient := startPhaseTwoRedis(t)
 	ctx := context.Background()
 	full := &realtimeSwitchFull{t: t, clock: &atomic.Int64{}, redis: redisClient, sink: &recordingPhaseTwoEventSink{},
-		hosts: hosts, vmLabels: vmLabels, hostBasic: hostBasic, disks: answers.disks}
+		hosts: hosts, vmLabels: vmLabels, hostBasic: hostBasic, disks: answers.disks, bkdb: answers.bkdb,
+		zone: answers.zone, killed: map[*phaseTwoWorkerBundle]bool{}}
 	full.polled.Store(float64(0))
 	full.clock.Store(phaseTwoQueryableSlotBoundary())
 	now := func() time.Time { return time.Unix(full.clock.Load(), 0) }
@@ -224,10 +274,17 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	}
 	full.channel(applying)
 	uq := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if full.failing.Load() {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		writer.Header().Set("Content-Type", "application/json")
 		var payload struct {
 			EndTime      string `json:"end_time"`
 			NotTimeAlign bool   `json:"not_time_align"`
+			QueryList    []struct {
+				FieldName string `json:"field_name"`
+			} `json:"query_list"`
 		}
 		_ = json.NewDecoder(request.Body).Decode(&payload)
 		end, err := strconv.ParseInt(payload.EndTime, 10, 64)
@@ -238,9 +295,14 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 		}
 		// The window's point, inside it.
 		at := strconv.FormatInt((askedWindowEnd(end, payload.NotTimeAlign)-1)*1000, 10)
-		value := strconv.FormatFloat(full.polled.Load().(float64), 'f', -1, 64)
-		series := make([]string, 0, len(full.hosts))
-		for index, host := range full.hosts {
+		answered := full.polled.Load().(float64)
+		if len(payload.QueryList) == 1 && payload.QueryList[0].FieldName == switchSecondMetric {
+			answered++
+		}
+		value := strconv.FormatFloat(answered, 'f', -1, 64)
+		hosts := full.currentHosts()
+		series := make([]string, 0, len(hosts))
+		for index, host := range hosts {
 			keys, values := `"host"`, `"`+host+`"`
 			if full.disks {
 				// A host model's plugin metric, a series a disk: the target identity and the disk.
@@ -256,6 +318,12 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 					keys = `"__name__","bk_cmdb_level","bk_salt","bk_supplier_id","db","host","result_table_id"`
 					values = `"usage_value","[]","` + strconv.Itoa(index) + `","0","system","` + host + `","system.cpu"`
 				}
+				if full.bkdb {
+					keys, values = `"__bk_db__",`+keys, `"default",`+values
+				}
+				if full.zone {
+					keys, values = keys+`,"zone"`, values+`,"z1"`
+				}
 			}
 			series = append(series, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],`+
 				`"group_keys":[`+keys+`],"group_values":[`+values+`],"values":[[`+at+`,`+value+`]]}`)
@@ -267,6 +335,9 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	cfg := validGoAccessRuntimeConfig()
 	cfg.Redis.Address = address
 	withCompatibilityOutput(&cfg, address)
+	// The space route on the same Redis, as the chart renders it (016 B15): system.cpu is a table no space shares.
+	spaceRoute, spaceRouteKey := cfg.Redis.Connection(), realtimeSwitchSpaceRouteKey
+	cfg.PlatformCache.SpaceRoute, cfg.PlatformCache.SpaceRouteKey = &spaceRoute, &spaceRouteKey
 	cfg.Redis.StatePrefix = "alarmd-realtime-switch"
 	cfg.PhaseTwo.Control.RefreshInterval = config.Duration(time.Millisecond)
 	cfg.PhaseTwo.Access.UQEndpoint = uq.URL
@@ -278,73 +349,134 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	cfg.PhaseTwo.Ownership.ControlLeaderRenewInterval = config.Duration(time.Minute)
 	cfg.PhaseTwo.Ownership.LeaseTTL = config.Duration(6 * time.Hour)
 	cfg.PhaseTwo.Ownership.LeaseRenewInterval = config.Duration(time.Minute)
-	full.control = openSplitControlForFullPipeline(t, cfg, now, observability.NopObserver{}, uq.Client())
-	cfg.Roles = roles.Set{roles.Worker}
-	cfg.HTTP.Listen = reserveBundleAddress()
-	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		switchCluster: {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	if answers.configure != nil {
+		answers.configure(full, &cfg)
+	}
+	if !answers.everyRole {
+		full.control = openSplitControlForFullPipeline(t, cfg, now, observability.NopObserver{}, uq.Client())
+		cfg.Roles = roles.Set{roles.Worker}
+	}
+	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		switchCluster: {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 	full.cfg = cfg
-	full.metrics = metric.NewRecorder(metric.BuildInfo{})
-	worker, err := openProductionPhaseTwoBundleWithDependencies(ctx, cfg, full.metrics,
-		observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
-		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
-			return controlplane.NewLegacyRedisStrategySource(client, prefix)
+	external := phaseTwoProductionExternalDependencies{Now: now, HTTPClient: uq.Client(),
+		PrepareEvents: preparedEvents(func(enginekafka.DecisionSinkConfig) (productionPhaseTwoEventSink, error) {
+			return full.sink, nil
+		}),
+		AdditionalObserver: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			if observation.Result == observability.ResultSuccess && observation.Stage != observability.StageSlotCompleted &&
+				!strings.HasPrefix(string(observation.Stage), "realtime_") && observation.NoDataEnd == "" && observation.MissedRoundsRead == nil {
+				return
+			}
+			full.linesMu.Lock()
+			full.lines = append(full.lines, observation)
+			full.linesMu.Unlock()
+		}),
+		OpenRealtimeReader: func(cluster, topic string, _ func() time.Time, decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
+			if cluster != switchCluster || topic != switchTopic {
+				t.Errorf("a reader of %s/%s, want %s/%s", cluster, topic, switchCluster, switchTopic)
+			}
+			reader := &switchReader{handle: handle, hosts: full.currentHosts(), vmLabels: full.vmLabels, hostBasic: full.hostBasic, decode: decode,
+				disks: full.disks, metrics: metrics}
+			full.reader.Store(reader)
+			return reader, nil
 		},
-		phaseTwoProductionExternalDependencies{RoleRuntime: openRoleRuntimeForTest(t, cfg), Now: now, HTTPClient: uq.Client(),
-			PrepareEvents: preparedEvents(func(enginekafka.DecisionSinkConfig) (productionPhaseTwoEventSink, error) {
-				return full.sink, nil
-			}),
-			AdditionalObserver: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
-				if observation.Result == observability.ResultSuccess && observation.Stage != observability.StageSlotCompleted &&
-					!strings.HasPrefix(string(observation.Stage), "realtime_") {
-					return
-				}
-				full.linesMu.Lock()
-				full.lines = append(full.lines, observation)
-				full.linesMu.Unlock()
-			}),
-			OpenRealtimeReader: func(cluster, topic string, _ func() time.Time, decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
-				if cluster != switchCluster || topic != switchTopic {
-					t.Errorf("a reader of %s/%s, want %s/%s", cluster, topic, switchCluster, switchTopic)
-				}
-				reader := &switchReader{handle: handle, hosts: full.hosts, vmLabels: full.vmLabels, hostBasic: full.hostBasic, decode: decode,
-					disks: full.disks}
-				full.reader.Store(reader)
-				return reader, nil
+		OpenRealtimeCatchUp: func(string, string, time.Time, map[int32]realtimeinput.Position, realtimeinput.Decoder, func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
+			t.Error("a catch-up opened: the reader places no partition for a group taken over")
+			return nil, context.Canceled
+		}}
+	if answers.external != nil {
+		answers.external(&external)
+	}
+	full.openWorker = func(id string) {
+		t.Helper()
+		cfg, external := cfg, external
+		cfg.PhaseTwo.Worker.ID, cfg.HTTP.Listen = id, reserveBundleAddress()
+		external.RoleRuntime = openRoleRuntimeForTest(t, cfg)
+		full.metrics = metric.NewRecorder(metric.BuildInfo{})
+		full.reader.Store(nil)
+		worker, err := openProductionPhaseTwoBundleWithDependencies(ctx, cfg, full.metrics,
+			observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
+			func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
+				return controlplane.NewLegacyRedisStrategySource(client, prefix)
 			},
-			OpenRealtimeCatchUp: func(string, string, time.Time, map[int32]realtimeinput.Position, realtimeinput.Decoder, func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
-				t.Error("a catch-up opened: the reader places no partition for a group taken over")
-				return nil, context.Canceled
-			}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	full.worker = worker
-	if err := full.worker.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := full.worker.Shutdown(context.Background()); err != nil {
-			t.Error(err)
+			external)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		full.worker = worker
+		if answers.everyRole {
+			full.control = worker
+		}
+		if answers.opened != nil {
+			answers.opened(worker)
+		}
+		if err := worker.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := worker.Shutdown(context.Background()); err != nil && !full.killed[worker] {
+				t.Error(err)
+			}
+		})
+	}
+	full.openWorker(cfg.PhaseTwo.Worker.ID)
 	return full
 }
 
+// currentHosts is the hosts whose series the query service answers.
+func (full *realtimeSwitchFull) currentHosts() []string {
+	full.hostsMu.Lock()
+	defer full.hostsMu.Unlock()
+	return append([]string(nil), full.hosts...)
+}
+
+// reportOnly has only hosts report from now on, read in-process and polled alike: the others' series are gone.
+func (full *realtimeSwitchFull) reportOnly(hosts ...string) {
+	full.hostsMu.Lock()
+	full.hosts = append([]string(nil), hosts...)
+	full.hostsMu.Unlock()
+	if reader := full.reader.Load(); reader != nil {
+		reader.mu.Lock()
+		reader.hosts = append([]string(nil), hosts...)
+		reader.mu.Unlock()
+	}
+}
+
 // channel writes the table's channel record, applying the item or not.
+// realtimeSwitchSpaceRouteKey is the space route's hash, as the metadata writes it.
+const realtimeSwitchSpaceRouteKey = "bkmonitorv3:spaces:space_to_result_table"
+
 func (full *realtimeSwitchFull) channel(applying bool) {
 	full.t.Helper()
-	items := `[]`
+	full.channelAppliedAt(applying, 1700000000)
+}
+
+// channelAppliedAt is channel with the record read back as applied at appliedAt (Unix seconds): an item it covers is
+// judged for absence only controlplane.RealtimeNoDataGrace past it.
+func (full *realtimeSwitchFull) channelAppliedAt(applying bool, appliedAt int64) {
+	full.t.Helper()
+	items := ""
 	if applying {
-		items = `[{"strategy_id":` + switchStrategy + `,"item_id":11,"query_md5":"g1-full-query-md5"}]`
+		items = `{"strategy_id":` + switchStrategy + `,"item_id":11,"query_md5":"g1-full-query-md5"}`
 	}
+	full.channelOf(items, appliedAt)
+}
+
+// channelOf writes the table's channel record, applying the items given since appliedAt.
+func (full *realtimeSwitchFull) channelOf(applied string, appliedAt int64) {
+	full.t.Helper()
+	items := `[` + applied + `]`
 	kind := contract.RealtimeSourceCustomReport
 	if full.hostBasic {
 		kind = contract.RealtimeSourceBasereport
 	}
 	record := `{"topic":"` + switchTopic + `","kafka_cluster":"` + switchCluster + `","schema_version":1,"source_kind":"` + kind + `",` +
-		`"phase":"Ok","applied_items":` + items + `,"applied_at":1700000000,"refused_items":[]}`
+		`"phase":"Ok","applied_items":` + items + `,"applied_at":` + strconv.FormatInt(appliedAt, 10) + `,"refused_items":[]}`
 	if err := full.redis.HSet(context.Background(), "alarm-config.realtime_channels", "__schema__", "1", "tenant-a|system.cpu", record).Err(); err != nil {
+		full.t.Fatal(err)
+	}
+	if err := full.redis.HSet(context.Background(), realtimeSwitchSpaceRouteKey, "bkcc__2", `{"system.cpu":{"filters":[]}}`).Err(); err != nil {
 		full.t.Fatal(err)
 	}
 }
@@ -414,6 +546,12 @@ func (full *realtimeSwitchFull) warmPolled(polled execution.QueryGroupIdentity) 
 func (full *realtimeSwitchFull) toRealtime() (execution.QueryGroupIdentity, int64) {
 	full.t.Helper()
 	full.channel(true)
+	return full.readInProcess()
+}
+
+// readInProcess is toRealtime with the channel's record as it stands.
+func (full *realtimeSwitchFull) readInProcess() (execution.QueryGroupIdentity, int64) {
+	full.t.Helper()
 	for round := 0; round < 3; round++ {
 		full.rounds()
 	}
@@ -711,6 +849,16 @@ func (full *realtimeSwitchFull) diagnose() {
 			full.t.Logf("points{%s} = %v", outcome, value)
 		}
 	}
+	for _, result := range observability.RealtimeEarlyPointResults() {
+		if value := counterValue(full.t, full.metrics, "alarmd_realtime_early_points_total", map[string]string{"result": result}); value > 0 {
+			full.t.Logf("early points{%s} = %v", result, value)
+		}
+	}
+	for _, cell := range observability.RealtimeEarlyFailureCells() {
+		if value := counterValue(full.t, full.metrics, "alarmd_realtime_early_failures_total", map[string]string{"result": cell[0], "cause": cell[1]}); value > 0 {
+			full.t.Logf("early failures{%s,%s} = %v", cell[0], cell[1], value)
+		}
+	}
 	full.worker.mu.RLock()
 	groups := append([]execution.QueryGroupIdentity(nil), full.worker.queryGroups...)
 	full.worker.mu.RUnlock()
@@ -718,6 +866,7 @@ func (full *realtimeSwitchFull) diagnose() {
 		if loaded, err := ownershipOf(full.t, full.worker).dependencies.Progress.LoadProgress(ctx, execution.ProgressIdentity{QueryGroup: group}); err == nil && loaded.Progress != nil {
 			full.t.Logf("progress %.8s next %d last full %d completion %s %+v gap %+v", group, loaded.Progress.NextSlot, loaded.Progress.LastFullSlot,
 				loaded.Progress.LastCompletionKind, loaded.Progress.LastCompletion, loaded.Progress.CurrentOrRecentGap)
+			full.t.Logf("progress %.8s missed %+v asked again %+v", group, loaded.Progress.Missed, loaded.Progress.LastReask)
 		}
 	}
 	for _, group := range groups {
@@ -749,6 +898,9 @@ func (full *realtimeSwitchFull) diagnose() {
 	for _, line := range full.lines {
 		full.t.Logf("line %s/%s %s %s slot %d qg %.8s: %v", line.Component, line.Stage, line.Result, line.ReasonCode,
 			line.Trace.EvaluationTime, line.Trace.QueryGroupKey, line.Err)
+		if line.MissedRoundsRead != nil {
+			full.t.Logf("missed rounds %+v", *line.MissedRoundsRead)
+		}
 	}
 	full.linesMu.Unlock()
 	full.sink.mu.Lock()

@@ -125,6 +125,7 @@ type clock struct {
 }
 
 func (c *clock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.at }
+
 func (c *clock) set(at time.Time) {
 	c.mu.Lock()
 	c.at = at
@@ -570,6 +571,9 @@ func TestALateQueryGroupIsFollowedToWhereItsDataStops(t *testing.T) {
 	f.recheck(sourceLog, readAt, 0, minute, full(point(slot, "4")), RecheckCompared)
 	f.recheck(sourceLog, readAt, 1, minute, full(point(slot, "4"), dataset("h2", map[int64]string{slot - 60: "1"})), RecheckCompared)
 	f.recheck(sourceLog, readAt, 2, minute, full(point(slot, "4"), dataset("h2", map[int64]string{slot - 60: "1"})), RecheckCompared)
+	if arrival, said := f.engine.Arrival("qg"); said {
+		t.Fatalf("Arrival() = %+v before the sample is over", arrival)
+	}
 	// The first sample is probed: nothing more at the deepest rung.
 	stats := f.recheck(sourceLog, readAt, len(RungSteps)-1, minute, full(point(slot, "4"), dataset("h2", map[int64]string{slot - 60: "1"})), RecheckCompared)
 	source := stats.Sources[sourceLog]
@@ -590,8 +594,37 @@ func TestALateQueryGroupIsFollowedToWhereItsDataStops(t *testing.T) {
 		source.MaxCompletionSeconds != int64(lateness/time.Second) || source.Completion[ageBucket(lateness)] != 1 {
 		t.Fatalf("latest %+v max %d completion %v, want %v", stats.Latest, source.MaxCompletionSeconds, source.Completion, lateness)
 	}
+	if arrival, said := f.engine.Arrival("qg"); !said || arrival != (Arrival{Past: lateness, At: f.clock.now(), Confirmed: true}) {
+		t.Fatalf("Arrival() = %+v, %v; want %v, confirmed", arrival, said, lateness)
+	}
 	if len(stats.Recent) != 2 || stats.Recent[1].Rung != RungNames[1] || source.RecheckBytes != 700 || source.Probes[ProbeClean] != 1 {
 		t.Fatalf("recent %+v recheck bytes %d", stats.Recent, source.RecheckBytes)
+	}
+}
+
+// How late a group's data comes is confirmed by a look after the last change
+// that finds no more, and by nothing else: not by a sample whose deep recheck
+// found data after the rungs it read, nor by one still changing at the
+// deepest rung.
+func TestAnArrivalIsConfirmedOnlyByALaterLookThatFindsNoMore(t *testing.T) {
+	deepest := len(RungSteps) - 1
+	for name, value := range map[string]func(rung int) string{
+		"past the rungs read":  func(rung int) string { return fmt.Sprint(1 + rung/deepest) },
+		"still at the deepest": func(rung int) string { return fmt.Sprint(10 + rung) },
+	} {
+		f := newFixture(t)
+		f.sample("qg", sourceLog, minute, "1", value)
+		if arrival, said := f.engine.Arrival("qg"); !said || arrival.Confirmed {
+			t.Errorf("%s: Arrival() = %+v, %v; want one said and not confirmed", name, arrival, said)
+		}
+		f.rest("qg")
+		f.sample("qg", sourceLog, minute, "1", func(int) string { return "1" })
+		if arrival, _ := f.engine.Arrival("qg"); !arrival.Confirmed {
+			t.Errorf("%s: Arrival() = %+v after a sample that found no change, want it confirmed", name, arrival)
+		}
+	}
+	if arrival, said := newFixture(t).engine.Arrival("qg"); said {
+		t.Errorf("Arrival() = %+v of a group never sampled", arrival)
 	}
 }
 

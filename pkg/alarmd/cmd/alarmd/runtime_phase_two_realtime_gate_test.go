@@ -33,7 +33,7 @@ import (
 
 // The realtime input gate opens only on a ready set that all declares realtime-input.v1, names the workers that do
 // not, and before any ownership round reads the registry once rather than take no ready set; a registry it cannot
-// read admits nothing and says it does not know, and is read again on the next round (016 B7). The multi-detect gate
+// read, and a ready set of none, admit nothing and say they do not know (016 B7). The multi-detect gate
 // on the same ready set is its own: a worker declaring one capability is not taken for one declaring the other.
 func TestTheRealtimeInputGateOpensOnlyOnAReadySetThatAllDeclaresIt(t *testing.T) {
 	both := ownership.WorkerRegistration{WorkerID: "worker-new",
@@ -62,8 +62,8 @@ func TestTheRealtimeInputGateOpensOnlyOnAReadySetThatAllDeclaresIt(t *testing.T)
 		t.Fatalf("the multi-detect gate on the same ready set: %+v, want it open", got)
 	}
 	gate.record(nil)
-	if got := gate.realtimeInput(context.Background()); got.Admitted || !got.Known {
-		t.Fatalf("a round with no worker ready: %+v, want it closed and known", got)
+	if got := gate.realtimeInput(context.Background()); got.Admitted || got.Known {
+		t.Fatalf("a round with no worker ready: %+v, want it neither open nor closed: nobody was asked", got)
 	}
 }
 
@@ -80,6 +80,28 @@ func TestARoundsRealtimeInputIsReadWithTheGate(t *testing.T) {
 	if got := round.read(context.Background()).Admission; !got.Admitted {
 		t.Fatalf("admission %+v, want the gate's, read each round", got)
 	}
+	// The tables' switchovers are read where a group may be read in process: with the gate open, and with no worker
+	// known, where a group split by salt stays so and a switchover turning salt off still sends it back.
+	round.salt = func(context.Context, map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
+		return controlplane.RealtimeSaltInput{Known: true}
+	}
+	// Not while the channel records are not read, which say whose switchovers there are: each group stays as it was.
+	gate = controlplane.RealtimeInputAdmission{Admitted: true, Known: true}
+	if got := round.read(context.Background()); got.Salt.Known || !got.ChannelsUnread {
+		t.Errorf("the records not read: the switchovers read %t, the records said unread %t, want neither read", got.Salt.Known, got.ChannelsUnread)
+	}
+	round.reader = noChannelsReader{}
+	for name, want := range map[string]struct {
+		admission controlplane.RealtimeInputAdmission
+		read      bool
+	}{"open": {controlplane.RealtimeInputAdmission{Admitted: true, Known: true}, true},
+		"no worker known":   {controlplane.RealtimeInputAdmission{}, true},
+		"held for a worker": {controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-old"}}, false}} {
+		gate = want.admission
+		if got := round.read(context.Background()).Salt.Known; got != want.read {
+			t.Errorf("%s: the switchovers read %t, want %t", name, got, want.read)
+		}
+	}
 }
 
 // The round's realtime input gate is on the fleet page beside the split gate: open or not, the ready workers, and the
@@ -89,7 +111,7 @@ func TestTheRealtimeInputGateIsOnTheFleetPage(t *testing.T) {
 	gate := ownership.RealtimeInputAdmission([]ownership.WorkerRegistration{
 		{WorkerID: "worker-new", Capabilities: []string{ownership.CapabilityRealtimeInput}}, {WorkerID: "worker-old"}})
 	runtime.observeRebalance(context.Background(), scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{},
-		scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, gate, observability.SegmentSkipFacts{},
+		scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, gate, ownership.CapabilityGate{}, observability.SegmentSkipFacts{},
 		scheduler.RoundSettlement{}, time.Now())
 	runtime.mu.Lock()
 	published := runtime.lastRebalance
@@ -99,6 +121,44 @@ func TestTheRealtimeInputGateIsOnTheFleetPage(t *testing.T) {
 		published.RealtimeInput.Ready != want.Ready || !slices.Equal(published.RealtimeInput.Unaware, want.Unaware) {
 		t.Fatalf("published %+v, want the realtime input gate %+v", published, want)
 	}
+}
+
+// The round's salt pieces gate is on the fleet page beside the realtime input gate: open or not, the ready workers,
+// and the ones that do not declare salt-pieces.v1 by id - what turning salt on for a table waits on (016 section 4,
+// rollout order step 5). It is its own gate: a worker reading realtime input is not taken for one splitting by salt.
+func TestTheSaltPiecesGateIsOnTheFleetPage(t *testing.T) {
+	runtime := &productionPhaseTwoOwnership{dependencies: productionPhaseTwoOwnershipDependencies{Observer: observability.NopObserver{}}}
+	workers := []ownership.WorkerRegistration{
+		{WorkerID: "worker-new", Capabilities: []string{ownership.CapabilityRealtimeInput, ownership.CapabilitySaltPieces}},
+		{WorkerID: "worker-old", Capabilities: []string{ownership.CapabilityRealtimeInput}}}
+	publish := func(workers []ownership.WorkerRegistration) *fleet.RebalanceFacts {
+		runtime.observeRebalance(context.Background(), scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{},
+			scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, ownership.RealtimeInputAdmission(workers),
+			ownership.SaltPiecesAdmission(workers), observability.SegmentSkipFacts{}, scheduler.RoundSettlement{}, time.Now())
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		return runtime.lastRebalance
+	}
+	published := publish(workers)
+	if published == nil || published.SaltPieces == nil || published.SaltPieces.Admitted || published.SaltPieces.Ready != 2 ||
+		!slices.Equal(published.SaltPieces.Unaware, []string{"worker-old"}) {
+		t.Fatalf("published %+v, want the salt pieces gate closed on 2 ready, naming worker-old", published)
+	}
+	if !published.RealtimeInput.Admitted {
+		t.Fatalf("realtime input gate %+v, want it open: both workers read realtime input", published.RealtimeInput)
+	}
+	published = publish(workers[:1])
+	if published.SaltPieces == nil || !published.SaltPieces.Admitted || published.SaltPieces.Ready != 1 ||
+		len(published.SaltPieces.Unaware) != 0 {
+		t.Fatalf("a ready set that all declares it: %+v, want the gate open naming none", published.SaltPieces)
+	}
+}
+
+// noChannelsReader is a strategy cache with no channel hash.
+type noChannelsReader struct{}
+
+func (noChannelsReader) HGetAll(ctx context.Context, _ string) *redis.StringStringMapCmd {
+	return redis.NewStringStringMapResult(map[string]string{}, nil)
 }
 
 // failingChannelsReader is a strategy cache whose channel hash cannot be read.
@@ -120,8 +180,8 @@ func (failingChannelsReader) HGetAll(ctx context.Context, _ string) *redis.Strin
 func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 	plain := validGoAccessRuntimeConfig()
 	reading := validGoAccessRuntimeConfig()
-	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 	at := time.Unix(1_700_000_000, 0)
 	without, err := phaseTwoWorkerRegistration(plain, ownership.WorkerReady, at, nil, nil, viewStreamIdentity{})
 	if err != nil {
@@ -170,8 +230,8 @@ func TestAWorkerConfiguredWithRealtimeInputItCannotReadDoesNotOpen(t *testing.T)
 	}))
 	defer uq.Close()
 	cfg.PhaseTwo.Access.UQEndpoint = uq.URL
-	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLSCRAMSHA512}}}
+	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLSCRAMSHA512}}}
 	bundle, err := openProductionPhaseTwoBundleWithDependencies(ctx, cfg, metric.NewRecorder(metric.BuildInfo{}),
 		observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
 		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {

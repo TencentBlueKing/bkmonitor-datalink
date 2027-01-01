@@ -158,7 +158,7 @@ func TestSoakTheSchedulerShapeStaggerAndHoldTogether(t *testing.T) {
 			install(base)
 		}
 		occupancy := bundle.shaper.flights.QueryPermitOccupancy()
-		held := occupancy.LookbackInflight
+		held := occupancy.LookbackInflight + occupancy.MissedInflight
 		for _, count := range occupancy.Inflight {
 			held += count
 		}

@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"sync"
@@ -147,7 +146,7 @@ func openProductionRoleChannel(cfg config.Config, binding ChannelBinding) (_ *ro
 	var closeSRE func()
 	var closeOnce sync.Once
 	var closeErr error
-	closeClients := func() error {
+	closeChannel := func() error {
 		closeOnce.Do(func() {
 			if closeSRE != nil {
 				closeSRE()
@@ -155,17 +154,13 @@ func openProductionRoleChannel(cfg config.Config, binding ChannelBinding) (_ *ro
 			if closeQuery != nil {
 				closeQuery()
 			}
-			var errs []error
-			for _, client := range clients {
-				errs = append(errs, client.Close())
-			}
-			closeErr = errors.Join(errs...)
+			closeErr = closeClients("close channel client", clients)
 		})
 		return closeErr
 	}
 	defer func() {
 		if err != nil {
-			_ = closeClients()
+			_ = closeChannel()
 		}
 	}()
 	clientFor := func(name string) func(config.RedisConnectionConfig) redis.UniversalClient {
@@ -286,7 +281,7 @@ func openProductionRoleChannel(cfg config.Config, binding ChannelBinding) (_ *ro
 	if err != nil {
 		return nil, err
 	}
-	runtime := &roleChannelRuntime{Executor: executor, Close: closeClients, Ready: func(context.Context) error {
+	runtime := &roleChannelRuntime{Executor: executor, Close: closeChannel, Ready: func(context.Context) error {
 		return &cliauth.Error{Code: "channel_disabled", Message: "The HTTP evidence authorization surface is not configured for this process.", HTTPStatus: http.StatusServiceUnavailable}
 	}}
 	var router *evidenceroute.Router

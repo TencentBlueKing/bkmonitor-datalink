@@ -55,6 +55,8 @@ func observeWithheldObjects(
 			Disposition: string(line.Disposition),
 			Reason:      line.Reason,
 			Field:       line.FieldPath,
+			Detail:      line.Detail,
+			AbsentSince: line.AbsentSince,
 		}
 		// The cut is reported on the last line that fitted, so the reader who
 		// reaches the end of the round's lines learns there that more were

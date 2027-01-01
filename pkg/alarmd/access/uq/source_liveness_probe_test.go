@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,7 +47,9 @@ func TestAProbeReadsTheShapesTheQueryServiceAnswers(t *testing.T) {
 			body: `{"series":[],"status":null,"is_partial":false}`},
 		{name: "zero counts", want: sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonEmptyWithoutStatus},
 			body: `{"series":[{"name":"_result0","columns":["_time","_value"],"types":["float","float"],"group_keys":[],"group_values":[],"values":[[1700123940000,0]]}],"status":null,"is_partial":false}`},
-		{name: "partial", want: sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonPartial},
+		{name: "partial, zero counts", want: sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonPartial},
+			body: `{"series":[{"name":"_result0","columns":["_time","_value"],"types":["float","float"],"group_keys":[],"group_values":[],"values":[[1700123940000,0]]}],"status":null,"is_partial":true}`},
+		{name: "partial", want: sourceliveness.Verdict{Result: sourceliveness.ResultAlive},
 			body: `{"series":[{"name":"_result0","columns":["_time","_value"],"types":["float","float"],"group_keys":[],"group_values":[],"values":[[1700123940000,3]]}],"status":null,"is_partial":true}`},
 		{name: "without is_partial", want: sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonError},
 			body: `{"series":[],"status":null}`},
@@ -54,12 +57,12 @@ func TestAProbeReadsTheShapesTheQueryServiceAnswers(t *testing.T) {
 	} {
 		var gotPath, gotSpace string
 		var gotBody []byte
+		var ahead sync.Once
 		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			body, _ := io.ReadAll(request.Body)
-			if gotBody == nil {
-				// The probe ahead; the round's own follows it.
-				gotPath, gotSpace, gotBody = request.URL.Path, request.Header.Get(headerSpace), body
-			}
+			// The probe ahead; the round's own follows it, and may be
+			// answered while one that timed out still is.
+			ahead.Do(func() { gotPath, gotSpace, gotBody = request.URL.Path, request.Header.Get(headerSpace), body })
 			if test.hang {
 				<-request.Context().Done()
 				return

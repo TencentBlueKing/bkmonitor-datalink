@@ -1341,6 +1341,8 @@ func TestEveryPublishedWindowCountReachesTheRow(t *testing.T) {
 			case "Windows":
 			case "MissingMinutes":
 				field.Set(reflect.ValueOf([]int64{int64(500 + i)}))
+			case "UnreadReasons":
+				field.Set(reflect.ValueOf([]string{"REASON_UnreadReasons"}))
 			default:
 				t.Fatalf("%s is a slice this test has no fixture for; decide how it crosses", source.Type().Field(i).Name)
 			}

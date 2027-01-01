@@ -54,6 +54,9 @@ type PieceSplitAdmission struct {
 	ShardUnaware  []string
 	PieceUnaware  []string
 	NoDataUnaware []string
+	// InitialBound sizes new series-hash pieces only after a split is admitted.
+	// Zero means no common estimate, including older registrations.
+	InitialBound uint64
 }
 
 // The capabilities a split is held for, as the workers declare them (ownership.CapabilityShardAware,
@@ -207,7 +210,8 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 	}
 	for base, entry := range splits {
 		count := entry.count
-		if observed, bound, read := input.readingsOf(entry.pieces, entry.count); read {
+		observed, bound, read := input.readingsOf(entry.pieces, entry.count)
+		if read {
 			if wanted := execution.SeriesHashPieces(observed, bound, count); wanted > count {
 				if held := input.Pieces.held(entry.noData); held.gate != "" {
 					decided.held[base] = held
@@ -250,6 +254,16 @@ func (input RealtimeInput) piecesOf(lastGood *PublishedSnapshot) (realtimePieces
 					split.To = count
 					decided.splits[base] = split
 				}
+			}
+		}
+		// A split changes every piece identity. The new pieces start cold even
+		// when the current ones are warm. Keep salt placement and zero-bound
+		// doubling unchanged, and never split a group just because it is warm.
+		if initial := input.Pieces.InitialBound; initial > 0 && initial < bound && decided.salt[base] == 0 {
+			if split, ok := decided.splits[base]; ok {
+				count = execution.SeriesHashPieces(observed, initial, count)
+				split.To = count
+				decided.splits[base] = split
 			}
 		}
 		if count > 1 {

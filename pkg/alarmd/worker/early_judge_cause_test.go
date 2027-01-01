@@ -57,7 +57,7 @@ func TestAFailedEarlyJudgementNamesTheStepThatFailed(t *testing.T) {
 			if cell.request != nil {
 				request = cell.request(r)
 			}
-			_, err := r.judge.JudgeEarly(context.Background(), request)
+			_, err := judgeOne(r.judge, request)
 			if err == nil {
 				t.Fatal("judged, want the step's failure")
 			}

@@ -216,11 +216,11 @@ func TestBoardPagesWithinOneComputationAndRereadsOtherwise(t *testing.T) {
 // else: a field added here without the page's agreement fails.
 var boardAllowed = map[string][]string{
 	"":       {"generated_at", "max_age_seconds", "universe_digest", "universe", "facets", "late_objects", "late_strategies", "at_least_reason", "matched", "rows", "next_cursor", "reread", "coverage"},
-	"facets": {"state", "action", "capability", "punctuality", "urgency", "paused"},
+	"facets": {"state", "action", "capability", "punctuality", "urgency", "paused", "realtime_by_query"},
 	"count":  {"value", "at_least"},
 	"row": {"strategy_id", "tenant", "business_id", "state", "state_word", "action", "action_word", "watch", "watch_word",
 		"capability_class", "line", "punctuality", "late_wait", "since", "since_basis", "since_word", "open_alerts", "kb_anchor",
-		"urgency", "urgency_word", "reason", "query_pause", "same_target_strategies"},
+		"urgency", "urgency_word", "reason", "query_pause", "same_target_strategies", "realtime_by_query"},
 	"coverage":       {"counted", "expected"},
 	"query_pause":    {"since", "until", "failures", "reason", "objects", "request_targets", "request_target_count"},
 	"request_target": {"table_id", "field_name", "space_uid", "truncated"},

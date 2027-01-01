@@ -23,21 +23,37 @@ import (
 )
 
 type Component string
+
 type Stage string
+
 type Result string
+
 type Operation string
+
 type ReasonCode string
+
 type CapacityBudget string
+
 type SourceKind string
+
 type QueryQueueKind string
+
 type AlgorithmFamily string
+
 type AlgorithmDetectorKind string
+
 type AlgorithmEvaluationResult string
+
 type AlgorithmInputName string
+
 type AlgorithmDependencyPoint string
+
 type AlgorithmInputResult string
+
 type SourceRefreshStatus string
+
 type ActivationFailureStage string
+
 type ActivationFailureClass string
 
 const (
@@ -469,7 +485,12 @@ func EvaluationsOf(observation Observation) int64 { return max(1, observation.Co
 // absence was judged.
 type TargetResolutionFacts struct {
 	StrategyID string
-	State      string
+	// TenantID and BusinessID are the Plan's, and IntervalSeconds its period:
+	// how soon it is resolved again.
+	TenantID        string
+	BusinessID      string
+	IntervalSeconds int64
+	State           string
 	// ScopeGroups says the selectors are the dynamic groups a target scope
 	// names, read for the Slot, and not a target plan's: the groups are
 	// counted with every selector, the resolution not with target plans'.
@@ -489,6 +510,9 @@ type TargetSelectorFacts struct {
 	// business only. Both are carried to the object row as they are.
 	NodeMissing bool
 	NodeForeign bool
+	// FromHostIndex marks a selector whose reason is the host index's
+	// judgement: stale is also a group's own word.
+	FromHostIndex bool
 	// DroppedMembers names the first dropped members as "<id>:<reason>"
 	// (targetplan.MaxNamedDroppedMembers at most): which members to look at.
 	DroppedMembers []string
@@ -1021,6 +1045,15 @@ type SourceWithheldFacts struct {
 	// was is the difference between a line an operator can act on and one they
 	// have to reproduce offline. Empty when the refusal is not about a field.
 	Field string
+	// Detail is what the record said beyond its reason and field, bounded:
+	// the compiler's words for a refusal, or for a strategy a departure mark
+	// took out (DEPARTED_MARK) the mark's state, when it was written and the
+	// change signal of the last listing the strategy left. Empty when none.
+	Detail string
+	// AbsentSince is when a strategy under or out of the removal grace was
+	// first found absent from the strategy list, in Unix seconds; zero on
+	// every other record and on a removal that served no grace.
+	AbsentSince int64
 	// Dropped is how many further objects the round could not fit into its
 	// line budget, reported on the last line of the round. A report that was
 	// cut without saying so reads as a complete one.
@@ -2279,6 +2312,9 @@ type CursorAdvanceFacts struct {
 	// the skip lands in, for a SCHEDULE_REPAIRED or SCHEDULE_REOPENED skip;
 	// zero otherwise.
 	RepairedAtUnixMilli int64 `json:"repaired_at_unix_ms,omitempty"`
+	// MissedRounds is how many missed rounds an applied skip took with the
+	// span: none of them is asked for again.
+	MissedRounds uint64 `json:"missed_rounds,omitempty"`
 }
 
 // Closed vocabulary of cursor advance outcomes.
@@ -2694,6 +2730,43 @@ const (
 	// ends an alert only on its own Level, as Python does, so nothing is
 	// sent and the entries are removed, as a sent end's are.
 	NoDataEndLevelNotOpen = "level_not_open"
+	// NoDataEndStaleClosed counts alerts their series' absence closed at
+	// every level (016 B16): gone through the platform's tolerance on
+	// complete rounds, the alert still open.
+	NoDataEndStaleClosed = "stale_closed"
+	// NoDataEndSourceFallback counts absent entries whose stale close went
+	// ahead with their source still not shown alive, a day past their last
+	// real point (strategy.AbsenceSourceFallback).
+	NoDataEndSourceFallback = "source_fallback"
+	// NoDataEndSeeded counts open episodes whose absent entries a round
+	// seeded (016 B16 section 7): an alert open before the index kept it,
+	// no series of it reporting, timed from the round that saw it so.
+	NoDataEndSeeded = "seeded"
+	// NoDataEndSeenSince counts due entries whose series' own State says it
+	// reported since the entry's last point: the index had missed it, a
+	// missed round judged late found it, or another piece read it. The entry
+	// is set right, nothing ended.
+	NoDataEndSeenSince = "seen_since"
+	// NoDataEndStateUnread counts due entries held because their series'
+	// State could not be read to ask.
+	NoDataEndStateUnread = "state_unread"
+	// NoDataEndAcrossPieces counts due stale entries a piece of a split
+	// strategy holds because another piece may be reading a series of their
+	// alert.
+	NoDataEndAcrossPieces = "across_pieces"
+	// NoDataEndRecordMissing counts absent entries of alerts judged open
+	// that alarmd's record of its open episodes lacks: the record is short,
+	// and the entries' rounds are tracked all the same.
+	NoDataEndRecordMissing = "record_missing"
+	// NoDataEndClosedUnrecorded counts, of the alerts absence closed, those
+	// alarmd's record of its open episodes did not hold as they were closed:
+	// it lacked them, or could not be read or was not whole. They were closed
+	// on what was seen of their series, as every other.
+	NoDataEndClosedUnrecorded = "closed_unrecorded"
+	// NoDataEndRetimed counts stale entries timed anew after a round whose
+	// word of their alert is missing: a seeded one, or one whose alert may be
+	// of several series, for which no series' State answers.
+	NoDataEndRetimed = "retimed"
 )
 
 // SourceLivenessHeldFact is one Plan's Levels whose no-data end is held
@@ -2732,7 +2805,9 @@ type NewOpensHourFact struct {
 
 // NoDataEndOutcomes is the closed list.
 var NoDataEndOutcomes = []string{NoDataEndSent, NoDataEndNotOpen, NoDataEndOverflow, NoDataEndUnavailable,
-	NoDataEndSendFailed, NoDataEndUndecodable, NoDataEndUnjudged, NoDataEndSourceUnknown, NoDataEndLevelNotOpen}
+	NoDataEndSendFailed, NoDataEndUndecodable, NoDataEndUnjudged, NoDataEndSourceUnknown, NoDataEndLevelNotOpen,
+	NoDataEndStaleClosed, NoDataEndSourceFallback, NoDataEndSeeded, NoDataEndSeenSince, NoDataEndStateUnread,
+	NoDataEndAcrossPieces, NoDataEndRecordMissing, NoDataEndClosedUnrecorded, NoDataEndRetimed}
 
 // RecoveryWithheldFact counts, for one evaluation, the Level outcomes whose
 // recovery was withheld for one reason.
@@ -3025,6 +3100,12 @@ type Observation struct {
 	// OutputFailureKinds; OutputFailureKindOf). Empty when the write did
 	// not fail.
 	OutputFailureKind string
+	// OutputUnwritten is how many of a failed event_acked batch's events did
+	// not go out: the ones the protocol has a message for, less those the
+	// broker acknowledged. An event with no message went nowhere either way.
+	OutputUnwritten int64
+	// OutputSeriesHashPiece identifies writes eligible for local output handoff.
+	OutputSeriesHashPiece bool
 	// OutputWrite is the sink's own count of the batch on an event_acked
 	// observation: messages handed to the client and events the protocol
 	// had no message for. Nil when the sink did not count -- and left
@@ -3104,6 +3185,9 @@ type Observation struct {
 	// ReadinessDeferral is what a Slot turned away as not ready waits for, on
 	// its QUERY_NOT_READY query_completed and slot_completed lines.
 	ReadinessDeferral *ReadinessDeferralFacts
+	// MissedRoundsRead is what a round asked for of its missed rounds, on
+	// StageMissedRoundsRead lines.
+	MissedRoundsRead *MissedRoundsReadFacts
 	// HistoryCoverage says how far short of the required window the series in
 	// this run actually were. HISTORY_WARMING alone cannot tell a series two
 	// rounds into its life, which converges by itself, from a series whose
@@ -3185,6 +3269,8 @@ type Observation struct {
 	// QueryTruncation is every physical query of the completion whose
 	// answer may have been cut by the query service's terms cap.
 	QueryTruncation []QueryTruncationFacts
+	// QueryParts is every physical query of the completion read in parts.
+	QueryParts []QueryPartsFacts
 	// QueryRanges is every primary physical query of the completion with the
 	// range it asked and accepts.
 	QueryRanges []QueryRangeFacts
@@ -3431,6 +3517,7 @@ func NormalizeObservation(observation Observation) Observation {
 	observation.QueryFailure = normalizeQueryFailure(observation.Component, observation.Stage, observation.QueryFailure)
 	observation = normalizeEvaluationOutcome(observation)
 	observation.ReadinessDeferral = normalizeReadinessDeferral(observation)
+	observation.MissedRoundsRead = normalizeMissedRoundsRead(observation)
 	if observation.Component != ComponentAccess || observation.Stage != StageQueryCompleted ||
 		(observation.QueryFailure != nil && observation.QueryFailure.Request != nil) {
 		observation.QueryRequest = nil
@@ -4382,7 +4469,7 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentControlPlane, StageRealtimePieceSplit},
 	{ComponentOwnership, StageAssignmentIndexWritten}, {ComponentOwnership, StageAssignmentIndexRead},
 	{ComponentOwnership, StageAssignmentSwept}, {ComponentOwnership, StageAssignmentApplied},
-	{ComponentOwnership, StageHandoverDrained}, {ComponentRuntime, StageShutdownDrainBegan},
+	{ComponentOwnership, StageHandoverDrained}, {ComponentOwnership, StageLeaseShort}, {ComponentRuntime, StageShutdownDrainBegan},
 	{ComponentOwnership, StageViewPublished}, {ComponentOwnership, StageViewSession}, {ComponentOwnership, StageViewInstalled},
 	{ComponentOwnership, StageTakeoverStarted}, {ComponentOwnership, StageTakeoverCompleted},
 	{ComponentOwnership, StageLeaseRenewed}, {ComponentOwnership, StageFenceChecked},
@@ -4401,6 +4488,7 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentScheduler, StageRangeGateDecided},
 	{ComponentScheduler, StageSlotWait}, {ComponentScheduler, StageSlotExecuteSlow},
 	{ComponentScheduler, StageSeriesNotEvaluated},
+	{ComponentAccess, StageMissedRoundsRead},
 	{ComponentState, StageSegmentRenewalFallback},
 	// A split's watermark as its piece 0 wrote it (016 B9 section 6.2, item 4).
 	{ComponentState, StageRealtimeCrossPieceWatermark},
@@ -4443,6 +4531,15 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentAccess, StageRealtimePeriodClosed},
 	// An early point's judgement or write failed, by cause (016 B5 section 9.5).
 	{ComponentAccess, StageRealtimeEarlyFailed},
+	// A group's stream fell short of its periods, and whole again (016 B13 section 8).
+	{ComponentAccess, StageRealtimeStallEntered}, {ComponentAccess, StageRealtimeStallLeft},
+	// A Kafka cluster's channels not read for long, and read again (016 B17 section 6).
+	{ComponentAccess, StageRealtimeChannelUnread}, {ComponentAccess, StageRealtimeChannelReadAgain},
+	// A table whose series the stream and the aggregation link name differently, confirmed and cleared (016 B14).
+	{ComponentAccess, StageRealtimeIdentityMismatchConfirmed}, {ComponentAccess, StageRealtimeIdentityMismatchCleared},
+	// A period read from the aggregation link that was not judged on it, and one the two sides could not be compared
+	// on: each a line, so that its count reads back to its group and period (016 B13, B14).
+	{ComponentAccess, StageRealtimeVMReadConcluded}, {ComponentAccess, StageRealtimeIdentityIncomparable},
 	// A piece's sources taken up unsettled, past their deadline (016 B9 6.1).
 	{ComponentState, StageRealtimePieceSourceUnsettled},
 	// A piece's merge of several sources truncated past its Plan's bound (016 B9 6.1).
@@ -4473,6 +4570,7 @@ var metricOperations = []Operation{
 }
 
 var phaseTwoOperations = []Operation{OperationNormal, OperationRetry, OperationReplay, OperationProbe, OperationSupplement}
+
 var allOperations = append(append([]Operation(nil), metricOperations...), phaseTwoOperations...)
 
 // unclassifiedReasons are the reasons that carry no classification of their
@@ -4623,6 +4721,7 @@ var StrategyScopeCloseReasons = []ReasonCode{"snapshot_unavailable", "link_unava
 var contractClassReasons = []ReasonCode{
 	ReasonContractDeterministic, ReasonContractRetryable, ReasonContractCoverage,
 }
+
 var resourceOnlyReasons = []ReasonCode{
 	ReasonCPU, ReasonRSS, ReasonHeap, ReasonGC,
 	ReasonWorkerQueue, ReasonInflight, ReasonConsumerLag, ReasonStateBytes,
@@ -4735,29 +4834,45 @@ var SlotPathReasons = func() []ReasonCode {
 var slotPathReasonSet = makeReasonSet(SlotPathReasons)
 
 var allCommonReasons = joinReasons(unclassifiedReasons, contractClassReasons, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+
 var allResourceReasons = joinReasons(
 	unclassifiedReasons, resourceOnlyReasons, contractClassReasons, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 // allLogReasons is every reason NormalizeReason can return: the limiter keeps
 // a bucket for each, and refuses a reason it has none for, so a catalogue
 // NormalizeReason accepts and this list leaves out has its lines dropped.
-var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, QueryContractReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, QueryContractReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled, ReasonMissedRoundsGivenUp, ReasonMissedRoundsHeld}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 var componentStageSet = makeComponentStageSet(allComponentStages)
+
 var metricComponentStageSet = makeComponentStageSet(metricComponentStages)
+
 var resultSet = makeResultSet(allResults)
+
 var operationSet = makeOperationSet(allOperations)
+
 var metricOperationSet = makeOperationSet(metricOperations)
+
 var logReasonSet = makeReasonSet(AllLogReasons())
+
 var commonReasonSet = makeReasonSet(joinReasons(unclassifiedReasons, []ReasonCode{ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation}))
+
 var resourceReasonSet = makeReasonSet(resourceOnlyReasons)
+
 var activationFailureReasonSet = makeReasonSet(activationFailureReasons)
+
 var viewStreamReasonSet = makeReasonSet(ViewStreamReasons)
+
 var schedulerDecisionReasonSet = makeReasonSet(SchedulerDecisionReasons)
+
 var effectiveMaintenanceReasonSet = makeReasonSet(effectiveMaintenanceReasons)
+
 var absentCloseReasonSet = makeReasonSet(AbsentCloseReasons)
+
 var editCloseReasonSet = makeReasonSet(EditCloseReasons)
+
 var strategyScopeCloseReasonSet = makeReasonSet(StrategyScopeCloseReasons)
+
 var contractObservationReasons, contractObservationReasonSet, contractObservationMetricReasonByCode = loadContractObservationReasons()
 
 func makeComponentStageSet(values []ComponentStage) map[ComponentStage]struct{} {

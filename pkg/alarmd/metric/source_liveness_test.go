@@ -40,7 +40,7 @@ func TestTheSourceLivenessCounterHasEveryCellAndNamesEveryReason(t *testing.T) {
 		cells[key] = m.GetCounter().GetValue()
 	}
 	unknown := []string{"status", "partial", "timeout", "error", "empty_without_status"}
-	unsupported := []string{"promql", "bkdata", "apm", "multi_table", "data_label", "event_sparse"}
+	unsupported := []string{"promql", "bkdata", "apm", "multi_table", "data_label", "event_sparse", "realtime"}
 	for _, kind := range []string{"log", "event", "time_series"} {
 		if _, ok := cells[[3]string{kind, "alive", ""}]; !ok {
 			t.Errorf("no %s alive cell", kind)

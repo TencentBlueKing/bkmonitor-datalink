@@ -240,7 +240,7 @@ func (router *Router) PlanRebalanceWithin(
 		if len(plan.Moves) == limit {
 			break
 		}
-		if router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, destination, at) {
+		if outputUnavailable(queryGroup, destination, at) || router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, destination, at) {
 			plan.refuse(RebalanceRefusedIneligible)
 			continue
 		}

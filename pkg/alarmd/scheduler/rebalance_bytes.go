@@ -475,7 +475,7 @@ func (router *Router) byteDestination(
 		if projected > limit || peak > limit-projected || !readings.shareFits(workerID, peak) {
 			continue
 		}
-		if router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, ready[workerID], at) {
+		if outputUnavailable(queryGroup, ready[workerID], at) || router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, ready[workerID], at) {
 			continue
 		}
 		left := limit - projected
@@ -518,7 +518,7 @@ func (router *Router) relievingDestination(
 		if workerID == from || sum[workerID]+peak >= sum[from] || !readings.shareFits(workerID, peak) {
 			continue
 		}
-		if router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, ready[workerID], at) {
+		if outputUnavailable(queryGroup, ready[workerID], at) || router.additionalEligibility != nil && !router.additionalEligibility.Eligible(queryGroup, ready[workerID], at) {
 			continue
 		}
 		if destination == "" || sum[workerID] < sum[destination] || (sum[workerID] == sum[destination] && workerID < destination) {

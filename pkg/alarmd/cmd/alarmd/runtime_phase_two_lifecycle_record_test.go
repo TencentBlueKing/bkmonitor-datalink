@@ -13,6 +13,7 @@ import (
 	"github.com/go-redis/redis/v8"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/redistest"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
@@ -44,12 +45,12 @@ func TestTheLifecycleRecordOutlivesTheProcess(t *testing.T) {
 	record.start()
 	record.stop(lifecycleStopSignal, nil, &observability.SlotDrainFacts{
 		Site: observability.SlotDrainSiteShutdown, Outcome: observability.SlotDrainDeadline, Waited: 3, Cancelled: 1, WaitMS: 10000,
-	})
+	}, 0)
 	other := *record
 	other.replica = "pod-b"
 	other.start()
 	other.start() // pod-b's first process died without a stop
-	other.stop(lifecycleStopWorkerStopped, errors.New("the worker stopped: "+strings.Repeat("x", 2*lifecycleErrorBytes)), nil)
+	other.stop(lifecycleStopWorkerStopped, errors.New("the worker stopped: "+strings.Repeat("x", 2*lifecycleErrorBytes)), nil, 0)
 
 	reading, err := readLifecycle(context.Background(), reader, lifecycleRecordKey(cfg))
 	if err != nil {
@@ -105,7 +106,9 @@ func TestTheStopReasonFollowsHowTheRunEnded(t *testing.T) {
 	}
 }
 
-// The application writes its start and, on a signal, its stop.
+// The application writes its start and, on a signal, its stop, with the Slots
+// it leaves to be sent again: one refused before the signal and one after it,
+// which no scrape of the process reads.
 func TestTheApplicationWritesItsStartAndStop(t *testing.T) {
 	record, rcfg, reader := lifecycleTestRecord(t, "pod-app")
 	cfg := validGoAccessRuntimeConfig()
@@ -115,7 +118,18 @@ func TestTheApplicationWritesItsStartAndStop(t *testing.T) {
 	owner := &fakePhaseTwoOwnership{assigned: []execution.QueryGroupIdentity{"query-group-1"}, runner: runner}
 	bundle := mustPhaseTwoWorkerBundle(t, cfg, health, control, owner)
 	listener := &fakeHTTPRuntime{}
-	listener.run = func(ctx context.Context, _ string, _ time.Duration) error { <-ctx.Done(); return nil }
+	recorder := metric.NewRecorder(metric.BuildInfo{})
+	refused := func() {
+		recorder.Observe(context.Background(), observability.Observation{
+			Component: observability.ComponentState, Stage: observability.StageOutputUnapplied,
+			Result: observability.ResultFailed, ReasonCode: contract.ReasonOwnershipStaleFence})
+	}
+	listener.run = func(ctx context.Context, _ string, _ time.Duration) error {
+		<-ctx.Done()
+		time.Sleep(200 * time.Millisecond) // fixed-wait: a Slot refused while the stop is under way, not as it begins
+		refused()
+		return nil
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	dependencies := phaseTwoApplicationDependencies{
 		goRuntime:    noGoRuntime,
@@ -130,9 +144,10 @@ func TestTheApplicationWritesItsStartAndStop(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- runPhaseTwoApplicationWithDependencies(ctx, cfg, metric.NewRecorder(metric.BuildInfo{}), observability.Discard(observability.ComponentRuntime), dependencies)
+		done <- runPhaseTwoApplicationWithDependencies(ctx, cfg, recorder, observability.Discard(observability.ComponentRuntime), dependencies)
 	}()
 	waitSignal(t, runner.leaseStarted, "query-group lease maintenance")
+	refused()
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -144,6 +159,9 @@ func TestTheApplicationWritesItsStartAndStop(t *testing.T) {
 	if len(reading.Entries) != 2 || reading.Entries[1].Event != "start" || reading.Entries[0].Event != "stop" ||
 		reading.Entries[0].Reason != lifecycleStopSignal || reading.Entries[0].Replica != "pod-app" {
 		t.Fatalf("entries %+v, want a start then a stop on the signal", reading.Entries)
+	}
+	if start, stop := reading.Entries[1].OutputUnapplied, reading.Entries[0].OutputUnapplied; start != nil || stop == nil || *stop != 2 {
+		t.Fatalf("Slots left to be sent again: %v at the start and %v at the stop, want none said and both counted", start, stop)
 	}
 }
 
@@ -212,7 +230,7 @@ func TestChangesReadTheLifecycleRecordAndTheChannelsReceiptsAsWired(t *testing.T
 	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	record.now = func() time.Time { at = at.Add(time.Second); return at }
 	record.start()
-	record.stop(lifecycleStopSignal, nil, nil)
+	record.stop(lifecycleStopSignal, nil, nil, 0)
 	binding := ChannelBinding{EnvironmentID: "env-a"}
 	writer := obchannel.NewSREReceipts(reader, sreKeyPrefix(cfg, binding)+"receipts", nil, nil)
 	writer.Record(obchannel.SREAction{Op: obchannel.OpSetImage, Kind: "Deployment", Namespace: "ns", Name: "uq", Result: obchannel.SREResultDone, At: at.Add(time.Second)})

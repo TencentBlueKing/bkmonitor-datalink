@@ -13,6 +13,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -29,6 +30,7 @@ import (
 func TestWorkerDrivesTheOpenAlertCopyAroundTheEvaluation(t *testing.T) {
 	t.Run("told the Plan before, told the envelopes after the ACK, outcomes reach the observer", func(t *testing.T) {
 		header, batches, completion := workerG4MultiLevelStreamFixture(t, false)
+		header.DuePlans[0].ScheduleSpec = execution.ScheduleSpec{EvaluationIntervalSeconds: 3600, Timezone: "UTC"}
 		var completed []observability.Observation
 		ports, evaluator, coordinator := workerG4CoordinatorWithObserver(t, observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
 			observation = observability.NormalizeObservation(observation)
@@ -51,8 +53,8 @@ func TestWorkerDrivesTheOpenAlertCopyAroundTheEvaluation(t *testing.T) {
 		if len(evaluator.requests) == 0 || evaluator.requests[0].OpenAlerts == nil {
 			t.Fatal("the evaluation request did not carry the copy; the trigger would count not_configured")
 		}
-		if len(ports.trackedPlans) == 0 || ports.trackedPlans[0].StrategyID == "" {
-			t.Fatalf("tracked plans = %+v, want the due Plan's identity", ports.trackedPlans)
+		if want := []execution.TrackedPlan{{Identity: header.DuePlans[0].Identity, Period: time.Hour}}; !reflect.DeepEqual(ports.trackedPlans, want) {
+			t.Fatalf("tracked plans = %+v, want %+v", ports.trackedPlans, want)
 		}
 		if ports.eventCount == 0 {
 			t.Fatal("the fixture sent no envelope; the ACK path was not exercised")
@@ -63,7 +65,7 @@ func TestWorkerDrivesTheOpenAlertCopyAroundTheEvaluation(t *testing.T) {
 		if ports.acknowledged[0].EventKind != contract.TriggerEventAbnormal {
 			t.Fatalf("acknowledged kind = %s, want the fixture's ABNORMAL envelope", ports.acknowledged[0].EventKind)
 		}
-		want := []string{"track after state_load", "ack after event_ack"}
+		want := []string{"track after query", "ack after event_ack"}
 		if !reflect.DeepEqual(ports.openAlertCalls, want) {
 			t.Fatalf("copy calls = %v, want %v", ports.openAlertCalls, want)
 		}

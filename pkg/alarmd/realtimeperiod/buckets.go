@@ -11,6 +11,7 @@ package realtimeperiod
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -58,6 +59,8 @@ const defaultEarlyQueue = 1024
 // is judged against its levels, and the compiled Plan and facts a point
 // that goes early is judged and recorded by.
 type HeldPlan struct {
+	// Holding is the local runner that owns this point, never part of Plan identity.
+	Holding  uint64
 	Identity execution.PlanIdentity
 	Revision string
 	Metric   string
@@ -89,6 +92,9 @@ type heldRevisionInput struct {
 type heldRealtimePart struct {
 	Metric     string                           `json:"metric"`
 	Conditions [][]contract.RealtimeConditionV2 `json:"conditions,omitempty"`
+	// Scope is the item's space filter (016 B15): a route that changed is a Plan to hold again. Left out where there
+	// is none, so a Plan without one is held at the revision it was.
+	Scope [][]contract.RealtimeConditionV2 `json:"scope,omitempty"`
 }
 
 // HeldRevision is the revision a Plan is held at (HeldPlan.Revision): what chooses the records it keeps. Its levels'
@@ -112,6 +118,9 @@ func HeldRevision(compiled *strategy.CompiledPlan) (string, error) {
 		input.Realtime = &heldRealtimePart{Metric: item.Metric}
 		if len(item.Conditions) > 0 {
 			input.Realtime.Conditions = item.Conditions
+		}
+		if len(item.Scope) > 0 {
+			input.Realtime.Scope = item.Scope
 		}
 	}
 	return contract.DeriveCanonicalDigestV2(heldRevisionDomain, input)
@@ -168,16 +177,18 @@ type PeriodRecord struct {
 // period to cross a level: its event id, and the event time of the point it
 // was judged on.
 type EarlyEvent struct {
-	EventID     string
-	EventTimeMs int64
+	fingerprint, compatibility string
+	EventID                    string
+	EventTimeMs                int64
 }
 
 // PeriodInput is a closed period of a group as the buckets hand it over:
 // its start in Unix seconds, why it is read PARTIAL ("" when it is not), and
 // each Plan's records, by series identity.
 type PeriodInput struct {
-	Start   int64
-	Partial string
+	selected map[execution.PlanIdentity]*selection
+	Start    int64
+	Partial  string
 	// PlanPartial is why a Plan reads the period PARTIAL of its own
 	// (PeriodPartialPlanChanged, PeriodPartialPlanAdded), the group's other
 	// Plans reading it whole: none for a Plan that reads it whole.
@@ -191,6 +202,7 @@ type PeriodInput struct {
 // EarlyPoint is a point first of its series in its period to cross a level
 // of a Plan, handed to the early writer (016 section 3.4).
 type EarlyPoint struct {
+	record      *planRecord
 	QueryGroup  execution.QueryGroupIdentity
 	Plan        execution.PlanIdentity
 	PeriodStart int64
@@ -261,12 +273,14 @@ type groupBuckets struct {
 	// (Commit): what the early writer judges a point's open periods from,
 	// beside committedBefore. Apart from it, so a point of a period
 	// committed since it was held is passed over as late, not as a replay.
-	committedThrough int64
-	closedBefore     int64
-	series           map[string]int
-	periods          map[int64]*periodBucket
-	taken            map[int64]PeriodInput
-	planPartial      map[execution.PlanIdentity]planPartialMark
+	progressKnown, missed bool
+	peersThrough          int64
+	committedThrough      int64
+	closedBefore          int64
+	series                map[string]int
+	periods               map[int64]*periodBucket
+	taken                 map[int64]PeriodInput
+	planPartial           map[execution.PlanIdentity]planPartialMark
 }
 
 // planPartialMark is a Plan reading PARTIAL, for reason, every period
@@ -280,6 +294,8 @@ type planPartialMark struct {
 // PARTIAL, why a Plan reads it PARTIAL of its own, and its series by
 // identity.
 type periodBucket struct {
+	selected map[execution.PlanIdentity]*selection
+	waiting  []waitingCrossing
 	// seriesPlans are the (series, Plan) records the period's series file,
 	// one for each Plan each series entered it judged for
 	// (WithSeriesPlanBound); refused every (series, Plan) it refused, once
@@ -449,6 +465,7 @@ func (buckets *PeriodBuckets) Hold(queryGroup execution.QueryGroupIdentity, plan
 				}
 				group.held -= record.bytes
 				delete(series.plans, plan)
+				delete(period.selected, plan)
 			}
 			if len(series.plans) == 0 {
 				group.leave(period, identity)
@@ -575,7 +592,7 @@ func (buckets *PeriodBuckets) Add(queryGroup execution.QueryGroupIdentity, plans
 			record.first, record.crossing = at, true
 			early := point
 			early.Labels = slices.Clone(point.Labels)
-			buckets.sendEarly(EarlyPoint{QueryGroup: queryGroup, Plan: plan.Identity, PeriodStart: start,
+			buckets.sendEarly(EarlyPoint{QueryGroup: queryGroup, Plan: plan.Identity, PeriodStart: start, record: record,
 				Point: early, Crossed: slices.Clone(at.crossed), Held: plan})
 		}
 	}
@@ -601,6 +618,31 @@ func (buckets *PeriodBuckets) Add(queryGroup execution.QueryGroupIdentity, plans
 // change. false when the group is not held or the period was handed over
 // and committed; a period with no point is handed over empty.
 func (buckets *PeriodBuckets) Take(queryGroup execution.QueryGroupIdentity, periodStart int64) (PeriodInput, bool) {
+	return buckets.TakeFor(queryGroup, periodStart, nil)
+}
+
+// SlotPlan is a Plan as the Slot that reads a period froze it, for TakeFor to
+// compare with what the group's buckets hold of it: its held revision
+// (HeldRevision), its query facts - the realtime input it is read from among
+// them - and its target. They are what a point of it is filed, read and
+// admitted by: a Plan held by any other of them, or not held at all, had its
+// points filed by another Plan than the one that reads them.
+type SlotPlan struct {
+	Identity execution.PlanIdentity
+	Revision string
+	Facts    execution.QueryPlanFacts
+	Target   string
+}
+
+// TakeFor is Take for the Slot that froze slotPlans: a Plan the group is not
+// held for when the period is handed over reads it PARTIAL
+// (PeriodPartialPlanAdded), and one it is held for otherwise than the Slot
+// froze it reads it PARTIAL too (PeriodPartialPlanChanged) - whichever of the
+// Slot's read and the group's holding again for those Plans comes first
+// (realtimeruntime's in-place holding runs beside the Slot). Compared under
+// the group's lock with the handing over, and kept with the input: the period
+// taken again is read as it was.
+func (buckets *PeriodBuckets) TakeFor(queryGroup execution.QueryGroupIdentity, periodStart int64, slotPlans []SlotPlan) (PeriodInput, bool) {
 	group := buckets.group(queryGroup)
 	if group == nil {
 		return PeriodInput{}, false
@@ -626,6 +668,7 @@ func (buckets *PeriodBuckets) Take(queryGroup execution.QueryGroupIdentity, peri
 			}
 			input.Partial = period.partial
 			input.Records = period.records()
+			input.selected = period.selected
 			input.LatestCreateTimeMs = period.latestCreateMs
 			own = period.planPartial
 		} else {
@@ -659,6 +702,23 @@ func (buckets *PeriodBuckets) Take(queryGroup execution.QueryGroupIdentity, peri
 			input.PlanPartial[plan] = reason
 		}
 	}
+	for _, plan := range slotPlans {
+		reason := ""
+		held, kept := group.plans[plan.Identity]
+		switch {
+		case !kept:
+			reason = PeriodPartialPlanAdded
+		case !sameHolding(held, plan):
+			reason = PeriodPartialPlanChanged
+		}
+		if reason == "" || input.PlanPartial[plan.Identity] != "" {
+			continue
+		}
+		if input.PlanPartial == nil {
+			input.PlanPartial = make(map[execution.PlanIdentity]string)
+		}
+		input.PlanPartial[plan.Identity] = reason
+	}
 	for plan, mark := range group.planPartial {
 		if mark.before <= group.closedBefore {
 			delete(group.planPartial, plan)
@@ -666,6 +726,31 @@ func (buckets *PeriodBuckets) Take(queryGroup execution.QueryGroupIdentity, peri
 	}
 	group.taken[periodStart] = input
 	return input, true
+}
+
+// sameHolding is whether held is the Plan as the Slot froze it (SlotPlan).
+func sameHolding(held HeldPlan, plan SlotPlan) bool {
+	if held.Revision != plan.Revision || held.Facts.QueryRevision != plan.Facts.QueryRevision {
+		return false
+	}
+	if (held.Facts.Realtime == nil) != (plan.Facts.Realtime == nil) ||
+		(held.Facts.Realtime != nil && *held.Facts.Realtime != *plan.Facts.Realtime) {
+		return false
+	}
+	return SlotPlanTarget(held.Compiled) == plan.Target
+}
+
+// SlotPlanTarget is a compiled Plan's target as SlotPlan compares it: its
+// target scope encoded, "" for none.
+func SlotPlanTarget(compiled *strategy.CompiledPlan) string {
+	if compiled == nil || compiled.TargetScope() == nil {
+		return ""
+	}
+	encoded, err := json.Marshal(compiled.TargetScope())
+	if err != nil {
+		return "unencodable"
+	}
+	return string(encoded)
 }
 
 // Commit says the group's period starting at periodStart, and every one
@@ -738,6 +823,19 @@ func (buckets *PeriodBuckets) metricOf(queryGroup execution.QueryGroupIdentity, 
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	return group.plans[plan].Metric
+}
+
+// heldPlan is the Plan the group's buckets hold plan at, false when they
+// hold no such Plan.
+func (buckets *PeriodBuckets) heldPlan(queryGroup execution.QueryGroupIdentity, plan execution.PlanIdentity) (HeldPlan, bool) {
+	group := buckets.group(queryGroup)
+	if group == nil {
+		return HeldPlan{}, false
+	}
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	held, ok := group.plans[plan]
+	return held, ok
 }
 
 // seriesPlansObservedPeriods is how many of a group's last periods

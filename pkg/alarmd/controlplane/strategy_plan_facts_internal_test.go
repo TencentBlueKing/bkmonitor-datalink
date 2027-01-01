@@ -139,3 +139,26 @@ func TestStrategyTargetIsThePlansTargetPlan(t *testing.T) {
 		t.Fatalf("a whole-business strategy: %+v found %v", target, found)
 	}
 }
+
+// Plans grouping by every dimension answer the labels their Query Group's dataset contract leaves out of a series'
+// identity, sorted: an alert carrying one was raised under another projection (editclose). A fixed grouping answers
+// none, whatever its contract says.
+func TestStrategyPlanFactsOfADynamicGroupingNameTheLabelsItLeavesOut(t *testing.T) {
+	group := func(dynamic bool) QueryGroup {
+		plan := factsPlan("t", 9, nil, 1)
+		plan.Plan.OutputIdentity.DynamicDimensions = dynamic
+		var facts execution.QueryPlanFacts
+		facts.Normalization.DatasetContract.DynamicDimensions = dynamic
+		facts.Normalization.DatasetContract.DynamicDimensionsExclude = []string{"result_table_id", "__bk_db__", "__name__"}
+		return QueryGroup{Identity: "qg", QueryPlan: facts, Plans: []FrozenPlan{plan}}
+	}
+	accepted := []ObjectDisposition{{SourceID: "7", Scope: "PLAN", Disposition: DispositionAccepted}}
+	facts, found := buildStrategyIndex(SnapshotPublicationRef{SnapshotRevision: "rev"}, []QueryGroup{group(true)}, accepted).planFacts("t", "7")
+	if want := []string{"__bk_db__", "__name__", "result_table_id"}; !found || !reflect.DeepEqual(facts.DynamicDimensionsExclude, want) {
+		t.Fatalf("a dynamic grouping's labels left out %v (found %v), want %v", facts.DynamicDimensionsExclude, found, want)
+	}
+	facts, found = buildStrategyIndex(SnapshotPublicationRef{SnapshotRevision: "rev"}, []QueryGroup{group(false)}, accepted).planFacts("t", "7")
+	if !found || facts.DynamicDimensionsExclude != nil {
+		t.Fatalf("a fixed grouping's labels left out %v (found %v), want none", facts.DynamicDimensionsExclude, found)
+	}
+}

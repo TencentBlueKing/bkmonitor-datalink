@@ -10,7 +10,6 @@
 package worker_test
 
 import (
-	"context"
 	"reflect"
 	"testing"
 	"time"
@@ -38,7 +37,7 @@ func TestAnEarlyPointAfterASlotOfAnotherRevisionReadsItsPeriodsSlotAgain(t *test
 			r := newEarlyJudgeRig(t, nil)
 			judge := func(what string) {
 				t.Helper()
-				if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+				if _, err := judgeOne(r.judge, r.request()); err != nil {
 					t.Fatalf("%s: JudgeEarly() error = %v", what, err)
 				}
 			}
@@ -84,11 +83,11 @@ func TestAPeriodsSlotReadAsASlotOfAnotherRevisionComesIsNotKept(t *testing.T) {
 		r.resolving = nil
 		r.judge.SlotContract(revised.Slot.QueryGroup, revised)
 	}
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	r.revise = func(c *execution.FrozenExecutionContractRef) { c.QueryRevision = revised.QueryRevision }
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	if r.frozenReads != 2 {
@@ -118,7 +117,7 @@ func TestAGroupWhoseSeriesCrossAtOnceReadsItsPeriodsSlotFewTimes(t *testing.T) {
 		t.Helper()
 		r.now = start.Add(at)
 		for range points {
-			if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+			if _, err := judgeOne(r.judge, r.request()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -144,7 +143,7 @@ func TestAGroupWhoseSeriesCrossAtOnceReadsItsPeriodsSlotFewTimes(t *testing.T) {
 func TestAGroupForgottenByItsEarlyJudgeReadsItsPeriodsSlotAgain(t *testing.T) {
 	r := newEarlyJudgeRig(t, nil)
 	contract := slotRequest(execution.OperationNormal).Contract
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	r.judge.SlotContract(contract.Slot.QueryGroup, contract)
@@ -153,7 +152,7 @@ func TestAGroupForgottenByItsEarlyJudgeReadsItsPeriodsSlotAgain(t *testing.T) {
 	start := time.Unix(int64(contract.Slot.EvaluationTime), 0)
 	for _, at := range []time.Duration{0, 30 * time.Second} {
 		r.now = start.Add(at)
-		if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+		if _, err := judgeOne(r.judge, r.request()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -174,7 +173,7 @@ func TestAPeriodsSlotReadAsASlotOfTheSameRevisionsComesIsKept(t *testing.T) {
 		r.judge.SlotContract(same.Slot.QueryGroup, same)
 	}
 	for range 2 {
-		if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+		if _, err := judgeOne(r.judge, r.request()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -191,7 +190,7 @@ func TestASlotReplayedFromBeforeTheShownOneLeavesItsGroupsPeriodsSlotKept(t *tes
 	r := newEarlyJudgeRig(t, nil)
 	contract := slotRequest(execution.OperationNormal).Contract
 	r.judge.SlotContract(contract.Slot.QueryGroup, contract)
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	replayed := contract
@@ -199,7 +198,7 @@ func TestASlotReplayedFromBeforeTheShownOneLeavesItsGroupsPeriodsSlotKept(t *tes
 	replayed.QueryRevision = "query-v0"
 	r.judge.SlotContract(replayed.Slot.QueryGroup, replayed)
 	r.now = time.Unix(int64(contract.Slot.EvaluationTime), 0).Add(30 * time.Second)
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	if r.frozenReads != 1 {
@@ -218,7 +217,7 @@ func TestAPeriodsSlotReadAsItsGroupIsForgottenIsNotKept(t *testing.T) {
 		r.judge.Forget(contract.Slot.QueryGroup)
 	}
 	for range 2 {
-		if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+		if _, err := judgeOne(r.judge, r.request()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -236,7 +235,7 @@ func TestASlotReplayedFromBetweenTheShownOnesLeavesItsGroupsPeriodsSlotKept(t *t
 	earlier.Slot.EvaluationTime -= 120
 	r.judge.SlotContract(earlier.Slot.QueryGroup, earlier)
 	r.judge.SlotContract(contract.Slot.QueryGroup, contract)
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	replayed := contract
@@ -244,7 +243,7 @@ func TestASlotReplayedFromBetweenTheShownOnesLeavesItsGroupsPeriodsSlotKept(t *t
 	replayed.QueryRevision = "query-v0"
 	r.judge.SlotContract(replayed.Slot.QueryGroup, replayed)
 	r.now = time.Unix(int64(contract.Slot.EvaluationTime), 0).Add(30 * time.Second)
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatal(err)
 	}
 	if r.frozenReads != 1 {
@@ -259,7 +258,7 @@ func TestHowAnEarlyJudgeCameByAPeriodsSlotIsHeard(t *testing.T) {
 	r := newEarlyJudgeRig(t, nil)
 	judge := func() {
 		t.Helper()
-		if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+		if _, err := judgeOne(r.judge, r.request()); err != nil {
 			t.Fatalf("JudgeEarly() error = %v", err)
 		}
 	}

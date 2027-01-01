@@ -51,7 +51,7 @@ func newQueryPermitCollector(source QueryPermitOccupancySource) *queryPermitColl
 	return &queryPermitCollector{
 		source: source,
 		inflight: descriptor("worker_query_permits_held",
-			"Query permits held at the moment of the scrape, by holder: each operation, and the lookback. This is an instant, "+
+			"Query permits held at the moment of the scrape, by holder: each operation, the lookback - the parts of a query read beside its first among it - and missed reads. This is an instant, "+
 				"not an average: a scrape that lands between two queries reports what is running then, "+
 				"which is why it must NOT be used to judge whether the budget is full. Use the rate of "+
 				"worker_query_permit_seconds_total for that.",
@@ -62,7 +62,7 @@ func newQueryPermitCollector(source QueryPermitOccupancySource) *queryPermitColl
 				"caller that is admitted immediately never appears here.",
 			[]string{"queue"}),
 		heldSeconds: descriptor("worker_query_permit_seconds_total",
-			"Cumulative permit-hold time by holder - each operation, and the lookback - including permits still held. Its rate over a "+
+			"Cumulative permit-hold time by holder - each operation, the lookback (the parts of a query read beside its first among it), and missed reads - including permits still held. Its rate over a "+
 				"window is the mean number of permits occupied in that window, so rate divided by "+
 				"worker_query_permit_budget is the fraction of the budget in use. Permits that are never "+
 				"released keep raising it, which is the intended behaviour: a stuck query should look "+
@@ -95,7 +95,7 @@ func (c *queryPermitCollector) Collect(metrics chan<- prometheus.Metric) {
 		metrics <- prometheus.MustNewConstMetric(
 			c.heldSeconds, prometheus.CounterValue, occupancy.HeldSeconds[kind], kind)
 	}
-	for _, queue := range []string{"normal", "recovery"} {
+	for _, queue := range []string{"normal", "recovery", QueryPermitKindMissed} {
 		metrics <- prometheus.MustNewConstMetric(
 			c.waiting, prometheus.GaugeValue, float64(occupancy.Waiting[queue]), queue)
 	}

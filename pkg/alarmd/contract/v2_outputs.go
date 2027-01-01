@@ -432,12 +432,17 @@ func validateSuccessfulLevelResultsV1(results []LevelResultV1, absent bool) erro
 			return invalid("trigger_event.level_results.decision_window.recovery", "enabled recovery requires a positive window count")
 		}
 		if absent {
-			if result.DetectEvidence != nil || result.Result != LevelResultRecovery || window.Recovery.EndedBy != RecoveryEndedByNoData ||
+			endedBy := window.Recovery.EndedBy
+			if result.DetectEvidence != nil || result.Result != LevelResultRecovery ||
+				(endedBy != RecoveryEndedByNoData && endedBy != RecoveryEndedBySeriesAbsent) ||
 				window.Trigger.ObservedAnomalies >= window.Trigger.RequiredAnomalies || window.Recovery.Withheld != "" {
-				return invalid("trigger_event.level_results", "an absent series' event carries only RECOVERY no data ended, with no detect evidence")
+				return invalid("trigger_event.level_results", "an absent series' event carries only RECOVERY no data or its absence ended, with no detect evidence")
 			}
 			if end := window.Recovery.End; end != "" && end != RecoveryEndClose {
 				return invalid("trigger_event.level_results.decision_window.recovery.end", "names no closed ending")
+			}
+			if endedBy == RecoveryEndedBySeriesAbsent && window.Recovery.End != RecoveryEndClose {
+				return invalid("trigger_event.level_results.decision_window.recovery.end", "a series' absence ends its alert closed")
 			}
 			previous = result.LevelID
 			continue

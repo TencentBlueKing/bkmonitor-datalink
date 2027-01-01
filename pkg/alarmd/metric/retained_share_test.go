@@ -101,7 +101,7 @@ func TestACompletedSlotCountsItsSlicesAndHowItsReadsAheadEnded(t *testing.T) {
 	m := recorder.phaseTwo
 	for _, usage := range []observability.SlotBudgetUsageFacts{
 		{InputSlices: 1, FirstSeenJudged: 2, FirstSeenRanBefore: 1},
-		{InputSlices: 4, InputSlicesDiscarded: 1, FirstSeenSlicedRead: 3,
+		{InputSlices: 4, InputSlicesDiscarded: 1, InputSlicesShort: 3, FirstSeenSlicedRead: 3,
 			InputSlicesReadAhead: 2, InputSlicesReadAheadYielded: 1},
 	} {
 		usage := usage
@@ -114,6 +114,7 @@ func TestACompletedSlotCountsItsSlicesAndHowItsReadsAheadEnded(t *testing.T) {
 		"sliced":      1,
 		"landed":      4,
 		"discarded":   1,
+		"short":       3,
 		"first_seen":  2,
 		"ran_before":  1,
 		"sliced_read": 3,
@@ -126,7 +127,7 @@ func TestACompletedSlotCountsItsSlicesAndHowItsReadsAheadEnded(t *testing.T) {
 		switch name {
 		case "sliced":
 			got = testutil.ToFloat64(m.slicedSlots)
-		case "landed", "discarded":
+		case "landed", "discarded", "short":
 			got = testutil.ToFloat64(m.inputSlices.WithLabelValues(name))
 		case "first_seen", "ran_before", "sliced_read":
 			got = testutil.ToFloat64(m.firstSeenCandidates.WithLabelValues(name))

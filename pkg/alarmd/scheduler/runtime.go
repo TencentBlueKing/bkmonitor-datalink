@@ -38,6 +38,7 @@ type SourceRetryError struct{ Err error }
 func (err *SourceRetryError) Error() string {
 	return "alarmd scheduler: temporary Slot source failure: " + err.Err.Error()
 }
+
 func (err *SourceRetryError) Unwrap() error { return err.Err }
 
 type SourceBlockedError struct{ Err error }
@@ -45,6 +46,7 @@ type SourceBlockedError struct{ Err error }
 func (err *SourceBlockedError) Error() string {
 	return "alarmd scheduler: blocked exact Slot facts: " + err.Err.Error()
 }
+
 func (err *SourceBlockedError) Unwrap() error { return err.Err }
 
 // ReasonCode is the word a blocked round is named by: SCHEDULE_UNREADABLE
@@ -113,6 +115,11 @@ type FrozenSlot struct {
 	// when the Segment it was frozen from ends first. Observation only: the
 	// lookback reads it to know when the Query Group reads next.
 	FollowingSlot execution.EvaluationTime
+	// Missed is the missed rounds of the Progress this Slot was navigated
+	// from, and TriggerWindow the longest trigger window of its due Plans:
+	// what its Reask is planned by (PlanReask).
+	Missed        *execution.MissedRounds
+	TriggerWindow uint32
 }
 
 // SlotDispatchContext contains current, replaceable execution authority. It is
@@ -369,6 +376,12 @@ type FlightCoordinator struct {
 	lookbackInflight int
 	lookbackHeld     map[uint64]heldPermit
 	lookbackSeconds  float64
+	// missedWaiters, missedInflight, missedHeld and missedSeconds are the
+	// missed reads' (missed_permit.go), counted as the lookback's are.
+	missedWaiters  []*missedReadWaiter
+	missedInflight int
+	missedHeld     map[uint64]time.Time
+	missedSeconds  float64
 }
 
 type heldPermit struct {
@@ -437,6 +450,10 @@ type QueryPermitOccupancy struct {
 	// normal's or recovery's.
 	LookbackInflight    int
 	LookbackHeldSeconds float64
+	// MissedInflight and MissedHeldSeconds are the missed reads' permits, as
+	// apart as the lookback's; how many wait for one is in Waiting.
+	MissedInflight    int
+	MissedHeldSeconds float64
 	// PeakHeld is the most permits held at once in the last minute, the
 	// lookback's included. Inflight is an instant and the held seconds a
 	// mean; this is the one of the three that says how close the work came to
@@ -486,6 +503,13 @@ func (coordinator *FlightCoordinator) QueryPermitOccupancy() QueryPermitOccupanc
 			occupancy.LookbackHeldSeconds += elapsed.Seconds()
 		}
 	}
+	occupancy.MissedInflight, occupancy.MissedHeldSeconds = coordinator.missedInflight, coordinator.missedSeconds
+	for _, since := range coordinator.missedHeld {
+		if elapsed := at.Sub(since); elapsed > 0 {
+			occupancy.MissedHeldSeconds += elapsed.Seconds()
+		}
+	}
+	occupancy.Waiting["missed"] = len(coordinator.missedWaiters)
 	occupancy.Waiting["normal"] = len(coordinator.normalWaiters)
 	occupancy.Waiting["recovery"] = len(coordinator.recoveryWaiters) + len(coordinator.recoveryChannelWaiters)
 	occupancy.Budget = coordinator.limits.ProcessQueryPermits
@@ -598,6 +622,18 @@ type Runner struct {
 	flights    *FlightCoordinator
 	now        func() time.Time
 	attempt    *recoveryAttempt
+	// outputAwaySince is the first Slot whose events could not be written for
+	// the output being away, zero once one completed by its query.
+	outputAwaySince execution.FrozenExecutionContractRef
+	// completedHere is whether a Slot completed by its query under this
+	// Runner: until one did, whether the output was away before it is not
+	// known here.
+	completedHere bool
+	// heldUntil is when the last Slot with an attempt that asks for it again
+	// (recoveryAttempt.askAgain) was done with, zero for none: the Slots due
+	// by then waited behind it (asksAgain). A known cross-piece wait
+	// extends this only through the Slot actually held.
+	heldUntil time.Time
 	// shareRefusal counts the deterministic share refusals of the Slot this
 	// Runner is retrying (share_refusal.go): in memory, beside attempt.
 	shareRefusal   *shareRefusalState
@@ -1046,6 +1082,12 @@ func (runner *Runner) runOneTracked(
 		// by the fence is the owner's refusal, as the check above would
 		// have had it: not a source failure, no backoff (014 ⑩ F1).
 		if _, refused := ownership.RefusalReason(err); refused {
+			// The store said what the view did not, as a refused begin's does:
+			// the next attempt checks its fence with the store, whose answer
+			// refreshes the lease.
+			if fenceRefused(err) {
+				runner.noteFenceRefused()
+			}
 			decision = "ownership_rejected"
 			return execution.SlotExecutionResult{}, false, err
 		}
@@ -1126,13 +1168,18 @@ func (runner *Runner) runOneTracked(
 		// expired replay or range is finalized query-free by its own rule.
 		ShareExceeded:     runner.shareExceeded(slot) && slot.Recovery.Disposition != ReplayExpired && slot.ExpiredRange == nil,
 		QueryCooldownHeld: runner.queryCooldownHolds(), QueryCooldownProbe: runner.queryCooldownProbes(),
-		Operation: operation, AttemptNo: runner.attemptNo(slot), OwnerFence: fence, ExpectedNextSlot: slot.ExpectedNextSlot,
+		AskAgain:        runner.asksAgain(slot),
+		OutputMayBeAway: !runner.completedHere || runner.outputAwaySince != (execution.FrozenExecutionContractRef{}),
+		Operation:       operation, AttemptNo: runner.attemptNo(slot), OwnerFence: fence, ExpectedNextSlot: slot.ExpectedNextSlot,
 		ContentScope: slot.Dispatch.ContentScope, SegmentSkip: slot.Dispatch.SegmentSkip, SegmentSkipNoData: slot.Dispatch.SegmentSkipNoData,
 		SourcesConsumed: slot.SourcesConsumed,
 	}
 	if operation == execution.OperationReplay {
 		// What the worker tells a replay short of time by (ReplayShortOfTime).
 		request.ReplayDistance, request.ReplayAgeMillis = slot.Recovery.Distance, max(slot.Recovery.Age.Milliseconds(), 0)
+	}
+	if slot.Missed != nil && request.ExpiredRange == nil && !request.ReplayExpired && !request.ShareExceeded {
+		request.Reask = PlanReask(ctx, runner.source, slot)
 	}
 	if err := request.Validate(); err != nil {
 		return execution.SlotExecutionResult{}, false, err
@@ -1230,6 +1277,14 @@ func (runner *Runner) runOneTracked(
 		}
 		var deferred interface{ ReadinessReadyAt() time.Time }
 		if errors.As(err, &deferred) {
+			// If this Slot expires while another piece can still recover,
+			// carry the delayed Slot even when our own prior read succeeded.
+			// Do not turn a readiness wait into a failed attempt.
+			if piece, ok := deferred.(interface{ WaitingOnPiece() bool }); ok && piece.WaitingOnPiece() {
+				if due := time.Unix(int64(slot.Contract.Slot.EvaluationTime), 0); due.After(runner.heldUntil) {
+					runner.heldUntil = due
+				}
+			}
 			decision = "query_readiness_deferred"
 			sourceFacts.NextSlotUnix = int64(slot.Contract.Slot.EvaluationTime)
 			readyAt := deferred.ReadinessReadyAt()
@@ -1242,7 +1297,7 @@ func (runner *Runner) runOneTracked(
 			// off: the next round finalizes it without a query, and waiting
 			// for that would only hold the Query Group's next Slot back.
 			if !runner.noteShareRefusal(slot, err) {
-				runner.recordExecutionFailure(slot, runner.now())
+				runner.recordExecutionFailure(slot, err, runner.now())
 			}
 		}
 	}

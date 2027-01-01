@@ -25,8 +25,8 @@ func TestAHandoverDrainIsCountedUnderItsOutcome(t *testing.T) {
 	if cells := testutil.CollectAndCount(r.phaseTwo.handover.drains); cells != len(observability.SlotDrainOutcomes)-2 {
 		t.Fatalf("%d drain cells from start, want every outcome but the stop's two deadline ones", cells)
 	}
-	if cells := testutil.CollectAndCount(r.phaseTwo.handover.outputUnapplied); cells != len(ownership.RefusalReasons) {
-		t.Fatalf("%d output_unapplied cells from start, want one per refusal", cells)
+	if cells := testutil.CollectAndCount(r.phaseTwo.handover.outputUnapplied); cells != len(ownership.RefusalReasons)+1 {
+		t.Fatalf("%d output_unapplied cells from start, want one per refusal and one for a Slot cancelled", cells)
 	}
 	r.RecordHandoverDrain(observability.SlotDrainFinished, 250*time.Millisecond)
 	r.RecordHandoverDrain(observability.SlotDrainIdle, 0)
@@ -43,7 +43,7 @@ func TestAHandoverDrainIsCountedUnderItsOutcome(t *testing.T) {
 }
 
 // output_unapplied_total counts the coordinator's line, by the refusal it
-// names, and nothing else.
+// names or as cancelled, and nothing else.
 func TestOutputUnappliedIsCountedFromItsLine(t *testing.T) {
 	r := NewRecorder(BuildInfo{})
 	r.Observe(context.Background(), observability.Observation{
@@ -57,5 +57,21 @@ func TestOutputUnappliedIsCountedFromItsLine(t *testing.T) {
 	})
 	if got := testutil.ToFloat64(r.phaseTwo.handover.outputUnapplied.WithLabelValues(contract.ReasonOwnershipStaleFence)); got != 1 {
 		t.Fatalf("output_unapplied{OWNERSHIP_STALE_FENCE} = %v, want 1 (the state_applied refusal is not one)", got)
+	}
+	r.Observe(context.Background(), observability.Observation{
+		Component: observability.ComponentState, Stage: observability.StageOutputUnapplied,
+		Result: observability.ResultFailed, ReasonCode: contract.ReasonOwnershipLeaseBusy,
+	})
+	r.Observe(context.Background(), observability.Observation{
+		Component: observability.ComponentState, Stage: observability.StageOutputUnapplied,
+		Result: observability.ResultFailed, ReasonCode: observability.ReasonSlotCancelled,
+	})
+	// A reason that is neither has no series, and is not taken for one that has.
+	r.Observe(context.Background(), observability.Observation{
+		Component: observability.ComponentState, Stage: observability.StageOutputUnapplied,
+		Result: observability.ResultFailed, ReasonCode: observability.ReasonInternalUnknown,
+	})
+	if got := r.OutputUnapplied(); got != 3 {
+		t.Fatalf("OutputUnapplied() = %d, want 3, one under each of two refusals and one cancelled", got)
 	}
 }

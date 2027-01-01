@@ -304,3 +304,75 @@ func TestASaltPieceIsPlacedOnlyOnAWorkerThatSplitsBySalt(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputHandoffRebalance(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	makeWorker := func(id string) ownership.WorkerRegistration {
+		return ownership.WorkerRegistration{WorkerID: id, AssignmentReadiness: ownership.WorkerReady, DependencyStatus: ownership.DependencyHealthy,
+			DeploymentProfile: "standard", CapabilitiesDigest: "v1", ExpiresAt: at.Add(time.Hour)}
+	}
+	good, bad := makeWorker("good"), makeWorker("bad")
+	bad.Output = map[string]ownership.OutputPath{"standard_raw_event": {FailedGroups: map[string]ownership.OutputFailure{
+		"p1": {Since: at.Unix() - 29, Failed: at.Unix() - 20}, "p2": {Since: at.Unix() - 29, Failed: at.Unix() - 20}, "p3": {Since: at.Unix() - 29, Failed: at.Unix() - 20},
+	}}}
+	owners := map[execution.QueryGroupIdentity]string{}
+	groups := placementGroups{Piece: map[execution.QueryGroupIdentity]struct{}{}, Plans: map[execution.QueryGroupIdentity][]execution.PlanKey{}}
+	for i := 0; i < 5; i++ {
+		g := execution.QueryGroupIdentity(fmt.Sprintf("p%d", i))
+		id := execution.PlanIdentity{TenantID: "t1", BusinessID: "2", StrategyID: "100"}
+		if i == 4 {
+			id.TenantID = "t2"
+		}
+		groups.Piece[g] = struct{}{}
+		groups.Plans[g] = []execution.PlanKey{{PlanIdentity: id, ShardIndex: i % 4}}
+		owners[g] = "good"
+	}
+	placement := &realtimePlacement{}
+	placement.replace(groups)
+	workers := placement.forOutput([]ownership.WorkerRegistration{bad, good}, at)
+	router := scheduler.NewRouter(nil)
+	if moves := router.PlanRebalance(owners, workers, at).Moves; len(moves) != 0 {
+		t.Errorf("healthy tenant exposed to outage: %+v", moves)
+	}
+	owners["ordinary"] = "good"
+	if moves := router.PlanRebalance(owners, workers, at).Moves; len(moves) != 0 {
+		t.Errorf("ordinary query exposed to outage: %+v", moves)
+	}
+	loads := scheduler.ByteReadings{Pool: map[string]uint64{"good": 1000, "bad": 1000}, Peak: map[execution.QueryGroupIdentity]uint64{"ordinary": 220, "p4": 220, "p0": 220, "p1": 220, "p2": 220, "p3": 220}}
+	if moves := router.PlanByteMoves(owners, workers, loads, at).Moves; len(moves) != 0 {
+		t.Errorf("byte correction exposed healthy group: %+v", moves)
+	}
+	if w, err := router.Select("ordinary", workers[:1], at); err != nil || w.WorkerID != "bad" {
+		t.Fatalf("sole ready worker unavailable after owner lost: %+v %v", w, err)
+	}
+	if moves := router.PlanByteMoves(owners, []ownership.WorkerRegistration{makeWorker("bad"), good}, loads, at).Moves; len(moves) == 0 {
+		t.Fatal("byte control did not move")
+	}
+	if len(bad.Output["standard_raw_event"].FailedGroups) != 3 {
+		t.Fatal("mutated heartbeat evidence")
+	}
+
+	// One probe, even across successive Leader rounds with a remaining gap.
+	bad.Output["standard_raw_event"] = ownership.OutputPath{RetryGroup: "p2", FailedAt: at.Unix()}
+	check := func(when time.Time, want string) {
+		t.Helper()
+		workers := placement.forOutput([]ownership.WorkerRegistration{bad, good}, when)
+		moves := router.PlanRebalance(owners, workers, when).Moves
+		if want == "" && len(moves) == 0 {
+			return
+		}
+		if len(moves) != 1 || string(moves[0].QueryGroup) != want {
+			t.Fatalf("at %v got %+v want %q", when, moves, want)
+		}
+	}
+	check(at.Add(600*time.Second), "")
+	after := at.Add(601 * time.Second)
+	check(after, "p2")
+	owners["p2"] = "bad"
+	check(after, "")
+	owners["p2"] = "good"
+	delete(groups.Piece, "p2")
+	placement.replace(groups)
+	check(at.Add(time.Minute), "")
+	check(after, "ordinary")
+}

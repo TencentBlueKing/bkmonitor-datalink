@@ -85,7 +85,7 @@ func TestTheWriteCarriesItsNoDataEventsOnItsObservation(t *testing.T) {
 			}
 		})}}
 	plan := execution.PlanIdentity{TenantID: "system", BusinessID: "2", StrategyID: "4101"}
-	if err := coordinator.writeEvents(context.Background(), execution.OperationNormal, plan,
+	if err := coordinator.writeEvents(context.Background(), execution.OperationNormal, execution.DuePlan{Identity: plan},
 		[]contract.TriggerEventV1{emittedEvent("10", contract.TriggerEventAbnormal, 600, true)}, nil); err != nil {
 		t.Fatal(err)
 	}

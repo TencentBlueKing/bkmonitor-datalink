@@ -21,7 +21,9 @@ import (
 )
 
 const schemaV2 = "alarmd-schedule-progress-v2"
+
 const schemaRangeV1 = "alarmd-schedule-progress-expired-range-v1"
+
 const schemaRangeV2 = "alarmd-schedule-progress-expired-range-v2"
 
 type ControlStore interface {
@@ -74,6 +76,10 @@ type StoreOptions struct {
 	// kind, when the write applied (progress_query_free_applied_total): how
 	// often an attempt ends between its apply and its commit.
 	AppliedWhole func(kind string)
+	// MissedRecordLost is optional. It is told, once a range, of a committed
+	// expired range whose record may have had missed rounds nothing here
+	// remembers (rangeMissed, missed_rounds_record_lost_total).
+	MissedRecordLost func()
 }
 
 // The fields of an unfinished Slot's projection a later fenced attempt of
@@ -112,6 +118,9 @@ type Store struct {
 	// owned is each Query Group's record as its owner last read or wrote it
 	// (owner_record.go).
 	owned ownerRecords
+	// ranges is what the records whose range this process began kept beside
+	// it, for its commit to put back (rangeMissed).
+	ranges rangeMissed
 }
 
 type envelope struct {
@@ -124,7 +133,9 @@ type DeterministicInvalidError struct{ Err error }
 func (err *DeterministicInvalidError) Error() string {
 	return fmt.Sprintf("progress: deterministic-invalid persisted value: %v", err.Err)
 }
-func (err *DeterministicInvalidError) Unwrap() error             { return err.Err }
+
+func (err *DeterministicInvalidError) Unwrap() error { return err.Err }
+
 func (err *DeterministicInvalidError) DeterministicControlFact() {}
 
 func NewStore(options StoreOptions) (*Store, error) {
@@ -289,6 +300,9 @@ func (store *Store) BeginSlot(ctx context.Context, request execution.ProgressBeg
 	if request.Identity.QueryGroup == "" || request.Projection.Contract.Slot.QueryGroup != request.Identity.QueryGroup {
 		return execution.ProgressBeginResult{}, fmt.Errorf("progress: invalid BeginSlot identity")
 	}
+	if request.Remaining != nil && request.Settled == nil {
+		return execution.ProgressBeginResult{}, fmt.Errorf("progress: remaining rounds require a settled prefix")
+	}
 	if err := request.OwnerFence.Validate(request.Projection.Contract); err != nil {
 		return execution.ProgressBeginResult{}, err
 	}
@@ -399,6 +413,15 @@ func (store *Store) beginSlotOn(ctx context.Context, request execution.ProgressB
 			current.NextSlot = currentNext
 		}
 	}
+	if settled := request.Settled; settled != nil {
+		if !matchesSupplement(current, settled, request.Remaining) {
+			return beginConflict(execution.SkipRefusalCursorMoved, current.NextSlot, current.NextSlot), nil
+		}
+		// The supplement already wrote its events under this fence.
+		// Keep this Slot unfinished, including across owner changes.
+		current.Missed = request.Remaining
+		current.LastReask = settled.After(current.LastReask)
+	}
 	projection := request.Projection
 	current.UnfinishedSlot = &projection
 	encoded, err := encode(current)
@@ -426,6 +449,28 @@ func (store *Store) beginSlotOn(ctx context.Context, request execution.ProgressB
 		_ = applyErr
 		return execution.ProgressBeginResult{Status: execution.ProgressRetryableIO, ReasonCode: execution.ReasonCode(contract.ReasonRedisUnavailable)}, nil
 	}
+}
+
+// matchesSupplement refuses a stale prefix even when the Slot is unchanged.
+func matchesSupplement(current execution.ScheduleProgress, settled *execution.ReaskSummary, remaining *execution.MissedRounds) bool {
+	missed := current.Missed
+	if missed == nil || settled.Validate() != nil || settled.Open != (remaining != nil) ||
+		settled.First != missed.From || settled.Last >= current.NextSlot {
+		return false
+	}
+	left := missed.Rounds
+	for _, count := range settled.Outcomes {
+		if count.Rounds > left {
+			return false
+		}
+		left -= count.Rounds
+	}
+	if remaining == nil {
+		return left == 0
+	}
+	return left > 0 && left == remaining.Rounds && remaining.PartJudged == missed.PartJudged &&
+		remaining.From == settled.Last+execution.RealtimePeriodSeconds && remaining.From < current.NextSlot &&
+		uint64(current.NextSlot-remaining.From) == left*execution.RealtimePeriodSeconds
 }
 
 func (store *Store) CommitProgress(ctx context.Context, request execution.ProgressCommitRequest) (execution.ProgressCommitResult, error) {
@@ -535,6 +580,19 @@ func (store *Store) commitProgressOn(ctx context.Context, request execution.Prog
 	if !missing {
 		next.LastFullSlot = current.LastFullSlot
 		next.CurrentOrRecentGap = current.CurrentOrRecentGap
+		next.LastReask = current.LastReask
+	}
+	// A piece may have written its last supplement but never judged the
+	// waiting Slot. If it expires, ask for that Slot on the next read.
+	move := request.Missed
+	if request.Completion.Kind == execution.CompletionGapSkipped && request.Completion.Primary == nil &&
+		current.UnfinishedSlot != nil && current.Missed == nil && current.LastReask != nil &&
+		current.LastReask.Last == request.ExpectedNextSlot-execution.RealtimePeriodSeconds {
+		move.Transient = true
+	}
+	next.Missed = execution.MovedMissedRounds(current.Missed, request.ExpectedNextSlot, request.Completion.Primary, move)
+	if request.Missed.Summary != nil {
+		next.LastReask = request.Missed.Summary.After(next.LastReask)
 	}
 	// Which Plans consumed their pieces' sources is kept as an anchor is,
 	// less a Plan whose activation no longer names those sources.
@@ -753,6 +811,7 @@ func (store *Store) abandonUnfinishedSlot(
 			Kind: execution.CompletionGapSkipped, ReasonCode: execution.ReasonCode(contract.ReasonGapSkipped)}}
 		current.CurrentOrRecentGap = foldRecentGap(*current, skipped)
 		current.LastCompletionKind = execution.CompletionGapSkipped
+		current.Missed = current.Missed.Joined(1)
 	}
 	next, err := store.resolveCurrentNextSlot(ctx, *current)
 	if err != nil {
@@ -811,6 +870,9 @@ func encodeValidated(progress execution.ScheduleProgress) ([]byte, error) {
 		// are gone or older than its sources reads them again (016 B9 6.1,
 		// known scope).
 		progress.SourcesConsumed = nil
+		// Nor the missed rounds, which the process that began the range
+		// puts back as it commits it (rangeMissed).
+		progress.Missed, progress.LastReask = nil, nil
 	}
 	raw, err := json.Marshal(envelope{Schema: schema, Progress: progress})
 	if err == nil && progress.UnfinishedRange != nil && len(raw) > execution.MaxExpiredRangeProjectionBytes {
@@ -1038,6 +1100,8 @@ func (store *Store) skipPrunedRangeOn(ctx context.Context, request execution.Pro
 	// Nor is which Plans consumed their pieces' sources: a pruned Slot is not
 	// a source read again.
 	next.SourcesConsumed = current.SourcesConsumed
+	// The missed rounds went with the span; how the last ones ended did not.
+	next.LastReask = current.LastReask
 	encoded, err := encode(next)
 	if err != nil {
 		return execution.ProgressSkipResult{}, err
@@ -1049,7 +1113,7 @@ func (store *Store) skipPrunedRangeOn(ctx context.Context, request execution.Pro
 	store.settleWrite(request.Identity.QueryGroup, request.OwnerFence, status, false, raw, encoded)
 	switch status {
 	case ownership.FencedCASApplied:
-		return execution.ProgressSkipResult{Status: execution.ProgressCommitted, InFlightSlot: inFlight}, nil
+		return execution.ProgressSkipResult{Status: execution.ProgressCommitted, InFlightSlot: inFlight, Missed: current.Missed}, nil
 	case ownership.FencedCASConflict:
 		return execution.ProgressSkipResult{Status: execution.ProgressConflict, Refusal: execution.SkipRefusalCASConflict, InFlightSlot: inFlight}, nil
 	case ownership.FencedCASStaleOwner:

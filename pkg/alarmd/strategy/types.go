@@ -622,7 +622,13 @@ type CompiledPlan struct {
 	realtime         *contract.RealtimeItemV2
 	noData           *contract.NoDataConfigV1
 	noDataLevel      *CompiledLevel
-	globalBusiness   bool
+	// noDataView marks the Plan NoDataView returns: its one Level is the no-data
+	// Level under the id of the source Level it shares, which absence does not
+	// end (AbsenceTracking).
+	noDataView     bool
+	globalBusiness bool
+	// wholeAnswersOnly is contract.EvaluationPlanV2.WholeAnswersOnly.
+	wholeAnswersOnly bool
 	strategyFacts    *contract.StrategyFactsV2
 }
 
@@ -712,7 +718,7 @@ func (p *CompiledPlan) NoDataView() *CompiledPlan {
 		return nil
 	}
 	view := *p
-	view.levels = []CompiledLevel{*p.noDataLevel}
+	view.levels, view.noDataView = []CompiledLevel{*p.noDataLevel}, true
 	// The one thing not shared: the alert identity reads the record's own
 	// dimensions, the group's and the tag. The backend's adapter hands
 	// extract_target the event's dimension_fields (adapter.py:109-111), which
@@ -774,6 +780,12 @@ func (p *CompiledPlan) TargetPlan() *contract.TargetPlanV1 {
 // whose events name the business each one is about beside the Plan's own.
 func (p *CompiledPlan) GlobalBusiness() bool {
 	return p != nil && p.globalBusiness
+}
+
+// WholeAnswersOnly reports whether the Plan is judged only on rounds its
+// storage answered whole (contract.EvaluationPlanV2.WholeAnswersOnly).
+func (p *CompiledPlan) WholeAnswersOnly() bool {
+	return p != nil && p.wholeAnswersOnly
 }
 
 func (p *CompiledPlan) StrategyRef() contract.StrategyRefV2 {

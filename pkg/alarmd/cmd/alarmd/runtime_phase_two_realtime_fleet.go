@@ -28,6 +28,14 @@ type realtimeFleetFacts struct {
 	census   func() realtimeruntime.Census
 	counts   func() realtimeinput.CountsSnapshot
 	clockLag time.Duration
+	// stalls is where the stream falls short of its groups' periods, by topic, and how many topics; nil reads none.
+	stalls func() ([]fleet.RealtimeTopicStall, int)
+	// offChannel is the groups judged on the query service for their channels not being read, and how many; nil reads
+	// none.
+	offChannel func() (map[string]fleet.RealtimeOffChannel, int)
+	// identities is the tables confirmed as named differently by the stream and the aggregation link, and how many;
+	// nil reads none.
+	identities func() ([]fleet.RealtimeIdentityMismatch, int)
 
 	mu      sync.Mutex
 	lagging int
@@ -35,8 +43,10 @@ type realtimeFleetFacts struct {
 }
 
 func newRealtimeFleetFacts(census func() realtimeruntime.Census, counts func() realtimeinput.CountsSnapshot,
-	clockLag time.Duration) *realtimeFleetFacts {
-	return &realtimeFleetFacts{census: census, counts: counts, clockLag: clockLag, refused: map[execution.QueryGroupIdentity]int{}}
+	clockLag time.Duration, stalls func() ([]fleet.RealtimeTopicStall, int), offChannel func() (map[string]fleet.RealtimeOffChannel, int),
+	identities func() ([]fleet.RealtimeIdentityMismatch, int)) *realtimeFleetFacts {
+	return &realtimeFleetFacts{census: census, counts: counts, clockLag: clockLag, stalls: stalls, offChannel: offChannel, identities: identities,
+		refused: map[execution.QueryGroupIdentity]int{}}
 }
 
 // read is this publish's facts.
@@ -57,6 +67,16 @@ func (facts *realtimeFleetFacts) read() *fleet.RealtimeWorkerFacts {
 	for _, closed := range counts.Closed {
 		out.PartitionsClosed += closed
 	}
+	if facts.stalls != nil {
+		out.Stalls, out.StallsCount = facts.stalls()
+	}
+	if facts.offChannel != nil {
+		out.OffChannel, out.OffChannelCount = facts.offChannel()
+	}
+	if facts.identities != nil {
+		out.IdentityMismatches, out.IdentityMismatchesCount = facts.identities()
+	}
+	out.ScopeRejected, out.ScopeRejectedCount = realtimeScopeRejected(census.ScopeRejected)
 	facts.mu.Lock()
 	defer facts.mu.Unlock()
 	if counts.LagSeconds > facts.clockLag.Seconds() {
@@ -91,4 +111,28 @@ func (facts *realtimeFleetFacts) read() *fleet.RealtimeWorkerFacts {
 	out.RefusedStandingCount = len(standing)
 	out.RefusedStanding = standing[:min(len(standing), fleet.RealtimeRefusedListed)]
 	return out
+}
+
+// realtimeScopeRejected is the groups whose space filter turned points away, as the fleet lists them: those whose
+// points carried the labels of no group of the filter whole first, then by how many, at most
+// fleet.RealtimeScopeRejectedListed.
+func realtimeScopeRejected(groups map[execution.QueryGroupIdentity]realtimeruntime.ScopeRejected) ([]fleet.RealtimeScopeRejected, int) {
+	if len(groups) == 0 {
+		return nil, 0
+	}
+	listed := make([]fleet.RealtimeScopeRejected, 0, len(groups))
+	for group, counts := range groups {
+		listed = append(listed, fleet.RealtimeScopeRejected{QueryGroup: string(group), Points: counts.Points,
+			LabelMissing: counts.LabelMissing})
+	}
+	sort.Slice(listed, func(i, j int) bool {
+		if listed[i].LabelMissing != listed[j].LabelMissing {
+			return listed[i].LabelMissing > listed[j].LabelMissing
+		}
+		if listed[i].Points != listed[j].Points {
+			return listed[i].Points > listed[j].Points
+		}
+		return listed[i].QueryGroup < listed[j].QueryGroup
+	})
+	return listed[:min(len(listed), fleet.RealtimeScopeRejectedListed)], len(listed)
 }

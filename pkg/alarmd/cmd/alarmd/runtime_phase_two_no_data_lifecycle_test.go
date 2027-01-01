@@ -39,15 +39,11 @@ var lifecycleHostPair = []string{"bk_target_ip", "bk_target_cloud_id"}
 //
 // The returning data closes the alert in one round (P11), under the alert's
 // own identity. Which process may send that close is the open alert gate's
-// rule, not no-data's: a process answers from the consumer's published set
-// plus what it sent itself, and holds a recovery for an alert it neither sent
-// nor sees published (openalerts/cache.go, the self-maintain ruling of
-// 2026-09-14; no-data tracking retention proposal, section 5). So round 6, on
-// a process that did not raise the alert and with nothing published, decides
-// the recovery and holds it by that name. Once the consumer publishes the
-// alert as open, the next round sends the recovery, under the identity a
-// different process minted for the alert - which is the property here: an
-// identity that moved across processes would close nothing.
+// rule, not no-data's: round 6 runs on a process that did not raise the
+// alert, which reads what alarmd's record holds open of the strategy as it
+// takes it over, and the close goes because it asks under the identity the
+// record has. That is the property here: an identity that moved across
+// processes would close nothing.
 func TestANoDataTriggerIsCountedAcrossProcessRestarts(t *testing.T) {
 	const (
 		absent  = 'A'
@@ -61,16 +57,14 @@ func TestANoDataTriggerIsCountedAcrossProcessRestarts(t *testing.T) {
 		raise bool
 	}{{absent, false}, {notFull, false}, {absent, false}, {absent, false}, {absent, true}}
 	var raised contract.TriggerEventV1
-	var heldInRound5 uint64
 	for index, step := range rounds {
 		round := int64(index + 1)
 		if round > 1 {
 			fixture.replace("alarmd-worker-0")
 		}
 		fixture.serve(step.kind == notFull, 5, lifecycleHostA)
-		before, heldBefore := len(fixture.noDataEventsFor(lifecycleHostB)), fixture.heldForNoOpenAlert()
+		before := len(fixture.noDataEventsFor(lifecycleHostB))
 		fixture.mustAttempt(round)
-		heldInRound5 = fixture.heldForNoOpenAlert() - heldBefore
 		sent := fixture.noDataEventsFor(lifecycleHostB)[before:]
 		switch {
 		case !step.raise && len(sent) != 0:
@@ -92,36 +86,19 @@ func TestANoDataTriggerIsCountedAcrossProcessRestarts(t *testing.T) {
 	// Round 6: B reports, on a process that did not raise the alert.
 	fixture.replace("alarmd-worker-0")
 	fixture.serve(false, 5, lifecycleHostA, lifecycleHostB)
-	heldBefore := fixture.heldForNoOpenAlert()
 	fixture.mustAttempt(6)
-	if sent := fixture.noDataEventsFor(lifecycleHostB); len(sent) != 1 {
-		t.Fatalf("round 6 sent host B's no-data events %+v beside the alert; with nothing published a process that did "+
-			"not raise it holds the close", sent[1:])
-	}
-	// The gate counts by Plan, host A's series included. Rounds 5 and 6 run
-	// on fresh processes that differ only in B reporting, so what round 6
-	// holds beyond round 5 is B's.
-	if held := fixture.heldForNoOpenAlert() - heldBefore; held <= heldInRound5 {
-		t.Fatalf("round 6 held %d recoveries for no open alert and round 5 held %d; want more, B's among them: the "+
-			"recovery is decided and held by name", held, heldInRound5)
-	}
-	if firstAbsent, _, held := fixture.absenceOf(lifecycleHostB); !held || firstAbsent != 0 {
-		t.Fatalf("after B reported, its memory holds an absence from %d (held %t); want it present", firstAbsent, held)
-	}
-
-	// The consumer publishes the alert it holds, and the next round closes it.
-	fixture.publishOpenAlert(raised.DedupeMD5)
-	fixture.waitOpenAlertSetRead(6)
-	fixture.mustAttempt(7)
 	sent := fixture.noDataEventsFor(lifecycleHostB)[1:]
-	if len(sent) != 1 || sent[0].EventKind != contract.TriggerEventRecovery || sent[0].EvaluationTime != fixture.evaluationAt(7) {
-		t.Fatalf("round 7 sent host B's no-data events %+v, want one RECOVERY", sent)
+	if len(sent) != 1 || sent[0].EventKind != contract.TriggerEventRecovery || sent[0].EvaluationTime != fixture.evaluationAt(6) {
+		t.Fatalf("round 6 sent host B's no-data events %+v beside the alert, want one RECOVERY", sent)
 	}
 	closed := sent[0]
 	if closed.DedupeMD5 != raised.DedupeMD5 || closed.RecordRef.DimensionIdentityDigest != raised.RecordRef.DimensionIdentityDigest {
 		t.Fatalf("the closing record is alert %q identity %q and the raising one, minted by another process, was alert %q "+
 			"identity %q; a close under another identity leaves the alert open", closed.DedupeMD5,
 			closed.RecordRef.DimensionIdentityDigest, raised.DedupeMD5, raised.RecordRef.DimensionIdentityDigest)
+	}
+	if firstAbsent, _, held := fixture.absenceOf(lifecycleHostB); !held || firstAbsent != 0 {
+		t.Fatalf("after B reported, its memory holds an absence from %d (held %t); want it present", firstAbsent, held)
 	}
 }
 

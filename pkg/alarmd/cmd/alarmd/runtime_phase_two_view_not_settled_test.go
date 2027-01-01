@@ -34,6 +34,7 @@ import (
 // with what the view lacked and the view stream's state: the control stream
 // withheld.
 func TestARoundOnAViewThatNeverSettlesFailsSayingSoAndDoesNotRun(t *testing.T) {
+	t.Parallel()
 	fixture := startRoundsFixture(t, roundsOptions{hosts: true})
 	withholdControlStreamForTest(fixture.bundle)
 	shortly := func() settleT { return settleBy(t, time.Now().Add(settleBound+settleMargin+2*time.Second)) }

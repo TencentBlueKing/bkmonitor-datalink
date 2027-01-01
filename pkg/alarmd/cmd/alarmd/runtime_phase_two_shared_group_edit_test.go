@@ -77,6 +77,13 @@ func installSharedGroup(t *testing.T, ctx context.Context, client *redis.Client,
 			t.Fatal(err)
 		}
 	}
+	publishStrategyIDs(t, ctx, client, ids)
+}
+
+// publishStrategyIDs states ids as every strategy there is, as the strategy
+// cache's writer does (installSharedGroup).
+func publishStrategyIDs(t *testing.T, ctx context.Context, client *redis.Client, ids []int64) {
+	t.Helper()
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	encoded, err := json.Marshal(ids)
 	if err != nil {

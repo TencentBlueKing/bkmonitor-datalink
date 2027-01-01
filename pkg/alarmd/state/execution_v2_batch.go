@@ -89,7 +89,6 @@ type runtimeWitness struct {
 }
 
 type runtimeSlotWitnesses struct {
-	slot     execution.SlotIdentity
 	sequence uint64
 	items    map[execution.StateKeyIdentity]runtimeWitness
 	bytes    int64
@@ -138,13 +137,17 @@ type RuntimeWitnessRelease struct {
 	Bytes uint64
 }
 
-// runtimeWitnessCache keeps preflight witnesses per query group for the Slot
-// currently being executed. Slots of one query group run sequentially, so a
-// newer Slot replaces the previous witnesses; concurrent query groups keep
-// separate entries. A witness is consumed by the apply that uses it.
+// runtimeWitnessCache keeps preflight witnesses by the Slot they were read
+// for. A query group's Slots run one after another, but a round read in
+// slices judges the rounds missed before it slice by slice, while the writes
+// of the slices before are still being applied (worker judgeMissedRounds):
+// two Slots of one query group are read and written at once, and neither's
+// witnesses may be dropped for the other's - a write that finds none is
+// judged a conflict. A Slot's go as its attempt ends (release), and with them
+// any an earlier Slot left. A witness is consumed by the apply that uses it.
 type runtimeWitnessCache struct {
 	mu       sync.Mutex
-	groups   map[execution.QueryGroupIdentity]*runtimeSlotWitnesses
+	slots    map[execution.SlotIdentity]*runtimeSlotWitnesses
 	total    int
 	bytes    int64
 	sequence uint64
@@ -154,19 +157,16 @@ type runtimeWitnessCache struct {
 }
 
 func newRuntimeWitnessCache() *runtimeWitnessCache {
-	return &runtimeWitnessCache{groups: make(map[execution.QueryGroupIdentity]*runtimeSlotWitnesses)}
+	return &runtimeWitnessCache{slots: make(map[execution.SlotIdentity]*runtimeSlotWitnesses)}
 }
 
 func (cache *runtimeWitnessCache) remember(slot execution.SlotIdentity, identity execution.StateKeyIdentity, witness runtimeWitness) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	group := cache.groups[slot.QueryGroup]
-	if group == nil || group.slot != slot {
-		if group != nil {
-			cache.dropLocked(group)
-		}
-		group = &runtimeSlotWitnesses{slot: slot, items: make(map[execution.StateKeyIdentity]runtimeWitness)}
-		cache.groups[slot.QueryGroup] = group
+	group := cache.slots[slot]
+	if group == nil {
+		group = &runtimeSlotWitnesses{items: make(map[execution.StateKeyIdentity]runtimeWitness)}
+		cache.slots[slot] = group
 	}
 	if previous, exists := group.items[identity]; exists {
 		cache.adjustLocked(group, -runtimeWitnessBytes(identity, previous))
@@ -177,14 +177,14 @@ func (cache *runtimeWitnessCache) remember(slot execution.SlotIdentity, identity
 	cache.adjustLocked(group, runtimeWitnessBytes(identity, witness))
 	cache.sequence++
 	group.sequence = cache.sequence
-	cache.evictLocked(slot.QueryGroup)
+	cache.evictLocked(slot)
 }
 
 // markCached marks a remembered witness as served from the State cache.
 func (cache *runtimeWitnessCache) markCached(slot execution.SlotIdentity, identity execution.StateKeyIdentity) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if group := cache.groups[slot.QueryGroup]; group != nil && group.slot == slot {
+	if group := cache.slots[slot]; group != nil {
 		if witness, found := group.items[identity]; found {
 			witness.cached = true
 			group.items[identity] = witness
@@ -215,8 +215,8 @@ func (cache *runtimeWitnessCache) releaseLanded(slot execution.SlotIdentity, key
 }
 
 func (cache *runtimeWitnessCache) takeLocked(slot execution.SlotIdentity, identity execution.StateKeyIdentity) (runtimeWitness, bool) {
-	group := cache.groups[slot.QueryGroup]
-	if group == nil || group.slot != slot {
+	group := cache.slots[slot]
+	if group == nil {
 		return runtimeWitness{}, false
 	}
 	witness, found := group.items[identity]
@@ -227,52 +227,41 @@ func (cache *runtimeWitnessCache) takeLocked(slot execution.SlotIdentity, identi
 	cache.total--
 	cache.adjustLocked(group, -runtimeWitnessBytes(identity, witness))
 	if len(group.items) == 0 {
-		delete(cache.groups, slot.QueryGroup)
+		delete(cache.slots, slot)
 	}
 	return witness, true
 }
 
 // forget drops a Query Group's witnesses when this worker lets it go. Nothing
-// else would: the group is replaced only by a later Slot of its own and evicted
-// only under the bounds, so a Query Group handed elsewhere kept its last Slot's
-// witnesses here until the bounds pushed it out - up to 2^18 of them, which no
-// budget charges.
+// else would: a Slot's go as its attempt ends and otherwise only under the
+// bounds, so a Query Group handed elsewhere in the middle of one kept its
+// witnesses here until the bounds pushed them out - up to 2^18 of them, which
+// no budget charges.
 //
-// upTo is the last Slot the releasing session ran. A group of a later Slot is
-// left alone: it is a newer session's of the same Query Group in this process,
+// upTo is the last Slot the releasing session ran. A later Slot's are left
+// alone: they are a newer session's of the same Query Group in this process,
 // opened before the old one's release got here, and dropping it would send that
 // Slot's pending writes down the zero-witness path as conflicts.
 func (cache *runtimeWitnessCache) forget(queryGroup execution.QueryGroupIdentity, upTo execution.EvaluationTime) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	group := cache.groups[queryGroup]
-	if group == nil || group.slot.EvaluationTime > upTo {
-		return
-	}
-	cache.dropLocked(group)
-	delete(cache.groups, queryGroup)
+	cache.dropUpToLocked(execution.SlotIdentity{QueryGroup: queryGroup, EvaluationTime: upTo})
 }
 
 // release drops the witnesses slot's preflights left once its attempt is
 // done applying: a member its round left unwritten took none of its own, and
-// would keep it until the Query Group's next Slot - the group being filled is
-// never evicted, so a large Query Group kept a round's worth. A Slot written
-// in windows has let go of each landed window's already (releaseLanded):
-// what is left is the last window's, or a window's the attempt ended
-// before it landed. A group of any other Slot is left alone: a later
-// one's, or the earlier Slot a supplement read under. Each dropped is
-// counted as ended.
+// would keep it for good. A Slot written in windows has let go of each landed
+// window's already (releaseLanded): what is left is the last window's, or a
+// window's the attempt ended before it landed. An earlier Slot's of the Query
+// Group go too - a round runs once the ones before it have, and the missed
+// ones it judged are done - and a later one's, the round a missed one is
+// judged for among them, are left alone. Each dropped is counted as ended.
 func (cache *runtimeWitnessCache) release(slot execution.SlotIdentity) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	group := cache.groups[slot.QueryGroup]
-	if group == nil || group.slot != slot {
-		return
-	}
-	cache.ended.Items += uint64(len(group.items))
-	cache.ended.Bytes += uint64(max(group.bytes, 0))
-	cache.dropLocked(group)
-	delete(cache.groups, slot.QueryGroup)
+	dropped := cache.dropUpToLocked(slot)
+	cache.ended.Items += dropped.Items
+	cache.ended.Bytes += dropped.Bytes
 }
 
 func (cache *runtimeWitnessCache) stats() RuntimeWitnessStats {
@@ -281,11 +270,25 @@ func (cache *runtimeWitnessCache) stats() RuntimeWitnessStats {
 	return RuntimeWitnessStats{Items: cache.total, Bytes: cache.bytes, Landed: cache.landed, Ended: cache.ended}
 }
 
-// dropLocked takes a group's items and bytes off the totals; the caller
-// removes or replaces the group.
-func (cache *runtimeWitnessCache) dropLocked(group *runtimeSlotWitnesses) {
+// dropUpToLocked drops the witnesses of last and of every Slot of its Query
+// Group before it.
+func (cache *runtimeWitnessCache) dropUpToLocked(last execution.SlotIdentity) RuntimeWitnessRelease {
+	dropped := RuntimeWitnessRelease{}
+	for slot, group := range cache.slots {
+		if slot.QueryGroup == last.QueryGroup && slot.EvaluationTime <= last.EvaluationTime {
+			dropped.Items += uint64(len(group.items))
+			dropped.Bytes += uint64(max(group.bytes, 0))
+			cache.dropLocked(slot)
+		}
+	}
+	return dropped
+}
+
+func (cache *runtimeWitnessCache) dropLocked(slot execution.SlotIdentity) {
+	group := cache.slots[slot]
 	cache.total -= len(group.items)
 	cache.bytes -= group.bytes
+	delete(cache.slots, slot)
 }
 
 func (cache *runtimeWitnessCache) adjustLocked(group *runtimeSlotWitnesses, bytes int64) {
@@ -293,27 +296,26 @@ func (cache *runtimeWitnessCache) adjustLocked(group *runtimeSlotWitnesses, byte
 	cache.bytes += bytes
 }
 
-// evictLocked drops the least recently touched groups other than the one being
-// filled until both bounds hold. The current group is never evicted so one
-// large Slot keeps its witnesses.
-func (cache *runtimeWitnessCache) evictLocked(current execution.QueryGroupIdentity) {
-	for len(cache.groups) > 1 && (len(cache.groups) > runtimeWitnessMaxGroups || cache.total > runtimeWitnessMaxItems) {
-		var victim execution.QueryGroupIdentity
+// evictLocked drops the least recently touched Slots' witnesses until both
+// bounds hold, but for the Query Group's being filled: one large Slot keeps
+// its witnesses, and so does the round whose missed ones are being judged.
+func (cache *runtimeWitnessCache) evictLocked(current execution.SlotIdentity) {
+	for len(cache.slots) > runtimeWitnessMaxGroups || cache.total > runtimeWitnessMaxItems {
+		var victim execution.SlotIdentity
 		oldest := uint64(0)
 		found := false
-		for queryGroup, group := range cache.groups {
-			if queryGroup == current {
+		for slot, group := range cache.slots {
+			if slot.QueryGroup == current.QueryGroup {
 				continue
 			}
 			if !found || group.sequence < oldest {
-				victim, oldest, found = queryGroup, group.sequence, true
+				victim, oldest, found = slot, group.sequence, true
 			}
 		}
 		if !found {
 			return
 		}
-		cache.dropLocked(cache.groups[victim])
-		delete(cache.groups, victim)
+		cache.dropLocked(victim)
 	}
 }
 

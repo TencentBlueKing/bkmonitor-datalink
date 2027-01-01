@@ -11,6 +11,9 @@ package main
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -46,11 +49,30 @@ type firstRoundRun struct {
 	// in-place waits on the completion lines.
 	boundaries []string
 	waits      int
+	// slotLines are the attempts' completion lines and the diversions, as told.
+	slotLines []observability.Observation
+	// loses makes the provider answer every query out of time.
+	loses atomic.Bool
+}
+
+// client is the controlled provider, out of time while the run loses its reads.
+func (run *firstRoundRun) client(t *testing.T) *http.Client {
+	answers := controlledG4UQClient(t, run.base, firstRoundTable)
+	return &http.Client{Transport: controlledRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if run.loses.Load() {
+			return &http.Response{StatusCode: http.StatusGatewayTimeout, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"error":"timeout"}`)), Request: request}, nil
+		}
+		return answers.Transport.RoundTrip(request)
+	})}
 }
 
 func (run *firstRoundRun) observe(_ context.Context, observation observability.Observation) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
+	if observation.Stage == observability.StageSlotCompleted || observation.Stage == observability.StageSlotDiverted {
+		run.slotLines = append(run.slotLines, observation)
+	}
 	switch observation.Stage {
 	case observability.StageSlotStarted:
 		run.started++
@@ -114,7 +136,7 @@ func newFirstRoundRun(t *testing.T, settling time.Duration, strategyDocument fun
 		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
 			return controlplane.NewLegacyRedisStrategySource(client, prefix)
 		}, phaseTwoProductionExternalDependencies{
-			Now: func() time.Time { return time.Unix(run.clock.Load(), 0) }, HTTPClient: controlledG4UQClient(t, run.base, firstRoundTable),
+			Now: func() time.Time { return time.Unix(run.clock.Load(), 0) }, HTTPClient: run.client(t),
 			AdditionalObserver: observability.ObserverFunc(run.observe),
 			PrepareEvents: preparedEvents(func(enginekafka.DecisionSinkConfig) (productionPhaseTwoEventSink, error) {
 				return run.events, nil

@@ -58,6 +58,9 @@ type poolBackend struct {
 	step    atomic.Int64
 	clock   atomic.Int64 // unix milliseconds
 	latency atomic.Int64 // milliseconds
+	// lostLatency is what a read of the rounds missed before the one that
+	// answered takes: none, unless the case sets it.
+	lostLatency atomic.Int64 // milliseconds
 	// cut, when set, is the backend's own limit: a query that would take
 	// that long or longer is answered unavailable when it is reached, as a
 	// query service answers when its storage client gives up.
@@ -67,6 +70,11 @@ type poolBackend struct {
 	missing  atomic.Bool
 	mu       sync.Mutex
 	requests []poolRequest
+	// lost is the reads of missed rounds, kept apart from the rounds' own
+	// queries: one asks for a window that ends before the latest a round
+	// asked for.
+	lost   []poolRequest
+	latest int64
 }
 
 type poolRequest struct {
@@ -82,6 +90,37 @@ func (backend *poolBackend) take() []poolRequest {
 	taken := backend.requests
 	backend.requests = nil
 	return taken
+}
+
+// takeLost is take for the reads of missed rounds.
+func (backend *poolBackend) takeLost() []poolRequest {
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	taken := backend.lost
+	backend.lost = nil
+	return taken
+}
+
+// keep records a request with the others of its kind.
+func (backend *poolBackend) keep(lost bool, request poolRequest) {
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if lost {
+		backend.lost = append(backend.lost, request)
+		return
+	}
+	backend.requests = append(backend.requests, request)
+}
+
+// isLost says a window that ends at end is a read of missed rounds.
+func (backend *poolBackend) isLost(end int64) bool {
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+	if end < backend.latest {
+		return true
+	}
+	backend.latest = end
+	return false
 }
 
 // stepSeconds is how far back of a window's end its one point is: a minute,
@@ -111,37 +150,34 @@ func (backend *poolBackend) roundTrip(request *http.Request) (*http.Response, er
 	}
 	now := backend.clock.Load()
 	remaining := deadline.UnixMilli() - now
-	latency := backend.latency.Load()
+	end, err := strconv.ParseInt(payload.EndTime, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	latency, lost := backend.latency.Load(), backend.isLost(end)
+	if lost {
+		latency = backend.lostLatency.Load()
+	}
 	if cut := backend.cut.Load(); cut > 0 && latency >= cut && cut < remaining {
-		backend.mu.Lock()
-		backend.requests = append(backend.requests, poolRequest{remaining: time.Duration(remaining) * time.Millisecond})
-		backend.mu.Unlock()
+		backend.keep(lost, poolRequest{remaining: time.Duration(remaining) * time.Millisecond})
 		backend.clock.Store(now + cut)
 		return &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{"Content-Type": []string{"application/json"}},
 			Body: io.NopCloser(bytes.NewBufferString(`{"error":"context deadline exceeded"}`)), Request: request}, nil
 	}
 	if backend.missing.Load() && latency < remaining {
-		backend.mu.Lock()
-		backend.requests = append(backend.requests, poolRequest{remaining: time.Duration(remaining) * time.Millisecond})
-		backend.mu.Unlock()
+		backend.keep(lost, poolRequest{remaining: time.Duration(remaining) * time.Millisecond})
 		backend.clock.Store(now + latency)
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
 			Body:    io.NopCloser(bytes.NewBufferString(`{"series":[],"status":{"code":"SPACE_TABLE_ID_FIELD_IS_NOT_EXISTS"},"is_partial":false}`)),
 			Request: request}, nil
 	}
 	answered := latency < remaining
-	backend.mu.Lock()
-	backend.requests = append(backend.requests, poolRequest{remaining: time.Duration(remaining) * time.Millisecond, answered: answered})
-	backend.mu.Unlock()
+	backend.keep(lost, poolRequest{remaining: time.Duration(remaining) * time.Millisecond, answered: answered})
 	if !answered {
 		backend.clock.Store(now + remaining)
 		return nil, fmt.Errorf("simulated backend did not answer: %w", context.DeadlineExceeded)
 	}
 	backend.clock.Store(now + latency)
-	end, err := strconv.ParseInt(payload.EndTime, 10, 64)
-	if err != nil {
-		return nil, err
-	}
 	end = askedWindowEnd(end, payload.NotTimeAlign)
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(map[string]any{"series": []any{map[string]any{
@@ -575,38 +611,109 @@ func (h *poolProbeHarness) readyAfter(at int64) int64 {
 }
 
 // The held Slot's replay at a cooldown's end can run into the next normal
-// round: the Runner is still busy with it when the round's query is ready,
-// so the round starts late on the pool's own account, which no round outside
-// the pool would. A backend answering 3 s inside a normal round's budget -
-// past what the late round has left - would then time out every
-// cooldown and stay in for good. The late round's timeout is excused and
-// decides nothing; the next round, with nothing of its own ahead of it,
+// round, and so can the read of the rounds missed before it, which is part of
+// the same execution: the Runner is still busy with it when the round's query
+// is ready, so the round starts late on the pool's own account, which no
+// round outside the pool would. A backend answering 3 s inside a normal
+// round's budget - past what the late round has left - would then time out
+// every cooldown and stay in for good. The late round's timeout is excused
+// and decides nothing; the next round, with nothing of its own ahead of it,
 // answers and takes the Query Group out.
 func TestARoundLateBehindThePoolsOwnReplayDoesNotKeepTheQueryGroupIn(t *testing.T) {
-	h := newPoolProbeHarness(t, poolSlowerThanANormalRound)
-	h.enterPool()
-	entered := h.poolRecord()
-	end := h.afterCooldown()
-	ready := h.readyAfter(end)
-	// The replay runs from the cooldown's end to 5 s past the next round's
-	// readiness.
-	h.backend.latency.Store(ready - end + 5_000)
-	requests, events := h.pass(end)
-	if len(requests) != 1 || !requests[0].answered || requests[0].remaining != time.Minute-poolBudgetReserve || len(events) != 0 {
-		t.Fatalf("at the cooldown's end %+v sent and %+v made, want the held Slot's replay answered with 55 s and nothing decided", requests, events)
+	for _, test := range []struct {
+		name string
+		// replay is how much of busy the replay's own query takes; the read
+		// of the missed rounds takes the rest.
+		replay func(busy int64) int64
+	}{
+		{"behind the replay's query", func(busy int64) int64 { return busy }},
+		{"behind its read of the missed rounds", func(int64) int64 { return 1_000 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newPoolProbeHarness(t, poolSlowerThanANormalRound)
+			h.enterPool()
+			entered := h.poolRecord()
+			end := h.afterCooldown()
+			ready := h.readyAfter(end)
+			// The replay runs from the cooldown's end to 5 s past the next
+			// round's readiness.
+			busy := ready - end + 5_000
+			h.backend.latency.Store(test.replay(busy))
+			h.backend.lostLatency.Store(busy - test.replay(busy))
+			requests, events := h.pass(end)
+			if len(requests) != 1 || !requests[0].answered || requests[0].remaining != time.Minute-poolBudgetReserve || len(events) != 0 {
+				t.Fatalf("at the cooldown's end %+v sent and %+v made, want the held Slot's replay answered with 55 s and nothing decided", requests, events)
+			}
+			if lost := h.backend.takeLost(); len(lost) != 1 || !lost[0].answered || lost[0].remaining > execution.MissedReadMost {
+				t.Fatalf("the replay's reads of the missed rounds %+v, want one, answered, with %s at most", lost, execution.MissedReadMost)
+			}
+			h.backend.latency.Store((h.normalBudget() - 3*time.Second).Milliseconds())
+			requests, events = h.pass(h.backend.clock.Load() + 1)
+			if len(requests) != 1 || requests[0].answered || requests[0].remaining >= h.normalBudget()-4*time.Second || len(events) != 0 {
+				t.Fatalf("the round behind the replay: %+v sent and %+v made, want a late round that timed out and decided nothing", requests, events)
+			}
+			if record := h.poolRecord(); record.Until != entered.Until || record.Failures != 3 {
+				t.Fatalf("after the excused round the pool record is %+v, want it as the cooldown left it", record)
+			}
+			at := h.readyAfter(h.backend.clock.Load()+1) + poolPassSlack.Milliseconds()
+			requests, events = h.pass(at)
+			if len(requests) != 1 || !requests[0].answered || !h.isANormalRoundsBudget(requests[0].remaining) || len(events) != 1 || events[0].Event != "recovered" {
+				t.Fatalf("the next round: %+v sent and %+v made, want a normal round's whole budget answered and the Query Group out", requests, events)
+			}
+		})
 	}
-	h.backend.latency.Store((h.normalBudget() - 3*time.Second).Milliseconds())
-	requests, events = h.pass(h.backend.clock.Load() + 1)
-	if len(requests) != 1 || requests[0].answered || requests[0].remaining >= h.normalBudget()-4*time.Second || len(events) != 0 {
-		t.Fatalf("the round behind the replay: %+v sent and %+v made, want a late round that timed out and decided nothing", requests, events)
-	}
-	if record := h.poolRecord(); record.Until != entered.Until || record.Failures != 3 {
-		t.Fatalf("after the excused round the pool record is %+v, want it as the cooldown left it", record)
-	}
-	at := h.readyAfter(h.backend.clock.Load()+1) + poolPassSlack.Milliseconds()
-	requests, events = h.pass(at)
-	if len(requests) != 1 || !requests[0].answered || !h.isANormalRoundsBudget(requests[0].remaining) || len(events) != 1 || events[0].Event != "recovered" {
-		t.Fatalf("the next round: %+v sent and %+v made, want a normal round's whole budget answered and the Query Group out", requests, events)
+}
+
+// A backend whose every query - a round's own, a replay's and the read of the
+// missed rounds - takes as long, inside a normal round's budget, takes the
+// Query Group out at the first cooldown's end, wherever in the minute the
+// replay starts: the read of the missed rounds runs inside the replay's own
+// 55 s, so it holds up no more rounds than a replay can. One it has no time
+// for is not sent.
+func TestTheReadOfTheMissedRoundsDoesNotKeepTheQueryGroupIn(t *testing.T) {
+	for _, test := range []struct {
+		latency time.Duration
+		// asked is whether the replay's 55 s hold a second such query, the
+		// second its answer has to come back in, and the one a round is taken
+		// to be judged in by a worker that has judged none yet.
+		asked bool
+	}{{10 * time.Second, true}, {26 * time.Second, true}, {27 * time.Second, false}, {29 * time.Second, false}} {
+		for _, lead := range []time.Duration{time.Minute, time.Second} {
+			t.Run(fmt.Sprintf("answers in %s, replayed %s at most before a round is ready", test.latency, lead), func(t *testing.T) {
+				h := newPoolProbeHarness(t, poolSlowerThanANormalRound)
+				h.enterPool()
+				if test.latency >= h.normalBudget()-poolPassSlack {
+					t.Fatalf("the backend's %s is not inside a normal round's %s", test.latency, h.normalBudget())
+				}
+				h.backend.latency.Store(test.latency.Milliseconds())
+				h.backend.lostLatency.Store(test.latency.Milliseconds())
+				at := h.afterCooldown()
+				at = max(at, h.readyAfter(at)-lead.Milliseconds())
+				began := at
+				for pass := 0; pass < 12; pass++ {
+					requests, events := h.pass(at)
+					if len(events) != 0 {
+						if len(events) != 1 || events[0].Event != "recovered" {
+							t.Fatalf("pass %d made %+v, want the Query Group out", pass, events)
+						}
+						if lost := h.backend.takeLost(); len(lost) > 0 != test.asked {
+							t.Fatalf("reads of the missed rounds %+v, want any: %t", lost, test.asked)
+						}
+						// The replay, a round or two it makes late and the next.
+						if took := time.Duration(h.backend.clock.Load()-began) * time.Millisecond; took > 4*time.Minute {
+							t.Fatalf("out %s after the replay started, want within the next rounds", took)
+						}
+						return
+					}
+					if len(requests) != 0 {
+						at = h.backend.clock.Load() + 1
+					} else {
+						at = h.readyAfter(at+1) + poolPassSlack.Milliseconds()
+					}
+				}
+				t.Fatal("a backend that answers inside a normal round's budget never took the Query Group out")
+			})
+		}
 	}
 }
 

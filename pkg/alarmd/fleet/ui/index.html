@@ -635,6 +635,7 @@ var DEPENDENCY = {
   REDIS: 'Redis（控制面与状态存储）',
   QUERY_BACKEND: '查询后端',
   CONTROL_SOURCE: '策略源',
+  CMDB_CACHE: 'CMDB 缓存（主机、拓扑、动态分组，平台写）',
   KAFKA: 'Kafka（输出）',
   NONE: 'alarmd 自身（预算、截止、定义）',
   UNLOCATED: '依赖待定位'
@@ -666,6 +667,7 @@ var DEPENDENCY_EVIDENCE = {
   ack_unknown: '，写事件时问了 broker、没拿到确认：消息可能已部分落地，这一轮会重做',
   broker_refused: '，broker 应答说没写入（权限、主题、版本、时间戳之类，按 Kafka 协议错误码判定），这一轮会重做',
   client_rejected: '，本部署的客户端或转换器拒绝发送（或生产者已彻底拒收），重试还会被拒，要改配置或策略',
+  broker_too_old: '，Kafka 版本太低，标准告警写不进去，要升到 0.11 或更高；重试还会被拒',
   snapshot_store: '，兼容协议的快照库（Redis）没写成，不是 Kafka 的问题',
   sink_not_open: '，输出还没打开，没有问过任何 broker',
   unknown: '，写事件失败，错误没带种类（升级过程中旧副本发布的行也是这样）'
@@ -905,6 +907,8 @@ var DEGRADATION = {
   ACTIVE_COPY_UNSUPPORTED: 'linkd 回答不支持检索（501/404/405）：期间本副本的活动告警副本不刷新，恢复门只放行本副本自己发过异常的告警（其余计入 link_unsupported 并暂缓），按退避（1 分钟起、最长 10 分钟）重试，检索恢复即解除',
   PLATFORM_SETTINGS_STALE: '平台设置的副本超过设计允许的时间没拿到平台的发布，检测在用可能已变的设置',
   OUTPUT_NOT_READY: '副本连不上告警输出：进程活着但不就绪，不接检测任务，由其余副本顶着——少一个副本的容量',
+  OUTPUT_UNWRITTEN: '有告警写不出去，已经 3 分钟以上：检测照常，但告警到不了下游。原因、是哪些策略、从什么时候开始见说明。输出恢复后会补上：整个输出都断开的，最近 10 分钟左右的都补，按触发窗口最多 5 到 10 轮；账号没有权限、兼容输出的 Redis 出错这两种只补当前这一轮。更早的不会再补：仍然异常的会重新发出，期间出现又恢复的不会再发；有几轮没补上，恢复后看指标 alarmd_missed_rounds_total 里 outcome 不是 reasked 的。按说明里的原文修 Kafka（broker 没起来、账号没有权限、topic 不存在、磁盘满、版本太低）或兼容输出用的 Redis；原因是 unknown 的不是 Kafka 答的，按原文判断。能写出去后自行消失',
+  OUTPUT_BROKER_TOO_OLD: 'Kafka 版本太低，要升到 0.11 或更高：标准告警要在消息头里带租户，这个版本的 Kafka 没有消息头，按标准格式发的策略一条告警也写不出去；按兼容格式发的不受影响。是哪些 broker、多少条策略见说明；升级后不用重启 alarmd，它每 30 秒重新问一遍版本，能写了自行消失',
   VIEW_PUBLISH_FAILING: 'leader 超过一分钟发不出视图：已有视图的副本照常检测，这期间重启的副本没有视图、什么都不执行；原因见说明',
   VIEW_STREAM_NO_SESSIONS: 'leader 超过一分钟有待连的副本却没有一个连上视图流：视图谁都收不到，重启的副本会拿不到视图',
   METRICS_INTERNAL_LISTEN_MISSING: '副本配了 CLI 管理凭据，对外端口不再给 /metrics，又没配集群内端口：检测不受影响，但这个副本的自监控指标抓不到',
@@ -913,8 +917,13 @@ var DEGRADATION = {
   ACTIVATION_HEADER_MISSING: '激活记录的头不见了、正文还在，leader 没能按正文写回：检测照常按正文执行，但策略变更不会生效、当前激活的对象不再续期，到期后整个舰队停止检测；上一次写回的结果见说明',
   ACTIVATION_FAILING: '激活每一轮都失败、超过设计允许的时间（没有更新的发布在等，所以不算落后）：检测暂时照常，但当前激活的对象不再续期，到期后整个舰队停止检测；失败阶段、连续轮数与原文见说明',
   ACTIVATION_TIMELINE_UNREPAIRED: '激活里有 QG 的时间轴不见了或解不开，修复一直没成功、超过设计允许的时间：其余 QG 照常检测，这些 QG 保留在激活里但一个计划都不执行；是哪些 QG、为什么、多久见说明，时间轴恢复后自行消失',
-  REALTIME_LAGGING: '副本的实时输入读者落后超过时钟兜底的时限（ClockLag，60 秒），连续 3 次上报：这期间它持有的 QG 每个周期都按时钟关、读成 PARTIAL；落后多少、最落后的分区见说明，追上后自行消失',
-  REALTIME_HOLD_REFUSED: '副本上有实时 QG 的持有连续 3 次上报都被拒：这些 QG 的实时 Slot 按拒绝原因直接读成不可用（实时输入或其集群没配置、冻结的 Plan 持有不了）；是哪些 QG、什么原因见说明，配置补上或 QG 不再读实时后自行消失',
+  REALTIME_LAGGING: '副本的实时输入读者落后超过时钟兜底的时限（ClockLag，60 秒），连续 3 次上报：这期间它持有的 QG 每个周期等到时限仍读不全，改用查询的数据判（closed_by_clock），查询也答不全的周期读成 PARTIAL，下一个周期补；落后多少、最落后的分区见说明，追上后自行消失',
+  REALTIME_HOLD_REFUSED: '副本上有实时 QG 的持有连续 3 次上报都被拒：实时输入或其 Kafka 集群没配置的 QG，每个周期改用查询的数据判（unconfigured）；冻结的 Plan 持有不了的，实时 Slot 读成不可用；是哪些 QG、什么原因见说明，配置补上或 QG 不再读实时后自行消失',
+  REALTIME_STALLED: '副本上有实时 QG 的输入流现在缺数（整条断流、部分卡住，或者通道读不到）：这些周期改按汇聚链路（VM）判，VM 也答不全的周期读成 PARTIAL，下一个周期补；是哪个 Kafka 集群的哪些 topic、什么原因、几个 QG、从什么时候开始、最近 10 分钟按 VM 判了几个周期、几个没判见说明，输入恢复后自行消失',
+  REALTIME_IDENTITY_MISMATCH: '副本确认有表的序列在实时输入和汇聚链路（VM）里身份不一样：一边多带了另一边没有的标签，同一条序列走轮询和走实时会是两个身份（换路由时告警换身份重开，断流按 VM 判时会多投一份）；是哪些表、哪一边多、多了哪些标签见说明，存储或清洗那边标签对齐后自行消失',
+  CMDB_INDEX_UNUSABLE: '有租户的 CMDB 主机缓存为空、过期或从没读到，而且有策略或序列正要用它：按主机、拓扑选目标的策略这期间一条序列都不进检测，按主机判的无数据不判，序列的主机状态不核；连接本身是通的，查写缓存的那一方。是哪些租户、从什么时候开始、多少条策略见说明，缓存重新写入后自行消失',
+  TARGET_GROUPS_UNREAD: '动态分组缓存连续 3 分钟读不出：先用上一份分组顶着，超过时限后引用这些分组的策略解析不出目标、不再检测；哪一份缓存、什么原因、多少条策略见说明，读到后自行消失',
+  RECOVERIES_HELD: '副本上有恢复扣着没发：恢复前要先问到 linkd 这条告警还开着，正常一轮就有答复，这些已经扣了 10 分钟以上、不止一轮。说明里「linkd 那边确实开着」的几条，告警会一直显示未恢复；其余的 linkd 还没答复，正常的序列也算在内，不一定有告警；最久扣了多久、是哪些策略也见说明。linkd 检索不通就先修检索，检索正常还在扣就是 alarmd 的问题；放行后自行消失',
 };
 
 // What each line owes past its sentence, per check and held to the Go list:
@@ -966,7 +975,7 @@ var EVIDENCE = {
   SERIES_CHURNING:       '对象行窗口计数：新序列占比与活不过窗口的轮数',
   NEW_ALERTS_BURST:      '对象行：new_alerts_burst 带这一整点小时的起点、各副本合计的新开告警数与副本数、发现线（5000，按一个测试环境与一个生产部署量得的每策略每小时峰值推出，约为正常策略最高峰值的 5 倍）、取值最多的维度与不同取值数（多副本合计时是至少）。每个副本超过 625 条才上报自己那一份。只统计标准协议且接了 Linkd 的策略，python_compatible 协议没有新开信号，不统计。计数 new_opens_total{outcome}',
   SERIES_SPARSER_THAN_WINDOW: '对象行窗口计数：序列长期存在（没有新序列），最差窗口和每个列出的短窗口里有点的位置都不超过一半，缺口全是"查询正常返回、这条序列不在结果里"；分组键 every_N_steps 是最差窗口位置数除以有点数，约每 N 个周期一个点（周期 1 分钟时就是约每 N 分钟）',
-  PLAN_UNEVALUABLE:      '分组的策略与原因码（存储单次查询样本上限 VM_SAMPLE_LIMIT 不按策略、合成一组：多条策略同时出现时多半是存储的上限设得过低）；原因码为 RESOURCE_SHARE_EXCEEDED 时，对象行 share_refusal 给出最近一次被拒的相位 phase、该 Slot 自身已占 own_used_bytes、再要 requested_bytes、单对象份额 limit_bytes、同样被拒几次后放弃 refusals，以及本进程因此放弃的 Slot 数 slots 与起止 first_slot/last_slot；每个放弃的 Slot 有一条 slot_skipped（skip_cause=RESOURCE_SHARE_EXCEEDED），计数 share_refusal_gaps_total',
+  PLAN_UNEVALUABLE:      '分组的策略与原因码（存储单次查询样本上限 VM_SAMPLE_LIMIT 不按策略、合成一组：多条策略同时出现时多半是存储的上限设得过低；被拒的是同比、环比的历史数据时，对象行 history_store 给出 alarmd 自己留存历史点从何时开始 since、何时攒够 serves_from、最近留成的窗口 last_settled 和最近一次的结果 last_outcome）；原因码为 RESOURCE_SHARE_EXCEEDED 时，对象行 share_refusal 给出最近一次被拒的相位 phase、该 Slot 自身已占 own_used_bytes、再要 requested_bytes、单对象份额 limit_bytes、同样被拒几次后放弃 refusals，以及本进程因此放弃的 Slot 数 slots 与起止 first_slot/last_slot；每个放弃的 Slot 有一条 slot_skipped（skip_cause=RESOURCE_SHARE_EXCEEDED），计数 share_refusal_gaps_total',
   QUERY_TARGET_MISSING:  '分组的后端回答（表/字段不存在的状态词）；策略引用的表与字段看行上策略链接，与元数据逐个核',
   READ_BEFORE_COMPLETE: '对象行"首读早于数据到齐"：当前有效的 time_delay（current_time_delay_seconds，按周期向上取整、日志关键字不配时取 60）、建议值（suggested_time_delay_seconds：当前值加上样本里数据比首读晚到齐的最大秒数，再按周期向上取整；到齐时刻取的是第一次读全的那一档复查，数据实际在它和前一档之间到达，所以建议值是上界）、从何时起连续出现（since）。依据的样本（每个样本的 Slot、首读年龄、到齐年龄、在哪一档复查时看到首读已有的序列变了或首读为空后数据才到、变化的桶）在属主副本的 lookback.get 里（read_early）。回看按事实分四类，只有"整窗读早"进这一行；只是后来多出新序列的归补充检测，序列表被内存安全线拒绝而分不出的记为未分类，都不在这一行',
   READ_HELD: '对象行"alarmd 推后首读"（read_hold）：当前自动推后多少（read_hold_ms）、从哪个 Slot 起（held_since）、测得的数据到齐时刻（arrival_age_ms，距窗口结束）、当前 time_delay（time_delay_seconds）和不再需要推后的建议值（suggested_time_delay_seconds：到齐时刻减去 alarmd 自身的就绪等待 settling_wait_seconds，按周期向上取整，所以可能小于到齐时刻；到齐时刻只随证据上升，所以是上界）。只有测得到齐时刻的推后才有这一行；继承自前驱的上限或降级冻结的推后只在 diagnose 的 time_delay_advice 里显示 read_hold_seconds，不给建议值',
@@ -1016,7 +1025,7 @@ var NEXT = {
   SERIES_CHURNING:       '交策略侧：序列活不过检测窗口，通常是聚合维度太细',
   NEW_ALERTS_BURST:      '交策略负责人：去掉或收敛行上点名的维度（请求名、ID 这类取值没有上限的维度不宜作告警分组）；alarmd 不限流也不关闭这些告警，已开的由策略负责人处理',
   SERIES_SPARSER_THAN_WINDOW: '不用处理：告警照常触发，恢复按已落定的空缺算作无异常、与 Python 一致；策略侧若想要完整窗口（NORMAL），把检测周期或窗口调到不短于序列的上报间隔',
-  PLAN_UNEVALUABLE:      '交策略侧：按现在的定义算不了，改策略；分组为 VM_SAMPLE_LIMIT 时，是单次查询要读的样本超过存储上限：策略负责人缩小查询，多条策略同时出现时先请存储负责人核对上限；原因码为 DETECT_INTERVAL_STORAGE_NOT_SLIDING 时，是该指标的存储不支持按检测周期滑动，请去掉检测周期；原因码为 QUERY_NAMED_OUTPUT_DUPLICATE_KEY 时，是命名输出有一项在同一时刻同一组标签下有两个点，请把各输出聚合到检测输出的标签；原因码为 RESOURCE_SHARE_EXCEEDED 或 QG_BUDGET_SHARE_EXCEEDED 时，是这个对象单个 Slot 自己的留存就超过单对象份额（副本留存池的四分之三），等待和扩副本都不会让它装下，需要拆分策略（缩小分组或拆成多条）；拆分前这个对象的每个 Slot 都按缺口跳过，不出恢复也不判无数据',
+  PLAN_UNEVALUABLE:      '交策略侧：按现在的定义算不了，改策略；分组为 VM_SAMPLE_LIMIT 时，是单次查询要读的样本超过存储上限：策略负责人加过滤条件，减少查询命中的序列，多条策略同时出现时先请存储负责人核对上限；对象行有 history_store 且 last_outcome 为 ok 时，不改策略也会在 serves_from 之后自动恢复检测；原因码为 DETECT_INTERVAL_STORAGE_NOT_SLIDING 时，是该指标的存储不支持按检测周期滑动，请去掉检测周期；原因码为 QUERY_NAMED_OUTPUT_DUPLICATE_KEY 时，是命名输出有一项在同一时刻同一组标签下有两个点，请把各输出聚合到检测输出的标签；原因码为 RESOURCE_SHARE_EXCEEDED 或 QG_BUDGET_SHARE_EXCEEDED 时，是这个对象单个 Slot 自己的留存就超过单对象份额（副本留存池的四分之三），等待和扩副本都不会让它装下，需要拆分策略（缩小分组或拆成多条）；拆分前这个对象的每个 Slot 都按缺口跳过，不出恢复也不判无数据',
   QUERY_TARGET_MISSING:  '按策略核引用的表与字段是否真不存在（对元数据）：是就改策略或接入数据，不是就是查询构造或元数据问题回 alarmd；已降级的对象修好后会自动重试',
   READ_BEFORE_COMPLETE: '交策略负责人把策略的 time_delay 改到对象行的建议值（或更大）；这是整窗读早，服务会按确认到齐的样本自动推后首读，当前等待见 read_hold_ms；自动等待已达上限仍读早时需调整策略。改完新配置发布后，下一次抽样仍读早会继续留在这一行',
   READ_HELD: '交策略负责人把策略的 time_delay 改到对象行的建议值（或更大）。不改也照常检测，只是首读一直比 time_delay 写的晚',
@@ -2048,6 +2057,11 @@ function actionSentence(todo, pending, governance, t) {
 function groupKeyLabel(report, key, group) {
   if (DEGRADATION[key]) {
     var failure = group && group.text ? '——最近一次失败' + (group.stage ? '于 ' + group.stage : '') + '：' + group.text : '';
+    // Every replica writes the events of its own objects, so what each cannot
+    // write is said: the first one's alone would be read as the deployment's.
+    if (key === 'OUTPUT_UNWRITTEN' && group && group.degradations) {
+      failure = '——' + group.degradations.map(function (d) { return '副本 ' + shortReplica(d.replica) + '：' + d.text; }).join('；');
+    }
     return key + '（' + DEGRADATION[key] + failure + '）';
   }
   if (report.group_by === 'blocked') return blockedKeyLabel(key, group);
@@ -2459,6 +2473,7 @@ function objectRow(anomaly, check, group) {
       + (windowCoverage.short_rounds ? '，连续 ' + windowCoverage.short_rounds + ' 轮' : '')
       + windowProgress(windowCoverage)
       + (windowCoverage.unusable ? '，检测用不了 ' + windowCoverage.unusable + ' 个：' + windowCoverage.unusable_reason : '')
+      + (windowCoverage.unread_inputs ? '，其中 ' + windowCoverage.unread_inputs + ' 个是另一路输入没读到：' + windowCoverage.unread_reasons.join('、') : '')
       + (windowCoverage.abnormal_on_incomplete ? '，不完整窗口上报了 ' + windowCoverage.abnormal_on_incomplete + ' 个异常' : '')
     : '—', 'mono');
   if (windowCoverage && windowCoverage.guarded) {
@@ -3457,6 +3472,7 @@ var ENDPOINT = {
   cmdb_cache: 'CMDB 主机缓存（平台写、alarmd 读）',
   dynamic_config: '平台动态配置（平台写、alarmd 读）',
   target_group: '目标分组成员缓存（平台写、alarmd 读）',
+  space_route: '空间路由（平台写、alarmd 编译实时项时读）',
   query_backend: '查询后端（unify-query）',
   output_kafka: '告警输出 Kafka（topic 在前缀列）',
   compat_output_redis: '兼容输出用的服务 Redis（策略快照）'
@@ -3538,6 +3554,15 @@ function addressWords(dep) {
   return dep.address;
 }
 
+// The tenants whose host index cannot be decided on, and since when.
+function tenantIndexWords(w) {
+  var out = (w.tenants || []).filter(function (t) { return t.state !== 'usable'; }).slice(0, 5).map(function (t) {
+    return t.tenant_id + ' ' + t.state + (t.unusable_age_seconds != null ? ' 已 ' + elapsedLabel(t.unusable_age_seconds) : '')
+      + (t.unanswered_age_seconds != null ? '，' + elapsedLabel(t.unanswered_age_seconds) + '前有人要用' : '，没人要用');
+  });
+  return (w.tenants_total > 1 ? '；共 ' + w.tenants_total + ' 个租户' : '') + (out.length ? '；用不了的租户：' + out.join('；') : '');
+}
+
 // The writer column, per role: what was found and how old it is, or that
 // nothing was, or that the role has no writer to speak of.
 function writerWords(dep) {
@@ -3552,7 +3577,12 @@ function writerWords(dep) {
         + (w.state === 'marker_present' ? '；写入方标记 last_updated ' + (age ? '于 ' + age + '更新' : '存在') : '；没有 last_updated 标记');
     case 'cmdb_cache':
       return (w.present ? '有：' + w.count + ' 台主机' + (age ? '，来源刷新于 ' + age : '') : '没有：主机索引未加载')
-        + (w.state && w.state !== 'loaded' ? '（' + w.state + '）' : '');
+        + (w.state && w.state !== 'loaded' ? '（' + w.state + '）' : '')
+        + tenantIndexWords(w);
+    case 'target_group':
+      return (w.present ? '有：' + w.count + ' 个分组' : '没有分组')
+        + (w.state === 'refresh_failed' ? '，读取失败' + (w.failing_since_age_seconds != null ? '已 ' + elapsedLabel(w.failing_since_age_seconds) : '')
+          + (w.failing_reason ? '（' + w.failing_reason + '）' : '') : '');
     case 'dynamic_config':
       return (w.present ? '有：已加载' + (age ? '，' + age : '') : '没有') + (w.state ? '（' + w.state + '）' : '');
   }
@@ -3726,6 +3756,7 @@ var KIND_TEXT = {
   FILTERED_EMPTY: '过滤后为空（数据在，没有满足条件的对象）',
   ANSWER_TRUNCATED: '回答可能被分组上限截断',
   SOURCE_UNKNOWN_HELD: '无数据结束因数据源判不了被扣住',
+  TARGET_UNRESOLVED: '目标解析不了（CMDB 缓存答不出，没在检测）',
   NEW_ALERTS_BURST: '一小时内新开告警超过发现线',
   READ_BEFORE_COMPLETE: '首读早于数据到齐',
   READ_HELD: 'alarmd 推后首读',

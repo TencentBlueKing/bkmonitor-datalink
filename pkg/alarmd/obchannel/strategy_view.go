@@ -27,8 +27,9 @@ import (
 func strategyViewOperation(handler http.Handler, limits map[string]any) Operation {
 	return Operation{ID: "strategy.view", EvidenceScope: "deployment",
 		Summary: "策略详情（管理页抽屉）：结论（同看板一行）、应检测（周期、数据源类型、各级别算法、无数据、目标范围、生效时段，服务端写成人话，不给原始配置）、" +
-			"实际检测（是否按时、检测对象按是否按时的计数、未恢复告警数）、检查码与知识库锚点。结论与实际检测与看板同一次计算（30 秒内共用）；" +
-			"应检测是该策略冻结配置的一次有界读取，读不到时写明原因（known=false），不是“什么都不检测”。不含查询文本、查询组、副本、修订号。",
+			"实际检测（是否按时、检测对象按是否按时的计数、未恢复告警数、哪几轮查询失败没判和会不会补）、检查码与知识库锚点。结论与实际检测与看板同一次计算（30 秒内共用）；" +
+			"应检测是该策略冻结配置的一次有界读取，读不到时写明原因（known=false），不是“什么都不检测”。不含查询文本、查询组、副本、修订号；" +
+			"只有实时项按轮询读的详情（actual.realtime_polled[].detail）例外，它是 alarmd 记录的原文，会写到结果表、Kafka 集群和 worker 的名字，以及不支持的那段表达式、维度、字段或条件。",
 		Fields:   map[string]Field{"strategy_id": {Type: "string", Description: "外部策略ID。", Source: "用户给定或 strategy.board 的行", MinLength: 1, MaxLength: 256}},
 		Required: []string{"strategy_id"}, OutputSchema: SchemaOf(fleet.StrategyView{}), Limits: limits,
 		Run: func(ctx context.Context, p Params) Outcome {

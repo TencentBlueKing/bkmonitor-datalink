@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package worker
 
 import (
@@ -47,7 +56,7 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 	if !ok {
 		return execution.SlotExecutionResult{}, errors.New("alarmd worker: range-aware Progress Store is required")
 	}
-	begin, err := store.BeginRange(ctx, execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange, ContentScope: request.ContentScope})
+	begin, err := store.BeginRange(ctx, expiredRangeRequest(request))
 	if err != nil {
 		return activationRetry(execution.ReasonBlockedExactSetUnavailable), nil
 	}
@@ -81,6 +90,11 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 	return coordinator.executeQueryFreeFinalization(ctx, request, finalization)
 }
 
+func expiredRangeRequest(request execution.SlotExecutionRequest) execution.ExpiredRangeRequest {
+	return execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange,
+		ContentScope: request.ContentScope, AskAgain: request.AskAgain}
+}
+
 // rangeStrategies is the strategies of a range's due Plans, once each, in
 // their order.
 func rangeStrategies(targets execution.FrozenDuePlanTargets) []observability.ExpiredRangeStrategy {
@@ -104,7 +118,7 @@ func (coordinator *SlotExecutionCoordinator) commitExpiredRange(ctx context.Cont
 	if !ok {
 		return execution.SlotExecutionResult{}, errors.New("alarmd worker: range-aware Progress Store is required")
 	}
-	result, err := store.CommitRange(ctx, execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange, ContentScope: request.ContentScope})
+	result, err := store.CommitRange(ctx, expiredRangeRequest(request))
 	if err != nil {
 		return execution.SlotExecutionResult{}, err
 	}

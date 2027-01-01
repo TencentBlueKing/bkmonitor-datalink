@@ -217,7 +217,7 @@ func TestARemovedLabelValueIsNotEmitted(t *testing.T) {
 		}
 		return counts
 	}
-	r.SetAbsentCloseSource(everything, everything, func() map[string]int {
+	r.SetAbsentCloseSource(everything, func(string) map[string]uint64 { return everything() }, func() map[string]int {
 		sides := map[string]int{}
 		for _, removed := range removedLabelValues {
 			sides[removed.value] = 1

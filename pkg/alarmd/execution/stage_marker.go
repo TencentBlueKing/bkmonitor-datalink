@@ -42,14 +42,18 @@ var ErrExecutionDeclined = errors.New("alarmd execution: declined as hung before
 
 // The commit word of a StageMarker: the execution's generation, so that a
 // claim on one execution never lands on the next, and whether it has begun to
-// commit or been declined. The two moves out of open are exclusive: whichever
-// lands first decides.
+// commit or been declined. The moves out of open are exclusive: whichever
+// lands first decides. A round's missed rounds are judged beside it, on
+// another of its goroutines than the one that writes it, and are inside the
+// boundary on their own (WithCommitBeside): the execution is open once
+// neither is.
 const (
-	commitOpen uint64 = iota
-	commitEntered
+	commitEntered uint64 = 1 << iota
+	commitBeside
 	commitDeclined
-	commitStateBits = 2
-	commitStateMask = 1<<commitStateBits - 1
+	commitOpen      uint64 = 0
+	commitStateBits        = 3
+	commitStateMask        = 1<<commitStateBits - 1
 )
 
 // StageMarker holds, for the execution in flight on one Runner, the stage it
@@ -225,19 +229,19 @@ func (marker *StageMarker) Decline(now time.Time, grace time.Duration) (string, 
 // EnterCommit enters stage, one of the commit boundary's, and reports whether
 // the execution may write: true unless the watchdog declined it first.
 func (marker *StageMarker) EnterCommit(stage string) bool {
+	return marker.enterCommit(stage, commitEntered)
+}
+
+func (marker *StageMarker) enterCommit(stage string, as uint64) bool {
 	if marker == nil {
 		return true
 	}
 	for {
 		word := marker.commit.Load()
-		switch word & commitStateMask {
-		case commitDeclined:
+		if word&commitDeclined != 0 {
 			return false
-		case commitEntered:
-			marker.stage.Store(stage)
-			return true
 		}
-		if marker.commit.CompareAndSwap(word, word&^commitStateMask|commitEntered) {
+		if word&as != 0 || marker.commit.CompareAndSwap(word, word|as) {
 			marker.stage.Store(stage)
 			return true
 		}
@@ -265,17 +269,27 @@ func (marker *StageMarker) EnterCommit(stage string) bool {
 //     claimed one), and it moves only the word of the execution in flight,
 //     the generation Begin set, so it cannot reopen the next execution's.
 func (marker *StageMarker) LeaveCommit(stage string) bool {
+	return marker.leaveCommit(stage, commitEntered)
+}
+
+func (marker *StageMarker) leaveCommit(stage string, as uint64) bool {
 	if marker == nil {
 		return false
 	}
-	word := marker.commit.Load()
-	if word&commitStateMask != commitEntered {
-		return false
+	for {
+		word := marker.commit.Load()
+		if word&as == 0 {
+			return false
+		}
+		if word&commitStateMask == as {
+			// The stage first: a watchdog that claims the execution the moment
+			// it is open names the stage it is open in.
+			marker.stage.Store(stage)
+		}
+		if marker.commit.CompareAndSwap(word, word&^as) {
+			return true
+		}
 	}
-	// The stage first: a watchdog that claims the execution the moment it is
-	// open names the stage it is open in.
-	marker.stage.Store(stage)
-	return marker.commit.CompareAndSwap(word, word&^commitStateMask|commitOpen)
 }
 
 type stageMarkerKey struct{}
@@ -294,6 +308,21 @@ func WithStageMarker(ctx context.Context, marker *StageMarker) context.Context {
 // must not move the stage the watchdog judges the Slot by.
 func WithoutStageMarker(ctx context.Context) context.Context {
 	return context.WithValue(ctx, stageMarkerKey{}, (*StageMarker)(nil))
+}
+
+type commitBesideKey struct{}
+
+// WithCommitBeside is ctx for what the execution commits beside its own
+// round: it is inside the commit boundary, and leaves it, on its own.
+func WithCommitBeside(ctx context.Context) context.Context {
+	return context.WithValue(ctx, commitBesideKey{}, true)
+}
+
+func commitsAs(ctx context.Context) uint64 {
+	if beside, _ := ctx.Value(commitBesideKey{}).(bool); beside {
+		return commitBeside
+	}
+	return commitEntered
 }
 
 func stageMarkerOf(ctx context.Context) *StageMarker {
@@ -356,7 +385,7 @@ func ExecutionDeadline(ctx context.Context) time.Time {
 // boundary, in stage (StageMarker.LeaveCommit); a context without a marker
 // has nothing to leave.
 func LeaveCommit(ctx context.Context, stage string) bool {
-	return stageMarkerOf(ctx).LeaveCommit(stage)
+	return stageMarkerOf(ctx).leaveCommit(stage, commitsAs(ctx))
 }
 
 // EnterCommit is called before the execution running under ctx writes
@@ -364,7 +393,7 @@ func LeaveCommit(ctx context.Context, stage string) bool {
 // ErrExecutionDeclined when the watchdog let it go first. A context without
 // a marker always may.
 func EnterCommit(ctx context.Context, stage string) error {
-	if !stageMarkerOf(ctx).EnterCommit(stage) {
+	if !stageMarkerOf(ctx).enterCommit(stage, commitsAs(ctx)) {
 		return ErrExecutionDeclined
 	}
 	return nil

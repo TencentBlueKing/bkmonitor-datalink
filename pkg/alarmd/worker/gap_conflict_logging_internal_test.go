@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,5 +49,22 @@ func TestGapConflictLogsBothSidesBeyondErrorTextLimit(t *testing.T) {
 	facts := event.GapConflict
 	if facts.MarkerRevision != 6 || len(facts.Persisted) != 8 || len(facts.Proposed) != 1 || facts.Persisted[7].Observed != 1 || facts.Proposed[0].Reason != "SNAPSHOT_UNAVAILABLE" || facts.Proposed[0].Kind != string(execution.GapOpen) {
 		t.Fatalf("comparison evidence truncated: %s", output.Bytes())
+	}
+}
+
+// A conflict on a piece of a split strategy names the piece, in its text and its evidence: two pieces of one strategy
+// are two markers (016 B9). A Plan not split names none.
+func TestAGapConflictOnAPieceNamesThePiece(t *testing.T) {
+	plan := execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "32"}
+	piece := &GapGuardConflictError{Plan: plan, Shard: execution.ShardRef{Dimension: execution.SeriesHashDimension, Index: 1, Count: 2}}
+	if text := piece.Error(); !strings.Contains(text, "piece=series_hash:1/2]") {
+		t.Fatalf("text %q, want the piece named", text)
+	}
+	if evidence := piece.GapConflictEvidence(); evidence.Piece != "series_hash:1/2" || evidence.StrategyID != "32" {
+		t.Fatalf("evidence %+v, want the piece named", evidence)
+	}
+	whole := &GapGuardConflictError{Plan: plan}
+	if text := whole.Error(); strings.Contains(text, "piece=") || whole.GapConflictEvidence().Piece != "" {
+		t.Fatalf("a Plan not split names a piece: %q", text)
 	}
 }

@@ -12,16 +12,19 @@ import (
 	"time"
 
 	"github.com/go-redis/redis/v8"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/racedetector"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 )
 
 // What the script, caller and byte accounting adds to one operation, on the
-// real families. The hook runs on every command of every Slot.
+// real families, in observations of one labelled histogram on the same machine
+// at the same time: twice what they cost when this was written, 9 and 113. The
+// hook runs on every command of every Slot.
 const (
-	hookAddedSingleLimit = 2 * time.Microsecond
-	hookAddedBatchLimit  = 30 * time.Microsecond
+	hookAddedSingleLimit = 18
+	hookAddedBatchLimit  = 230
 )
 
 func fenceLikeCommand(ctx context.Context) *redis.Cmd {
@@ -74,18 +77,24 @@ func addedForBatch(ctx context.Context, hook *RedisCallHook, cmds []redis.Cmder)
 	}
 }
 
-func fastestOf(rounds, iterations int, work func()) time.Duration {
-	fastest := time.Duration(1<<63 - 1)
-	for round := 0; round < rounds; round++ { // fixed-wait: this measures the work, nothing is waited for
+// inObservations is how many observations of one labelled histogram work takes
+// the time of: the fastest round of each, taken in turn, so that whatever else
+// the machine does is beside both.
+func inObservations(rounds, iterations int, work func()) float64 {
+	histogram := prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "reference_seconds", Buckets: prometheus.DefBuckets}, []string{"client", "caller", "pipeline"})
+	timed := func(iterations int, work func()) time.Duration {
 		started := time.Now()
 		for iteration := 0; iteration < iterations; iteration++ {
 			work()
 		}
-		if elapsed := time.Since(started) / time.Duration(iterations); elapsed < fastest {
-			fastest = elapsed
-		}
+		return time.Since(started) / time.Duration(iterations)
 	}
-	return fastest
+	added, observation := time.Duration(1<<63-1), time.Duration(1<<63-1)
+	for round := 0; round < rounds; round++ { // fixed-wait: this measures the work, nothing is waited for
+		added = min(added, timed(iterations, work))
+		observation = min(observation, timed(200, func() { histogram.WithLabelValues("runtime", "ownership", "false").Observe(0.001) }))
+	}
+	return float64(added) / float64(observation)
 }
 
 func TestTheAddedHookWorkAllocatesNothingOnASingleCall(t *testing.T) {
@@ -105,23 +114,24 @@ func TestTheAddedHookWorkAllocatesNothingOnASingleCall(t *testing.T) {
 	}
 }
 
-// The fastest of several rounds, so that a loaded machine reads as what the
-// code costs: the bound is on the code.
+// The bound is on the code, not on the machine: against what one observation
+// costs there, and by the fastest of a thousand rounds of a fraction of a
+// millisecond. Few and long, every one of them has another process beside it.
 func TestTheAddedHookWorkStaysWithinItsBudget(t *testing.T) {
 	if racedetector.Enabled {
 		t.Skip("the race detector is not what the budget is for")
 	}
 	hook, ctx := hookForCost()
 	cmd := fenceLikeCommand(ctx)
-	single := fastestOf(7, 5000, func() { addedForOne(ctx, hook, cmd) })
+	single := inObservations(1000, 200, func() { addedForOne(ctx, hook, cmd) })
 	batch := stateLikeBatch(ctx, 500)
-	large := fastestOf(7, 500, func() { addedForBatch(ctx, hook, batch) })
-	t.Logf("a single call adds %v, a batch of 500 writes %v", single, large)
+	large := inObservations(1000, 10, func() { addedForBatch(ctx, hook, batch) })
+	t.Logf("a single call adds %.1f observations, a batch of 500 writes %.1f", single, large)
 	if single > hookAddedSingleLimit {
-		t.Errorf("a single call adds %v, the budget is %v", single, hookAddedSingleLimit)
+		t.Errorf("a single call adds %.1f observations, the budget is %d", single, hookAddedSingleLimit)
 	}
 	if large > hookAddedBatchLimit {
-		t.Errorf("a batch of 500 writes adds %v, the budget is %v", large, hookAddedBatchLimit)
+		t.Errorf("a batch of 500 writes adds %.1f observations, the budget is %d", large, hookAddedBatchLimit)
 	}
 }
 

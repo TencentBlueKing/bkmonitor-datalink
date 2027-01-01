@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package obchannel
 
 import (
@@ -118,6 +127,63 @@ func TestSlotPreviewReferencesAndReadOnlyRequery(t *testing.T) {
 	filtered := ops[1].Run(context.Background(), params)
 	if !filtered.Complete || filtered.Value.(SlotQueryResult).Query.RequestDigest != result.Query.RequestDigest {
 		t.Fatal(filtered)
+	}
+}
+
+// A realtime Query Group's Slot reads a Kafka topic, so there is no request to show nor a query to run again: slot.get
+// says what it read and offers no slot.query, and slot.query, asked all the same, names why and asks UQ nothing - where
+// it used to send UQ a query with no expression, and answer with UQ's refusal of it.
+func TestASlotReadFromKafkaIsNotAskedOfUQ(t *testing.T) {
+	plan := slotFixture(t)
+	facts, err := execution.BuildQueryPlanFacts(execution.QueryPlanFacts{Provider: execution.ProviderRealtime, TenantID: "fixture",
+		BusinessID: "2", SpaceScope: "bkcc__2", StepMillis: 60000, AlignmentMillis: 60000, Timezone: "UTC",
+		Realtime: &execution.RealtimeInputFacts{ResultTableID: "system.cpu", Cluster: "inner", Topic: "cpu-topic",
+			SourceKind: contract.RealtimeSourceKinds()[0], PeriodSeconds: execution.RealtimePeriodSeconds},
+		Normalization: plan.Prepared.Queries[0].Spec.PlanFacts.Normalization})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := plan.Prepared.Queries[0].Spec
+	spec.PlanFacts, spec.Digest = facts, ""
+	spec.RealtimeItem = &contract.RealtimeItemKey{StrategyID: 7, ItemID: 1, QueryMD5: strings.Repeat("d", 32)}
+	if spec, err = execution.BuildPhysicalQuerySpec(spec); err != nil {
+		t.Fatal(err)
+	}
+	plan.Prepared.Queries[0].Spec = spec
+	// A second strategy of the group, reading the same topic.
+	second := plan.Prepared.Queries[0]
+	second.Spec.Digest, second.Spec.RealtimeItem = "", &contract.RealtimeItemKey{StrategyID: 8, ItemID: 1, QueryMD5: strings.Repeat("d", 32)}
+	if second.Spec, err = execution.BuildPhysicalQuerySpec(second.Spec); err != nil {
+		t.Fatal(err)
+	}
+	plan.Prepared.Queries = append(plan.Prepared.Queries, second)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { requests.Add(1); w.WriteHeader(http.StatusBadRequest) }))
+	defer server.Close()
+	client, err := uq.NewDiagnosticClient(server.URL, "fixture", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := SlotOperations(SlotOptions{Resolve: func(context.Context, execution.SlotIdentity) (SlotPlan, error) { return plan, nil }, UQ: client})
+	params := slotParams(slotContext(plan))
+	got := ops[0].Run(context.Background(), jsonParams(t, params))
+	said := 0
+	for _, limitation := range got.Limitations {
+		if limitation == slotRealtimeInput {
+			said++
+		}
+	}
+	if got.Error != nil || len(got.Next) != 0 || said != 1 {
+		t.Fatalf("slot.get = %+v, want what it read, said once, and no slot.query offered", got)
+	}
+	query := got.Value.(SlotGetResult).Queries[0]
+	if query.Request != nil || query.Realtime == nil || *query.Realtime != (SlotRealtimeInput{ResultTable: "system.cpu", Topic: "cpu-topic"}) {
+		t.Fatalf("slot.get's query reads %+v, asks %+v; want the table's topic and no request", query.Realtime, query.Request)
+	}
+	params["contract_digest"], params["physical_query_digest"], params["request_digest"] = slotContext(plan).ContractDigest, string(spec.Digest), strings.Repeat("0", 64)
+	again := ops[1].Run(context.Background(), jsonParams(t, params))
+	if again.Error == nil || again.Error.Code != "query_not_requeryable" || requests.Load() != 0 {
+		t.Fatalf("slot.query = %+v with %d requests of UQ, want query_not_requeryable and none", again, requests.Load())
 	}
 }
 

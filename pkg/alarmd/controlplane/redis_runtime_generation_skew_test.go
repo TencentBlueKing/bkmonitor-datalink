@@ -6,6 +6,7 @@
 package controlplane_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
@@ -302,6 +303,29 @@ func TestFreezeSlotContractRefusesARecordItsOwnObjectDoesNotVouchFor(t *testing.
 	if last := sink.last(); last.Trace.QueryGroupKey != string(publication.queryGroup) || last.Trace.EvaluationTime == 0 ||
 		last.Trace.ScheduleSegmentStart == 0 || last.StateGenerationSkew.StrategyID == "" {
 		t.Fatalf("record skew line must name the Slot and the Plan: trace=%+v facts=%+v", last.Trace, last.StateGenerationSkew)
+	}
+	// And it is written, by the policy a replica builds: once an hour, the Slot being refused again each round. A Plan on
+	// another formula refuses nothing: counted, and not written.
+	record := sink.last()
+	formula := record
+	formula.StateGenerationSkew = &observability.StateGenerationSkewFacts{Kind: "formula", StrategyID: record.StateGenerationSkew.StrategyID}
+	limiter, err := observability.NewScopedLogLimiter(observability.ScopedLogLimiterConfig{Window: time.Minute, MaxEvents: 1, MaxScopes: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := observability.NewScopedBoundedLogPolicy(limiter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buffer bytes.Buffer
+	lines := observability.NewLoggingObserver(observability.New(observability.ComponentRuntime, &buffer), policy)
+	for _, observation := range []observability.Observation{formula, record, record, formula} {
+		lines.Observe(ctx, observation)
+	}
+	if written := buffer.String(); strings.Count(written, "\n") != 1 || !strings.Contains(written, `"state_generation_skew_kind":"record"`) ||
+		!strings.Contains(written, record.StateGenerationSkew.StrategyID) ||
+		!strings.Contains(written, string(publication.queryGroup)) {
+		t.Fatalf("written %q, want the refused record's line once, naming its Query Group and strategy", written)
 	}
 }
 

@@ -51,7 +51,10 @@ func TestNoDataSequencesSendWhatTheTriggerDefines(t *testing.T) {
 		{"a round not FULL does not close an open alert, and data after it does", 3, "AAAUP", []string{"", "", a, "", r}},
 		// The window after the hole holds two absent points of three, short
 		// of the trigger; the hole is not a miss, so it closes nothing.
-		{"an absent round after a round not FULL does not close the open alert", 3, "AAAUA", []string{"", "", a, "", ""}},
+		// It is not one however many whole rounds follow while the window holds
+		// it, and three absent points on this side of it say absent again.
+		{"absent rounds after a round not FULL do not close the open alert", 3, "AAAUAAA", []string{"", "", a, "", "", "", a}},
+		{"nor after two of them", 3, "AAAUUAA", []string{"", "", a, "", "", "", ""}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := startNoDataFixtureWith(t, config.OutputProtocolNative, test.continuous)

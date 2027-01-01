@@ -130,7 +130,7 @@ func TestATenantsPlansAndLookupsReadItsOwnIndex(t *testing.T) {
 	if business, placed := lookup.ForTenant("tenant-a").PlaceHostBusiness(record); !placed || business != "7" {
 		t.Fatalf("attribution in the tenant's index = %q, %v; want 7", business, placed)
 	}
-	if lookup.ForTenant("tenant-b").HostIndexResolved() {
+	if lookup.ForTenant("tenant-b").HostIndexResolved(1) {
 		t.Fatal("a tenant never loaded answered as resolved")
 	}
 }

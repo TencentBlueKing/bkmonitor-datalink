@@ -20,9 +20,13 @@ import (
 )
 
 type ProviderRouteRef string
+
 type PhysicalQueryDigest string
+
 type ProviderResultRef string
+
 type ProviderKind string
+
 type DownSampleRange string
 
 const (
@@ -181,6 +185,16 @@ type QueryAttempt struct {
 	// shapes the request sent and nothing the query is known by: the spec,
 	// its digest and the result reference are the unsliced query's.
 	Slice InputSlice
+
+	// Primary is set on the formal read of the query's own points, not a
+	// comparison's earlier ones: what it is refused says how the query is to
+	// be read from then on.
+	Primary bool
+
+	// Earlier is the missed rounds the query is asked from earlier for; nil
+	// asks for its own range alone. As a slice does, it shapes the request
+	// and nothing the query is known by.
+	Earlier *EarlierReads
 }
 
 func (attempt QueryAttempt) Validate() error {
@@ -204,6 +218,9 @@ func (attempt QueryAttempt) Validate() error {
 		attempt.RecoveryPermit.Slot != attempt.Slot || attempt.RecoveryPermit.Operation != attempt.Operation ||
 		attempt.RecoveryPermit.ExpiresAtUnixMilli < attempt.DeadlineUnixMilli {
 		return errors.New("alarmd execution: retry, replay and probe require a matching live recovery permit")
+	}
+	if err := attempt.Earlier.validate(attempt.Spec); err != nil {
+		return err
 	}
 	return attempt.Slice.Validate()
 }
@@ -245,6 +262,10 @@ type RouteAttemptFact struct {
 	// deadlines access planned it under; nil until access annotates a
 	// failed attempt.
 	Planned *PlannedQueryFacts `json:",omitempty"`
+	// AskedOtherwise is set on a query refused as it was asked that is read
+	// in parts, or in more, from the next time on: what it was refused for
+	// says nothing of that read.
+	AskedOtherwise bool `json:",omitempty"`
 }
 
 // Which context's deadline governed a request, and which context had expired
@@ -334,7 +355,24 @@ const (
 	// it takes (VictoriaMetrics' -search.maxQueryLen): for a read in an input
 	// slice, the slice's conditions made it so (INPUT_SLICE_QUERY_TOO_LONG).
 	RejectionClassQueryTooLong = "QUERY_TOO_LONG"
+	// RejectionClassStorageReadTimeout is the provider's Elasticsearch not
+	// answering in time, which the provider answers as a bad request. It
+	// says the query may be asked again (TransientAttempt) and nothing else:
+	// what is refused is still refused by its status.
+	RejectionClassStorageReadTimeout = "STORAGE_READ_TIMEOUT"
 )
+
+// What a refused query is counted by beside the classes above: a refusal
+// whose body no rule knows, HTTP_<status> on its line, and one the provider
+// answered as a status code in a whole answer, whose code is on its line.
+const (
+	RefusalUnrecognized = "UNRECOGNIZED"
+	RefusalAnswerStatus = "ANSWER_STATUS"
+)
+
+// QueryRefusals is the closed list a refused query is counted under.
+var QueryRefusals = []string{RejectionClassVMSampleLimit, RejectionClassPromQLParse, RejectionClassInvalidQuery, RejectionClassQueryTooLong,
+	RefusalAnswerStatus, RefusalUnrecognized}
 
 type ProviderRejection struct {
 	Class   string `json:"class"`
@@ -377,6 +415,13 @@ type AttemptTiming struct {
 	LocalMillis     int64
 }
 
+// SentLate is whether the attempt waited on the backend for no longer than
+// alarmd spent before sending it and on what had arrived: one that ran out its
+// deadline then says nothing of the backend.
+func (timing AttemptTiming) SentLate() bool {
+	return timing.ElapsedMillis-timing.LocalMillis <= timing.StartLateMillis+timing.LocalMillis
+}
+
 const (
 	RouteDetailKindHTTPStatus = "http_status"
 	RouteDetailKindTransport  = "transport"
@@ -414,13 +459,20 @@ const (
 	// answer for the query, since the same query fetches the same answer
 	// again; none is a provider failure, and no retry makes the answer
 	// smaller.
-	ResponseFailureLimitResponseBytes  = "limit_response_bytes"
-	ResponseFailureLimitSeriesBytes    = "limit_series_bytes"
-	ResponseFailureLimitTotalSeries    = "limit_total_series"
-	ResponseFailureLimitTotalRecords   = "limit_total_records"
-	ResponseFailureLimitFrameBytes     = "limit_frame_bytes"
-	ResponseFailureLimitFrameSeries    = "limit_frame_series"
-	ResponseFailureLimitDictionary     = "limit_dictionary"
+	ResponseFailureLimitResponseBytes = "limit_response_bytes"
+	ResponseFailureLimitSeriesBytes   = "limit_series_bytes"
+	ResponseFailureLimitTotalSeries   = "limit_total_series"
+	ResponseFailureLimitTotalRecords  = "limit_total_records"
+	ResponseFailureLimitFrameBytes    = "limit_frame_bytes"
+	ResponseFailureLimitFrameSeries   = "limit_frame_series"
+	ResponseFailureLimitDictionary    = "limit_dictionary"
+	// ResponseFailureLimitEarlierGroups is a query asked from earlier
+	// answered with as many groups as its source answers at most: groups of
+	// the query's own range may be among the ones left out.
+	ResponseFailureLimitEarlierGroups = "limit_earlier_groups"
+	// ResponseFailureInfiniteValue is a query read in parts whose metric merge
+	// comes to an infinite value, which the provider has no way to answer.
+	ResponseFailureInfiniteValue       = "infinite_value"
 	ResponseFailureFormatUnsupported   = "format_unsupported"
 	ResponseFailureFrameInvalid        = "frame_invalid"
 	ResponseFailureSchemaInvalid       = "schema_invalid"
@@ -468,7 +520,7 @@ func ResponseRouteDetail(class string) string {
 	switch class {
 	case ResponseFailureIsPartialMissing, ResponseFailureOffRequestGrid,
 		ResponseFailureNamedOutputContract, ResponseFailureNamedOutputDuplicateKey,
-		ResponseFailureLimitResponseBytes, ResponseFailureLimitSeriesBytes, ResponseFailureLimitTotalSeries, ResponseFailureLimitTotalRecords,
+		ResponseFailureLimitResponseBytes, ResponseFailureLimitSeriesBytes, ResponseFailureLimitTotalSeries, ResponseFailureLimitTotalRecords, ResponseFailureLimitEarlierGroups, ResponseFailureInfiniteValue,
 		ResponseFailureLimitFrameBytes, ResponseFailureLimitFrameSeries, ResponseFailureLimitDictionary,
 		ResponseFailureFormatUnsupported, ResponseFailureFrameInvalid, ResponseFailureSchemaInvalid,
 		ResponseFailureFooterMissing, ResponseFailureFooterCountMismatch:
@@ -559,12 +611,56 @@ type ProviderRouteFacts struct {
 	// channel record could not be read (016 section 5.4).
 	// Omitted when empty, so every other route encodes as it did.
 	NoDataWithheld string `json:",omitempty"`
+	// AskAgain is why the query holds less than it should for a reason a later
+	// read may not meet: what it holds is judged at the round, and the round
+	// is asked for again for the rest (018). A realtime period whose read from
+	// the query service was short or unanswered (016 B17). Omitted when it
+	// holds all it should, so every other route encodes as it did.
+	AskAgain AskAgain `json:",omitempty"`
 	// EarlyEvents is the events written early for this query's records, by
 	// record id: what the Plan's events are held against as its realtime
 	// period closes (016 B5 section 3). Omitted when none was, so every
 	// other route encodes as it did.
 	EarlyEvents map[string]EarlyEventFact `json:",omitempty"`
+	// HistoryStore says the query was refused and answered from its settled
+	// points instead (access.HistoryStore): the attempts beside it are the
+	// refusal. Omitted on every other route.
+	HistoryStore *HistoryStoreFact `json:",omitempty"`
+	// Parts is how a query read in parts was. Omitted for every other.
+	Parts *QueryPartsFact `json:",omitempty"`
 }
+
+// QueryPartsFact is a query read in parts: how many it was to be read in and
+// how many were answered, the most read at once and those read again, which
+// part was not answered, and whether that one was refused with the query in as
+// many parts as there may be.
+type QueryPartsFact struct {
+	Of         int    `json:"of"`
+	Read       int    `json:"read"`
+	SideBySide int    `json:"side_by_side,omitempty"`
+	Again      int    `json:"again,omitempty"`
+	Failed     string `json:"failed,omitempty"`
+	Most       bool   `json:"most,omitempty"`
+}
+
+// HistoryStoreFact is how many settled points a refused history read was
+// answered from.
+type HistoryStoreFact struct {
+	Points int `json:"points"`
+}
+
+// AskAgain is ProviderRouteFacts.AskAgain.
+type AskAgain string
+
+const (
+	// AskAgainShort: the provider answered, for less than the query should
+	// hold. It is answering, so the rounds missed before are asked for now.
+	AskAgainShort AskAgain = "short"
+	// AskAgainUnanswered: the provider did not answer, and what the query
+	// holds - nothing, it may be - came another way. No round missed before
+	// is asked for at it, and none is given up for it.
+	AskAgainUnanswered AskAgain = "unanswered"
+)
 
 // Why a Plan judges no absence this round (ProviderRouteFacts.NoDataWithheld).
 const (
@@ -575,11 +671,16 @@ const (
 	// NoDataWithheldRealtimeChannelUnread: the item's channel record could
 	// not be read.
 	NoDataWithheldRealtimeChannelUnread = "realtime_channel_unread"
+	// NoDataWithheldRealtimeReadShort: the item's channel could not be read,
+	// and the query service held fewer series of its period than the group
+	// has: the groups that are there are judged present, and none absent (016
+	// B17).
+	NoDataWithheldRealtimeReadShort = "realtime_read_short"
 )
 
 // NoDataWithheldReasons is the closed set of ProviderRouteFacts.NoDataWithheld.
 func NoDataWithheldReasons() []string {
-	return []string{NoDataWithheldRealtimeChannelPending, NoDataWithheldRealtimeChannelUnread}
+	return []string{NoDataWithheldRealtimeChannelPending, NoDataWithheldRealtimeChannelUnread, NoDataWithheldRealtimeReadShort}
 }
 
 // ProviderTruncationFact names a suspected cut: its kind (TruncationTermsCut),

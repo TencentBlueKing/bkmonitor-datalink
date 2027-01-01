@@ -59,6 +59,8 @@ func TestAFailedEventWriteIsReadByItsKindNotItsWords(t *testing.T) {
 	}{
 		{"the client refused, words of a broker", "kafka server: Request was for a topic or partition that does not exist",
 			observability.OutputFailureClientRejected, DependencyNone, ClassContract, true},
+		{"the brokers are too old", "the brokers accept no Produce version that carries headers",
+			observability.OutputFailureBrokerTooOld, DependencyKafka, ClassConfig, true},
 		{"no answer, words of a client refusal", "kafka: invalid configuration (Producing headers requires Kafka at least v0.11)",
 			observability.OutputFailureAckUnknown, DependencyKafka, ClassUnavailable, false},
 		{"the broker answered no", "kafka server: The client is not authorized to access this topic.",

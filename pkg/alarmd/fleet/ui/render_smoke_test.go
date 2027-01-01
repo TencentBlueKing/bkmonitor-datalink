@@ -417,6 +417,12 @@ func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
 		// line says them of this replica by name.
 		{Kind: fleet.DegradationOutputNotReady, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-fghij", Stage: "output",
 			Text: "kafka: dial tcp 192.0.2.1:9092: i/o timeout", AgeSeconds: ptrFloat(300), Attempts: ptrInt(12)},
+		// Two replicas that decide events and cannot write them: each has its
+		// own objects' events, so what each cannot write is said.
+		{Kind: fleet.DegradationOutputUnwritten, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-abcde", Stage: "output",
+			Text: "ack_unknown (bkm.raw_event.v1): alerts of 2 query groups not written", AgeSeconds: ptrFloat(400)},
+		{Kind: fleet.DegradationOutputUnwritten, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-fghij", Stage: "output",
+			Text: "ack_unknown (bkm.raw_event.v1): alerts of 5 query groups not written", AgeSeconds: ptrFloat(340)},
 		// The blocked source, last, as Aggregate appends it after the replica
 		// loop: one fact about the deployment, decided on the newest round.
 		{Kind: fleet.DegradationSourceBlocked, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-abcde", Stage: "catalog",
@@ -901,7 +907,7 @@ func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
 		// The two standings, first. The time is the viewer's clock and is not
 		// asserted; everything after it is.
 		"起没有生效：连续 120 轮激活失败（1 种原因），舰队在执行 bdc6ffcb 的内容，源已到 e7a1b2c3",
-		"3 种副本级运行状态超出设计界，判定因此降级——策略配置刷新失败于 validate_catalog：plan retention 60h13m exceeds catalog retention 24h13m，新配置尚未发布，跑的是上一份好的目录；此期间按策略 ID 点查会被拒，拒的就是这条原因；" +
+		"4 种副本级运行状态超出设计界，判定因此降级——策略配置刷新失败于 validate_catalog：plan retention 60h13m exceeds catalog retention 24h13m，新配置尚未发布，跑的是上一份好的目录；此期间按策略 ID 点查会被拒，拒的就是这条原因；" +
 			"副本 fghij 告警输出未就绪 5 分 0 秒，已试 12 次（这个副本不接检测任务，其余副本在顶；通了自动就绪）",
 		"下一步：按种类处理：源过期看策略源刷新，leader 缺席看租约，告警集合/平台设置过期看对应发布者；输出未就绪看该副本所在节点到告警输出的网络（它自己在重试，最多 30 秒一次，通了就就绪），不用重启它",
 		// The third standing: the numbers are the leader's round, the lag is
@@ -1178,6 +1184,8 @@ func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
 		// The failure's own words stay on the expanded group; the first
 		// screen says which replica, for how long and how many tries.
 		{"GROUPS DEGRADED ::", "OUTPUT_NOT_READY（副本连不上告警输出：进程活着但不就绪，不接检测任务，由其余副本顶着——少一个副本的容量——最近一次失败于 output：kafka: dial tcp 192.0.2.1:9092: i/o timeout），副本 fghij，没有可列的对象"},
+		{"GROUPS DEGRADED ::", "——副本 abcde：ack_unknown (bkm.raw_event.v1): alerts of 2 query groups not written；" +
+			"副本 fghij：ack_unknown (bkm.raw_event.v1): alerts of 5 query groups not written），副本 abcde、fghij，没有可列的对象"},
 	} {
 		if line := lineStarting(text, want.line); !strings.Contains(line, want.says) {
 			t.Errorf("%s does not say %q:\n%s", want.line, want.says, line)
@@ -1527,9 +1535,12 @@ func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
 // lineStarting returns the harness line with this prefix, or "" if the render
 // emitted none -- which is itself a result, and a different one from a line
 // that came out empty.
-func ptrFloat(value float64) *float64    { return &value }
-func ptrInt(value int) *int              { return &value }
-func ptrBool(value bool) *bool           { return &value }
+func ptrFloat(value float64) *float64 { return &value }
+
+func ptrInt(value int) *int { return &value }
+
+func ptrBool(value bool) *bool { return &value }
+
 func ptrTime(value time.Time) *time.Time { return &value }
 
 func lineStarting(text, prefix string) string {

@@ -85,6 +85,9 @@ func (stream *streamedExecution) sliceConsumers() int {
 	if stream.slices.chosen > 0 {
 		return stream.slices.chosen
 	}
+	if stream.request.QueryCooldownProbe && !stream.probeDelivered() {
+		return 1
+	}
 	width := stream.coordinator.sliceReadWidth(judgedRequests(stream.header))
 	return max(1, min(sliceConsumersByCores(procs), width-1))
 }
@@ -197,6 +200,9 @@ type sliceConsumer struct {
 type sliceJob struct {
 	leaf  inputslice.Leaf
 	ahead *sliceReadAhead
+	// attemptStartedAt is the attempt's window as the slice is handed
+	// (execution.QueryExecutionRequest.AttemptStartedAt).
+	attemptStartedAt time.Time
 }
 
 // sliceGo is the dispatch's verdict on a consumer's read.
@@ -290,11 +296,14 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 		return completions
 	}
 	var wait sync.WaitGroup
+	// Taken before any consumer starts: landSlice moves the attempt's window of
+	// run's own, which a slice's job carries (sliceJob.attemptStartedAt).
+	template := run.queryRequest
 	for _, consumer := range consumers {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			consumer.run(withRetainedOwner(consumerCtx, consumer.stream), coordinator, run.queryRequest, events)
+			consumer.run(withRetainedOwner(consumerCtx, consumer.stream), coordinator, template, events)
 		}()
 	}
 	// Every consumer ends before the Slot goes on, on every return: a
@@ -378,7 +387,7 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 				// and the reads ahead.
 				dispatch.handRead(busyConsumers(consumers), false)
 			}
-			consumer.jobs <- sliceJob{leaf: leaf, ahead: ahead}
+			consumer.jobs <- sliceJob{leaf: leaf, ahead: ahead, attemptStartedAt: run.queryRequest.AttemptStartedAt}
 		}
 		// Every slice out landed: the first slice held for them is judged
 		// again; the next waits for what that one's split hands out.
@@ -441,7 +450,7 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 					// consumers end (finishSideBySide).
 					dispatch.spend(slotPhaseInput, dispatch.beganAt)
 				}
-				if verdict == sliceConsume && len(parked) == 0 {
+				if verdict == sliceConsume && len(parked) == 0 && dispatch.slices.rest.Load() == nil {
 					dispatch.readAheadSideBySide(ctx, coordinator, run, inFlight, k)
 				}
 				switch verdict {
@@ -507,7 +516,7 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 				return execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedCompleteFailed,
 					fmt.Errorf("alarmd worker: complete Slot: %w", event.err)), true
 			}
-			dispatch.slices.landSliceRead(&consumer.stream.slice, consumer.leaf)
+			run.landSlice(consumer.stream, consumer.leaf)
 			delete(inFlight, consumer.leaf.ID)
 			consumer.busy = false
 			consumer.consumed++
@@ -605,14 +614,14 @@ func (consumer *sliceConsumer) run(ctx context.Context, coordinator *SlotExecuti
 ) {
 	for job := range consumer.jobs {
 		request := template
-		request.Slice, request.FollowingRead = job.leaf.Slice, true
+		request.Slice, request.FollowingRead, request.AttemptStartedAt = job.leaf.Slice, true, job.attemptStartedAt
 		started := time.Now()
 		completion, err, replayed := execution.QueryExecutionCompletion{}, error(nil), false
 		if job.ahead != nil {
 			completion, err, replayed = consumer.stream.replayAhead(ctx, job.ahead)
 		}
 		if !replayed {
-			completion, err = coordinator.ports.Query.Execute(ctx, request, consumer.stream)
+			completion, err = consumer.stream.askSlice(ctx, request, job.leaf)
 		}
 		select {
 		case events <- sliceEvent{consumer: consumer, read: true, completion: completion, err: err, started: started, ended: time.Now()}:
@@ -628,7 +637,9 @@ func (consumer *sliceConsumer) run(ctx context.Context, coordinator *SlotExecuti
 		if verdict.verdict != sliceConsume {
 			continue
 		}
-		err = consumer.stream.complete(withRetainedOwner(verdict.completionCtx, consumer.stream), completion)
+		if err = consumer.stream.judgeMissedRounds(ctx, completion); err == nil {
+			err = consumer.stream.complete(withRetainedOwner(verdict.completionCtx, consumer.stream), completion)
+		}
 		select {
 		case events <- sliceEvent{consumer: consumer, err: err, done: time.Now()}:
 		case <-ctx.Done():

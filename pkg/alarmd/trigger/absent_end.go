@@ -61,6 +61,25 @@ func BuildAbsentNoDataEndV1(input AbsentNoDataEndV1) (*contract.TriggerEventV1, 
 	if input.Plan == nil || len(input.LevelIDs) == 0 {
 		return nil, errors.New("alarmd trigger: an absent no-data end needs a Plan and its levels")
 	}
+	return buildAbsentEndV1(input, contract.RecoveryEndedByNoData)
+}
+
+// BuildAbsentStaleCloseV1 is the close of an absent series' alert its absence
+// ended (016 B16 section 5): one level, the one the alert is at, of those
+// absence closes (strategy.AbsenceStaleClose), recovered closed and ended by
+// the series' absence (contract.RecoveryEndedBySeriesAbsent) whatever the level
+// is written to end as - the output closes the alert at every level. Its
+// record and window are an absent no-data end's.
+func BuildAbsentStaleCloseV1(input AbsentNoDataEndV1) (*contract.TriggerEventV1, error) {
+	if input.Plan == nil || len(input.LevelIDs) != 1 || input.Plan.AbsenceTracking(input.LevelIDs[0]) != strategy.AbsenceStaleClose {
+		return nil, errors.New("alarmd trigger: an absent stale close needs the one level its absence closes")
+	}
+	return buildAbsentEndV1(input, contract.RecoveryEndedBySeriesAbsent)
+}
+
+// buildAbsentEndV1 is an absent series' RECOVERY of the named levels, ended by
+// endedBy.
+func buildAbsentEndV1(input AbsentNoDataEndV1, endedBy string) (*contract.TriggerEventV1, error) {
 	ref := input.Plan.StrategyRef()
 	strategyID, strategyErr := strconv.ParseInt(ref.StrategyID, 10, 64)
 	businessID, businessErr := strconv.ParseInt(input.BusinessID, 10, 64)
@@ -78,7 +97,11 @@ func BuildAbsentNoDataEndV1(input AbsentNoDataEndV1) (*contract.TriggerEventV1, 
 			continue
 		}
 		triggerPlan, recoveryPlan := level.Trigger(), level.Recovery()
-		if recoveryPlan.MissingData != contract.RecoveryMissingDataEvaluateAsZero {
+		end := recoveryPlan.End
+		switch {
+		case endedBy == contract.RecoveryEndedBySeriesAbsent:
+			end = contract.RecoveryEndClose
+		case recoveryPlan.MissingData != contract.RecoveryMissingDataEvaluateAsZero:
 			return nil, errors.New("alarmd trigger: an absent no-data end for a level not written to end on no data")
 		}
 		start, ok := windowStartV2(input.SourceTime, triggerPlan.WindowSize, triggerPlan.StepSeconds)
@@ -94,7 +117,7 @@ func BuildAbsentNoDataEndV1(input AbsentNoDataEndV1) (*contract.TriggerEventV1, 
 					WindowSize: triggerPlan.WindowSize, RequiredAnomalies: triggerPlan.RequiredAnomalies},
 				Recovery: contract.RecoveryWindowEvidenceV1{Enabled: recoveryPlan.Enabled,
 					RequiredConsecutiveWindows: recoveryPlan.ConsecutiveWindows, OldestWindowStart: start,
-					End: recoveryPlan.End, EndedBy: contract.RecoveryEndedByNoData},
+					End: end, EndedBy: endedBy},
 				// Not FULL: the window holds no point of the series at all.
 				HistoryCompleteness: string(HistoryGapped),
 				WindowEvidence:      contract.WindowEvidenceV1{AnomalyTimestampsDigest: hex.EncodeToString(emptyAnomalyDigest[:])},

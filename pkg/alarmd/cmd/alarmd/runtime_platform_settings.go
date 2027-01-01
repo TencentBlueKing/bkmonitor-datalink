@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
@@ -52,6 +53,19 @@ func buildPlatformSettings(ctx context.Context, cfg config.Config, client redis.
 	}
 	cache.Refresh(ctx)
 	return cache, nil
+}
+
+// alertLanguage is the language alarmd writes its alert texts in, read as
+// each is written (package i18n): the platform settings copy's, which
+// resolves KAC's system setting over the deployment's rendered default over
+// Chinese; without a copy - an isolated Control role, which reads no
+// distribution - the deployment's rendered default over Chinese.
+func alertLanguage(cfg config.Config, settings *platformsettings.Cache) i18n.Provider {
+	if settings != nil {
+		return func() i18n.Language { return settings.Current().DefaultLanguage }
+	}
+	language := platformsettings.Resolve(platformsettings.CodeDefaults(), cfg.PlatformSettingsLayer()).DefaultLanguage
+	return func() i18n.Language { return language }
 }
 
 // legacyQueryRuntimeFacts is what the legacy query compiler compiles by:
@@ -177,6 +191,9 @@ func platformSettingsFactsSource(cache *platformsettings.Cache, now func() time.
 			}
 			if n, isList := entries[field]; isList {
 				row.Entries = &n
+			}
+			if field == platformsettings.FieldDefaultLanguage {
+				row.Value = string(stats.Settings.DefaultLanguage)
 			}
 			facts.Fields = append(facts.Fields, row)
 		}

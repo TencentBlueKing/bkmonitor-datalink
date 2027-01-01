@@ -469,6 +469,44 @@ func TestAnUndecidedRoundSaysWhatTheGuardItRaisesSays(t *testing.T) {
 }
 
 // wantUndecided is the round heard undecided once, for reason.
+// A Level one of whose inputs lacks the series writes every round it cannot
+// judge, under the guard an earlier round raised. For as long as that round is
+// within what the Level looks back on it says that round's reason; from then
+// on its own, however long the input lacks the series - and judges again with
+// the first rounds that hold it.
+func TestAnUndecidedLevelSaysAnEarlierRoundsReasonOnlyWithinItsWindow(t *testing.T) {
+	const raised = firedAt
+	for _, positions := range []uint32{1, 5} {
+		plan := undecidedPlanWindow(t, positions, 1, "memory")
+		required := int64(plan.Levels().At(0).RequiredDetectHistoryPoints())
+		run := newUndecidedRounds(t, plan)
+		run.round(raised, roundUndecided)
+		level := &run.view.Levels[0]
+		level.GapReasonCode, level.GapReasonOriginSlot = execution.ReasonCode(contract.ReasonSaltSwitchover), raised
+		at := int64(raised)
+		for range required + 20 {
+			at += 60
+			want, carried := execution.ReasonCode(contract.ReasonSaltSwitchover), true
+			if source := at - 60; source-raised > required*60 {
+				want, carried = execution.ReasonCode(contract.ReasonMultiDetectInputMissing), false
+			}
+			outcome := run.round(at, roundUndecided)
+			if outcome.Outcome != execution.LevelOutcomeUnknown || outcome.ReasonCode != want || carried && !outcome.ReasonCarried {
+				t.Fatalf("%d positions, %d minutes after: %s for %s, carried %v; want UNKNOWN for %s", positions, (at-raised)/60,
+					outcome.Outcome, outcome.ReasonCode, outcome.ReasonCarried, want)
+			}
+		}
+		// Its window whole again, the next quiet round is judged as ever.
+		for range required {
+			at += 60
+			run.round(at, roundMiss)
+		}
+		if outcome := run.round(at+60, roundMiss); outcome.Outcome != execution.LevelOutcomeRecovery {
+			t.Fatalf("%d positions, both inputs back for a window: %s for %s, want the quiet round judged", positions, outcome.Outcome, outcome.ReasonCode)
+		}
+	}
+}
+
 func wantUndecided(t *testing.T, round string, got []observability.MultiDetectUndecidedReason, reason observability.MultiDetectUndecidedReason) {
 	t.Helper()
 	if len(got) != 1 || got[0] != reason {

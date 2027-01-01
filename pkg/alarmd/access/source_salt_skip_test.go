@@ -119,7 +119,7 @@ func TestASupplementSkipsThePlansItsSlotsSkipsName(t *testing.T) {
 	source, permits, provider := supplementSource(t, frozen, Config{PlanSkips: planSkips{plan: skip}})
 	kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot}
 	consumer := &recordingConsumer{}
-	completion, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+	completion, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 		Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 	}, consumer)
 	if err != nil {
@@ -235,7 +235,7 @@ func TestASlotsSkipsAreCountedOnceAnAttemptAndNotForASupplement(t *testing.T) {
 		skips := &countingSkips{skips: planSkips{frozen.DuePlans[0].Identity: skip}}
 		source, _, _ := supplementSource(t, frozen, Config{PlanSkips: skips})
 		kept := &providerKeptRead{provider: &hostStreamingProvider{hosts: []string{"192.0.2.10"}}, slot: contractRef.Slot}
-		if _, err := source.Execute(WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
+		if _, err := source.Execute(execution.WithKeptRead(context.Background(), kept), execution.QueryExecutionRequest{
 			Contract: contractRef, Operation: execution.OperationSupplement, AttemptNo: 1,
 		}, &recordingConsumer{}); err != nil {
 			t.Fatal(err)

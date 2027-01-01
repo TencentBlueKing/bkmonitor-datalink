@@ -78,12 +78,39 @@ const (
 	DependencyDegraded DependencyStatus = "DEGRADED"
 )
 
+// OutputEvidenceSeconds bounds how long a heartbeat can initiate a move.
+// OutputReturnSeconds is the cooldown before one failed piece may return.
+const OutputEvidenceSeconds = 120
+
+const OutputReturnSeconds = 600
+
+// OutputPath is evidence from actual writes, by wire format. A failed
+// attempt says nothing about ownership: the Worker keeps running until
+// an ordinary fenced assignment changes it.
+type OutputPath struct {
+	// Only the original failed piece may return on elective balance
+	// after the cooldown. A real ACK clears both fields.
+	RetryGroup   string                   `json:"retry_group,omitempty"`
+	FailedAt     int64                    `json:"failed_at,omitempty"`
+	ACKSlot      int64                    `json:"ack_slot,omitempty"`
+	ACK          int64                    `json:"ack,omitempty"`
+	FailedGroups map[string]OutputFailure `json:"failed_groups,omitempty"`
+}
+
+type OutputFailure struct {
+	FirstSlot int64 `json:"first_slot,omitempty"`
+	Since     int64 `json:"since"`
+	Failed    int64 `json:"failed"`
+}
+
 type WorkerRegistration struct {
-	WorkerID            string              `json:"worker_id"`
-	AssignmentReadiness AssignmentReadiness `json:"assignment_readiness"`
-	DependencyStatus    DependencyStatus    `json:"dependency_status"`
-	DeploymentProfile   string              `json:"deployment_profile"`
-	CapabilitiesDigest  string              `json:"capabilities_digest"`
+	// Optional on either side of an upgrade. No evidence means no move.
+	Output              map[string]OutputPath `json:"output,omitempty"`
+	WorkerID            string                `json:"worker_id"`
+	AssignmentReadiness AssignmentReadiness   `json:"assignment_readiness"`
+	DependencyStatus    DependencyStatus      `json:"dependency_status"`
+	DeploymentProfile   string                `json:"deployment_profile"`
+	CapabilitiesDigest  string                `json:"capabilities_digest"`
 	// ExecutionContractDigest describes execution capabilities independently
 	// of resource budgets and role composition. Empty on older registrations.
 	ExecutionContractDigest string    `json:"execution_contract_digest,omitempty"`
@@ -384,8 +411,8 @@ const CapabilityShardAware = "shard-aware.v1"
 // (capabilityGate): the split contract's, the realtime input's.
 type CapabilityGate struct {
 	// Admitted says every ready worker declares the contract, so what it
-	// gates - a split, realtime input - may be published. False for an empty
-	// set: a contract is admitted for a fleet, not for nobody.
+	// gates - a split, realtime input - may be published. False where no
+	// worker is ready, which refuses nothing either (Asked).
 	Admitted bool
 	// Ready is how many workers were asked; Unaware the ids of those that
 	// do not declare the contract, in id order. Unaware is what the page
@@ -393,6 +420,13 @@ type CapabilityGate struct {
 	Ready   int
 	Unaware []string
 }
+
+// Asked says a ready worker was there to ask. With none the gate neither
+// admits nor refuses: what was decided of the workers there were stands
+// until one is ready. Read as a refusal, a deployment whose one worker was
+// killed would take back, for the time nobody runs anything, what the worker
+// that comes next runs - and put it back then, each way a cutover.
+func (gate CapabilityGate) Asked() bool { return gate.Ready > 0 }
 
 // ShardSplitGate is the split contract's answer for one ready set.
 type ShardSplitGate = CapabilityGate

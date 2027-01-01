@@ -95,8 +95,9 @@ func diagnosisProgress(store progressBatchLoader, admit func(uint64) bool) fleet
 				if results[index].Status != execution.ProgressFound || results[index].Progress == nil {
 					continue
 				}
-				found[group] = fleet.ProgressFacts{LastFullSlot: int64(results[index].Progress.LastFullSlot),
-					NextSlot: int64(results[index].Progress.NextSlot)}
+				progress := results[index].Progress
+				found[group] = fleet.ProgressFacts{LastFullSlot: int64(progress.LastFullSlot), NextSlot: int64(progress.NextSlot),
+					Missed: progress.Missed, LastReask: progress.LastReask}
 			}
 			if batchFailed == read {
 				return nil, nil, errors.New(fleet.ProgressUnreadable)

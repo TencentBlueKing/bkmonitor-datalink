@@ -35,6 +35,7 @@ func (builder *indexBuilder) addFieldsDecodingEveryRecord(fields []string) {
 			continue
 		}
 		facts, refusedNodes := hostFactsOf(wire)
+		facts.read = recordRead{text: recordTextOf(payload), refusedNodes: int32(refusedNodes)}
 		if facts.HostID != "" {
 			if existing, found := builder.seen[facts.HostID]; found {
 				builder.index.byIdentity[identity] = existing

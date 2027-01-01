@@ -335,6 +335,13 @@ const (
 	ReasonInputSliceValueConcentrated = "INPUT_SLICE_VALUE_CONCENTRATED"
 	ReasonInputSliceLeavesExhausted   = "INPUT_SLICE_LEAVES_EXHAUSTED"
 	ReasonInputSliceQueryTooLong      = "INPUT_SLICE_QUERY_TOO_LONG"
+	// ReasonUnaggregatedIdentityNotUnique names a Slot whose raw read met two
+	// raw series of one identity (execution.UnaggregatedIdentity): a
+	// REAL_TIME item, or one of no agg_method, grouped by an agg_dimension
+	// that does not name its series - a pod of 26 series. The strategy's
+	// shape: refused every round until its agg_dimension changes, the
+	// identity and the counts in the failure's detail (016 B12 section 8).
+	ReasonUnaggregatedIdentityNotUnique = "UNAGGREGATED_IDENTITY_NOT_UNIQUE"
 	// ReasonReadAheadContextEnded names a Slot that took on a slice read
 	// ahead whose read then ended with its context ended: its series were
 	// the Slot's already, and what came after them may be missing, so the
@@ -707,6 +714,12 @@ type EvaluationPlanV2 struct {
 	// configs the platform's own comparison could not read, whose events
 	// then carry none.
 	StrategyFacts *StrategyFactsV2 `json:"strategy_facts,omitempty"`
+	// WholeAnswersOnly says the strategy is judged only on what its storage
+	// answers whole: one the platform has on its list of sums to check twice,
+	// whose value read off a part of the answer is taken for a missing point.
+	// Any other Plan is judged on the part. Omitted when false, so every
+	// other Plan keeps its bytes and its revision.
+	WholeAnswersOnly bool `json:"whole_answers_only,omitempty"`
 }
 
 // PublishesCompatibleProtocol reports whether this Plan's events go out as the
@@ -1064,6 +1077,13 @@ type RecoveryWindowEvidenceV1 struct {
 // own value is a count of zero that is no observation.
 const RecoveryEndedByNoData = "no_data"
 
+// RecoveryEndedBySeriesAbsent: the series has not reported through the
+// platform's tolerance and its alert is closed, every level at once, whatever
+// its levels are written to end as (016 B16; the platform's
+// checker/close.py:267-326, "告警已失效"). Only on an absent series' event,
+// and always closed.
+const RecoveryEndedBySeriesAbsent = "series_absent"
+
 // RecoveryEndClose: the Level's alert ends closed, not resolved.
 const RecoveryEndClose = "close"
 
@@ -1148,7 +1168,11 @@ type StrategySnapshotRef struct {
 }
 
 type TriggerEventV1 struct {
-	LegacyOutput *LegacyEventContext `json:"-"`
+	// UnsplitRealtime says the sending Plan has no sibling piece
+	// that could close this fingerprint behind the sender's back.
+	// Local to ACK processing, never part of the envelope or its ID.
+	UnsplitRealtime bool                `json:"-"`
+	LegacyOutput    *LegacyEventContext `json:"-"`
 	// Subject is the object this event is about, projected where the Plan was
 	// still in hand. The projection needs the strategy's aggregation dimensions
 	// and its frozen facts, and a Kafka sink has neither, so it cannot be left

@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package observability
 
 import (
@@ -273,7 +282,7 @@ var QueryContractReasons = []ReasonCode{
 	"REQUIREMENT_QUERY_AMBIGUOUS", "REQUIREMENT_QUERY_MISSING", "SERIES_BEFORE_BEGIN", "SERIES_BATCH_INVALID",
 	"SERIES_BATCH_NOT_SINGLE_SERIES", "SERIES_BINDING_OUTSIDE_REQUIREMENTS", "SERIES_BINDING_DUPLICATE", "SERIES_BINDING_MISMATCH",
 	"SERIES_RECORD_OUTSIDE_WINDOW", "STREAMED_NAMED_INPUT_DUPLICATE", "STREAMED_NAMED_INPUT_FOLD_INVALID", "EVALUATION_FAILED",
-	"EVALUATION_RESULT_INVALID",
+	"EVALUATION_RESULT_INVALID", "UNAGGREGATED_IDENTITY_NOT_UNIQUE",
 }
 
 var queryContractReasonSet = makeReasonSet(QueryContractReasons)
@@ -406,6 +415,9 @@ type PhysicalQueryAnswer struct {
 	// frame reader, a frame parsed, for the Slot to take it, and the Slot for
 	// the next frame. Zero for any other answer.
 	FrameWaitConsumer, FrameWaitReader time.Duration
+	// Refusal is what a rejected query was refused for
+	// (execution.QueryRefusals), "" for any other outcome.
+	Refusal string
 }
 
 // How a physical query ended, closed. A timeout is split by whose deadline

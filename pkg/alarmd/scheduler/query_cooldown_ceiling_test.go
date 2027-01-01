@@ -83,6 +83,53 @@ func (pool *ceilingPool) lastRule() string {
 
 var slowRuns = []int64{28_100, 29_900, 28_600, 29_100, 28_400, 29_500, 28_900, 29_300}
 
+// The answers in parts of one process are what the next one holds those of the
+// same query to, as they are of a query read whole.
+func TestTheCeilingOfAQueryInPartsIsKeptForTheNextProcess(t *testing.T) {
+	inParts := func(elapsed int64, reason string) execution.SlotExecutionResult {
+		result := timed(elapsed, reason)
+		result.PrimaryQueryClock.Parts = 11
+		return result
+	}
+	store := newMemoryCooldownStore()
+	pool := newCeilingPool(t, store, 1)
+	for _, run := range slowRuns {
+		pool.round(inParts(run, ""))
+	}
+	for range unavailableThreshold {
+		pool.round(inParts(30_000, contract.ReasonQueryUnavailable))
+	}
+	next := newCeilingPool(t, store, 2)
+	next.now = pool.now
+	if next.round(inParts(29_900, "")); !next.in() {
+		t.Errorf("an answer in parts just under where the query was cut in parts let it out by %q", next.lastRule())
+	}
+}
+
+// What a query read whole took is not what one read in parts is held to: the
+// first answer in parts lets the Query Group out, however near it is to where
+// the whole query was cut, here and with the pool kept by another process. Read
+// whole it is held there (TestAnswersInARowNearTheCeilingLetTheQueryGroupOut).
+func TestAnAnswerInPartsIsNotHeldToTheWholeQuerysCeiling(t *testing.T) {
+	inParts := timed(29_900, "")
+	inParts.PrimaryQueryClock.Parts = 11
+	store := newMemoryCooldownStore()
+	pool := newCeilingPool(t, store, 1)
+	pool.enter(slowRuns, 30_000, contract.ReasonQueryUnavailable)
+	at := pool.now
+	next := newCeilingPool(t, store, 2)
+	next.now = at
+	for name, pool := range map[string]*ceilingPool{"the same process": pool, "the next": next} {
+		if !pool.in() || pool.runner.cooldownMemory.ceiling != 30_000 {
+			t.Fatalf("%s: in %t with a ceiling of %d, want it in the pool at 30 s", name, pool.in(), pool.runner.cooldownMemory.ceiling)
+		}
+		pool.round(inParts)
+		if pool.in() || pool.lastRule() != observability.QueryCooldownRuleNoCeiling {
+			t.Errorf("%s: in %t, rule %q, want it out with no ceiling to hold it to", name, pool.in(), pool.lastRule())
+		}
+	}
+}
+
 // No Query Group is held for good: one whose answers keep coming back near
 // the cut leaves after as many of them in a row as its run times keep - a
 // backend answering that often answers its normal rounds - and a probe the
@@ -148,6 +195,7 @@ func TestOnlyASlowerThanEveryAnswerBackendFailureIsACut(t *testing.T) {
 		reason  string
 	}{
 		{"an unavailable answer quicker than the answers", 1_000, contract.ReasonQueryUnavailable},
+		{"one as slow as a limit, quicker than the slowest answer", 20_000, contract.ReasonQueryUnavailable},
 		{"alarmd's own deadline", 30_000, contract.ReasonQueryTimeout},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -161,6 +209,86 @@ func TestOnlyASlowerThanEveryAnswerBackendFailureIsACut(t *testing.T) {
 				t.Fatalf("an answer with no ceiling: in %t, rule %q; want it out", pool.in(), pool.lastRule())
 			}
 		})
+	}
+}
+
+// What fails a quick query is an outage, however long the failure took: a
+// gateway that is away answers its error in about the time the query takes,
+// a storage that hangs after half a minute. A query of some seconds is not cut
+// by a connection that gives up either. The first answer after the outage
+// takes the Query Group out, and no round after it waits for a cooldown. A
+// query that runs close to the backend's limit is still held near it.
+func TestOnlyAQueryNearTheLimitIsHeldNearIt(t *testing.T) {
+	quickRuns := []int64{41, 44, 48, 43, 50, 46, 42, 47}
+	secondsRuns := []int64{8_100, 8_400, 8_800, 8_300, 8_500, 8_600, 8_200, 8_700}
+	longRuns := []int64{14_100, 14_400, 14_800, 14_300, 14_500, 14_600, 14_200, 14_700}
+	for _, test := range []struct {
+		name   string
+		runs   []int64
+		fail   int64
+		reason string
+		answer int64
+		held   bool
+	}{
+		{"an error a little slower than the answers", quickRuns, 52, contract.ReasonQueryUnavailable, 45, false},
+		{"a refusal a little slower than the answers", quickRuns, 52, contract.ReasonQueryRejected, 45, false},
+		{"a handshake that gives up", secondsRuns, 10_001, contract.ReasonQueryUnavailable, 8_500, false},
+		{"an error sooner than any limit", longRuns, 14_999, contract.ReasonQueryUnavailable, 14_500, false},
+		{"a query that never answered", nil, 30_000, contract.ReasonQueryUnavailable, 29_900, false},
+		{"the shortest limit there may be", longRuns, 15_000, contract.ReasonQueryUnavailable, 14_500, true},
+		{"a query of half the limit", []int64{15_000, 14_000, 9_000, 10_000, 9_500, 9_200, 9_100, 9_300}, 30_000, contract.ReasonQueryUnavailable, 29_000, true},
+		{"the backend's limit", slowRuns, 30_000, contract.ReasonQueryUnavailable, 29_900, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pool := newCeilingPool(t, newMemoryCooldownStore(), 1)
+			pool.enter(test.runs, test.fail, test.reason)
+			pool.round(timed(test.answer, ""))
+			if pool.in() != test.held {
+				t.Fatalf("after the first answer: in the pool %t under rule %q, want %t", pool.in(), pool.lastRule(), test.held)
+			}
+		})
+	}
+}
+
+// A record an earlier version kept may carry an outage as its ceiling. The
+// next process does not hold the Query Group to it.
+func TestAnOutageKeptAsACeilingIsNotRestored(t *testing.T) {
+	for _, ceiling := range []int64{52, 5_001, 30_000} {
+		store := newMemoryCooldownStore()
+		before := newCeilingPool(t, store, 1)
+		before.enter([]int64{41, 44, 48, 43, 50, 46, 42, 47}, ceiling, contract.ReasonQueryUnavailable)
+		memory := &before.runner.cooldownMemory
+		memory.ceiling, memory.exitedAt, memory.exitReason = ceiling, before.now.Add(-time.Hour), QueryCooldownRecovered
+		before.runner.queryCooldown.cuts = 3
+		before.runner.saveQueryCooldown(context.Background())
+		after := newCeilingPool(t, store, 2)
+		after.now = before.now
+		if !after.in() || !after.runner.reenteredAfterAnAnswer() {
+			t.Fatalf("ceiling %d: the next process did not take over the re-entered Query Group: %+v", ceiling, after.runner.queryCooldown)
+		}
+		after.round(timed(45, ""))
+		if after.in() || after.lastRule() != observability.QueryCooldownRuleNoCeiling {
+			t.Fatalf("the first answer against a ceiling of %d ms from a record: in %t, rule %q; want it out", ceiling, after.in(), after.lastRule())
+		}
+	}
+}
+
+// Failures push no answer out of what the query is judged against: however
+// many of them came first, the backend's limit is still told by the answers
+// before them, and so it is by the next process.
+func TestFailuresLeaveTheAnswersALimitIsToldBy(t *testing.T) {
+	store := newMemoryCooldownStore()
+	pool := newCeilingPool(t, store, 1)
+	pool.enter(slowRuns, 1_000, contract.ReasonQueryUnavailable)
+	for i := 0; i < 2*queryCooldownRunTimesKept; i++ {
+		pool.round(timed(1_000, contract.ReasonQueryUnavailable))
+	}
+	next := newCeilingPool(t, store, 2)
+	next.now = pool.now
+	next.round(timed(30_000, contract.ReasonQueryUnavailable))
+	next.round(timed(29_900, ""))
+	if !next.in() || next.lastRule() != observability.QueryCooldownRuleNearCeiling {
+		t.Fatalf("an answer near the limit after a long outage and a restart: in %t, rule %q; want it held", next.in(), next.lastRule())
 	}
 }
 

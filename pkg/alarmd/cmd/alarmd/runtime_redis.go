@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/go-redis/redis/v8"
 
@@ -85,4 +87,14 @@ func redisPoolCounts(client string, size int, redisClient redis.UniversalClient)
 	counts.Misses = stats.Misses
 	counts.Timeouts = stats.Timeouts
 	return counts
+}
+
+// closeClients closes each of clients as a step of its own: joined first, the
+// one closed already would take the failures of the others with it.
+func closeClients(step string, clients []redis.UniversalClient) error {
+	var errs []error
+	for index, client := range clients {
+		errs = append(errs, closeStep(fmt.Sprintf("%s %d", step, index), client.Close()))
+	}
+	return errors.Join(errs...)
 }

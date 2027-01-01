@@ -109,6 +109,38 @@ func TestTheLeadersSaltInputDatesATablesSoftConditionsFailing(t *testing.T) {
 	if since := round(13, 4, false); !since.Equal(at.Add(13 * time.Minute)) {
 		t.Fatalf("a worker not declaring salt-pieces.v1: soft failing since %v, want the round's %v", since, at.Add(13*time.Minute))
 	}
+	// No worker ready: none fails a condition, however long, and what failed before is dated anew once one is.
+	for minutes := 14; minutes <= 60; minutes += 23 {
+		input := salt.input(context.Background(), nil, channels, at.Add(time.Duration(minutes)*time.Minute))
+		if since := input.Tables["tenant-a|system.cpu"].SoftFailingSince; !input.Known || !since.IsZero() {
+			t.Fatalf("no worker ready at minute %d: known %t, soft failing since %v, want the switchovers read and none failing", minutes, input.Known, since)
+		}
+	}
+	if since := round(61, 5, false); !since.Equal(at.Add(61 * time.Minute)) {
+		t.Fatalf("the worker back, not declaring it: soft failing since %v, want the round's %v", since, at.Add(61*time.Minute))
+	}
+}
+
+// A registry not read is no worker ready to the salt input, not switchovers unknown: a table's salt being turned off
+// sends its groups back by series hash on the Leader's next round all the same.
+func TestTheLeadersSaltInputReadsTheSwitchoversWithTheRegistryUnread(t *testing.T) {
+	channel := controlplane.RealtimeChannelKey{Tenant: "tenant-a", ResultTable: "system.cpu"}
+	channels := map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel{channel: {Key: channel,
+		Topic: "inner_system_cpu", KafkaCluster: "kafka-inner"}}
+	off := saltswitch.Window{Kind: controlplane.SaltWindowDisable, From: 1_799_999_000, To: 0}
+	salt := &saltInputs{windows: func(context.Context) map[string][]saltswitch.Window {
+		return map[string][]saltswitch.Window{"tenant-a|system.cpu": {off}}
+	}, acks: func(context.Context) bool { return true }}
+	at := time.Unix(1_800_000_000, 0)
+	unread := func(context.Context) ([]ownership.WorkerRegistration, bool) { return nil, false }
+	input := salt.ofReady(unread, func() time.Time { return at })(context.Background(), channels)
+	table := input.Tables["tenant-a|system.cpu"]
+	if !input.Known || !input.Acks || len(table.Windows) != 1 || table.Windows[0].Kind != off.Kind || table.Windows[0].To != 0 {
+		t.Fatalf("the registry unread: %+v, want the switchover being made and the acknowledgements read", input)
+	}
+	if !table.SoftFailingSince.IsZero() {
+		t.Fatalf("the registry unread: soft failing since %v, want none: no worker was asked", table.SoftFailingSince)
+	}
 }
 
 // A row read without a salt marks the table unsalted, a hard condition, until a round reads rows that all carry one;

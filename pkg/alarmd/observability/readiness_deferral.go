@@ -37,6 +37,11 @@ const (
 	// ReadinessBasisRealtimeCrosscheck is a realtime Slot whose period the
 	// crosscheck of its channel asked to be asked again, once (016 B4).
 	ReadinessBasisRealtimeCrosscheck = "realtime_crosscheck"
+	// ReadinessBasisRealtimeVMRead is a realtime Slot whose period its
+	// stream fell short of, waiting to be read from the aggregate path: at
+	// its start and 100 s, and again at its start and 150 s while the
+	// aggregate path holds fewer series than the group's baseline (016 B13).
+	ReadinessBasisRealtimeVMRead = "realtime_vm_read"
 	// ReadinessBasisOther keeps the word closed against one minted elsewhere.
 	ReadinessBasisOther = "other"
 )
@@ -86,7 +91,7 @@ func normalizeReadinessDeferral(observation Observation) *ReadinessDeferralFacts
 	normalized.PhysicalQuery = boundedDeferralName(normalized.PhysicalQuery)
 	switch normalized.Basis {
 	case ReadinessBasisSettleWait, ReadinessBasisReadHold, ReadinessBasisWatermark, ReadinessBasisRealtimeNotHeld,
-		ReadinessBasisRealtimeCrosscheck:
+		ReadinessBasisRealtimeCrosscheck, ReadinessBasisRealtimeVMRead:
 	default:
 		normalized.Basis = ReadinessBasisOther
 	}

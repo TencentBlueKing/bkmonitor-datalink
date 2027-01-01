@@ -104,7 +104,11 @@ func (s segment) prefixPatterns() []execution.InputSliceCondition {
 
 // alternatives writes literals as one alternative of the pattern: a bracket
 // class when each is one character, runs of three or more consecutive digits
-// or letters as a range, and a group of the escaped literals otherwise.
+// or letters as a range, and a group of the escaped literals otherwise. A
+// hyphen is the least character a literal holds, so it is the class's first
+// and a literal there, written bare: escaped, a syntax check in front of the
+// store that reads the query's text without taking the string's own escapes
+// off reads it as a range down from a backslash, and refuses the slice.
 func alternatives(literals []string) string {
 	single := true
 	for _, each := range literals {
@@ -135,11 +139,6 @@ func alternatives(literals []string) string {
 			builder.WriteByte(characters[end])
 		} else {
 			for _, character := range characters[index : end+1] {
-				if character == '-' {
-					// A hyphen in a bracket class is a range unless escaped.
-					builder.WriteString(`\-`)
-					continue
-				}
 				builder.WriteByte(character)
 			}
 		}

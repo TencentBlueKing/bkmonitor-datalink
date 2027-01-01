@@ -125,6 +125,8 @@ type earlyJudgeRig struct {
 	revision    string
 	state       execution.StateStore
 	delivery    worker.EarlyDelivery
+	// targets, when set, resolves the Plans' targets.
+	targets worker.TargetResolver
 	// frozenReads counts the reads of the period's Slot (FrozenPlans);
 	// revise, when set, is how the Slot's contract is frozen now, and
 	// resolving runs as one is read. delivered is the contract each point
@@ -174,7 +176,7 @@ func newEarlyJudgeRig(t *testing.T, configure func(*earlyJudgeRig)) *earlyJudgeR
 	ports := r.ports
 	coordinator, err := worker.NewSlotExecutionCoordinator(worker.Ports{OpenAlerts: ports, Finalization: ports, Activation: ports,
 		Query: ports, Sequencer: ports, Evaluator: r.slot, Admission: ports, GapGuard: ports, NoData: worker.SharedNoDataStore,
-		Hosts: worker.SharedHostBusiness, Events: ports, State: r.state, Progress: ports,
+		Hosts: worker.SharedHostBusiness, Events: ports, State: r.state, Progress: ports, Targets: r.targets,
 		Observer: observability.ObserverFunc(func(context.Context, observability.Observation) {})},
 		worker.ProvisionalBudget{MaxSeries: 100, MaxRetainedBytes: 1 << 20, MaxStateMutations: 100, MaxEvents: 100, MaxGapMutations: 10})
 	if err != nil {
@@ -216,6 +218,12 @@ func newEarlyJudgeRig(t *testing.T, configure func(*earlyJudgeRig)) *earlyJudgeR
 	}
 	r.coordinator = coordinator
 	return r
+}
+
+// judgeOne is how judge answers request asked alone.
+func judgeOne(judge *worker.EarlyJudge, request realtimeperiod.EarlyRequest) (realtimeperiod.EarlyVerdict, error) {
+	answers := judge.JudgeEarly(context.Background(), []realtimeperiod.EarlyRequest{request})
+	return answers[0].Verdict, answers[0].Err
 }
 
 // request is the writer's request for the fixture's record, judged under
@@ -281,7 +289,7 @@ func TestAnEarlyJudgementIsAskedTheRequestItsPeriodsSlotEvaluatesTheSeriesBy(t *
 		r.ports.hostOverlays = map[execution.PlanIdentity]map[string]json.RawMessage{
 			planIdentity(): {"bk_target_ip": json.RawMessage(`"198.51.100.8"`), "bk_target_cloud_id": json.RawMessage(`"0"`)}}
 	})
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request()); err != nil {
+	if _, err := judgeOne(r.judge, r.request()); err != nil {
 		t.Fatalf("judged early: %v", err)
 	}
 	result, err := r.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
@@ -356,7 +364,7 @@ func TestAnEarlyJudgementSaysWhyItWritesNothing(t *testing.T) {
 			if tc.plan != (execution.PlanIdentity{}) {
 				request.Point.Plan = tc.plan
 			}
-			verdict, err := r.judge.JudgeEarly(context.Background(), request)
+			verdict, err := judgeOne(r.judge, request)
 			if err != nil || verdict.Event != nil || verdict.NotWritten != tc.want || (len(r.early.requests) == 1) != tc.judged {
 				t.Fatalf("verdict %+v, error %v, judged %d: want %q written nothing, judged %v", verdict, err,
 					len(r.early.requests), tc.want, tc.judged)
@@ -375,7 +383,7 @@ func TestAnEarlyJudgementOfAnAbnormalRecordIsItsEvent(t *testing.T) {
 	}
 	event := contract.TriggerEventV1{EventID: "early-event", EventKind: contract.TriggerEventAbnormal}
 	r := newEarlyJudgeRig(t, func(r *earlyJudgeRig) { r.early.judged = abnormal(event) })
-	verdict, err := r.judge.JudgeEarly(context.Background(), r.request())
+	verdict, err := judgeOne(r.judge, r.request())
 	if err != nil || verdict.Event == nil || verdict.Event.EventID != "early-event" || verdict.NotWritten != "" {
 		t.Fatalf("verdict %+v, error %v: want the ABNORMAL event", verdict, err)
 	}
@@ -388,7 +396,7 @@ func TestAnEarlyJudgementOfAnAbnormalRecordIsItsEvent(t *testing.T) {
 		"a query not whole": func(r *earlyJudgeRig) { r.ports.degraded = true },
 	} {
 		r := newEarlyJudgeRig(t, set)
-		if verdict, err := r.judge.JudgeEarly(context.Background(), r.request()); err == nil {
+		if verdict, err := judgeOne(r.judge, r.request()); err == nil {
 			t.Fatalf("%s: verdict %+v, want an error", name, verdict)
 		}
 	}
@@ -429,7 +437,7 @@ func TestAnEarlyJudgementIsOverThePeriodsItsStateDoesNotHold(t *testing.T) {
 			SlotDigest: "previous-slot"}
 		r.state = historyState{recordingPorts: r.ports, committed: []int64{earlyPeriod - 120}}
 	})
-	if _, err := r.judge.JudgeEarly(context.Background(), r.request(earlyPeriod-120, earlyPeriod-60)); err != nil {
+	if _, err := judgeOne(r.judge, r.request(earlyPeriod-120, earlyPeriod-60)); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.early.open) != 1 || !slices.Equal(r.early.open[0], []int64{earlyPeriod - 60}) {

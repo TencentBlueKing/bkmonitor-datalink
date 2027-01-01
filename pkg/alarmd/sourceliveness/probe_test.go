@@ -19,7 +19,8 @@ import (
 // The answers design §8 read from the provider, and the failures around
 // them: only data is alive. An empty answer with a status (a table, field or
 // space the provider does not know) is unknown, and so in this version is an
-// empty one without a status; a partial answer is unknown even beside data.
+// empty one without a status. Data in a partial answer is data; a partial
+// answer without any is unknown.
 func TestOnlyDataIsAlive(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -33,9 +34,12 @@ func TestOnlyDataIsAlive(t *testing.T) {
 			sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonStatus}},
 		{"empty without a status", sourceliveness.Answer{},
 			sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonEmptyWithoutStatus}},
-		{"partial with data", sourceliveness.Answer{Partial: true, Points: 2},
+		{"partial with data", sourceliveness.Answer{Partial: true, Points: 2}, sourceliveness.Verdict{Result: sourceliveness.ResultAlive}},
+		{"partial by its status, with data", sourceliveness.Answer{Status: "QUERY_TS_PARTIAL", Points: 2},
+			sourceliveness.Verdict{Result: sourceliveness.ResultAlive}},
+		{"partial without data", sourceliveness.Answer{Partial: true},
 			sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonPartial}},
-		{"partial by its status", sourceliveness.Answer{Status: "QUERY_TS_PARTIAL", Points: 2},
+		{"partial by its status, without data", sourceliveness.Answer{Status: "QUERY_TS_PARTIAL"},
 			sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonPartial}},
 		{"timeout", sourceliveness.Answer{Timeout: true, Err: errors.New("deadline")},
 			sourceliveness.Verdict{Result: sourceliveness.ResultUnknown, Reason: sourceliveness.ReasonTimeout}},
@@ -62,10 +66,10 @@ func TestThereIsNoSilentInTheFirstVersion(t *testing.T) {
 }
 
 // The reasons are closed and the same everywhere they are read: five for an
-// unknown source, six for an unsupported one.
+// unknown source, seven for an unsupported one.
 func TestTheReasonSetsAreClosed(t *testing.T) {
 	unknown := []sourceliveness.Reason{"status", "partial", "timeout", "error", "empty_without_status"}
-	unsupported := []sourceliveness.Reason{"promql", "bkdata", "apm", "multi_table", "data_label", "event_sparse"}
+	unsupported := []sourceliveness.Reason{"promql", "bkdata", "apm", "multi_table", "data_label", "event_sparse", "realtime"}
 	for _, test := range []struct {
 		got, want []sourceliveness.Reason
 	}{{sourceliveness.UnknownReasons, unknown}, {sourceliveness.UnsupportedReasons, unsupported}} {

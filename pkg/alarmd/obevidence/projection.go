@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package obevidence
 
 import (
@@ -37,6 +46,7 @@ func fields(names string, children map[string]*policy) *policy {
 	}
 	return p
 }
+
 func dictionary(value *policy) *policy { return &policy{values: value} }
 
 // guardedDictionary is a dictionary keyed by data, not by a schema; see
@@ -51,11 +61,13 @@ func namedValues(p *policy) *policy { p.namedValue = true; return p }
 func scalarOr(p *policy) *policy { p.scalar = true; return p }
 
 var conditionPolicy = namedValues(fields("condition key method value field operator values keys group", nil))
+
 var memberPolicy = fields("model_id model_inst_id bk_host_id bk_biz_id bk_obj_id bk_inst_id bcs_cluster_id namespace workload_kind workload_name node id ip bk_cloud_id", map[string]*policy{
 	// A Kubernetes static target names what it matches here, as the writer
 	// spells it; without it the target reads as a model and nothing else.
 	"match": fields("bcs_cluster_id namespace node workload_kind workload_name", nil),
 })
+
 var targetPolicy = fields("schema_version model_id target_rule failure_policy static_keys exclude_keys exclude_hosts type selection_type target_type model_inst_ids bk_tenant_id static_hosts", map[string]*policy{
 	"identity":       fields("dimensions model_dimension model_value host_identity address", nil),
 	"static_members": memberPolicy, "static_targets": memberPolicy, "dynamic_topologies": memberPolicy,
@@ -71,11 +83,14 @@ var targetPolicy = fields("schema_version model_id target_rule failure_policy st
 	// left the list empty.
 	"dynamic_groups": scalarOr(fields("dynamic_group_id", nil)),
 })
+
 var uptimePolicy = fields("is_enabled type timezone start end begin end_time begin_time week weekdays days months exclude_days include_days calendars active_calendars", map[string]*policy{
 	"time_ranges": fields("start end begin end_time begin_time", nil),
 	"date_ranges": fields("start end", nil),
 })
+
 var noDataPolicy = fields("is_enabled continuous level agg_dimension tracking_horizon_seconds max_groups no_data_max_groups", nil)
+
 var algorithmConfigPolicy = func() *policy {
 	p := fields("method threshold operator threshold_decimal value value_field data_unit threshold_unit_prefix ceil floor ceil_interval floor_interval ratio days count window window_size required_anomalies required_normals check_window trigger_count recovery_count threshold_count sensitivity period upper lower abs is_ratio multiplier comparison unit unit_prefix invalid_policy version floor_ratio ceil_ratio shock shock_unit fetch_type", nil)
 	p.fields["precision"] = fields("decimal_places rounding", nil)
@@ -84,7 +99,9 @@ var algorithmConfigPolicy = func() *policy {
 	p.fields["config"] = p
 	return p
 }()
+
 var algorithmPolicy = fields("type version level unit_prefix input_ref", map[string]*policy{"config": algorithmConfigPolicy})
+
 var triggerPolicy = fields("type version count check_window window_size required_anomalies required_normals", map[string]*policy{"uptime": uptimePolicy, "config": algorithmConfigPolicy})
 
 // recoveryPolicy is a detect's recovery_config: the trigger's keys, which the
@@ -92,7 +109,9 @@ var triggerPolicy = fields("type version count check_window window_size required
 // reads beside check_window, and disable_recovery, the owner's switch that
 // turns the level's recovery off.
 var recoveryPolicy = fields("type version count check_window window_size required_anomalies required_normals status_setter disable_recovery", map[string]*policy{"uptime": uptimePolicy, "config": algorithmConfigPolicy})
+
 var functionPolicy = fields("id method window dimensions without position field", map[string]*policy{"params": namedValues(fields("id value", nil))})
+
 var sourceQueryPolicy = fields("alert_name index_set_id promql custom_event_name data_source_label data_type_label metric_id metric_field alias values agg_dimension agg_method agg_interval result_table_id time_field query_string data_label unit time_delay offset expression_mode", map[string]*policy{
 	"agg_condition": conditionPolicy, "functions": functionPolicy,
 	// A PromQL query's label filter (field -> value or values), read by the
@@ -106,8 +125,9 @@ var sourceQueryPolicy = fields("alert_name index_set_id promql custom_event_name
 // targetValuePolicy is one value of a legacy target condition: a bare value,
 // or the object naming a host, instance, node or group the compiler reads.
 var targetValuePolicy = scalarOr(fields("bk_cloud_id bk_host_id bk_inst_id bk_obj_id bk_target_cloud_id bk_target_ip bk_target_service_instance_id dynamic_group_id ip service_instance_id cw_object_model_id cw_object_model_inst_id", nil))
-var sourcePolicy = fields("id bk_biz_id bk_tenant_id space_uid is_global_strategy name is_enabled update_time strategy_revision priority priority_group_key labels scenario source type", map[string]*policy{
-	"items": fields("id name query_md5 expression expression_unit time_delay detect_interval unit", map[string]*policy{
+
+var sourcePolicy = fields("id bk_biz_id bk_tenant_id space_uid is_global_strategy name is_enabled update_time strategy_revision priority priority_group_key labels scenario source type double_check_sum", map[string]*policy{
+	"items": fields("id name query_md5 expression expression_unit time_delay detect_interval unit access_lookback_periods", map[string]*policy{
 		"query_configs": sourceQueryPolicy, "algorithms": algorithmPolicy, "functions": functionPolicy,
 		"target":      namedValues(fields("condition key field method type model_id target_type", map[string]*policy{"value": targetValuePolicy, "conditions": conditionPolicy, "hosts": memberPolicy, "nodes": memberPolicy})),
 		"target_plan": targetPolicy, "no_data_config": noDataPolicy,
@@ -130,6 +150,7 @@ var sourcePolicy = fields("id bk_biz_id bk_tenant_id space_uid is_global_strateg
 		}),
 	})}),
 })
+
 var groupPolicy = fields("model_id model_inst_ids", map[string]*policy{"member_list": memberPolicy})
 
 // effectiveSnapshotPolicy is the writer's effective-time snapshot as the
@@ -145,15 +166,20 @@ var effectiveSnapshotPolicy = fields("schema_version status reason business_time
 })
 
 var scalarPolicy = fields("Kind StringValue NumberValue BoolValue", nil)
+
 var frozenFunctionPolicy = fields("Method Field Without Dimensions Position Window Subquery Step", map[string]*policy{"Arguments": scalarPolicy})
+
 var frozenConditionsPolicy = fields("Connectors", map[string]*policy{"Fields": namedValues(fields("Field Operator Wildcard Prefix Suffix", map[string]*policy{"Values": scalarPolicy}))})
+
 var frozenClausePolicy = fields("DataSource Driver TableID FieldName TimeField IsRegexp ReferenceName Dimensions Offset OffsetForward KeepColumns QueryString", map[string]*policy{
 	"Conditions": frozenConditionsPolicy, "Functions": frozenFunctionPolicy, "TimeAggregation": frozenFunctionPolicy,
 })
+
 var frozenQueryPolicy = fields("QueryDelaySeconds SourceSemantics QueryRevision Provider ProviderRouteRef TenantID BusinessID SpaceScope GlobalBusiness MetricMerge StepMillis AlignmentMillis DownSampleRange Timezone NotTimeAlign QueryStepMillis", map[string]*policy{
 	"QueryList": frozenClausePolicy, "PromQL": fields("Expression Match", nil),
 	"TSDBMap": dictionary(fields("table_id storage_id storage_type db measurement need_add_time source_type", map[string]*policy{"time_field": fields("name type unit", nil)})),
 })
+
 var publishedPolicy = fields("object_contract_version query_group_identity query_group_schedule_revision membership_digest", map[string]*policy{
 	"query_plan": frozenQueryPolicy,
 	"plans": fields("state_generation plan_schedule_revision plan_id terminal_reason_code", map[string]*policy{
@@ -215,6 +241,7 @@ func omit(out *[]Omission, path, reason string) {
 		*out = append(*out, Omission{Path: "$", Reason: "additional_omitted_fields_not_listed"})
 	}
 }
+
 func project(value any, p *policy, path string, depth int, omitted *[]Omission, shapeUnlisted bool) any {
 	if depth > 32 {
 		omit(omitted, path, "projection_depth_limit")

@@ -34,8 +34,10 @@ type endpointSharing struct {
 	cmdbSharedWith        string
 	dynamicSharedWith     string
 	targetGroupSharedWith string
-	dynamicConfigured     bool
-	compatOutputPresent   bool
+	// spaceRouteSharedWith is the role whose client the space route is read on (openSpaceRoute), empty on its own.
+	spaceRouteSharedWith string
+	dynamicConfigured    bool
+	compatOutputPresent  bool
 }
 
 // redisClientForRole is the hook client name whose health a role reads.
@@ -63,6 +65,11 @@ func (sharing endpointSharing) redisClientForRole(role string) string {
 			return sharing.redisClientForRole(sharing.targetGroupSharedWith)
 		}
 		return "target_group"
+	case fleet.EndpointSpaceRoute:
+		if sharing.spaceRouteSharedWith != "" {
+			return sharing.redisClientForRole(sharing.spaceRouteSharedWith)
+		}
+		return "space_route"
 	case fleet.EndpointCompatOutput:
 		return "legacy_output"
 	}
@@ -116,6 +123,14 @@ func resolveEndpoints(cfg config.Config, sharing endpointSharing) []fleet.Endpoi
 		endpoints = append(endpoints, entry)
 	} else {
 		endpoints = append(endpoints, fleet.Endpoint{Role: fleet.EndpointDynamicConfig, Kind: "redis"})
+	}
+	// The space route's prefix is its hash's key, rendered with it.
+	if route, key, rendered := cfg.SpaceRouteRedis(); rendered {
+		entry := redisEndpoint(fleet.EndpointSpaceRoute, route, key)
+		entry.SharedWith = sharing.spaceRouteSharedWith
+		endpoints = append(endpoints, entry)
+	} else {
+		endpoints = append(endpoints, fleet.Endpoint{Role: fleet.EndpointSpaceRoute, Kind: "redis"})
 	}
 	endpoints = append(endpoints,
 		fleet.Endpoint{Role: fleet.EndpointQueryBackend, Kind: "http", Address: cfg.PhaseTwo.Access.UQEndpoint,
@@ -282,7 +297,8 @@ func endpointFactsSource(
 // on every write.
 func outputKafkaEndpoint(cfg config.Config) fleet.Endpoint {
 	entry := fleet.Endpoint{Role: fleet.EndpointOutputKafka, Kind: "kafka", Address: strings.Join(cfg.Kafka.Brokers, ","),
-		Prefix: cfg.Kafka.TriggerEvent.Topic, Configured: len(cfg.Kafka.Brokers) > 0, ProtocolVersion: cfg.Kafka.BrokerVersion}
+		Prefix: cfg.Kafka.TriggerEvent.Topic, Configured: len(cfg.Kafka.Brokers) > 0, ProtocolVersion: cfg.Kafka.BrokerVersion,
+		SASL: cfg.Kafka.SASL, TLS: &cfg.Kafka.TLS.Enabled}
 	if _, err := sarama.ParseKafkaVersion(cfg.Kafka.BrokerVersion); err != nil {
 		entry.Checks = append(entry.Checks, fleet.EndpointCheck{Name: fleet.EndpointCheckBrokerVersion,
 			Detail: "broker_version " + cfg.Kafka.BrokerVersion + " does not parse: " + err.Error()})

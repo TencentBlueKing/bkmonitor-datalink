@@ -12,13 +12,19 @@ package obchannel
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 const viewActualBody = `{"generated_at":"2026-10-17T00:00:00Z","max_age_seconds":30,` +
 	`"row":{"strategy_id":"77","state":"DETECTING","state_word":"在检测","capability_class":"supported","line":"在检测，无需处理","punctuality":"late","kb_anchor":"state-DETECTING"},` +
-	`"objects":{"total":2,"by_punctuality":{"on_time":1,"late":1}},"check":"SLOTS_OVERDUE"}`
+	`"objects":{"total":2,"by_punctuality":{"on_time":1,"late":1}},"check":"SLOTS_OVERDUE",` + viewMissedBody + `}`
+
+// viewMissedBody is the missed rounds as the diagnosis gives them and the
+// page reads them.
+const viewMissedBody = `"missed_rounds":[{"objects":1,"from":"2026-10-17T00:00:00Z","to":"2026-10-17T00:01:00Z","judged":1,` +
+	`"given_up":[{"reason":"no_time","word":"那一轮剩下的时间不够补","rounds":1}]}],"missed_rounds_objects":1,"missed_rounds_unread":true`
 
 const viewConfigBody = `{"strategy_id":"77","answered_by":"r1","publication":{},"standing":"ACCEPTED","found":true,"retained":true,"line":"",` +
 	`"dispositions":[],"plans":[{"query_group":"qg-secret","replica":"r1","existence":"active","rows":[],` +
@@ -74,6 +80,18 @@ func TestStrategyViewJoinsTheDiagnosisAndTheConfigurationAsWords(t *testing.T) {
 	for _, forbidden := range []string{"qg-secret", "plan-secret", "t.secret", "query_group", "replica", "plan_id", "Threshold"} {
 		if strings.Contains(string(result), forbidden) {
 			t.Errorf("the view carries %q: %s", forbidden, result)
+		}
+	}
+	var answered struct {
+		Actual map[string]any `json:"actual"`
+	}
+	var missed map[string]any
+	if json.Unmarshal(result, &answered) != nil || json.Unmarshal([]byte("{"+viewMissedBody+"}"), &missed) != nil {
+		t.Fatalf("the result did not decode: %s", result)
+	}
+	for field, want := range missed {
+		if !reflect.DeepEqual(answered.Actual[field], want) {
+			t.Errorf("actual.%s is %v, want %v", field, answered.Actual[field], want)
 		}
 	}
 	if out.Summary != "在检测，无需处理" {

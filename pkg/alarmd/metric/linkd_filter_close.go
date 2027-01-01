@@ -90,6 +90,31 @@ func (r *Recorder) SetOpenEpisodeRecordSource(words []string, outcomes func() ma
 	r.phaseTwo.openEpisodeRecord.set(words, outcomes)
 }
 
+// SetOpenEpisodeGateSource binds the outcomes of the gate a round's stale
+// closes read the record through. Safe before or after registration; a nil
+// recorder is a no-op.
+func (r *Recorder) SetOpenEpisodeGateSource(words []string, outcomes func() map[string]uint64) {
+	if r == nil || r.phaseTwo.openEpisodeGate == nil {
+		return
+	}
+	r.phaseTwo.openEpisodeGate.set(words, outcomes)
+}
+
+func newOpenEpisodeGateCollector() *outcomeCounterCollector {
+	return newOutcomeCounterCollector("open_episode_gate_total",
+		"The gate a round's stale closes read alarmd's record of its open episodes through (openepisodes Gate, 016 B16), "+
+			"by outcome: read_known (a strategy's record read, backfilled: its rounds track only its open episodes' "+
+			"series, none where it holds none), read_unknown (a record not there or not backfilled: its rounds track "+
+			"every series), read_failed, refreshed (a record holding an episode had its life set again), forgot (an "+
+			"episode the consumer's set judged not open removed), forget_failed, backfilled (a record backfilled from the "+
+			"link's active alerts), backfill_waiting (a record started, waiting for the link's search to see what opened "+
+			"before it), backfill_elsewhere (another process holds its backfill), backfill_too_many (more alerts open "+
+			"than a backfill reads: left not known), backfill_failed, detail_read (an open episode's dimensions and "+
+			"business read from the link, for a round to seed its absent entry), detail_missing (asked for, not active "+
+			"at the link), detail_failed, detail_full (not kept: the gate holds its bound of details). Every cell exists "+
+			"from the start.")
+}
+
 // SetNewOpensSource binds the per-strategy open count's outcomes. Safe
 // before or after registration; a nil recorder is a no-op.
 func (r *Recorder) SetNewOpensSource(words []string, outcomes func() map[string]uint64) {

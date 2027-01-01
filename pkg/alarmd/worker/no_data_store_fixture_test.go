@@ -74,7 +74,7 @@ func (lookup fixedHostBusiness) LookupHostBusiness(identity string) (string, boo
 // is an index, one holding none is a process that has not built one. Tying it
 // to the map rather than to a flag of its own is what keeps a fixture from
 // claiming to have resolved a target out of an index with nothing in it.
-func (lookup fixedHostBusiness) HostIndexResolved() bool { return len(lookup.byIdentity) > 0 }
+func (lookup fixedHostBusiness) HostIndexResolved(int) bool { return len(lookup.byIdentity) > 0 }
 
 // SharedHostBusiness holds no host, which is what a deployment whose CMDB index
 // has not been built yet looks like. Tests about something else use it; a test
@@ -184,4 +184,9 @@ func SetNoDataSegmentGroups(coordinator *SlotExecutionCoordinator, groups int) {
 // for a black-box measurement to hold against the heap.
 func RetainedInputOf(consumer execution.QueryExecutionConsumer) uint64 {
 	return consumer.(*streamedExecution).retainedByPhase[retainPhaseInput]
+}
+
+// RetainedInputPeakOf is the most of it the Slot has held.
+func RetainedInputPeakOf(consumer execution.QueryExecutionConsumer) uint64 {
+	return consumer.(*streamedExecution).phasePeak[retainPhaseInput]
 }

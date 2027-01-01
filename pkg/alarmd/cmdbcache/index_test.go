@@ -417,11 +417,11 @@ func TestHostIndexResolvedFollowsWhetherThereIsAnIndexToAnswerFrom(t *testing.T)
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
-	if cold.HostIndexResolved() {
+	if cold.HostIndexResolved(1) {
 		t.Fatal("a store that has never loaded reported that it can resolve hosts; every lookup it " +
 			"answers is 'not held', which is what a target with no hosts left looks like")
 	}
-	if (*Store)(nil).HostIndexResolved() {
+	if (*Store)(nil).HostIndexResolved(1) {
 		t.Fatal("a nil store reported that it can resolve hosts")
 	}
 
@@ -434,7 +434,7 @@ func TestHostIndexResolvedFollowsWhetherThereIsAnIndexToAnswerFrom(t *testing.T)
 	if err := empty.Refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if empty.HostIndexResolved() {
+	if empty.HostIndexResolved(1) {
 		t.Fatal("an index holding no host reported that it can resolve hosts; Health already calls " +
 			"that state degraded because it is never a real one here")
 	}
@@ -450,7 +450,7 @@ func TestHostIndexResolvedFollowsWhetherThereIsAnIndexToAnswerFrom(t *testing.T)
 	if err := loaded.Refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if !loaded.HostIndexResolved() {
+	if !loaded.HostIndexResolved(1) {
 		t.Fatal("an index holding hosts reported that it cannot resolve them")
 	}
 
@@ -459,15 +459,38 @@ func TestHostIndexResolvedFollowsWhetherThereIsAnIndexToAnswerFrom(t *testing.T)
 	// Health names the same state.
 	lookup := NewHostBusinessLookup(loaded)
 	clock = clock.Add(10 * time.Minute)
-	if !loaded.HostIndexResolved() || !lookup.HostIndexResolved() {
+	if !loaded.HostIndexResolved(1) || !lookup.HostIndexResolved(1) {
 		t.Fatal("an index exactly at its staleness bound reported that it cannot resolve hosts")
 	}
 	clock = clock.Add(time.Second)
 	if health := loaded.Health(); !health.Degraded || health.DegradedReason != "index_stale" {
 		t.Fatalf("fixture: health = %+v, want the stale state this asserts against", health)
 	}
-	if loaded.HostIndexResolved() || lookup.HostIndexResolved() {
+	if loaded.HostIndexResolved(1) || lookup.HostIndexResolved(1) {
 		t.Fatal("an index one second past its staleness bound reported that it can resolve hosts; " +
 			"no-data would judge a static target's hosts absent on facts nobody can vouch for")
+	}
+}
+
+// An index that cannot be decided on is noted as needed by a caller with
+// hosts to ask about, and by none without: a tenant without hosts whose Plans
+// name none would otherwise be a dependency down for as long as they run.
+func TestAnIndexIsNeededOnlyByACallerWithHosts(t *testing.T) {
+	clock := time.Unix(1700000000, 0).UTC()
+	store, err := NewStore(stubLoader{index: newIndexBuilder(clock).index}, StoreOptions{
+		RefreshInterval: time.Minute, MaxAge: 10 * time.Minute, Now: func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	lookup := NewHostBusinessLookup(store)
+	if lookup.HostIndexResolved(0) || !store.Health().UnansweredAt.IsZero() {
+		t.Fatalf("asked about no host: unanswered at %s, want never", store.Health().UnansweredAt)
+	}
+	if lookup.HostIndexResolved(2) || !store.Health().UnansweredAt.Equal(clock) {
+		t.Fatalf("asked about two hosts: unanswered at %s, want %s", store.Health().UnansweredAt, clock)
 	}
 }

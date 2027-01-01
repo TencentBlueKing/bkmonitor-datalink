@@ -43,6 +43,7 @@ func TestEveryCoverageRejectionHasItsOwnRule(t *testing.T) {
 		CoverageRejectShortFreshOverFresh:    func(f *HistoryCoverageFacts) { f.Fresh, f.ShortFresh, f.Short = 0, 1, 1 },
 		CoverageRejectUnusableOverLevels:     func(f *HistoryCoverageFacts) { f.Unusable, f.UnusableReason = f.Levels+1, "UNAVAILABLE" },
 		CoverageRejectUnusableReasonUnpaired: func(f *HistoryCoverageFacts) { f.Unusable, f.UnusableReason = 1, "" },
+		CoverageRejectUnreadInputsMismatch:   func(f *HistoryCoverageFacts) { f.UnreadInputs = 1 },
 		CoverageRejectEmptyWithValidPoints:   func(f *HistoryCoverageFacts) { f.Empty, f.WorstValid = 1, 6 },
 		CoverageRejectWindowsOverShort:       func(f *HistoryCoverageFacts) { f.Short, f.ShortFresh = 0, 0 },
 		CoverageRejectWindowsOverBound: func(f *HistoryCoverageFacts) {
@@ -116,9 +117,12 @@ func TestNoSingleFieldFactSetIsSwallowedAsNoCoverage(t *testing.T) {
 		case reflect.String:
 			target.SetString("QUERY_REFUSED")
 		case reflect.Slice:
-			if target.Type().Elem().Kind() == reflect.Int64 {
+			switch target.Type().Elem().Kind() {
+			case reflect.Int64:
 				target.Set(reflect.ValueOf([]int64{1_788_000_000}))
-			} else {
+			case reflect.String:
+				target.Set(reflect.ValueOf([]string{"QUERY_TIMEOUT"}))
+			default:
 				target.Set(reflect.ValueOf([]HistoryWindowFact{namedWindow()}))
 			}
 		case reflect.Bool:

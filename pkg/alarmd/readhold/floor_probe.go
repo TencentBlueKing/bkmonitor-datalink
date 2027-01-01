@@ -261,6 +261,8 @@ type FloorProbeEvidence struct {
 	Kind     string
 	Hold     time.Duration
 	Passed   bool
+	// ContentScope: as Evidence.ContentScope.
+	ContentScope *string
 }
 
 // FloorProbeResult takes a shadow probe's end. One that passed lowers the
@@ -286,12 +288,16 @@ func (controller *Controller) FloorProbeResult(ctx context.Context, evidence Flo
 	if evidence.Contract.ScheduleSegmentStart < state.record.SegmentStart || state.record.Closed {
 		return nil
 	}
+	owner, err := controller.evidenceOwner(qg, evidence.ContentScope)
+	if err != nil {
+		return err
+	}
 	now := controller.options.Now().UnixMilli()
 	candidate, kind, _, ok := probeCandidate(qg, state.record, state.spec.Step, now)
 	if !ok || kind != evidence.Kind || candidate != evidence.Floor.Milliseconds() || current(state.record) != evidence.Hold.Milliseconds() {
 		next := clone(state.record)
 		if settleVerify(qg, &next, now) {
-			if err := controller.persist(ctx, qg, state, next, nil); err != nil {
+			if err := controller.persist(ctx, qg, state, next, owner); err != nil {
 				return err
 			}
 			controller.counted(controller.floorProbes, floorProbeKey(FloorProbeKindVerify, FloorProbeMoot))
@@ -337,7 +343,7 @@ func (controller *Controller) FloorProbeResult(ctx context.Context, evidence Flo
 			next.EarlierMatches, next.QuietSinceMillis = 0, now
 		}
 	}
-	if err := controller.persist(ctx, qg, state, next, nil); err != nil {
+	if err := controller.persist(ctx, qg, state, next, owner); err != nil {
 		return err
 	}
 	controller.counted(controller.floorProbes, floorProbeKey(kind, outcome))

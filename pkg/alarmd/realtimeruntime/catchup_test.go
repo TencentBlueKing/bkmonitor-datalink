@@ -118,7 +118,8 @@ func TestACoverageGapOfACatchUpIsCarriedIntoItsGroupsProgress(t *testing.T) {
 
 // A partition the catch-up failed - its placing failed, or the client closed it - is a coverage gap of the group
 // from the latest event time the catch-up handed over of it, from its start when none, to the latest the shared
-// reader had handed over as the group registered: the group's periods there read PARTIAL, not whole (cell 12).
+// reader had handed over as the group registered and L, a row of the messages not read being dated past them at most
+// that: the group's periods there read PARTIAL, not whole (cell 12).
 func TestAPartitionACatchUpFailedIsACoverageGapOfItsGroup(t *testing.T) {
 	r := newRig(t, 0)
 	stops := map[int32]realtimeinput.Position{0: {Next: 10, MaxEventTimeMs: (start + 50) * 1000},
@@ -127,10 +128,10 @@ func TestAPartitionACatchUpFailedIsACoverageGapOfItsGroup(t *testing.T) {
 	caught.finish(map[int32]realtimeinput.CatchUpResult{0: {ReachedMs: (start + 15) * 1000}, 1: {}})
 	testwait.Until(t, "the catch-up failed", func() bool { return r.count(&r.caught, realtimeruntime.CatchUpFailed) == 1 })
 	carried, known := r.runtime.Progress("g32b", "inner", "t32")
-	if want := []realtimeinput.CoverageGap{{Partition: 0, From: time.Unix(start+15, 0), To: time.Unix(start+50, 0)}}; !reflect.DeepEqual(carried[0].Carried, want) {
+	if want := []realtimeinput.CoverageGap{{Partition: 0, From: time.Unix(start+15, 0), To: time.Unix(start+80, 0)}}; !reflect.DeepEqual(carried[0].Carried, want) {
 		t.Fatalf("partition 0 carries %+v, want from where it reached to where the group registered %+v", carried[0].Carried, want)
 	}
-	if want := []realtimeinput.CoverageGap{{Partition: 1, From: caught.from, To: time.Unix(start+40, 0)}}; !reflect.DeepEqual(carried[1].Carried, want) {
+	if want := []realtimeinput.CoverageGap{{Partition: 1, From: caught.from, To: time.Unix(start+70, 0)}}; !reflect.DeepEqual(carried[1].Carried, want) {
 		t.Fatalf("partition 1 carries %+v, want from the catch-up's start %+v", carried[1].Carried, want)
 	}
 	if got := closing(carried, known); !got.Closed || got.Partial != realtimeperiod.PeriodPartialCoverageGap {
@@ -216,8 +217,29 @@ func TestAGroupRegisteringReadsNothingOfTheSharedReaderYet(t *testing.T) {
 	}
 }
 
+// The message a failed catch-up did not read was written at the end of a period, two seconds before the next, and its one
+// row is dated ten seconds past it, in the next: the shared reader stands at the message, and the period of the row the
+// group never got reads PARTIAL, not whole.
+func TestARowAheadThatAFailedCatchUpDidNotReadLeavesItsPeriodPartial(t *testing.T) {
+	r := newRig(t, 0)
+	caught := takenOver(t, r, "g38a", "g38b", "t38", map[int32]realtimeinput.PartitionProgress{0: ahead},
+		map[int32]realtimeinput.Position{0: {Next: 10, MaxEventTimeMs: (start + 58) * 1000}})
+	caught.finish(map[int32]realtimeinput.CatchUpResult{0: {ReachedMs: (start + 15) * 1000}})
+	testwait.Until(t, "the catch-up failed", func() bool { return r.count(&r.caught, realtimeruntime.CatchUpFailed) == 1 })
+	carried, known := r.runtime.Progress("g38b", "inner", "t38")
+	for _, period := range []struct {
+		from int64
+		want string
+	}{{start, realtimeperiod.PeriodPartialCoverageGap}, {start + 60, realtimeperiod.PeriodPartialCoverageGap}, {start + 120, ""}} {
+		now := time.Unix(period.from+60, 0).Add(realtimeperiod.Lateness + time.Second)
+		if got := realtimeperiod.PeriodClosing(carried, known, period.from, now); !got.Closed || got.Partial != period.want {
+			t.Errorf("the period from start+%d: %+v, want it closed, partial %q", period.from-start, got, period.want)
+		}
+	}
+}
+
 // A catch-up that does not open reads nothing: each partition is a coverage gap of its group from the catch-up's start
-// to where the shared reader stood as the group registered, and the catch-up is counted failed.
+// to where the shared reader stood as the group registered and L, and the catch-up is counted failed.
 func TestACatchUpNotOpenedIsACoverageGapFromItsStart(t *testing.T) {
 	r := newRig(t, 0)
 	r.cmdb.learn("h1", host{})
@@ -235,7 +257,7 @@ func TestACatchUpNotOpenedIsACoverageGapFromItsStart(t *testing.T) {
 	testwait.Until(t, "the catch-up failed", func() bool { return r.count(&r.caught, realtimeruntime.CatchUpFailed) == 1 })
 	carried, known := r.runtime.Progress("g37b", "inner", "t37")
 	from := time.Unix(start, 0).Add(-realtimeperiod.Lateness)
-	if want := []realtimeinput.CoverageGap{{Partition: 0, From: from, To: time.Unix(start+50, 0)}}; !reflect.DeepEqual(carried[0].Carried, want) {
+	if want := []realtimeinput.CoverageGap{{Partition: 0, From: from, To: time.Unix(start+80, 0)}}; !reflect.DeepEqual(carried[0].Carried, want) {
 		t.Fatalf("carried %+v, want from the catch-up's start %+v", carried[0].Carried, want)
 	}
 	if got := closing(carried, known); !got.Closed || got.Partial != realtimeperiod.PeriodPartialCoverageGap {

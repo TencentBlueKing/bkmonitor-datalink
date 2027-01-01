@@ -18,10 +18,12 @@ const StageHandoverDrained = "handover_drained"
 // was waiting for.
 const StageShutdownDrainBegan = "shutdown_drain_began"
 
-// StageOutputUnapplied names one Slot whose events the broker acknowledged
-// and whose State write the ownership store then refused (ReasonCode is the
-// refusal): the next owner redoes the Slot from Progress and sends the same
-// events again. Written by the Slot that holds both facts, once per Slot.
+// StageOutputUnapplied names one Slot that sent its events and stopped with
+// their State not written: the ownership store refused it (ReasonCode is the
+// refusal), or the Slot was cancelled (ReasonSlotCancelled), its events
+// acknowledged or on their way. The next owner redoes the Slot from Progress
+// and sends the same events again. Written by the Slot that holds both facts,
+// once per Slot.
 const StageOutputUnapplied = "output_unapplied"
 
 // The places a drain is waited for, closed.

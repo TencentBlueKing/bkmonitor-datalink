@@ -32,13 +32,14 @@ import (
 // A read that fails, or a hash of a schema this build does not read, keeps
 // the records the last good read returned rather than reading every table as
 // having none: one failed read would otherwise move every item that is read
-// in process back to being polled for a round. A hash that is gone is no
-// records.
+// in process back to being polled for a round. Before any good read there is
+// nothing to keep, and the round says so (ChannelsUnread): each item stays as
+// it was published. A hash that is gone is no records.
 type realtimeInputRound struct {
 	reader controlplane.RealtimeChannelsHashReader
 	prefix string
-	// admission is the realtime input gate the round is read with (readyWorkersGate.realtimeInput); nil admits
-	// nothing.
+	// admission is the realtime input gate the round is read with (readyWorkersGate.realtimeInput); nil is no
+	// worker known, and each item stays as it was published.
 	admission func(context.Context) controlplane.RealtimeInputAdmission
 	// observe hears each read's outcome and each record's it refused (controlplane.RealtimeChannelReadResults); nil
 	// hears nothing.
@@ -55,9 +56,14 @@ type realtimeInputRound struct {
 	// acks writes the Leader's confirmations to metadata (saltAcks.write), each round whatever the admission: a
 	// table's turning salt off waits on them; nil writes none.
 	acks func(context.Context) error
+	// spaceRoutes reads the space route for the spaces the last build named (016 B15); nil reads none, and every item
+	// of a strategy scoped to a space keeps the filter it was published with.
+	spaceRoutes func(context.Context) controlplane.RealtimeSpaceRoutes
 
 	mu       sync.Mutex
 	channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel
+	// taken is that channels are a read's, a hash that is gone among them.
+	taken bool
 }
 
 func newRealtimeInputRound(reader controlplane.RealtimeChannelsHashReader, prefix string,
@@ -158,23 +164,29 @@ func (round *realtimeInputRound) read(ctx context.Context) controlplane.Realtime
 	round.mu.Lock()
 	switch {
 	case err == nil && read.Result == controlplane.RealtimeChannelsOK:
-		round.channels = read.Channels
+		round.channels, round.taken = read.Channels, true
 	case err == nil && read.Result == controlplane.RealtimeChannelsAbsent:
-		round.channels = nil
+		round.channels, round.taken = nil, true
 	}
-	channels := round.channels
+	channels, taken := round.channels, round.taken
 	round.mu.Unlock()
 	if round.acks != nil {
 		// A failed write is the next round's to make; past the hash's TTL metadata waits for none, and this Leader's
 		// groups split by salt then leave by the switchover's own hard condition.
 		_ = round.acks(ctx)
 	}
-	input := controlplane.RealtimeInput{Admission: admission, Channels: channels, SeriesPlans: readings, Pieces: pieces}
-	if admission.Admitted && round.salt != nil {
+	input := controlplane.RealtimeInput{Admission: admission, Channels: channels, ChannelsUnread: !taken, SeriesPlans: readings,
+		Pieces: pieces}
+	// A group split by salt is kept so while no worker is known, and its table's switchovers still send it back. While
+	// the records are not read no table's are, and it is kept too: turning salt off waits for this Leader's word.
+	if (admission.Admitted || !admission.Known) && taken && round.salt != nil {
 		input.Salt = round.salt(ctx, channels)
 	}
 	if round.now != nil {
 		input.Now = round.now()
+	}
+	if round.spaceRoutes != nil {
+		input.SpaceRoutes = round.spaceRoutes(ctx)
 	}
 	return input
 }

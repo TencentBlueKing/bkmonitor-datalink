@@ -57,9 +57,8 @@ func TestASliceWhosePermitWaitMeetsTheDeadlineIsNoSliceTooLarge(t *testing.T) {
 	// pastAt, once set, is where the first query after moves the clock to:
 	// past the Slot's deadline as its first slice is answered.
 	var pastAt atomic.Int64
-	// Past a slice's series (worker sliceSeries, 87,000): read in two asked
-	// slices, a starting tree's five, once a Slot has read it.
-	answers := windowMeasureAnswers{series: 90_000}
+	// Read in slices, a starting tree's five, once a Slot has read it.
+	answers := windowMeasureAnswers{series: slicedOutageSeries}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if at := pastAt.Swap(0); at != 0 {
 			clock.Store(at)
@@ -70,6 +69,7 @@ func TestASliceWhosePermitWaitMeetsTheDeadlineIsNoSliceTooLarge(t *testing.T) {
 
 	cfg := largeGroupConfig(t, address, server.URL)
 	cfg.Redis.StatePrefix = "alarmd-slice-deadline"
+	cfg.PhaseTwo.Coordinator.MaxRetainedBytes = slicedOutagePool
 	transport := &countingWindowTransport{next: http.DefaultTransport}
 	var mu sync.Mutex
 	var ended []observability.QueryFailureFacts

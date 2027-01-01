@@ -32,7 +32,7 @@ func TestAWorkersRealtimeFleetFactsCountTheirStandingsAcrossPublishes(t *testing
 		Refused: map[execution.QueryGroupIdentity]string{}}
 	counts := realtimeinput.CountsSnapshot{Closed: map[string]uint64{"out_of_range": 2, "other": 1}}
 	facts := newRealtimeFleetFacts(func() realtimeruntime.Census { return census }, func() realtimeinput.CountsSnapshot { return counts },
-		realtimeperiod.ClockLag)
+		realtimeperiod.ClockLag, nil, nil, nil)
 	detail := realtimeperiod.RealtimeClusterUnconfiguredDetail
 	publish := func(lag float64, refused ...execution.QueryGroupIdentity) *fleet.RealtimeWorkerFacts {
 		counts.LagSeconds, counts.LagMessages = lag, int64(lag)*10
@@ -93,7 +93,7 @@ func TestEachFleetPublishCarriesTheWorkersRealtimeInputOnce(t *testing.T) {
 	census := realtimeruntime.Census{Held: 2, Waiting: map[string]int{}, Refused: map[execution.QueryGroupIdentity]string{}}
 	counts := realtimeinput.CountsSnapshot{LagSeconds: 75, LagMessages: 900}
 	facts := newRealtimeFleetFacts(func() realtimeruntime.Census { return census }, func() realtimeinput.CountsSnapshot { return counts },
-		realtimeperiod.ClockLag)
+		realtimeperiod.ClockLag, nil, nil, nil)
 	publisher := fleetPublisher{tracker: fleet.NewTracker(nil, "replica-1", clock.now), replica: "replica-1", now: clock.now,
 		owned: func() []execution.QueryGroupIdentity { return nil }, realtimeWorker: facts.read}
 	var published *fleet.RealtimeWorkerFacts

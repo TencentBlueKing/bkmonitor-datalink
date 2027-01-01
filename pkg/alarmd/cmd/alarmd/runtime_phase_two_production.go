@@ -316,7 +316,9 @@ func (source *productionFrozenExecution) ResolvePeekedFrozenPlan(ctx context.Con
 }
 
 var _ access.FrozenPlanSource = (*productionFrozenExecution)(nil)
+
 var _ execution.QueryFreeFinalizationSource = (*productionFrozenExecution)(nil)
+
 var _ peekedFrozenPlans = (*productionFrozenExecution)(nil)
 
 // The production catalog seals a peek observing no freeze: were its method renamed, every Hold and every early point
@@ -412,6 +414,11 @@ type productionPhaseTwoControlDependencies struct {
 	// SaltSwitchovers is what the Leader reads of the tables' salt switchovers each round, for the fleet to name the
 	// ones open past an hour and the records refused (016 section 5.7); nil reads none.
 	SaltSwitchovers func(ctx context.Context, now time.Time) saltswitch.Health
+	// WakeAbsentClose is told when a source round's publication took a
+	// strategy out on the writer's word (removedByWriter), so the absent
+	// close runs its fast path now rather than on its next tick
+	// (absentCloseWake). Nil tells nothing.
+	WakeAbsentClose func()
 
 	// ControlCandidate is a process without the control role that stands as
 	// a fallback Control Leader candidate: its rounds refresh and publish
@@ -620,6 +627,10 @@ func (runtime *productionPhaseTwoControl) refresh(
 	}
 	runtime.observeRealtimeSwitches(ctx, result.RealtimeSwitches)
 	runtime.observeRealtimePieceSplits(ctx, result.PieceSplits)
+	observeSourceDepartures(runtime.dependencies.Recorder, result)
+	if removedByWriter(result.Removals) && runtime.dependencies.WakeAbsentClose != nil {
+		runtime.dependencies.WakeAbsentClose()
+	}
 	if result.Status == controlplane.SourceRefreshPublished {
 		runtime.observeRealtimeSaltModes(result.SaltModes)
 	}
@@ -1366,6 +1377,9 @@ type productionPhaseTwoOwnershipDependencies struct {
 	// where the recovery gate answers from the link's copy, which keeps
 	// nothing a process would hand over.
 	HandoverLedger *productionHandoverLedger
+	// LeaseShort hears each write held back because its Query Group's lease
+	// was short. Optional.
+	LeaseShort *leaseShortLines
 	// DropRuntimeWitnesses lets go of the preflight witnesses a released
 	// Query Group left in the execution store, up to the last Slot the
 	// releasing session ran. Nil drops none: they leave by the cache's bounds.
@@ -1763,6 +1777,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	round.done(fleet.LeaderRoundStageReadyWorkers)
 	runtime.dependencies.ReadyWorkers.record(workers)
 	runtime.readRealtimePlacement(ctx, authority.Fence.OwnerEpoch)
+	workers = runtime.dependencies.RealtimePlacement.forOutput(workers, at)
 	runtime.collectUnreadableTimelines(workers, ordered)
 	// The content contract's gate, decided once per round on the same ready
 	// set the placements use: every ready worker declares it, and the round
@@ -1835,6 +1850,9 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	shardGate := ownership.ShardSplitAdmission(workers)
 	// The realtime input gate on the same ready set, for the page (016 B7).
 	realtimeGate := ownership.RealtimeInputAdmission(workers)
+	// The salt pieces gate on the same ready set, for the page (016 section 4):
+	// turning salt on for a table waits until it is open.
+	saltGate := ownership.SaltPiecesAdmission(workers)
 	// The segment skip word, restated on the records the round settled
 	// before any move: a move leaves the word as it is.
 	// A record the round restates after reading it - its segment skip word -
@@ -1862,7 +1880,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 		owners[move.QueryGroup] = move.To
 	}
 	if err != nil {
-		runtime.observeRebalance(ctx, scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{}, bytePlan, byteOutcome, shardGate, realtimeGate, skip, settlement, at)
+		runtime.observeRebalance(ctx, scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{}, bytePlan, byteOutcome, shardGate, realtimeGate, saltGate, skip, settlement, at)
 		return err
 	}
 	round.done(fleet.LeaderRoundStageByteMoves)
@@ -1877,7 +1895,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	for _, move := range outcome.applied {
 		owners[move.QueryGroup] = move.To
 	}
-	runtime.observeRebalance(ctx, plan, outcome, bytePlan, byteOutcome, shardGate, realtimeGate, skip, settlement, at)
+	runtime.observeRebalance(ctx, plan, outcome, bytePlan, byteOutcome, shardGate, realtimeGate, saltGate, skip, settlement, at)
 	if err != nil {
 		return err
 	}
@@ -2248,6 +2266,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	byteOutcome rebalanceOutcome,
 	shardGate ownership.ShardSplitGate,
 	realtimeGate ownership.CapabilityGate,
+	saltGate ownership.CapabilityGate,
 	skip observability.SegmentSkipFacts,
 	settlement scheduler.RoundSettlement,
 	at time.Time,
@@ -2313,6 +2332,8 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	published.ShardAware = &fleet.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware}
 	published.RealtimeInput = &fleet.RealtimeInputFacts{Admitted: realtimeGate.Admitted, Ready: realtimeGate.Ready,
 		Unaware: append([]string(nil), realtimeGate.Unaware...), DecodeFailing: runtime.dependencies.ReadyWorkers.decodeFailingFacts()}
+	published.SaltPieces = &fleet.SaltPiecesFacts{Admitted: saltGate.Admitted, Ready: saltGate.Ready,
+		Unaware: append([]string(nil), saltGate.Unaware...)}
 	published.SegmentSkip = facts.SegmentSkip
 	runtime.mu.Lock()
 	runtime.lastRebalance = published
@@ -2967,6 +2988,11 @@ func (runtime *productionPhaseTwoOwnership) OpenQueryGroup(
 		holds.bind(queryGroup, session)
 		release = func() { holds.forget(queryGroup, session) }
 	}
+	if lines := runtime.dependencies.LeaseShort; lines != nil {
+		session.ObserveLeaseShort(func(short *execution.LeaseShortError) { lines.observe(queryGroup, short) })
+		previousRelease := release
+		release = func() { previousRelease(); lines.forget(queryGroup) }
+	}
 	if ledger := runtime.dependencies.HandoverLedger; ledger != nil {
 		ledger.bind(queryGroup, session)
 		previousRelease := release
@@ -3193,6 +3219,11 @@ func (source observedProductionSlotSource) FreezeSupplement(ctx context.Context,
 		return scheduler.FrozenSlot{}, scheduler.ErrSupplementUnsupported
 	}
 	return next.FreezeSupplement(ctx, at, readHoldMillis)
+}
+
+// PlanReask is the wrapped source's plan of a Slot's missed rounds.
+func (source observedProductionSlotSource) PlanReask(ctx context.Context, slot scheduler.FrozenSlot) *execution.Reask {
+	return scheduler.PlanReask(ctx, source.next, slot)
 }
 
 // Supplement runs a supplement of one of this Query Group's completed Slots
@@ -3826,6 +3857,7 @@ func observeProductionRenewalFailure(
 }
 
 var _ phaseTwoOwnershipRuntime = (*productionPhaseTwoOwnership)(nil)
+
 var _ phaseTwoQueryGroupRuntime = (*productionPhaseTwoQueryGroup)(nil)
 
 func observeProductionOwnership(
@@ -3892,6 +3924,7 @@ func (acquirer productionQueryPermitAcquirer) AcquireRecoveryChannels(ctx contex
 type productionRecoveryChannels struct{ channels *scheduler.RecoveryChannels }
 
 func (channels productionRecoveryChannels) Release() { channels.channels.Release() }
+
 func (channels productionRecoveryChannels) AcquireQueryPermit(ctx context.Context, slot execution.SlotIdentity, operation execution.Operation, deadline time.Time) (access.QueryPermit, error) {
 	return channels.channels.AcquireQueryPermit(ctx, slot, operation, deadline)
 }
@@ -3997,13 +4030,14 @@ func (runtime *productionPhaseTwoControl) forgetSaltModes() {
 // observeRealtimePieceSplits counts each realtime Query Group a successful publication split into more pieces, and
 // writes it as a line of its own naming the group, the pieces it had and has, and why
 // (controlplane.RealtimePieceSplit): a split is not joined back, and the line is what says later why a group has the
-// pieces it has.
+// pieces it has. The line is under the group's own Query Group, each group a line of its own.
 func (runtime *productionPhaseTwoControl) observeRealtimePieceSplits(ctx context.Context, splits []controlplane.RealtimePieceSplit) {
 	for _, split := range splits {
 		runtime.dependencies.Recorder.ObserveRealtimePieceSplit(split.Reason)
 		observeRuntime(ctx, runtime.dependencies.Observer, observability.Observation{
 			Component: observability.ComponentControlPlane, Stage: observability.StageRealtimePieceSplit,
 			Result: observability.ResultSuccess, Operation: observability.OperationTransition,
+			Trace: observability.TraceFields{QueryGroupKey: string(split.QueryGroup)},
 			RealtimePieceSplit: &observability.RealtimePieceSplitFacts{QueryGroup: string(split.QueryGroup), From: split.From,
 				To: split.To, Reason: split.Reason},
 		})
@@ -4049,7 +4083,7 @@ func slotBudgetUsageFacts(usage execution.SlotBudgetUsage) *observability.SlotBu
 		QueryWaitMillis:           usage.QueryWaitMillis, QueryBodyMillis: usage.QueryBodyMillis,
 		QueryWaitMillisMax: usage.QueryWaitMillisMax, QueryBodyMillisMax: usage.QueryBodyMillisMax,
 		QueryBodyMicros: usage.QueryBodyMicros, QueryBodyMicrosMax: usage.QueryBodyMicrosMax,
-		InputSlices: usage.InputSlices, InputSlicesDiscarded: usage.InputSlicesDiscarded,
+		InputSlices: usage.InputSlices, InputSlicesDiscarded: usage.InputSlicesDiscarded, InputSlicesShort: usage.InputSlicesShort,
 		FirstSeenJudged: usage.FirstSeenJudged, FirstSeenRanBefore: usage.FirstSeenRanBefore, FirstSeenSlicedRead: usage.FirstSeenSlicedRead,
 		InputSlicesReadAhead: usage.InputSlicesReadAhead, InputSlicesReadAheadOtherLeaf: usage.InputSlicesReadAheadOtherLeaf,
 		InputSlicesReadAheadYielded: usage.InputSlicesReadAheadYielded, InputSlicesReadAheadFailed: usage.InputSlicesReadAheadFailed,

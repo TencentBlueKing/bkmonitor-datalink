@@ -102,6 +102,30 @@ func newEpisodeWriter(cfg config.Config, client *linkdmanage.Client, runtime red
 	return writer, nil
 }
 
+// newEpisodeGate is the gate a round's stale closes read alarmd's record of
+// its open episodes through (016 B16 section 10), backfilling it from the
+// link's active alerts, for a deployment with the link's management client;
+// nil otherwise, and every round tracks every series. Its counts are bound
+// either way.
+func newEpisodeGate(cfg config.Config, client *linkdmanage.Client, runtime redis.UniversalClient, now func() time.Time,
+	recorder *metric.Recorder) (*openepisodes.Gate, error) {
+	if client == nil || runtime == nil {
+		recorder.SetOpenEpisodeGateSource(openepisodes.GateOutcomes, (*openepisodes.Gate)(nil).Stats)
+		return nil, nil
+	}
+	store, err := openepisodes.NewStore(runtime, cfg.Redis.StatePrefix)
+	if err != nil {
+		return nil, err
+	}
+	gate, err := openepisodes.NewGate(openepisodes.GateOptions{Store: store, Link: client,
+		EventSourceID: cfg.PhaseTwo.Linkd.ControlPlane.Source(), Owner: cfg.PhaseTwo.Worker.ID, Now: now})
+	if err != nil {
+		return nil, err
+	}
+	recorder.SetOpenEpisodeGateSource(openepisodes.GateOutcomes, gate.Stats)
+	return gate, nil
+}
+
 // filterRoute is the closer and the deployment's event source every filter
 // names.
 type filterRoute struct {

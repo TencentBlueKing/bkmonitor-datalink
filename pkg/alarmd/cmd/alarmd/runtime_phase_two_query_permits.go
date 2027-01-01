@@ -35,10 +35,12 @@ func queryPermitOccupancySource(flights *scheduler.FlightCoordinator) metric.Que
 		for operation, seconds := range occupancy.HeldSeconds {
 			translated.HeldSeconds[string(operation)] = seconds
 		}
-		// The lookback is not an Operation: its own key, so it is never read
+		// The lookback is not an Operation, nor a missed read: its own key, so it is never read
 		// as normal's while the process total still includes it.
 		translated.Inflight[metric.QueryPermitKindLookback] = occupancy.LookbackInflight
 		translated.HeldSeconds[metric.QueryPermitKindLookback] = occupancy.LookbackHeldSeconds
+		translated.Inflight[metric.QueryPermitKindMissed] = occupancy.MissedInflight
+		translated.HeldSeconds[metric.QueryPermitKindMissed] = occupancy.MissedHeldSeconds
 		return translated
 	}
 }

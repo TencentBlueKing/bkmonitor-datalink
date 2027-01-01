@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,17 +27,18 @@ type closeFailingOwnership struct {
 func (owner *closeFailingOwnership) Close() error { return owner.err }
 
 // A shutdown's error names the step each of its parts came from, and is still the error it wraps: a failed shutdown
-// says in one read where it failed. A connection closed twice, said with no step, is what left a shutdown failure
-// unplaced.
+// says in one read where it failed. A client with a connection closed already is closed, and nothing is said of it.
 func TestAShutdownErrorNamesTheStepItCameFrom(t *testing.T) {
 	closed := &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed}
+	failed := &net.OpError{Op: "close", Net: "tcp", Err: syscall.EIO}
 	for name, test := range map[string]struct {
 		ownership error
 		resources error
 		step      string
 	}{
-		"the ownership's close": {ownership: closed, step: "close ownership: "},
-		"the resources' close":  {resources: closed, step: "close resources: "},
+		"the ownership's close":                         {ownership: failed, step: "close ownership: "},
+		"the resources' close":                          {resources: failed, step: "close resources: "},
+		"the ownership's connection was closed already": {ownership: closed},
 	} {
 		owner := &closeFailingOwnership{err: test.ownership, fakePhaseTwoOwnership: &fakePhaseTwoOwnership{
 			assigned: []execution.QueryGroupIdentity{"query-group-1"}, runner: newFakePhaseTwoQueryGroup(),
@@ -54,8 +56,14 @@ func TestAShutdownErrorNamesTheStepItCameFrom(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		err = bundle.Shutdown(context.Background())
-		if err == nil || !strings.HasPrefix(err.Error(), test.step) || !errors.Is(err, net.ErrClosed) {
-			t.Errorf("%s: Shutdown() error = %v, want it said from %q and still a closed connection", name, err, test.step)
+		if test.step == "" {
+			if err != nil {
+				t.Errorf("%s: Shutdown() error = %v, want none", name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), test.step) || !errors.Is(err, failed) {
+			t.Errorf("%s: Shutdown() error = %v, want it said from %q and still the failure of the close", name, err, test.step)
 		}
 	}
 }

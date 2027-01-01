@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package main
 
 import (
@@ -32,6 +41,10 @@ import (
 // source's own bound, so neither number drifts from it.
 const absentCloseInterval = 5 * time.Minute
 
+// absentCloseJobStage is the stage of the line each absent close writes at
+// its end (closeStrategy), its word as the result.
+const absentCloseJobStage = "absent_strategy_close_job"
+
 // absentCloseRoundTime is how long one round's absent closes may take: half
 // the round, as the edit close's (editCloseRoundTime). A job now runs again
 // within its round while it gets somewhere (filterclose.Closer.UntilProgressStops),
@@ -65,12 +78,19 @@ type absentStrategyClose struct {
 	// round's walk over the candidates starts: a close decided and not
 	// executed, the round having ended first, is first in line next time.
 	lastDecided absentalerts.Key
-	// wasLeader is whether the previous round ran as leader. Losing the
-	// term clears the candidate clocks: a replica that comes back after an
-	// hour must not close on memory it made in another term.
+	// wasLeader is whether the previous round ran as leader, and termEpoch the
+	// Control Leader epoch (phaseTwoWorkerBundle.controlEpoch) its term was
+	// started under. Losing the term clears the candidate clocks: a replica
+	// that comes back after an hour must not close on memory it made in another
+	// term. A term lost and taken back between two rounds, another replica's in
+	// between, is a new epoch, ended and started again on the next round.
 	wasLeader bool
+	termEpoch uint64
 	countsMu  sync.Mutex
 	counts    map[string]uint64
+	// wakeRounds is how each woken round ended (stepDeparted), apart from the
+	// timed rounds' in counts.
+	wakeRounds map[string]uint64
 	// last is the last round's denominators, which the gauge reports.
 	last absentRoundSizes
 	// table is the last deciding round, strategy by strategy, for the
@@ -104,6 +124,37 @@ type absentStrategyClose struct {
 	// removals the next one makes.
 	memory absentMemory
 	saved  map[absentalerts.Key]struct{}
+	// wake is the source's word that the writer took a strategy out
+	// (absentCloseWake): the fast path runs now (stepDeparted). Nil where
+	// nothing wakes the loop, which then runs on its ticker alone.
+	wake absentCloseWake
+	// interval is the timed rounds' (absentCloseInterval); a test shortens it.
+	interval time.Duration
+}
+
+// absentCloseWake is the source's word to the absent close that one of its
+// rounds' publications took a strategy out on the writer's word
+// (removedByWriter: its statement, or its departure mark): the loop runs the
+// fast path alone now (stepDeparted), which reads the marks itself, so a
+// disabled or deleted strategy's alerts close within seconds of the writer's
+// mark rather than within the round's interval. The timed rounds
+// are not moved: everything else the loop does - the implicit path's reads,
+// the edit and scope closes, the retries - keeps their interval, whatever
+// the wakes. One slot, so the wakes that come while the loop is busy are
+// one wake, and sending never holds the source's round up.
+type absentCloseWake chan struct{}
+
+func newAbsentCloseWake() absentCloseWake { return make(absentCloseWake, 1) }
+
+// departed asks for a round now. A nil wake asks nothing.
+func (wake absentCloseWake) departed() {
+	if wake == nil {
+		return
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 }
 
 // departedMarkReader is the source's read of the writer's departure marks:
@@ -138,9 +189,18 @@ type absentCloseControl interface {
 	CapabilityRefused() map[string]string
 }
 
+// newAbsentStrategyCloseOf is the absent close the role assemblies wire: over
+// core's reconciler, and woken by core's word from the source
+// (AbsentCloseWake), the channel the control runtime sends on.
+func newAbsentStrategyCloseOf(bundle *phaseTwoWorkerBundle, core *phaseTwoCoreResources, filter *filterRoute) *absentStrategyClose {
+	loop := newAbsentStrategyClose(bundle, core.Reconciler, filter)
+	loop.wake = core.AbsentCloseWake
+	return loop
+}
+
 func newAbsentStrategyClose(bundle *phaseTwoWorkerBundle, control absentCloseControl, filter *filterRoute) *absentStrategyClose {
 	return &absentStrategyClose{
-		bundle: bundle, control: control, filter: filter,
+		bundle: bundle, control: control, filter: filter, interval: absentCloseInterval,
 		tracker: absentalerts.NewTracker(controlplane.MaxDepartedStrategies),
 		bounds: absentalerts.Bounds{
 			MinReads: absentCloseMinReads,
@@ -152,8 +212,8 @@ func newAbsentStrategyClose(bundle *phaseTwoWorkerBundle, control absentCloseCon
 			MaxSnapshotAge:     5 * controlplane.SourceFullReadInterval,
 			MaxCloseStrategies: 8,
 		},
-		counts: make(map[string]uint64),
-		table:  newAbsentCandidateTable(controlplane.MaxDepartedStrategies),
+		counts: make(map[string]uint64), wakeRounds: make(map[string]uint64),
+		table: newAbsentCandidateTable(controlplane.MaxDepartedStrategies),
 	}
 }
 
@@ -168,19 +228,36 @@ func (loop *absentStrategyClose) Stats() map[string]uint64 {
 	return counts
 }
 
-// Rounds is how each round ended, by its own word.
+// Rounds is how each timed round ended, by its own word.
 //
 // A separate family from Stats on purpose: "this round decided nothing" is
 // a fact about one round of this service, and "this candidate was decided
 // and not closed" is a fact about one strategy's data.
 func (loop *absentStrategyClose) Rounds() map[string]uint64 {
+	return loop.RoundsOf(absentalerts.TriggerTimer)
+}
+
+// RoundsOf is how each round on trigger ended (absentalerts.Triggers): the
+// timed rounds, or the woken ones, which run the fast path alone.
+func (loop *absentStrategyClose) RoundsOf(trigger string) map[string]uint64 {
 	loop.countsMu.Lock()
 	defer loop.countsMu.Unlock()
+	counts := loop.counts
+	if trigger == absentalerts.TriggerWake {
+		counts = loop.wakeRounds
+	}
 	rounds := make(map[string]uint64, len(absentalerts.Refusals))
 	for _, refusal := range absentalerts.Refusals {
-		rounds[refusal] = loop.counts[refusal]
+		rounds[refusal] = counts[refusal]
 	}
 	return rounds
+}
+
+// woken counts how a woken round ended.
+func (loop *absentStrategyClose) woken(refusal string) {
+	loop.countsMu.Lock()
+	loop.wakeRounds[refusal]++
+	loop.countsMu.Unlock()
 }
 
 // Difference is the round's denominators, for the gauge that reports them.
@@ -224,7 +301,7 @@ func (loop *absentStrategyClose) count(outcome string, n int) {
 }
 
 func (loop *absentStrategyClose) run(ctx context.Context) {
-	ticker := time.NewTicker(absentCloseInterval)
+	ticker := time.NewTicker(loop.interval)
 	defer ticker.Stop()
 	for {
 		loop.step(ctx)
@@ -237,11 +314,110 @@ func (loop *absentStrategyClose) run(ctx context.Context) {
 		if loop.leading() {
 			loop.filter.retryPending(ctx)
 		}
+		if !loop.untilTick(ctx, ticker.C) {
+			return
+		}
+	}
+}
+
+// untilTick waits for the next timed round, running the fast path alone on
+// each wake meanwhile (stepDeparted), in this goroutine: a woken round and a
+// timed one never run at once, and a wake never moves the timed rounds,
+// which keep their interval however often wakes come. A timed round that is
+// due goes first: the tick is looked at before every wake is taken, so a
+// wake ready beside it does not win by the select's chance. False when ctx
+// ends.
+func (loop *absentStrategyClose) untilTick(ctx context.Context, tick <-chan time.Time) bool {
+	for {
+		select {
+		case <-tick:
+			return true
+		default:
+		}
 		select {
 		case <-ctx.Done():
-			return
-		case <-ticker.C:
+			return false
+		case <-tick:
+			return true
+		case <-loop.wake:
+			loop.stepDeparted(ctx)
 		}
+	}
+}
+
+// stepDeparted is a round run early on the source's word that a strategy
+// left under the writer's mark (absentCloseWake): the fast path alone. It
+// decides and closes only the candidates under a mark
+// (absentalerts.Departed), each re-checked just before its close as every
+// fast-path close is (stillDeparted). It counts no read of any candidate -
+// the memory is written back unchanged, only to hold the lease, as a timed
+// round's save does, and it sends only once that fenced write passed - so
+// the implicit path's reads stay the timed rounds' own; it counts only the
+// fast path's outcomes and leaves the candidate page's rows to the timed
+// rounds, but for the closes it made - a close of a strategy the last timed
+// round did not list has no row to land on, so it is not on the candidate
+// page (absent.list): it is read off its own job line
+// (absent_strategy_close_job) and the woken rounds' count; and it runs
+// neither the edit close,
+// the scope close nor the retries, whose own confirmations count timed
+// rounds too. How it ended is counted as a woken round's (RoundsOf). A
+// replica that is not leader does nothing and counts nothing. One that took
+// the lease since its last round takes its term here, as a timed round does
+// (takeTerm), and goes on: otherwise a strategy disabled right after a leader
+// change waits for the first timed round as leader, up to
+// absentCloseInterval.
+func (loop *absentStrategyClose) stepDeparted(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, absentCloseRoundTime)
+	defer cancel()
+	epoch, leading := loop.leaderEpoch()
+	if !leading {
+		return
+	}
+	loop.takeTerm(ctx, epoch)
+	observed, haveSnapshot := loop.control.ObservedSnapshot()
+	if !haveSnapshot {
+		loop.woken(absentalerts.RefusalSnapshotUnusable)
+		return
+	}
+	marksSaid := false
+	marks := loop.readMarks(ctx, &marksSaid)
+	if len(marks) == 0 {
+		// No strategy is marked: nothing for the fast path to decide.
+		loop.woken(absentalerts.RefusalNone)
+		return
+	}
+	now := loop.bundle.dependencies.Now()
+	departed, _ := loop.control.DepartedStrategies()
+	round := absentalerts.Round{
+		Identities:         identitiesByKey(departed),
+		SnapshotStrategies: snapshotKeys(observed), SnapshotUsable: true,
+		Refused:             capabilityRefusals(loop.control.CapabilityRefused()),
+		SnapshotObservation: observed.Observation, SnapshotAgeSeconds: int64(now.Sub(observed.ReadAt) / time.Second),
+		WriterHoldsLastGood: observed.HoldsLastGood,
+		FirstAbsent:         loop.tracker.Absences(),
+		After:               loop.lastDecided, Now: now, Marks: marks,
+	}
+	loop.discover(ctx, &round, observed, departed)
+	result := absentalerts.Departed(round, loop.bounds)
+	loop.woken(result.Refusal)
+	if result.Refusal != absentalerts.RefusalNone || len(result.Close) == 0 {
+		return
+	}
+	if !loop.save(ctx) {
+		loop.endTerm()
+		return
+	}
+	loop.count(absentalerts.OutcomeDepartedCloseDecided, result.Counts.DepartedCloseDecided)
+	loop.count(absentalerts.OutcomeDeferred, result.Counts.Deferred)
+	for _, absent := range result.Close {
+		if ctx.Err() != nil || !loop.leading() {
+			return
+		}
+		if !loop.stillDeparted(ctx, absent, &marksSaid) {
+			continue
+		}
+		loop.table.executed(absent.Key, loop.closeStrategy(ctx, absent, now))
+		loop.lastDecided = absent.Key
 	}
 }
 
@@ -253,17 +429,15 @@ func (loop *absentStrategyClose) step(ctx context.Context) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, absentCloseRoundTime)
 	defer cancel()
-	if !loop.leading() {
+	epoch, leading := loop.leaderEpoch()
+	if !leading {
 		if loop.wasLeader {
 			loop.endTerm()
 		}
 		loop.count(absentalerts.OutcomeNotLeader, 1)
 		return
 	}
-	if !loop.wasLeader {
-		loop.startTerm(ctx)
-	}
-	loop.wasLeader = true
+	loop.takeTerm(ctx, epoch)
 	// marksSaid is whether this round has counted marks_unreadable: once a
 	// round, whichever read failed.
 	marksSaid := false
@@ -339,6 +513,22 @@ func (loop *absentStrategyClose) endTerm() {
 	loop.unstatedSaid = false
 	loop.saved = nil
 	loop.wasLeader = false
+	loop.termEpoch = 0
+}
+
+// takeTerm is where a round, timed or woken, takes its term: under the epoch
+// its term was started under it goes on; under another - the lease lost and
+// taken back since the last round, another replica's term in between - the
+// term held is ended first; and with none held one is started (startTerm).
+func (loop *absentStrategyClose) takeTerm(ctx context.Context, epoch uint64) {
+	if loop.wasLeader && loop.termEpoch == epoch {
+		return
+	}
+	if loop.wasLeader {
+		loop.endTerm()
+	}
+	loop.startTerm(ctx)
+	loop.wasLeader, loop.termEpoch = true, epoch
 }
 
 // startTerm restores the candidates the last term kept. None of them counts
@@ -486,9 +676,16 @@ func (loop *absentStrategyClose) sayUnstated(refusal string, stated bool) {
 // leading is whether this replica is the control leader and neither
 // draining nor closed, read from memory.
 func (loop *absentStrategyClose) leading() bool {
+	_, leading := loop.leaderEpoch()
+	return leading
+}
+
+// leaderEpoch is whether this replica leads now and, read under the same
+// lock, the Control Leader epoch it leads under.
+func (loop *absentStrategyClose) leaderEpoch() (uint64, bool) {
 	loop.bundle.mu.RLock()
 	defer loop.bundle.mu.RUnlock()
-	return loop.bundle.controlLeader && !loop.bundle.draining && !loop.bundle.closed
+	return loop.bundle.controlEpoch, loop.bundle.controlLeader && !loop.bundle.draining && !loop.bundle.closed
 }
 
 // discover fills the round's roster from the link's search: per tenant the
@@ -591,8 +788,22 @@ func (loop *absentStrategyClose) closeStrategy(ctx context.Context, absent absen
 		return loop.filter.closer.AbsentResult(ctx, loop.filter.scope(absent.Key), decision, absent.Identity.Revision)
 	})
 	execution.word = result.Word
+	elapsed := time.Since(started)
 	observeCloseJob(ctx, loop.bundle.dependencies.Observer, observability.StageAbsentStrategyClose, absentalerts.OutcomeCloseSent,
-		absent.Key.StrategyID, result.Word, result.Sent, time.Since(started))
+		absent.Key.StrategyID, result.Word, result.Sent, elapsed)
+	// The job's own line, written for every close and never sampled: the
+	// path that decided it and the mark it was decided under, beside its
+	// word, which is what a reader of one strategy's close starts from. A
+	// round closes at most Bounds.MaxCloseStrategies strategies, so these
+	// lines are bounded by the rounds.
+	word := result.Word
+	if word == "" {
+		word = "none"
+	}
+	loop.logger.Info(absentCloseJobStage, word, result.Closed, elapsed,
+		slog.String("tenant", absent.Key.TenantID), slog.String("strategy_id", absent.Key.StrategyID),
+		slog.String("path", absent.Path), slog.String("mark_state", absent.Mark.State),
+		slog.Int64("mark_revision", absent.Mark.Revision), slog.String("decision", decision), slog.Bool("sent", result.Sent))
 	if result.Sent {
 		execution.sent = true
 		loop.count(absentalerts.OutcomeCloseSent, 1)
@@ -617,7 +828,6 @@ func (loop *absentStrategyClose) record(ctx context.Context, result absentalerts
 	loop.count(absentalerts.OutcomeDeferred, counts.Deferred)
 	loop.count(absentalerts.OutcomeIndexUnreadable, counts.RosterUnreadable)
 	loop.count(absentalerts.OutcomeDepartedCloseDecided, counts.DepartedCloseDecided)
-	loop.count(absentalerts.OutcomeDepartedWaiting, counts.DepartedWaiting)
 	loop.count(absentalerts.OutcomeMarkInvalid, counts.MarkForeign)
 	outcome := observability.Result(observability.ResultSuccess)
 	if result.Refusal != absentalerts.RefusalNone {

@@ -425,5 +425,5 @@ func (e *Evaluator) evaluateSeries(
 	gaps execution.GapLoadResult,
 	openAlerts contract.OpenAlertSet,
 ) (execution.PlanEvaluationResult, error) {
-	return e.evaluateSeriesWith(ctx, header, inputs, stateResult, gaps, openAlerts, nil, nil)
+	return e.evaluateSeriesWith(ctx, header, inputs, stateResult, gaps, openAlerts, nil, nil, nil)
 }

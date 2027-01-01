@@ -22,7 +22,7 @@ import (
 // recorder. Each is optional to the worker - nil counts nothing - and its
 // families have every cell from the start, so a port left unset reads on
 // /metrics as zeros, as if nothing it counts ever happened.
-var workerCounterPorts = []string{"SlotCounts", "ReadAheadWaits"}
+var workerCounterPorts = []string{"SlotCounts", "ReadAheadWaits", "MissedRoundCounts"}
 
 // Every worker.Ports production builds binds each counting port to the
 // recorder.

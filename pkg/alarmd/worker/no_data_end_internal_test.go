@@ -141,3 +141,41 @@ func TestAnOpenReadGapHoldsAnEndPastDueUntilTheGapCloses(t *testing.T) {
 		}
 	}
 }
+
+// A piece of a split strategy is held by its own read gap, and by no other piece's: the gap a round looks its Plan up
+// by names the piece (DuePlan.GapIdentity), as every other reader of the gaps does. Looked up by the strategy alone, a
+// piece's open gap was never found, the round read as complete, and a series it only did not read was ended.
+func TestAPiecesOpenReadGapHoldsItsEndAndNoOtherPiecesDoes(t *testing.T) {
+	plan := internalCompiledPlanRecovering(t, "302", 1, 60, json.RawMessage(`{"enabled":true,"consecutive_windows":2,"missing_data":"evaluate_as_zero"}`))
+	due := execution.DuePlan{Identity: execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "302"}, CompiledPlan: plan,
+		StateGeneration: "generation-3", Shard: execution.SeriesHashShard(1, 2)}
+	const now = int64(1_788_000_000)
+	overdue := noDataEndEntryFor("c", "fc", now-600)
+	held := fakeOpenAlertJudge{held: map[string]bool{"fc": true}, judged: true}
+	round := func(gaps ...execution.GapGuardSnapshot) noDataEndPlan {
+		stream := &streamedExecution{
+			slotStream: &slotStream{
+				header:     execution.InternalExecutionHeader{DuePlans: []execution.DuePlan{due}},
+				noDataEnds: map[execution.PlanIdentity]execution.NoDataEndLoaded{due.Identity: {Entries: []execution.NoDataEndEntry{overdue}}},
+				gaps:       execution.GapLoadResult{Items: gaps},
+			},
+		}
+		return stream.noDataEndRound()[due.Identity]
+	}
+	own := execution.GapGuardSnapshot{Identity: due.GapIdentity(), Status: execution.GapFound, Scopes: []execution.GapScopeState{{}}}
+	if gapped := round(own); gapped.complete {
+		t.Fatal("a round with the piece's own read gap open read as complete")
+	} else if decided := decideNoDataEnds(due, gapped, nil, held, now, 10); len(decided.ends) != 0 || len(decided.write.Deletes) != 0 {
+		t.Fatalf("a round with the piece's read gap open decided %+v, want nothing", decided)
+	}
+	other := due
+	other.Shard = execution.SeriesHashShard(0, 2)
+	another := execution.GapGuardSnapshot{Identity: other.GapIdentity(), Status: execution.GapFound, Scopes: []execution.GapScopeState{{}}}
+	whole := round(another)
+	if !whole.complete {
+		t.Fatal("a round with only another piece's read gap open read as incomplete")
+	}
+	if decided := decideNoDataEnds(due, whole, nil, held, now, 10); len(decided.ends) != 1 || decided.ends[overdue.Series] == nil {
+		t.Fatalf("a whole round of the piece decided %+v, want the overdue series ended", decided)
+	}
+}

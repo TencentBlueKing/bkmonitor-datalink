@@ -57,6 +57,13 @@ type lifecycleEntry struct {
 	// and not its State, and the next owner sends them again. Absent on a
 	// start, and on a stop whose process never ran its scheduler.
 	Drain *observability.SlotDrainFacts `json:"drain,omitempty"`
+	// OutputUnapplied is a stop's output_unapplied_total: how many Slots of
+	// the process sent their events and stopped with their State not written,
+	// refused or cancelled, which the next owner sends again. The ones counted
+	// while it stops are after the last scrape of it; the ones still not
+	// returned (Drain.Unreturned) are after this record too. Absent on a
+	// start, and on a stop written by a version that did not say.
+	OutputUnapplied *uint64 `json:"output_unapplied,omitempty"`
 }
 
 // lifecycleRecordWrite adds an entry, cuts the list to its bound and renews
@@ -101,10 +108,10 @@ func (record *lifecycleRecord) start() {
 }
 
 // stop records why the process stopped. err is the error it stops with,
-// when there is one, and drain how its running Slots drained, when it ran
-// any scheduler.
-func (record *lifecycleRecord) stop(reason string, err error, drain *observability.SlotDrainFacts) {
-	entry := lifecycleEntry{Event: "stop", Reason: reason, Drain: drain}
+// when there is one, drain how its running Slots drained, when it ran any
+// scheduler, and unapplied how many Slots it leaves to be sent again.
+func (record *lifecycleRecord) stop(reason string, err error, drain *observability.SlotDrainFacts, unapplied uint64) {
+	entry := lifecycleEntry{Event: "stop", Reason: reason, Drain: drain, OutputUnapplied: &unapplied}
 	if err != nil {
 		text := err.Error()
 		if len(text) > lifecycleErrorBytes {

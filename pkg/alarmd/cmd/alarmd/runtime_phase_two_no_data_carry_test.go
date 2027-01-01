@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 )
 
 // editThreshold changes only the item's threshold: a detection edit, which
@@ -227,16 +228,23 @@ func (fixture *lifecycleFixture) publish(strategy lifecycleStrategy) {
 // the Leader says so (not_carried_semantics_changed, as the state carry says
 // none_group_changed). The comparison of the two queries is decided apart
 // (TestTheNoDataCarryIsDecidedFromTheTwoVersionsAlone).
+//
+// Another no-data section over the same query still leaves the threshold
+// alerts what they were, and their series' absence closes them (016 B16): the
+// Leader carries their end index alone (carried_ends_only), and none of the
+// memory.
 func TestAnEditThatChangesNoDataSemanticsCarriesNoNoDataState(t *testing.T) {
 	for name, test := range map[string]struct {
 		edit func(map[string]any)
 		// rounds is whether the edited Plan stays in the fixture's Query
 		// Group, so the case can run it and read its new memory.
 		rounds bool
+		// outcome is the one decision the Leader makes.
+		outcome string
 	}{
-		"another condition":       {edit: both(editThreshold, editCondition)},
-		"another grouping":        {edit: both(editThreshold, editGrouping)},
-		"another no-data section": {edit: both(editThreshold, editContinuous), rounds: true},
+		"another condition":       {edit: both(editThreshold, editCondition), outcome: "not_carried_semantics_changed"},
+		"another grouping":        {edit: both(editThreshold, editGrouping), outcome: "not_carried_semantics_changed"},
+		"another no-data section": {edit: both(editThreshold, editContinuous), rounds: true, outcome: "carried_ends_only"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			strategy := lifecycleStrategy{revision: 7, continuous: 1, dimensions: lifecycleHostPair}
@@ -268,9 +276,14 @@ func TestAnEditThatChangesNoDataSemanticsCarriesNoNoDataState(t *testing.T) {
 				}
 			}
 			got := fixture.noDataCarryOutcomes()
-			if got["carried"] != 0 || got["carried_ends_only"] != 0 || got["not_carried_previous_unreadable"] != 0 ||
-				got["not_carried_semantics_changed"] != 1 {
-				t.Fatalf("the Leader's no-data carry decisions = %v, want one not_carried_semantics_changed", got)
+			for _, outcome := range controlplane.NoDataCarryOutcomes {
+				want := 0
+				if outcome == test.outcome {
+					want = 1
+				}
+				if int(got[outcome]) != want {
+					t.Fatalf("the Leader's no-data carry decisions = %v, want one %s", got, test.outcome)
+				}
 			}
 		})
 	}

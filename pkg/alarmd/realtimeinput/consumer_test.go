@@ -25,6 +25,7 @@ import (
 	"github.com/xdg-go/scram"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 )
 
@@ -185,6 +186,45 @@ func TestATimeOlderThanTheRetentionReadsFromTheOldestAndNamesTheGap(t *testing.T
 	}
 }
 
+// The messages gone may hold points later than the first one of the message read after them, written no later than it:
+// the gap ends at that message's writing, or at its earliest event time where that is later. A message with no row ends
+// it at its writing.
+func TestAGapEndsNoEarlierThanTheMessageReadAfterItWasWritten(t *testing.T) {
+	first, _ := minMax(eventTimes(t, "k8s-3.bin"))
+	at := time.UnixMilli(first).UTC()
+	from := at.Add(-time.Hour)
+	for name, test := range map[string]struct {
+		value   []byte
+		written time.Time
+		want    time.Time
+	}{
+		"written after its points":  {readMessage(t, "k8s-3.bin"), at.Add(25 * time.Second), at.Add(25 * time.Second)},
+		"written before its points": {readMessage(t, "k8s-3.bin"), at.Add(-5 * time.Second), at},
+		"with no row":               {[]byte("no row"), at.Add(25 * time.Second), at.Add(25 * time.Second)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broker := sarama.NewMockBroker(t, 1)
+			defer broker.Close()
+			handlers := timedHandlers(t, broker, from.UnixMilli(), map[int32][]timedMessage{0: {{5, test.value, test.written}}}, map[int32]int64{0: 6})
+			handlers["OffsetRequest"] = sarama.NewMockOffsetResponse(t).SetVersion(1).SetOffset(innerTopic, 0, from.UnixMilli(), 5).
+				SetOffset(innerTopic, 0, sarama.OffsetNewest, 6).SetOffset(innerTopic, 0, sarama.OffsetOldest, 5)
+			broker.SetHandlerByMap(handlers)
+			got := &collector{}
+			reader, err := realtimeinput.NewReaderDecoding(plaintext(broker), "alarmd", innerTopic, func() time.Time { return from },
+				noRowDecoder, got.handle, realtimeinput.NewCounts())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got.waitFor(t, 1)
+			// Closed first: the reader's partitions have returned, and the message read is in their progress.
+			_ = reader.Close()
+			if gap := reader.Progress(time.Now(), time.Minute)[0].Gap; gap == nil || !gap.From.Equal(from) || !gap.To.Equal(test.want) {
+				t.Fatalf("gap %+v, want from %v to %v", gap, from, test.want)
+			}
+		})
+	}
+}
+
 func TestAPartitionThatAppearsIsPlacedByTheSameTime(t *testing.T) {
 	broker := sarama.NewMockBroker(t, 1)
 	defer broker.Close()
@@ -261,14 +301,14 @@ func TestSCRAMIsTheClusterSASLAndAuthenticatesAgainstAServer(t *testing.T) {
 	for _, tc := range []struct {
 		mechanism string
 		server    scram.HashGeneratorFcn
-	}{{realtimeinput.SASLSCRAMSHA256, scram.SHA256}, {realtimeinput.SASLSCRAMSHA512, scram.SHA512}} {
+	}{{enginekafka.SASLSCRAMSHA256, scram.SHA256}, {enginekafka.SASLSCRAMSHA512, scram.SHA512}} {
 		t.Run(tc.mechanism, func(t *testing.T) {
 			config, err := realtimeinput.ClientConfig(realtimeinput.Cluster{Name: "inner-demo", Brokers: []string{"192.0.2.1:9092"},
-				SASL: tc.mechanism, Username: "demo-user", Password: "demo-password"}, "alarmd")
+				Security: enginekafka.Security{SASL: tc.mechanism, Username: "demo-user", Password: "demo-password"}}, "alarmd")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !config.Net.SASL.Enable || string(config.Net.SASL.Mechanism) != tc.mechanism || config.Net.SASL.Version != sarama.SASLHandshakeV1 {
+			if !config.Net.SASL.Enable || !strings.EqualFold(string(config.Net.SASL.Mechanism), tc.mechanism) || config.Net.SASL.Version != sarama.SASLHandshakeV1 {
 				t.Fatalf("SASL %+v", config.Net.SASL)
 			}
 			// The client the configuration makes completes an exchange with a SCRAM server that knows the user.
@@ -319,8 +359,8 @@ func TestSCRAMIsWhatTheClientAsksTheBrokerForAndPlaintextAsksNothing(t *testing.
 		"SaslAuthenticateRequest": sarama.NewMockSaslAuthenticateResponse(t).SetError(sarama.ErrSASLAuthenticationFailed),
 		"MetadataRequest":         sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()),
 	})
-	cluster := realtimeinput.Cluster{Name: "inner-demo", Brokers: []string{broker.Addr()}, SASL: realtimeinput.SASLSCRAMSHA512,
-		Username: "demo-user", Password: "demo-password"}
+	cluster := realtimeinput.Cluster{Name: "inner-demo", Brokers: []string{broker.Addr()},
+		Security: enginekafka.Security{SASL: enginekafka.SASLSCRAMSHA512, Username: "demo-user", Password: "demo-password"}}
 	if reader, err := realtimeinput.NewReader(cluster, "alarmd", innerTopic, time.Now, func(realtimeinput.Message) {}, realtimeinput.NewCounts()); err == nil {
 		_ = reader.Close()
 		t.Fatal("a refused authentication opened a reader")
@@ -369,9 +409,9 @@ func TestSCRAMIsWhatTheClientAsksTheBrokerForAndPlaintextAsksNothing(t *testing.
 
 func TestAClusterNamesASupportedSASLWithItsCredentials(t *testing.T) {
 	for _, cluster := range []realtimeinput.Cluster{
-		{Name: "plain-mechanism", Brokers: []string{"192.0.2.1:9092"}, SASL: "PLAIN", Username: "u", Password: "p"},
-		{Name: "no-password", Brokers: []string{"192.0.2.1:9092"}, SASL: realtimeinput.SASLSCRAMSHA512, Username: "u"},
-		{Name: "no-user", Brokers: []string{"192.0.2.1:9092"}, SASL: realtimeinput.SASLSCRAMSHA256, Password: "p"},
+		{Name: "unknown-mechanism", Brokers: []string{"192.0.2.1:9092"}, Security: enginekafka.Security{SASL: "gssapi", Username: "u", Password: "p"}},
+		{Name: "no-password", Brokers: []string{"192.0.2.1:9092"}, Security: enginekafka.Security{SASL: enginekafka.SASLSCRAMSHA512, Username: "u"}},
+		{Name: "no-user", Brokers: []string{"192.0.2.1:9092"}, Security: enginekafka.Security{SASL: enginekafka.SASLSCRAMSHA256, Password: "p"}},
 	} {
 		if _, err := realtimeinput.ClientConfig(cluster, "alarmd"); err == nil {
 			t.Fatalf("cluster %s was accepted", cluster.Name)

@@ -106,30 +106,36 @@ const (
 var capabilityByReason = map[string]CapabilityClass{
 	// A REAL_TIME item read polled: noted, so a part of the source read
 	// another way, never the whole strategy out (016 section 5.4).
-	"REALTIME_CHANNEL_ABSENT":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_CONDITION_UNSUPPORTED":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_CONDITION_INVALID":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_SHAPE_UNSUPPORTED":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_INTERVAL_UNSUPPORTED":         {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_ALGORITHM_UNSUPPORTED":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_INPUT_HELD":                   {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_DECODE_FAILING":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_FIELD_UNSUPPORTED":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_RULE_REFUSED":                 {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_CHANNEL_PENDING":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_CHANNEL_MISSING":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_SOURCE_NOT_MIGRATED":             {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_MIXED_PROMQL_NOT_MIGRATED":       {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_OUTPUT_CONFIG_NOT_MIGRATED":      {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_BK_DATA_LOCAL_TIME_NOT_MIGRATED": {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_CMDB_LEVEL_BYPASSES_UQ":          {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_FUNCTION_NOT_MIGRATED":           {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"EXPRESSION_FUNCTION_NOT_MIGRATED":      {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"UNSUPPORTED_MULTI_ITEM_STRATEGY":       {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"SOURCE_NOT_SLIDING":                    {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"QUERY_FTA_UNSUPPORTED":                 {Area: CapabilitySource, Outcome: CapabilityUnsupportedByDesign},
-	"QUERY_SOURCE_RETIRED":                  {Area: CapabilitySource, Outcome: CapabilityUnsupportedByDesign},
-	"QUERY_PROMQL_FORM_RETIRED":             {Area: CapabilitySource, Outcome: CapabilityUnsupportedByDesign},
+	"REALTIME_CHANNEL_ABSENT":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CONDITION_UNSUPPORTED": {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CONDITION_INVALID":     {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_SHAPE_UNSUPPORTED":     {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_INTERVAL_UNSUPPORTED":  {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_ALGORITHM_UNSUPPORTED": {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_INPUT_HELD":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_DECODE_FAILING":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_FIELD_UNSUPPORTED":     {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_RULE_REFUSED":          {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CHANNEL_PENDING":       {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_CHANNEL_MISSING":       {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	// Polled for its space's filter, or noted for a filter narrowed over no-data groups it cannot decide (016 B15).
+	"REALTIME_SPACE_ROUTE_UNREAD":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_SPACE_TABLE_ABSENT":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_SPACE_FILTER_UNSUPPORTED":         {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_SPACE_TABLES_UNDECIDED":           {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"REALTIME_SCOPE_NARROWED_NO_DATA_UNDECIDED": {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_SOURCE_NOT_MIGRATED":                 {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_MIXED_PROMQL_NOT_MIGRATED":           {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_OUTPUT_CONFIG_NOT_MIGRATED":          {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_BK_DATA_LOCAL_TIME_NOT_MIGRATED":     {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_CMDB_LEVEL_BYPASSES_UQ":              {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_FUNCTION_NOT_MIGRATED":               {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"EXPRESSION_FUNCTION_NOT_MIGRATED":          {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"UNSUPPORTED_MULTI_ITEM_STRATEGY":           {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"SOURCE_NOT_SLIDING":                        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
+	"QUERY_FTA_UNSUPPORTED":                     {Area: CapabilitySource, Outcome: CapabilityUnsupportedByDesign},
+	"QUERY_SOURCE_RETIRED":                      {Area: CapabilitySource, Outcome: CapabilityUnsupportedByDesign},
+	"QUERY_PROMQL_FORM_RETIRED":                 {Area: CapabilitySource, Outcome: CapabilityUnsupportedByDesign},
 
 	"UNSUPPORTED_TARGET_SCOPE":              {Area: CapabilityTarget, Outcome: CapabilityNotYetSupported},
 	"UNSUPPORTED_TARGET_SCOPE_UNRESOLVABLE": {Area: CapabilityTarget, Outcome: CapabilityNotYetSupported},
@@ -179,7 +185,8 @@ var capabilityByReason = map[string]CapabilityClass{
 	"UNIT_PREFIX_OUTSIDE_STEPS_READ_AS_SMALLEST": {Area: CapabilityConfig, Outcome: CapabilityNotYetSupported},
 	"UNIT_PREFIX_IGNORED_NO_UNIT":                {Area: CapabilityConfig, Outcome: CapabilityNotYetSupported},
 
-	"PRIORITY_IGNORED": {IgnoredByDesign: true},
+	"PRIORITY_IGNORED":        {IgnoredByDesign: true},
+	"ACCESS_LOOKBACK_IGNORED": {IgnoredByDesign: true},
 }
 
 // capabilityCostNotes are the reasons noted on a strategy that runs entirely
@@ -189,6 +196,7 @@ var capabilityByReason = map[string]CapabilityClass{
 var capabilityCostNotes = map[string]bool{
 	"NO_DATA_GROUP_BOUND_ABOVE_DEFAULT": true,
 	"RECOVERY_DISABLED_BY_CONFIG":       true,
+	"WHOLE_ANSWERS_ONLY":                true,
 }
 
 // capabilityRejected is the area of the configuration refusals that are

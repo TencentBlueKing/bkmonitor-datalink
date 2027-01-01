@@ -80,6 +80,40 @@ func TestASampleLimitRefusalIsCountedApart(t *testing.T) {
 	}
 }
 
+// A refused query is counted by what its answer was known by: a class a rule
+// names, a status code in a whole answer, or words no rule knows, which are
+// their own count and never a plain refusal nobody has to read. A query that
+// was not refused is counted for nothing.
+func TestARefusedQuerySaysWhatForOrThatNobodyKnows(t *testing.T) {
+	rejected := execution.ReasonCode(contract.ReasonQueryRejected)
+	withBody := func(status int, class string) execution.ProviderCompletion {
+		completion := failedAttempt(rejected, execution.HTTPStatusRouteDetail(status))
+		completion.RouteFacts.Attempts[0].HTTPStatus = status
+		completion.RouteFacts.Attempts[0].Rejection = &execution.ProviderRejection{Class: class}
+		return completion
+	}
+	statusCode := execution.RouteDetailKindResponse + "=" + execution.ResponseFailureStatusPrefix
+	for _, test := range []struct {
+		name       string
+		completion execution.ProviderCompletion
+		err        error
+		want       string
+	}{
+		{"the storage's sample limit", withBody(400, execution.RejectionClassVMSampleLimit), nil, "VM_SAMPLE_LIMIT"},
+		{"a query that does not parse", withBody(400, execution.RejectionClassPromQLParse), nil, "PROMQL_PARSE"},
+		{"words no rule knows", withBody(400, "HTTP_400"), nil, "UNRECOGNIZED"},
+		{"a status code in a whole answer", failedAttempt(rejected, statusCode+"field_not_exist"), nil, "ANSWER_STATUS"},
+		{"a status code met after the answer began", execution.ProviderCompletion{}, bodyFailure{detail: statusCode + "query_refused"}, "ANSWER_STATUS"},
+		{"a gateway that ran out of time", withBody(504, "HTTP_504"), nil, ""},
+		{"a backend that broke", withBody(502, "HTTP_502"), nil, ""},
+		{"an answer", execution.ProviderCompletion{Completeness: execution.CompletenessFull}, nil, ""},
+	} {
+		if got := queryAnswerOf(test.completion, test.err, time.Second, queryFailureOf(test.completion, test.err)).Refusal; got != test.want {
+			t.Errorf("%s: refused for %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
 type observedQuery struct {
 	elapsed time.Duration
 	failure string
@@ -114,8 +148,10 @@ type bodyFailure struct {
 	timing *execution.AttemptTiming
 }
 
-func (f bodyFailure) Error() string                                { return "body failed: " + f.detail }
-func (f bodyFailure) QueryFailureDetail() string                   { return f.detail }
+func (f bodyFailure) Error() string { return "body failed: " + f.detail }
+
+func (f bodyFailure) QueryFailureDetail() string { return f.detail }
+
 func (f bodyFailure) QueryFailureTiming() *execution.AttemptTiming { return f.timing }
 
 type failingProvider struct {

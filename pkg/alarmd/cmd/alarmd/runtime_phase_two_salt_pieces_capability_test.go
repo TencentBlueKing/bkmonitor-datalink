@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
 
@@ -26,8 +27,8 @@ func TestAWorkerReadingRealtimeInputDeclaresSaltPieces(t *testing.T) {
 	if capabilities := phaseTwoWorkerCapabilities(cfg); slices.Contains(capabilities, ownership.CapabilitySaltPieces) {
 		t.Fatalf("a worker reading no realtime input declares %v", capabilities)
 	}
-	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 	if capabilities := phaseTwoWorkerCapabilities(cfg); !slices.Contains(capabilities, ownership.CapabilitySaltPieces) ||
 		!slices.Contains(capabilities, ownership.CapabilityRealtimeInput) {
 		t.Fatalf("a worker reading realtime input declares %v, want realtime-input.v1 and salt-pieces.v1", capabilities)

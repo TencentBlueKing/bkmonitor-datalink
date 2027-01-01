@@ -14,6 +14,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -298,6 +299,22 @@ type windowMeasureAnswers struct {
 	// and before the body. format is what it answers in
 	// (windowMeasureUQFormat).
 	mode, format string
+	// value is what series index has at a minute, windowMeasureValue when
+	// nil: a series of nothing at a range's first is not in its answer. stuck, when set, is asked of each read, by where its range ends
+	// and its slice conditions: one it names is answered 504, at once.
+	value func(index int, at int64) string
+	stuck func(end int64, groups [][]windowMeasureCondition) bool
+	// step is the time between a series' points, windowMeasureStep when zero.
+	step int64
+}
+
+// windowMeasureValue is a series' value where a case gives none of its own:
+// one in ten over the measured strategies' threshold, at every minute.
+func windowMeasureValue(index int, _ int64) string {
+	if index%10 == 0 {
+		return "90"
+	}
+	return "12.5"
 }
 
 // waited holds the request until hold after it arrived - what reading it
@@ -330,14 +347,7 @@ func (answers windowMeasureAnswers) ServeHTTP(writer http.ResponseWriter, reques
 		StartTime string `json:"start_time"`
 		EndTime   string `json:"end_time"`
 		QueryList []struct {
-			Conditions struct {
-				Fields []struct {
-					Field    string   `json:"field_name"`
-					Operator string   `json:"op"`
-					Values   []string `json:"value"`
-				} `json:"field_list"`
-				Connectors []string `json:"condition_list"`
-			} `json:"conditions"`
+			Conditions windowMeasureConditions `json:"conditions"`
 		} `json:"query_list"`
 	}
 	if err := json.NewDecoder(request.Body).Decode(&query); err != nil {
@@ -354,29 +364,20 @@ func (answers windowMeasureAnswers) ServeHTTP(writer http.ResponseWriter, reques
 		http.Error(writer, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// A sliced read's conditions, as UQ reads them for VictoriaMetrics: OR
-	// groups of ANDed conditions; only the req and nreq ones on the answer's
-	// own dimensions are judged, the strategy's own conditions holding for
-	// every series this fake answers.
 	var groups [][]windowMeasureCondition
 	if len(query.QueryList) > 0 {
-		conditions := query.QueryList[0].Conditions
-		current := []windowMeasureCondition{}
-		for index, field := range conditions.Fields {
-			if index > 0 && index-1 < len(conditions.Connectors) && conditions.Connectors[index-1] == "or" {
-				groups, current = append(groups, current), []windowMeasureCondition{}
-			}
-			if (field.Operator != "req" && field.Operator != "nreq") || len(field.Values) != 1 {
-				continue
-			}
-			pattern, err := regexp.Compile(field.Values[0])
-			if err != nil {
-				http.Error(writer, err.Error(), http.StatusBadRequest)
-				return
-			}
-			current = append(current, windowMeasureCondition{dimension: field.Field, negated: field.Operator == "nreq", pattern: pattern})
+		if groups, err = query.QueryList[0].Conditions.groups(); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
 		}
-		groups = append(groups, current)
+	}
+	if answers.stuck != nil && answers.stuck(end, groups) {
+		writer.WriteHeader(http.StatusGatewayTimeout)
+		return
+	}
+	value := answers.value
+	if value == nil {
+		value = windowMeasureValue
 	}
 	// The time the answer is held: the latency, and what each series it
 	// holds takes.
@@ -411,9 +412,9 @@ func (answers windowMeasureAnswers) ServeHTTP(writer http.ResponseWriter, reques
 	}
 	out := bufio.NewWriterSize(writer, 1<<20)
 	if shared {
-		_ = writeWindowMeasureSharedAnswer(out, answers.series, start, end, groups)
+		_ = writeWindowMeasureSharedAnswer(out, answers.series, cmp.Or(answers.step, windowMeasureStep), start, end, groups, value)
 	} else {
-		_ = writeWindowMeasureAnswer(out, answers.series, start, end, groups)
+		_ = writeWindowMeasureAnswer(out, answers.series, cmp.Or(answers.step, windowMeasureStep), start, end, groups, value)
 	}
 	_ = out.Flush()
 }
@@ -454,8 +455,8 @@ const windowMeasureSharedFrameSeries = 128
 // the shared schema format (accessuq.SharedSchemaMediaType): a version
 // frame, the one schema, frames of series, and the footer with the series
 // and points it carried.
-func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, start, end int64, groups [][]windowMeasureCondition) error {
-	first := (start + windowMeasureStep - 1) / windowMeasureStep * windowMeasureStep
+func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, step, start, end int64, groups [][]windowMeasureCondition, value func(int, int64) string) error {
+	first := (start + step - 1) / step * step
 	_, _ = out.WriteString("{\"seq\":0,\"v\":1}\n")
 	_, _ = out.WriteString(`{"seq":1,"schemas":[{"id":0,"columns":["_time","_result"],"types":["int64","float64"],` +
 		`"group_keys":["bk_target_cloud_id","bk_target_ip","device_name"]}]}` + "\n")
@@ -472,9 +473,8 @@ func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, start, end in
 		return err
 	}
 	for index := 0; index < series; index++ {
-		values := map[string]string{"bk_target_cloud_id": "0",
-			"bk_target_ip": fmt.Sprintf("198.51.100.%03d", index%256), "device_name": fmt.Sprintf("device-%025d", index)}
-		if !windowMeasureSeriesIn(groups, values) {
+		values := windowMeasureSeriesValues(index)
+		if !windowMeasureSeriesIn(groups, values) || value(index, first) == "" {
 			continue
 		}
 		if inFrame == 0 {
@@ -485,18 +485,14 @@ func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, start, end in
 		inFrame++
 		written++
 		line = fmt.Appendf(line, `{"s":0,"g":["0","198.51.100.%03d","device-%025d"],"r":[`, index%256, index)
-		value := "12.5"
-		if index%10 == 0 {
-			value = "90"
-		}
-		for at := first; at < end; at += windowMeasureStep {
+		for at := first; at < end; at += step {
 			if at > first {
 				line = append(line, ',')
 			}
 			line = append(line, '[')
 			line = strconv.AppendInt(line, at*1000, 10)
 			line = append(line, ',')
-			line = append(line, value...)
+			line = append(line, value(index, at)...)
 			line = append(line, ']')
 			points++
 		}
@@ -522,6 +518,39 @@ type windowMeasureCondition struct {
 	pattern   *regexp.Regexp
 }
 
+// windowMeasureConditions is a query's conditions as UQ is sent them.
+type windowMeasureConditions struct {
+	Fields []struct {
+		Field    string   `json:"field_name"`
+		Operator string   `json:"op"`
+		Values   []string `json:"value"`
+	} `json:"field_list"`
+	Connectors []string `json:"condition_list"`
+}
+
+// groups is a sliced read's conditions, as UQ reads them for VictoriaMetrics:
+// OR groups of ANDed conditions; only the req and nreq ones on the answer's
+// own dimensions are judged, the strategy's own conditions holding for every
+// series a fake answers.
+func (conditions windowMeasureConditions) groups() ([][]windowMeasureCondition, error) {
+	var groups [][]windowMeasureCondition
+	current := []windowMeasureCondition{}
+	for index, field := range conditions.Fields {
+		if index > 0 && index-1 < len(conditions.Connectors) && conditions.Connectors[index-1] == "or" {
+			groups, current = append(groups, current), []windowMeasureCondition{}
+		}
+		if (field.Operator != "req" && field.Operator != "nreq") || len(field.Values) != 1 {
+			continue
+		}
+		pattern, err := regexp.Compile(field.Values[0])
+		if err != nil {
+			return nil, err
+		}
+		current = append(current, windowMeasureCondition{dimension: field.Field, negated: field.Operator == "nreq", pattern: pattern})
+	}
+	return append(groups, current), nil
+}
+
 // windowMeasureSeriesIn is whether the series with these values is in the
 // read: some OR group's every condition holds.
 func windowMeasureSeriesIn(groups [][]windowMeasureCondition, values map[string]string) bool {
@@ -543,13 +572,18 @@ func windowMeasureSeriesIn(groups [][]windowMeasureCondition, values map[string]
 	return false
 }
 
+// windowMeasureSeriesValues is series index's dimensions.
+func windowMeasureSeriesValues(index int) map[string]string {
+	return map[string]string{"bk_target_cloud_id": "0",
+		"bk_target_ip": fmt.Sprintf("198.51.100.%03d", index%256), "device_name": fmt.Sprintf("device-%025d", index)}
+}
+
 // windowMeasureSeriesCount is how many of series series an answer to groups
 // holds (windowMeasureSeriesIn).
 func windowMeasureSeriesCount(series int, groups [][]windowMeasureCondition) int {
 	count := 0
 	for index := 0; index < series; index++ {
-		values := map[string]string{"bk_target_cloud_id": "0",
-			"bk_target_ip": fmt.Sprintf("198.51.100.%03d", index%256), "device_name": fmt.Sprintf("device-%025d", index)}
+		values := windowMeasureSeriesValues(index)
 		if windowMeasureSeriesIn(groups, values) {
 			count++
 		}
@@ -561,15 +595,14 @@ func windowMeasureSeriesCount(series int, groups [][]windowMeasureCondition) int
 // the three dimensions as the largest group's carry them - a cloud id of "0"
 // throughout, the first group-by dimension, as a host's is; an address of
 // fourteen bytes; a device name of 32 - and a point at each step of the range.
-func writeWindowMeasureAnswer(out *bufio.Writer, series int, start, end int64, groups [][]windowMeasureCondition) error {
-	first := (start + windowMeasureStep - 1) / windowMeasureStep * windowMeasureStep
+func writeWindowMeasureAnswer(out *bufio.Writer, series int, step, start, end int64, groups [][]windowMeasureCondition, value func(int, int64) string) error {
+	first := (start + step - 1) / step * step
 	_, _ = out.WriteString(`{"series":[`)
 	var line []byte
 	written := 0
 	for index := 0; index < series; index++ {
-		values := map[string]string{"bk_target_cloud_id": "0",
-			"bk_target_ip": fmt.Sprintf("198.51.100.%03d", index%256), "device_name": fmt.Sprintf("device-%025d", index)}
-		if !windowMeasureSeriesIn(groups, values) {
+		values := windowMeasureSeriesValues(index)
+		if !windowMeasureSeriesIn(groups, values) || value(index, first) == "" {
 			continue
 		}
 		line = line[:0]
@@ -580,18 +613,14 @@ func writeWindowMeasureAnswer(out *bufio.Writer, series int, start, end int64, g
 		line = fmt.Appendf(line, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],`+
 			`"group_keys":["bk_target_cloud_id","bk_target_ip","device_name"],"group_values":["0","198.51.100.%03d","device-%025d"],`+
 			`"values":[`, index%256, index)
-		value := "12.5"
-		if index%10 == 0 {
-			value = "90"
-		}
-		for at := first; at < end; at += windowMeasureStep {
+		for at := first; at < end; at += step {
 			if at > first {
 				line = append(line, ',')
 			}
 			line = append(line, '[')
 			line = strconv.AppendInt(line, at*1000, 10)
 			line = append(line, ',')
-			line = append(line, value...)
+			line = append(line, value(index, at)...)
 			line = append(line, ']')
 		}
 		line = append(line, "]}"...)

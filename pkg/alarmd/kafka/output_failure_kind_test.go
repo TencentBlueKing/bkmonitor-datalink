@@ -155,7 +155,7 @@ func TestEverySinkErrorCarriesAKind(t *testing.T) {
 	cases["refused before sending"] = struct {
 		err  error
 		want string
-	}{noHeaders.WriteBatch(context.Background(), twoSeriesBatch(t)), observability.OutputFailureClientRejected}
+	}{noHeaders.WriteBatch(context.Background(), twoSeriesBatch(t)), observability.OutputFailureBrokerTooOld}
 	ctx, cancel := context.WithCancel(context.Background())
 	cutShort := newTriggerEventSinkForTest(t, &cancellingProducer{cancel: cancel}, &fakeCloser{})
 	cases["context ended during the send"] = struct {

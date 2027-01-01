@@ -275,7 +275,7 @@ func TestAnItemDetectedOverTwoInputsAtTwoLevelsRunsEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(message.Payload, &wire); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(wire.Content, "CPU=85% 且 Memory=75% at ") {
+	if !strings.HasPrefix(wire.Content, "CPU=85% 且 Memory=75%（") {
 		t.Errorf("host-d's content %q, want CPU then memory, as the inputs are listed", wire.Content)
 	}
 }

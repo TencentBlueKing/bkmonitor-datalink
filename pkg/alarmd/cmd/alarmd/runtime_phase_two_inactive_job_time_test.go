@@ -75,6 +75,7 @@ func TestAnInactiveClosesTimeHoldsTwoRequestsWithinTheNextMinute(t *testing.T) {
 // close that together took more than inactiveJobTime leaves a request's
 // budget, the link saying it has more).
 func TestAnInactiveCloseThatRunsOutOfItsTimeStopsRoundSpent(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                    string
 		at                      time.Time
@@ -86,6 +87,7 @@ func TestAnInactiveCloseThatRunsOutOfItsTimeStopsRoundSpent(t *testing.T) {
 		{"by its own time", maintenanceTime(8, 0), 16 * time.Second, 16 * time.Second, true, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, tc.at, maintenanceMatches)
 			f.stub.dryRunDelay, f.stub.closeDelay, f.stub.closeHasMore = tc.dryRunDelay, tc.closeDelay, tc.closeHasMore
 			f.m.step(context.Background())
@@ -134,6 +136,7 @@ func morePlans(f *maintenanceTestFixture, n int) {
 // close_step_spent once. The step ends within inactiveJobTime; each close
 // with its own time, the four would have taken some 100 s.
 func TestAStepsInactiveClosesShareOneTime(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, maintenanceTime(8, 0), maintenanceMatches)
 	morePlans(f, inactiveJobsPerStep-1)
 	f.stub.dryRunDelay, f.stub.closeDelay = 13*time.Second, 13*time.Second
@@ -164,6 +167,7 @@ func TestAStepsInactiveClosesShareOneTime(t *testing.T) {
 // counts close_step_spent once, across its Query Groups, however many
 // Plans are left after it.
 func TestAStepSpentInItsOwnerCheckSendsNothingMoreAndCountsOnce(t *testing.T) {
+	t.Parallel()
 	f := newMaintenanceTestFixture(t, maintenanceReadySnapshot, maintenanceTime(8, 0), maintenanceMatches)
 	morePlans(f, inactiveJobsPerStep-1)
 	for qg := range f.m.bundle.runners {

@@ -154,10 +154,11 @@ func TestASharedReaderReadsThePartitionsItIsToldTo(t *testing.T) {
 		t.Fatalf("told to read 1 and 3, the reader's progress lists %v", read)
 	}
 	reader.SetPartitions(nil)
-	if err := reader.RefreshPartitions(); err != nil {
-		t.Fatal(err)
-	}
 	testwait.Until(t, "every partition placed again", func() bool {
+		// The client refuses a partition whose consumer, let go of above, has not ended yet: the next refresh places it.
+		if err := reader.RefreshPartitions(); err != nil {
+			t.Fatal(err)
+		}
 		progress := reader.Progress(time.Now(), time.Minute)
 		for partition := int32(0); partition < 4; partition++ {
 			if !progress[partition].Ready {

@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package main
 
 import (
@@ -895,7 +904,12 @@ func (holds *productionReadHolds) slotReadHold(ctx context.Context, schedule exe
 			group.mu.Unlock()
 		}
 	}
-	if errors.Is(err, readhold.ErrNotRestored) {
+	// A round that did not freeze - not restored, or its seed's write refused
+	// or failed - prepares its Segment again on the next: the predecessors it
+	// let go above (releasePredecessors) are read again there. Kept prepared,
+	// the next round prepared nothing, and its seed found every predecessor
+	// unread - waited on to no end, then frozen at the bound.
+	if err != nil && !waiting {
 		holds.mu.Lock()
 		group := holds.groups[schedule.Segment.QueryGroup]
 		holds.mu.Unlock()
@@ -939,8 +953,10 @@ func (holds *productionReadHolds) report(reason string, qg execution.QueryGroupI
 // observation reads the Slot's schedule and applies one finding: about three
 // Redis calls, each bounded by the client's own timeouts, with no deadline
 // over them; one borrowed from the directory's used to drop the sample when
-// the three together ran past it.
-func (holds *productionReadHolds) observation(contractRef execution.FrozenExecutionContractRef, apply func(context.Context) error) {
+// the three together ran past it. The finding writes declaring the content of
+// the Slot's Segment (declared), as the Slot's freeze did.
+func (holds *productionReadHolds) observation(contractRef execution.FrozenExecutionContractRef,
+	apply func(ctx context.Context, declared *string) error) {
 	ctx := context.Background()
 	owner, err := holds.owner(contractRef.Slot.QueryGroup)
 	if err == nil {
@@ -950,7 +966,8 @@ func (holds *productionReadHolds) observation(contractRef execution.FrozenExecut
 			err = holds.PrepareSchedule(ctx, schedule, owner.Fence)
 		}
 		if err == nil {
-			err = apply(ctx)
+			declared := schedule.Segment.DeclaredContentScope()
+			err = apply(ctx, &declared)
 		}
 	}
 	if errors.Is(err, scheduler.ErrReadHoldDegraded) {
@@ -966,15 +983,16 @@ func (holds *productionReadHolds) bindLookback(options *lookback.Options) {
 	options.CurrentCandidate = holds.controller.EarlierCandidate
 	options.EarlierRefused = holds.controller.EarlierRefused
 	options.OnWholeWindowReadEarly = func(e lookback.ReadHoldEvidence) {
-		holds.observation(e.Contract, func(ctx context.Context) error {
+		holds.observation(e.Contract, func(ctx context.Context, declared *string) error {
 			return holds.controller.Observe(ctx, readhold.Evidence{Contract: e.Contract, ArrivalAge: e.ArrivalAge,
-				Rung: e.Rung, Buckets: e.Buckets, Probation: e.Probation})
+				Rung: e.Rung, Buckets: e.Buckets, Probation: e.Probation, ContentScope: declared})
 		})
 	}
 	options.OnEarlierRead = func(e lookback.EarlierReadEvidence) {
-		holds.observation(e.Contract, func(ctx context.Context) error {
+		holds.observation(e.Contract, func(ctx context.Context, declared *string) error {
 			return holds.controller.EarlierRead(ctx,
-				readhold.EarlierEvidence{Contract: e.Contract, CandidateHold: e.CandidateHold, Observed: e.Observed, Equal: e.Equal})
+				readhold.EarlierEvidence{Contract: e.Contract, CandidateHold: e.CandidateHold, Observed: e.Observed, Equal: e.Equal,
+					ContentScope: declared})
 		})
 	}
 	// One line per trial end, so a deployment whose lookback route is not
@@ -994,9 +1012,9 @@ func (holds *productionReadHolds) bindLookback(options *lookback.Options) {
 	// write that loses its compare is dropped, the move that won it taken.
 	options.FloorProbeResume = holds.controller.FloorProbeResume
 	options.OnFloorProbeProgress = func(e lookback.FloorProbeProgress) {
-		holds.observation(e.Contract, func(ctx context.Context) error {
+		holds.observation(e.Contract, func(ctx context.Context, declared *string) error {
 			return holds.controller.FloorProbeProgress(ctx, readhold.FloorProbeProgressEvidence{Contract: e.Contract, Floor: e.Floor,
-				Kind: e.Kind, Hold: e.Hold, Clean: e.Clean, Started: e.Started, Period: e.Period})
+				Kind: e.Kind, Hold: e.Hold, Clean: e.Clean, Started: e.Started, Period: e.Period, ContentScope: declared})
 		})
 	}
 	// One line per round found read early, not sampled: what it was read at
@@ -1052,9 +1070,9 @@ func (holds *productionReadHolds) bindLookback(options *lookback.Options) {
 		if e.Event != lookback.FloorProbePassed && e.Event != lookback.FloorProbeFailed {
 			return
 		}
-		holds.observation(e.Contract, func(ctx context.Context) error {
+		holds.observation(e.Contract, func(ctx context.Context, declared *string) error {
 			return holds.controller.FloorProbeResult(ctx, readhold.FloorProbeEvidence{Contract: e.Contract, Floor: e.Floor,
-				Kind: e.Kind, Hold: e.Hold, Passed: e.Event == lookback.FloorProbePassed})
+				Kind: e.Kind, Hold: e.Hold, Passed: e.Event == lookback.FloorProbePassed, ContentScope: declared})
 		})
 	}
 	options.OnEarlierTrialEnd = func(e lookback.EarlierTrialEnd) {
@@ -1092,8 +1110,8 @@ func (holds *productionReadHolds) bindLookback(options *lookback.Options) {
 		if reason != lookback.IgnoredNoWholeWindowArrival || !inspection.Loaded || inspection.Missing || holds.controller.ReadHold(e.Contract.Slot.QueryGroup) == 0 {
 			return
 		}
-		holds.observation(e.Contract, func(ctx context.Context) error {
-			return holds.controller.Observe(ctx, readhold.Evidence{Contract: e.Contract, Noise: true})
+		holds.observation(e.Contract, func(ctx context.Context, declared *string) error {
+			return holds.controller.Observe(ctx, readhold.Evidence{Contract: e.Contract, Noise: true, ContentScope: declared})
 		})
 	}
 	// Ignored partial revisions and noise stay in the lookback's counters;

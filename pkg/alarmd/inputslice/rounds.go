@@ -25,9 +25,11 @@ import (
 type LeafRead struct {
 	Millis, Series, Bytes uint64
 	// TimedOut is a read the provider timed out and that completed
-	// degraded, its Millis the backend's limit: it says how slow the slice
-	// is and nothing of what it holds, so it splits for time as any slow
-	// read does and is judged neither empty nor quick.
+	// degraded, its Millis the backend's limit, or one its Slot's window
+	// ended before it was back, its Millis what it had run by then: it says
+	// how slow the slice is at least and nothing of what it holds, so it
+	// splits for time as any slow read does and is judged neither empty nor
+	// quick.
 	TimedOut bool
 	// Bounds is the least and greatest value of each dimension the leaf's
 	// read delivered (Bound), for a leaf read slower than the target: where
@@ -154,8 +156,19 @@ func (tree *Tree) Next(reads map[int]LeafRead, history History, rules Rules) (Sh
 	}
 	read := map[string]LeafRead{}
 	keys := tree.nodeKeys()
+	// The round's slices: every leaf it read whole, a slice split while it
+	// was read for its size among them, by its parts. A leaf not landed was
+	// read only as far as its Slot's window went: judged by what it had run,
+	// it is no part of what the round's slices usually take - two such of a
+	// round that ended early would hold each other for a backend slow as a
+	// whole.
+	times := make([]uint64, 0, len(reads))
 	for _, candidate := range tree.nodes {
-		if r, ok := reads[candidate.id]; ok && candidate.state == stateLanded {
+		r, ok := reads[candidate.id]
+		if ok && candidate.state == stateLanded {
+			times = append(times, r.Millis)
+		}
+		if ok && (candidate.state == stateLanded || candidate.state == statePending && r.TimedOut) {
 			read[keys[candidate.id]] = r
 		}
 	}
@@ -165,12 +178,6 @@ func (tree *Tree) Next(reads map[int]LeafRead, history History, rules Rules) (Sh
 		return tree.Shape(), history, counts
 	}
 	keys = current.nodeKeys()
-	// The round's slices: every leaf it read whole, a slice split while it
-	// was read for its size among them, by its parts.
-	times := make([]uint64, 0, len(read))
-	for _, r := range read {
-		times = append(times, r.Millis)
-	}
 	slices.Sort(times)
 	fixed, median := uint64(0), uint64(0)
 	if len(times) > 0 {

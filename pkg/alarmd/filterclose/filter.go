@@ -349,17 +349,31 @@ func LevelFilter(scope Scope, versions, severities []string) (Filter, error) {
 // enumerationFilter is the strategy's alerts that carry a version, other
 // than the current version's and the buckets already seen: limit 1 of it
 // is the next bucket's sample.
-func enumerationFilter(scope Scope, current string, currentDigests []string, seen []Bucket) (Filter, error) {
+func enumerationFilter(scope Scope, current string, currentDigests, excluded []string, seen []Bucket) (Filter, error) {
 	// The current version is left out but for its alerts raised under facts
 	// the current Plans' events no longer carry: a digest that is none of
 	// currentDigests (editclose.NoteGroupingDrift decides them). An alert of
 	// it without a digest states no grouping and stays out, and so does the
 	// whole version where the Plans state no facts.
+	//
+	// Nor are its threshold alerts carrying a label the current Plans, grouping by every dimension, leave out
+	// (excluded): raised under another projection, whatever their facts (editclose.Decide). Any of them is matched
+	// as "not every one absent", with the clauses every filter alarmd sends uses.
 	var currentVersion any = term(labelVersion, current)
+	var kept []any
 	if len(currentDigests) > 0 {
-		currentVersion = object{"bool": object{"filter": []any{term(labelVersion, current)},
-			"must_not": []any{object{"bool": object{"filter": []any{exists(labelDigest)},
-				"must_not": []any{terms(labelDigest, currentDigests)}}}}}}
+		kept = append(kept, object{"bool": object{"filter": []any{exists(labelDigest)},
+			"must_not": []any{terms(labelDigest, currentDigests)}}})
+	}
+	if len(excluded) > 0 {
+		absent := make([]any, 0, len(excluded))
+		for _, name := range sorted(excluded) {
+			absent = append(absent, exists("dimensions."+name))
+		}
+		kept = append(kept, object{"bool": object{"must_not": []any{exists(dimensionNoData), object{"bool": object{"must_not": absent}}}}})
+	}
+	if len(kept) > 0 {
+		currentVersion = object{"bool": object{"filter": []any{term(labelVersion, current)}, "must_not": kept}}
 	}
 	mustNot := []any{currentVersion}
 	for _, bucket := range seen {

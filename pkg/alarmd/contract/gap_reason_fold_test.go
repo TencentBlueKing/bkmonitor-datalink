@@ -98,3 +98,22 @@ func TestEveryQueryResultReasonIsRanked(t *testing.T) {
 		}
 	}
 }
+
+// Every reason an input is not read for has a bit of its own in the set, and
+// an input that answered with nothing, or a reason of no input, has none.
+func TestInputFailuresHoldEveryReasonAnInputIsNotReadFor(t *testing.T) {
+	var all InputFailures
+	for _, reason := range GapReasonFoldOrder {
+		one := InputFailureOf(reason)
+		if (one == 0) != (reason == ReasonQueryEmpty) || all&one != 0 {
+			t.Errorf("%s is %016b beside %016b", reason, one, all)
+		}
+		all |= one
+	}
+	if got := all.Reasons(); len(got) != len(GapReasonFoldOrder)-1 || got[0] != GapReasonFoldOrder[0] {
+		t.Errorf("the whole set reads back as %v", got)
+	}
+	if InputFailureOf(ReasonRequiredValueMissing) != 0 || InputFailureOf("") != 0 || InputFailures(0).Reasons() != nil {
+		t.Error("a reason no input fails for is in the set")
+	}
+}

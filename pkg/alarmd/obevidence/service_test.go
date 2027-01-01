@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package obevidence
 
 import (
@@ -11,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-redis/redis/v8"
+
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -19,7 +30,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
-	"github.com/go-redis/redis/v8"
 )
 
 type commandLog struct {
@@ -31,20 +41,26 @@ func (log *commandLog) BeforeProcess(ctx context.Context, cmd redis.Cmder) (cont
 	log.add(cmd)
 	return ctx, nil
 }
+
 func (*commandLog) AfterProcess(context.Context, redis.Cmder) error { return nil }
+
 func (log *commandLog) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
 	for _, cmd := range cmds {
 		log.add(cmd)
 	}
 	return ctx, nil
 }
+
 func (*commandLog) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
 func (log *commandLog) add(cmd redis.Cmder) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	log.commands = append(log.commands, cmd.Name())
 }
+
 func (log *commandLog) reset() { log.mu.Lock(); defer log.mu.Unlock(); log.commands = nil }
+
 func (log *commandLog) assertBounded(t *testing.T) {
 	t.Helper()
 	log.mu.Lock()
@@ -68,9 +84,11 @@ func redisForTest(t *testing.T) *redis.Client {
 	t.Cleanup(func() { _ = client.Close() })
 	return client
 }
+
 func binding(client redis.Cmdable, role, prefix string) RedisBinding {
 	return RedisBinding{Client: client, Location: Location{Role: role, Address: "fixture", Mode: "standalone", DB: 5, Prefix: prefix}}
 }
+
 func encoded(t *testing.T, value any) string {
 	t.Helper()
 	raw, err := json.Marshal(value)
@@ -220,6 +238,8 @@ func TestTargetGroupAndDynamicConfigUseConfiguredKeys(t *testing.T) {
 			value = "false"
 		case platformsettings.FieldNoDataTrackingHorizonSeconds:
 			value = "86400"
+		case platformsettings.FieldDefaultLanguage:
+			value = `"en"`
 		}
 		_ = client.Set(ctx, platformsettings.ConfigKey(prefix, platformsettings.Tenant, field.DBKey()), value, 0).Err()
 	}
@@ -230,7 +250,8 @@ func TestTargetGroupAndDynamicConfigUseConfiguredKeys(t *testing.T) {
 	}
 	log.assertBounded(t)
 	text = encoded(t, r)
-	if !strings.Contains(text, `"publication_present":true`) || !strings.Contains(text, `"value":false`) || !strings.Contains(text, `"value":86400`) {
+	if !strings.Contains(text, `"publication_present":true`) || !strings.Contains(text, `"value":false`) || !strings.Contains(text, `"value":86400`) ||
+		!strings.Contains(text, `"value":"en"`) {
 		t.Fatal(text)
 	}
 	// A field is shown invalid exactly when the runtime refuses it: the
@@ -317,6 +338,7 @@ type noSlots struct{}
 func (noSlots) NextSlotAfter(context.Context, execution.QueryGroupIdentity, execution.EvaluationTime) (execution.EvaluationTime, error) {
 	return 0, nil
 }
+
 func TestProgressUsesProductionKeyAndDecoder(t *testing.T) {
 	client := redisForTest(t)
 	ctx := context.Background()

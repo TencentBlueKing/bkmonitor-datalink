@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -132,4 +133,49 @@ func currentRealtimeGroups(source contentScopeSource) func(context.Context) (pla
 		}
 		return groups, nil
 	}
+}
+
+// forOutput qualifies only a reported series-hash piece. The ready set
+// published to readers continues to describe the registrations as read.
+func (p *realtimePlacement) forOutput(workers []ownership.WorkerRegistration, at time.Time) []ownership.WorkerRegistration {
+	var groups *placementGroups
+	if p != nil {
+		groups = p.groups.Load()
+	}
+	var copyOf []ownership.WorkerRegistration
+	for i, w := range workers {
+		copied := false
+		for format, path := range w.Output {
+			if path.RetryGroup == "" && len(path.FailedGroups) == 0 {
+				continue
+			}
+			if copyOf == nil {
+				copyOf = append([]ownership.WorkerRegistration(nil), workers...)
+			}
+			if !copied {
+				copyOf[i].Output = maps.Clone(w.Output)
+				copied = true
+			}
+			path.FailedGroups = maps.Clone(path.FailedGroups)
+			maps.DeleteFunc(path.FailedGroups, func(group string, _ ownership.OutputFailure) bool {
+				if groups == nil {
+					return true
+				}
+				_, ok := groups.Piece[execution.QueryGroupIdentity(group)]
+				return !ok
+			})
+			// A group retired or re-keyed since the failure cannot
+			// demonstrate recovery. Release its hold after cooldown.
+			if groups != nil && path.FailedAt < at.Unix()-ownership.OutputReturnSeconds {
+				if _, ok := groups.Piece[execution.QueryGroupIdentity(path.RetryGroup)]; !ok {
+					path.RetryGroup = ""
+				}
+			}
+			copyOf[i].Output[format] = path
+		}
+	}
+	if copyOf != nil {
+		return copyOf
+	}
+	return workers
 }

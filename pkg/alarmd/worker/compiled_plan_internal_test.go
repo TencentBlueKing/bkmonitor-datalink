@@ -38,6 +38,21 @@ func internalCompiledPlanRecovering(t testing.TB, strategyID string, windowSize 
 func internalCompiledPlanAtSnapshot(t testing.TB, strategyID string, windowSize uint32, intervalSeconds uint32, recovery json.RawMessage,
 	snapshotRevision int64) *strategy.CompiledPlan {
 	t.Helper()
+	return internalCompiledPlanIdentified(t, strategyID, windowSize, intervalSeconds, recovery, snapshotRevision, nil)
+}
+
+// internalCompiledPlanIdentified is internalCompiledPlanAtSnapshot with an output identity, which a Plan whose alerts
+// end on no data has in production: its end index is read only then (loadNoDataEnds).
+func internalCompiledPlanIdentified(t testing.TB, strategyID string, windowSize uint32, intervalSeconds uint32, recovery json.RawMessage,
+	snapshotRevision int64, identity *contract.MonitorOutputIdentity) *strategy.CompiledPlan {
+	t.Helper()
+	return internalCompiledPlanShaped(t, strategyID, windowSize, intervalSeconds, recovery, snapshotRevision, identity, nil)
+}
+
+// internalCompiledPlanShaped is internalCompiledPlanIdentified with shape applied to the Plan before it compiles.
+func internalCompiledPlanShaped(t testing.TB, strategyID string, windowSize uint32, intervalSeconds uint32, recovery json.RawMessage,
+	snapshotRevision int64, identity *contract.MonitorOutputIdentity, shape func(*contract.EvaluationPlanV2)) *strategy.CompiledPlan {
+	t.Helper()
 	compiler, err := strategy.NewCompiler(strategy.NewDefaultAlgorithmCompilerRegistry(), strategy.Limits{
 		MaxPlanBytes: 64 << 10, MaxLevelsPerPlan: 16, MaxAlgorithmsPerLevel: 8, MaxGroupsPerAlgorithm: 16,
 		MaxConditionsPerAlgorithm: 64, MaxASTNodesPerLevel: 256, MaxTriggerWindowSize: 4096,
@@ -60,7 +75,7 @@ func internalCompiledPlanAtSnapshot(t testing.TB, strategyID string, windowSize 
 		t.Fatalf("marshal trigger plan: %v", err)
 	}
 	plan := contract.EvaluationPlanV2{
-		PlanID: strategyID, StrategyRef: ref, InputProjection: projection,
+		PlanID: strategyID, StrategyRef: ref, InputProjection: projection, OutputIdentity: identity,
 		StrategyIR: contract.StrategyIRV2{
 			Schema: contract.Schema{Name: contract.StrategyIRSchemaV2, Major: 2}, StrategyRef: ref,
 			InputProjection: projection,
@@ -80,11 +95,15 @@ func internalCompiledPlanAtSnapshot(t testing.TB, strategyID string, windowSize 
 			}},
 		},
 	}
+	if shape != nil {
+		shape(&plan)
+	}
 	result, err := compiler.Compile(context.Background(), strategy.CompileRequest{
 		Plan: plan,
 		DatasetContract: contract.DatasetContractV2{
 			SchemaDigest: strings.Repeat("1", 64), NormalizationDigest: strings.Repeat("2", 64),
 			IdentityFields: []string{"host"}, SourceTimeField: "time", ReceivedTimeField: "received_time",
+			DynamicDimensions: plan.InputProjection.DynamicDimensions,
 		},
 		StateSemantics: strategy.StateSemantics{
 			StateSchemaVersion: "window-state-v1", CodecSemanticsVersion: "window-state-codec-v1",

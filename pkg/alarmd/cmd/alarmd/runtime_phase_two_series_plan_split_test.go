@@ -20,6 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
 
@@ -143,8 +144,8 @@ func TestEachReadOfTheSeriesPlanReadingsSaysHowItWent(t *testing.T) {
 // has each of those admissions.
 func TestAReadySetOfThisBuildSplitsThresholdsAndAbsenceAcrossPieces(t *testing.T) {
 	reading := validGoAccessRuntimeConfig()
-	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 	at := time.Unix(1_700_000_000, 0)
 	var workers []ownership.WorkerRegistration
 	for _, id := range []string{"worker-a", "worker-b", "worker-c"} {
@@ -160,5 +161,28 @@ func TestAReadySetOfThisBuildSplitsThresholdsAndAbsenceAcrossPieces(t *testing.T
 	got := gate.pieces(context.Background())
 	if !got.Known || got.Ready != 3 || len(got.ShardUnaware) != 0 || len(got.PieceUnaware) != 0 || len(got.NoDataUnaware) != 0 {
 		t.Fatalf("the split gates %+v: want three ready workers none of which holds a split back", got)
+	}
+}
+
+func TestColdBoundUsesTheExistingCommonShare(t *testing.T) {
+	const share = 384 << 20
+	gate := &readyWorkersGate{}
+	for _, tt := range []struct {
+		name  string
+		other *ownership.WorkerLoad
+		want  uint64
+	}{
+		{"same share", &ownership.WorkerLoad{RetainedShareBytes: share}, 48_865},
+		{"old registration", nil, 0},
+		{"missing share", &ownership.WorkerLoad{}, 0},
+		{"different shares", &ownership.WorkerLoad{RetainedShareBytes: share / 2}, 0},
+	} {
+		gate.record([]ownership.WorkerRegistration{
+			{WorkerID: "a", Load: &ownership.WorkerLoad{RetainedShareBytes: share}},
+			{WorkerID: "b", Load: tt.other},
+		})
+		if got := gate.pieces(context.Background()).InitialBound; got != tt.want {
+			t.Fatalf("%s: initial bound %d, want %d", tt.name, got, tt.want)
+		}
 	}
 }

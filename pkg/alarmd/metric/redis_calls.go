@@ -38,7 +38,7 @@ import (
 // series nobody notices. The values match the pool metrics so command load and
 // connection load join on the same label.
 var redisClientNames = map[string]struct{}{
-	"source": {}, "runtime": {}, "cmdb": {}, "dynamic_config": {}, "target_group": {}, "legacy_output": {}, "legacy_pod_cache": {}, "diagnostics": {},
+	"source": {}, "runtime": {}, "cmdb": {}, "dynamic_config": {}, "space_route": {}, "target_group": {}, "legacy_output": {}, "legacy_pod_cache": {}, "diagnostics": {},
 	"linkd": {},
 }
 
@@ -171,6 +171,8 @@ var redisCommandNames = map[string]struct{}{
 	// The feed's run records: each message written appended to its run's
 	// list, and the list's length read with a page of it.
 	"rpush": {}, "llen": {},
+	// The settled history points' day: kept until a moment, not for a time.
+	"expireat": {},
 }
 
 type redisCallMetrics struct {

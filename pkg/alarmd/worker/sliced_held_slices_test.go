@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -186,7 +187,9 @@ func TestSlicesHeldAtTwoConsumersAreJudgedAgainOnceTheSlicesOutLand(t *testing.T
 // as the one in flight lands.
 func TestASliceHeldBeginsNoReadUntilItIsJudgedAgain(t *testing.T) {
 	fixture, request, watch := heldFixture(t, []string{"zzw", "zzx", "zzy", "zzz"}, 0)
-	assertHeldBeganNoRead(t, fixture, request, watch)
+	if assertHeldBeganNoRead(t, fixture, request, watch) == 0 {
+		t.Fatal("fixture: no slice held")
+	}
 }
 
 // The same with reads ahead, and a slice consumed coming back as one waits:
@@ -196,12 +199,20 @@ func TestASliceHeldBeginsNoReadUntilItIsJudgedAgain(t *testing.T) {
 // consumed while zzw waits, the reads ahead of zzx and zzy out and zzz
 // pending behind them: zzz is not read ahead then. Whether a read ahead had
 // a place to begin in by then is how the reads come back, so the Slot is
-// read eight times.
+// read until a slice was held in eight of its rounds: in a few, by the order
+// the reads come back in, every slice has room for its split.
 func TestASliceHeldReadsNoneAheadUntilItIsJudgedAgain(t *testing.T) {
-	for round := 1; round <= 8; round++ {
+	const want, most = 8, 24
+	holding := 0
+	for round := 1; holding < want; round++ {
+		if round > most {
+			t.Fatalf("a slice was held in %d rounds of %d, want %d", holding, most, want)
+		}
 		fixture, request, watch := heldFixture(t, []string{"zzv", "zzw", "zzx", "zzy", "zzz"}, 16)
 		holdLastChildUntilHeld(t, fixture, watch, "zzv", "[^0-7]")
-		assertHeldBeganNoRead(t, fixture, request, watch)
+		if assertHeldBeganNoRead(t, fixture, request, watch) > 0 {
+			holding++
+		}
 		// A case about reads ahead that saw none handed says nothing of them.
 		watch.mu.Lock()
 		ahead := watch.handedAhead
@@ -214,7 +225,9 @@ func TestASliceHeldReadsNoneAheadUntilItIsJudgedAgain(t *testing.T) {
 
 // holdLastChildUntilHeld holds the read of prefix's child cut by its values'
 // ends past ends until a slice is held for the slices out to land (watch's),
-// or the test's deadline.
+// or the Slot stands still for a second, no read handed and none begun: with
+// none to hold, its other consumer waits for this read, and nothing else is
+// to come.
 func holdLastChildUntilHeld(t *testing.T, fixture *slicedFixture, watch *heldWatch, prefix, ends string) {
 	t.Helper()
 	watch.mu.Lock()
@@ -226,15 +239,30 @@ func holdLastChildUntilHeld(t *testing.T, fixture *slicedFixture, watch *heldWat
 			slice.Conditions[1].Negated || slice.Conditions[1].Pattern != "^(?s:.*)"+ends+"$" {
 			return
 		}
-		select {
-		case <-held:
-		case <-testwait.Expired(t):
-		case <-ctx.Done():
+		reads := func() int {
+			watch.mu.Lock()
+			defer watch.mu.Unlock()
+			return watch.handed + watch.begun
+		}
+		for before := reads(); ; {
+			select {
+			case <-held:
+				return
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second): // fixed-wait: how long a Slot that reads nothing more is given; let go early, the round holds none and another is read
+			}
+			now := reads()
+			if now == before {
+				return
+			}
+			before = now
 		}
 	}
 }
 
-func assertHeldBeganNoRead(t *testing.T, fixture *slicedFixture, request execution.SlotExecutionRequest, watch *heldWatch) {
+// assertHeldBeganNoRead reads the Slot, and returns how many slices it held.
+func assertHeldBeganNoRead(t *testing.T, fixture *slicedFixture, request execution.SlotExecutionRequest, watch *heldWatch) int {
 	t.Helper()
 	ctx := testwait.Context(t)
 	first := len(fixture.source.calls)
@@ -242,9 +270,6 @@ func assertHeldBeganNoRead(t *testing.T, fixture *slicedFixture, request executi
 	watch.mu.Lock()
 	held, began, handed := slices.Clone(watch.held), slices.Clone(watch.began), slices.Clone(watch.handedHeld)
 	watch.mu.Unlock()
-	if len(held) == 0 {
-		t.Fatalf("fixture: no slice held (result=%+v err=%v)", result, err)
-	}
 	if len(handed) > 0 {
 		t.Fatalf("reads handed out while a slice was held, by the slice held: %v (held %v; begun meanwhile %v)", handed, held, began)
 	}
@@ -255,6 +280,7 @@ func assertHeldBeganNoRead(t *testing.T, fixture *slicedFixture, request executi
 		t.Fatalf("Execute() result=%+v err=%v, want the Slot completed", result, err)
 	}
 	readEveryHostOnce(t, fixture, first, "the Slot")
+	return len(held)
 }
 
 // A slice held for its size is split, judged again, as its read sampled it:

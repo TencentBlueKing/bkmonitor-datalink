@@ -34,21 +34,11 @@ type SREConfig struct {
 // it. The cluster is stated as a realtime input cluster is: brokers, a
 // stated mechanism, and credentials by file only.
 type SREFeedConfig struct {
-	Kafka *RealtimeClusterConfig `yaml:"kafka,omitempty"`
+	Kafka *KafkaClusterConfig `yaml:"kafka,omitempty"`
 }
 
 // Configured says the deployment states a feed cluster.
 func (c SREFeedConfig) Configured() bool { return c.Kafka != nil }
-
-// credentialReferences are the feed cluster's credentials.
-func (c SREFeedConfig) credentialReferences() []credentialReference {
-	if c.Kafka == nil {
-		return nil
-	}
-	return []credentialReference{
-		{field: sreFeedField + ".username", value: &c.Kafka.Username, file: &c.Kafka.UsernameFile},
-		{field: sreFeedField + ".password", value: &c.Kafka.Password, file: &c.Kafka.PasswordFile}}
-}
 
 const sreFeedField = "sre.feed.kafka"
 
@@ -58,13 +48,13 @@ func (c SREFeedConfig) validate(channel bool) error {
 	if c.Kafka == nil {
 		return nil
 	}
-	if err := kafkaClusterStated(sreFeedField, c.Kafka); err != nil {
+	if err := c.Kafka.stated(sreFeedField); err != nil {
 		return err
 	}
 	if !channel {
 		return nil
 	}
-	return kafkaClusterReachable(sreFeedField, c.Kafka)
+	return c.Kafka.reachable(sreFeedField)
 }
 
 type SREUQConfig struct {

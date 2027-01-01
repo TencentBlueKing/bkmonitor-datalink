@@ -72,7 +72,12 @@ const ContentSwitchMargin = execution.MaxClockSkew
 //	    assignment fields names them in record_fields, and they come back in
 //	    the same read, as the second result: a table from field name to the
 //	    value (false when absent), with a promotion this run made already
-//	    applied. The comparisons run on what was read, in the order above, so
+//	    applied. A change that fell due is settled here whatever scope the
+//	    caller declares: a caller that declares none -- a Slot of a closed
+//	    Segment, a lease's confirmation -- reads the record as it stands now,
+//	    not a pending change whose time has passed.
+//
+//	    The comparisons run on what was read, in the order above, so
 //	    reading everything first changes no answer, only how many commands
 //	    the server runs: TIME and two HMGETs where it used to be TIME and six
 //	    HGETs, with the caller's own read of the record on top.
@@ -168,7 +173,7 @@ local function fence_refusal(assignment_key, ownership_key, require_assignment, 
   local self_renewed = not held[6] or held[6] == ''
   if held[2] ~= owner_id or held[3] ~= epoch or held[4] ~= token or
      (self_renewed and tonumber(held[5] or '0') <= now_ms) then return 'STALE', facts end
-  if require_assignment == '1' and content_scope and content_scope ~= '' then
+  if require_assignment == '1' then
     local scope = facts['content_scope'] or ''
     local pending = facts['pending_content_scope']
     local effective = tonumber(facts['effective_at_ms'] or '0')
@@ -179,7 +184,7 @@ local function fence_refusal(assignment_key, ownership_key, require_assignment, 
       facts['content_scope'], facts['pending_content_scope'], facts['effective_at_ms'] = pending, false, false
       pending, effective = false, 0
     end
-    if scope ~= '' and scope ~= content_scope then
+    if content_scope and content_scope ~= '' and scope ~= '' and scope ~= content_scope then
       if not pending or pending ~= content_scope or effective <= 0 then return 'CONTENT_MOVED', facts end
     end
   end

@@ -7,6 +7,8 @@ package execution
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -67,4 +69,121 @@ func LeaseAuthorityFromContext(ctx context.Context) (LeaseAuthority, bool) {
 // its runtime holds no lease.
 type LeaseAuthorities interface {
 	EnterLease(queryGroup QueryGroupIdentity) (authority LeaseAuthority, done func(), ok bool)
+}
+
+// What left a lease short of the time a write needs after it was asked to be
+// confirmed on, closed.
+const (
+	// LeaseShortRefused: the store refused the confirmation, or could not be
+	// asked; the error says which.
+	LeaseShortRefused = "confirm_refused"
+	// LeaseShortNotConfirmable: the authority has no confirmation: a lease
+	// its holder renews on its own interval.
+	LeaseShortNotConfirmable = "not_confirmable"
+	// LeaseShortContentPending: capped at a content change pending for the
+	// content the holder runs.
+	LeaseShortContentPending = "content_pending"
+	// LeaseShortContentMoved: the record names other content than the holder
+	// runs.
+	LeaseShortContentMoved = "content_moved"
+	// LeaseShortDraining: the Query Group moved to another worker, and the
+	// lease ends with the grace of the move.
+	LeaseShortDraining = "draining"
+	// LeaseShortSession: the worker session the lease is held under ends
+	// first, or is no longer the one it was taken under.
+	LeaseShortSession = "worker_session"
+	// LeaseShortTTL: the lease's whole TTL is less than the write needs, or
+	// the confirmation was older than one already in hand.
+	LeaseShortTTL = "ttl"
+)
+
+// LeaseShortCauses is the closed set above.
+func LeaseShortCauses() []string {
+	return []string{LeaseShortRefused, LeaseShortNotConfirmable, LeaseShortContentPending, LeaseShortContentMoved,
+		LeaseShortDraining, LeaseShortSession, LeaseShortTTL}
+}
+
+// LeaseBound is what a lease's deadline stands at and why, as its last
+// confirmation left it: the content its holder declares against the content
+// the record named then.
+type LeaseBound struct {
+	Cause        string
+	Declared     string
+	Scope        string
+	PendingScope string
+	EffectiveAt  time.Time
+}
+
+// LeaseBoundReader is a LeaseAuthority that says what bounds its deadline.
+type LeaseBoundReader interface {
+	Bound() LeaseBound
+}
+
+// LeaseShortObserver is a LeaseAuthority that is told each time a write was
+// held back because the lease was short.
+type LeaseShortObserver interface {
+	NoteLeaseShort(*LeaseShortError)
+}
+
+// LeaseShortError is a lease with less than Needed left at a write, asked to
+// be confirmed on first. Err is the confirmation's own error, for
+// LeaseShortRefused. It is said and not unwrapped: a write held back is no
+// decision about the lease, and must not be read as one.
+type LeaseShortError struct {
+	LeaseBound
+	Remaining time.Duration
+	Needed    time.Duration
+	Err       error
+}
+
+func (err *LeaseShortError) Error() string {
+	if err == nil {
+		return "the lease is short"
+	}
+	text := fmt.Sprintf("the lease has %s left and %s is needed: %s", err.Remaining.Round(time.Millisecond), err.Needed, err.Cause)
+	if err.Err != nil {
+		return text + ": " + err.Err.Error()
+	}
+	if err.Declared == "" && err.Scope == "" && err.PendingScope == "" {
+		return text
+	}
+	text += fmt.Sprintf(" (declared %q, record %q, pending %q", err.Declared, err.Scope, err.PendingScope)
+	if !err.EffectiveAt.IsZero() {
+		text += " effective " + err.EffectiveAt.UTC().Format(time.RFC3339Nano)
+	}
+	return text + ")"
+}
+
+// HoldLease reports whether authority leaves needed at now, confirming it on
+// once when it does not: nil when it does, and what left it short otherwise.
+func HoldLease(ctx context.Context, authority LeaseAuthority, now func() time.Time, needed time.Duration) *LeaseShortError {
+	enough := func() (time.Duration, bool) {
+		remaining := authority.Deadline().Sub(now())
+		return remaining, remaining > 0 && remaining >= needed
+	}
+	remaining, ok := enough()
+	if ok {
+		return nil
+	}
+	short := &LeaseShortError{LeaseBound: LeaseBound{Cause: LeaseShortNotConfirmable}, Needed: needed}
+	if confirmer, confirmable := authority.(LeaseConfirmer); confirmable {
+		err := confirmer.Confirm(ctx, now())
+		if err == nil {
+			if remaining, ok = enough(); ok {
+				return nil
+			}
+		}
+		// A refusal can end the lease, and its deadline with it: what is left
+		// is then said as it was when the write asked.
+		if err != nil {
+			short.Cause, short.Err = LeaseShortRefused, err
+		} else if reader, reads := authority.(LeaseBoundReader); reads {
+			short.LeaseBound = reader.Bound()
+		}
+	}
+	short.Remaining = remaining
+	if observer, observes := authority.(LeaseShortObserver); observes && !errors.Is(short.Err, context.Canceled) {
+		observer.NoteLeaseShort(short)
+	}
+	return short
 }

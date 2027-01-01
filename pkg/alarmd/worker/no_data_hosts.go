@@ -34,7 +34,7 @@ func resolveNoDataHosts(
 		// Asked once for the whole pass rather than per host: it is a fact
 		// about this process, and reading it per host would let it change
 		// halfway through one target's resolution.
-		Resolved:      index.HostIndexResolved(),
+		Resolved:      index.HostIndexResolved(len(candidates)),
 		Known:         make(map[string]struct{}, len(candidates)),
 		OutOfBusiness: make(map[string]struct{}),
 	}

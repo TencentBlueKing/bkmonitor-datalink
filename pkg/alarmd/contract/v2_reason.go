@@ -187,6 +187,9 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 	ReasonInputSliceValueConcentrated: {ReasonInputSliceValueConcentrated, ReasonClassDeterministic, ReasonDomainObservation},
 	ReasonInputSliceLeavesExhausted:   {ReasonInputSliceLeavesExhausted, ReasonClassDeterministic, ReasonDomainObservation},
 	ReasonInputSliceQueryTooLong:      {ReasonInputSliceQueryTooLong, ReasonClassDeterministic, ReasonDomainObservation},
+
+	// A raw read's two series of one identity: the strategy's shape (016 B12 section 8).
+	ReasonUnaggregatedIdentityNotUnique: {ReasonUnaggregatedIdentityNotUnique, ReasonClassDeterministic, ReasonDomainObservation},
 	// Retryable: the retry reads the slice on its own.
 	ReasonReadAheadContextEnded: {ReasonReadAheadContextEnded, ReasonClassRetryable, ReasonDomainObservation},
 	// Deterministic: the kept read is the one the lookback made, and a retry

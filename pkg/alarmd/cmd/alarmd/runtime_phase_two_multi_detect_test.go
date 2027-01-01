@@ -38,7 +38,8 @@ func TestTheMultiDetectCapabilityIsOneWordAndThisWorkerDeclaresIt(t *testing.T) 
 // The gate admits only a ready set that all declares the capability, names
 // the workers that do not, and before any ownership round reads the registry
 // once rather than take no ready set; a registry it cannot read admits
-// nothing and is read again on the next round.
+// nothing and is read again on the next round, and a ready set of none admits
+// nothing and refuses nothing.
 func TestTheMultiDetectGateAdmitsOnlyAReadySetThatAllDeclaresIt(t *testing.T) {
 	declares := ownership.WorkerRegistration{WorkerID: "worker-new", Capabilities: []string{ownership.CapabilityMultiDetect}}
 	old := ownership.WorkerRegistration{WorkerID: "worker-old"}
@@ -63,8 +64,8 @@ func TestTheMultiDetectGateAdmitsOnlyAReadySetThatAllDeclaresIt(t *testing.T) {
 		t.Fatalf("a round with an old worker ready: %+v after %d reads, want it held naming worker-old", got, reads)
 	}
 	gate.record(nil)
-	if got := gate.multiDetect(context.Background()); got.Admitted || !got.Known {
-		t.Fatalf("a round with no worker ready: %+v, want nothing admitted", got)
+	if got := gate.multiDetect(context.Background()); got.Admitted || got.Known {
+		t.Fatalf("a round with no worker ready: %+v, want nothing admitted or known: nobody was asked", got)
 	}
 }
 

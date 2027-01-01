@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -167,6 +168,34 @@ type sliceReading struct {
 	// degraded, by leaf: their time is the backend's limit, and what they
 	// hold is not known (inputslice.LeafRead.TimedOut).
 	timedOutLeaves map[int]bool
+	// out is when each read of a slice not back yet was asked, by leaf -
+	// the Slot's own, its consumers' and the reads ahead alike - and cutShort
+	// how long each read that ran out of time had run: at least what its
+	// slice takes, what a Slot that fails for its window judges it by
+	// (readsCutShort). Under treeMu, on the clock now is (sliceReadingFor).
+	out      map[int]time.Time
+	cutShort map[int]uint64
+	now      func() time.Time
+	// answered is how many of its slices' reads came back with an answer,
+	// short or whole, whether completed yet or not, and delivered how many
+	// of them with series; under treeMu too.
+	answered, delivered int
+	// rest is what the slices of a cooldown's probe complete on once it asks
+	// no more of them (askNoMore): the completion of the one it asked.
+	rest atomic.Pointer[execution.QueryExecutionCompletion]
+	// wholeHeard is that a cooldown's probe was answered for the whole Query
+	// Group, out of time, before it went on in slices (probeInSlices): what
+	// it says of the backend is counted, and a slice ended by what that read
+	// left of the window adds nothing to it.
+	wholeHeard bool
+	// ranOut is that the Slot's window ended with slices still to read and
+	// the Slot completed without them, and askedAgain the slice asked once
+	// more for it (completesOutOfTime).
+	ranOut     bool
+	askedAgain map[int]bool
+	// outOfTime is that a slice of the attempt ran out of time: its window
+	// is begun again no more (attemptGoesOn).
+	outOfTime bool
 	// roomFolded is the slices this read folded into their rest to make room
 	// for a split (makeRoom), counted folded.
 	roomFolded uint64
@@ -223,6 +252,9 @@ type sliceReading struct {
 	// were is no reading of the Query Group's size, and the memory of it is
 	// let go (forget).
 	readSlices, targetMissingSlices int
+	// shortSlices is the slices a query of answered short of whole
+	// (execution.SlotBudgetUsage.InputSlicesShort).
+	shortSlices uint64
 	// cutFrom is where the dimension this read's starting slices were cut
 	// on came from (observability.InputSliceCutOnSources), empty for a read
 	// not started in slices counted. unsampled is a read whole found to have
@@ -277,6 +309,9 @@ type sliceRead struct {
 	// budget, its results replaced as it completed: a Slot finishing on it
 	// evaluates nothing more (finishSlices).
 	replaced bool
+	// following is whether a slice of the Slot was judged before this one:
+	// set as its read is judged, for its completion.
+	following bool
 	// input is what the slice being read holds of the input phase, largest
 	// the most one of its series did, and sample its values on the
 	// dimensions.
@@ -288,8 +323,11 @@ type sliceRead struct {
 	// reserved is every series the slice reserved of the pool, all its
 	// queries' together.
 	series, reserved uint64
-	byQuery          map[execution.PhysicalQueryDigest]uint64
-	sample           inputslice.Sample
+	// later is what reading the slices after this one takes, as its read was
+	// judged, for a round with missed rounds (missedUntil).
+	later   time.Duration
+	byQuery map[execution.PhysicalQueryDigest]uint64
+	sample  inputslice.Sample
 	// bounds is the least and greatest value of each dimension the slice
 	// delivered (inputslice.Bound), every series counted: where a tree cut
 	// by prefix splits the slice once it was read whole.
@@ -345,6 +383,83 @@ func (reading *sliceReading) noteLeafRead(slice *sliceRead, leaf inputslice.Leaf
 	reading.leafBytesByID[leaf.ID] = slice.input
 	reading.keepSizedSplit(slice, leaf)
 	reading.noteListedRead(slice, leaf)
+}
+
+// noteAsked and noteBack keep how long each read of a slice ran, as it is
+// asked and as it comes back: one that ran out of time says how slow its
+// slice is at least (cutShort). A slice is read once at a time, on whichever
+// goroutine.
+func (reading *sliceReading) noteAsked(leaf inputslice.Leaf) {
+	if reading == nil || reading.now == nil {
+		return
+	}
+	reading.treeMu.Lock()
+	defer reading.treeMu.Unlock()
+	if reading.out == nil {
+		reading.out = map[int]time.Time{}
+	}
+	reading.out[leaf.ID] = reading.now()
+}
+
+func (reading *sliceReading) noteBack(leaf inputslice.Leaf, completion execution.QueryExecutionCompletion, err error) {
+	if reading == nil || reading.now == nil {
+		return
+	}
+	reading.treeMu.Lock()
+	defer reading.treeMu.Unlock()
+	if err == nil && !unansweredCompletion(completion) {
+		reading.answered++
+		if deliveredSeries(completion) {
+			reading.delivered++
+		}
+	}
+	asked, out := reading.out[leaf.ID]
+	delete(reading.out, leaf.ID)
+	// Kept as it comes back, not as it is judged: a read ahead that came back
+	// so is not judged when a slice before it fails the Slot.
+	_, _, provider := providerTimedOut(completion)
+	switch {
+	case !out:
+	case err == nil && (provider || cutShortCompletion(completion)):
+		reading.keepCutShort(leaf.ID, slowestQueryMillis(completion))
+	case err != nil && sliceReadTimedOut(err):
+		reading.keepCutShort(leaf.ID, reading.ranFor(asked))
+	}
+}
+
+// ranFor is how long a read asked at asked has run by now.
+func (reading *sliceReading) ranFor(asked time.Time) uint64 {
+	return uint64(max(reading.now().Sub(asked).Milliseconds(), 0))
+}
+
+// keepCutShort keeps how long a read of leaf ran, the longest of its reads.
+// Caller holds treeMu.
+func (reading *sliceReading) keepCutShort(leaf int, millis uint64) {
+	if reading.cutShort == nil {
+		reading.cutShort = map[int]uint64{}
+	}
+	reading.cutShort[leaf] = max(reading.cutShort[leaf], millis)
+}
+
+// readsCutShort is, for a Slot that failed for its window, the reads its
+// next is cut by (inputslice.Tree.Next): the slices that came back, and the
+// ones the window ended, by how long they had run - those still out as it
+// failed among them. One cut short sooner than a slice is split for its time
+// (sliceTimeTargetMillis) may be as quick as any, and says nothing.
+func (reading *sliceReading) readsCutShort() map[int]inputslice.LeafRead {
+	reading.treeMu.Lock()
+	for leaf, asked := range reading.out {
+		reading.keepCutShort(leaf, reading.ranFor(asked))
+	}
+	cutShort := maps.Clone(reading.cutShort)
+	reading.treeMu.Unlock()
+	reads := reading.leafReads()
+	for leaf, millis := range cutShort {
+		if _, back := reads[leaf]; !back && millis > sliceTimeTargetMillis {
+			reads[leaf] = inputslice.LeafRead{Millis: millis, TimedOut: true}
+		}
+	}
+	return reads
 }
 
 // deepenedForTimeout reports whether this read split its tree cut by prefix a
@@ -855,7 +970,7 @@ func sliceValue(raw json.RawMessage) string {
 // what is left of it is the Slot's.
 func (stream *streamedExecution) beginSlice(leaf inputslice.Leaf, last bool) {
 	reading := stream.slices
-	stream.slice.leaf, stream.slice.last, stream.slice.replaced = leaf, last, false
+	stream.slice.leaf, stream.slice.last, stream.slice.replaced, stream.slice.following = leaf, last, false, false
 	// The Plans the evaluation got past are this slice's: a read evaluates
 	// its Plans one after another, so getting past a Plan in a slice says
 	// only that the slice's series of it are done. Carried into the next,
@@ -1154,6 +1269,10 @@ type slicedReading struct {
 	// consumers is k the last read consumed its slices with, one for its
 	// own stream: what the next read's slices are counted and held for.
 	consumers int
+	// wholeUnanswered is a cooldown's probe having read the Query Group whole
+	// and the provider timed it out, no Slot of it completed since but probes
+	// not answered: the next probe asks for a slice of it, not the whole.
+	wholeUnanswered bool
 }
 
 // sliceDecayRounds is how many completed reads in a row, every slice under
@@ -1179,6 +1298,19 @@ func (trees *sliceTrees) heldInput(group execution.QueryGroupIdentity) (slicedRe
 	defer trees.mu.Unlock()
 	reading, held := trees.input[group]
 	return reading, held
+}
+
+// noteWholeUnanswered keeps, of a cooldown's probe that was not answered, that
+// its read whole ran out of the provider's time (slicedReading.wholeUnanswered),
+// and the dimensions its next is cut on where no read before left any.
+func (trees *sliceTrees) noteWholeUnanswered(group execution.QueryGroupIdentity, dimensions []string, revision execution.QueryRevision) {
+	reading := trees.lastInput(group)
+	if len(reading.dimensions) == 0 {
+		reading.dimensions, reading.revision = dimensions, revision
+	}
+	reading.wholeUnanswered = true
+	reading.timedOutMillis = max(reading.timedOutMillis, 2*sliceQueryTargetMillis)
+	trees.remember(group, reading)
 }
 
 func (trees *sliceTrees) remember(group execution.QueryGroupIdentity, reading slicedReading) {
@@ -1259,6 +1391,7 @@ type sliceTimeoutError struct {
 }
 
 func (failure *sliceTimeoutError) Error() string { return failure.err.Error() }
+
 func (failure *sliceTimeoutError) Unwrap() error { return failure.err }
 
 // sliceTimeoutsSplit is the slices of this Slot split for running out of
@@ -1409,7 +1542,9 @@ func (stream *streamedExecution) providerTimeout(took uint64, answered *executio
 		}
 		return nil
 	}
-	if !reading.timedOutForSize(&stream.slice, took, false) {
+	// A probe's first slice says no more of its size than one under the
+	// cooldown does: the backend the cooldown holds for may be slow yet.
+	if !reading.timedOutForSize(&stream.slice, took, stream.request.QueryCooldownProbe) {
 		return nil
 	}
 	return &providerTimeoutError{took: took, request: answered}
@@ -1631,23 +1766,27 @@ func (coordinator *SlotExecutionCoordinator) sliceReadingFor(ctx context.Context
 	if request.Supplement != nil {
 		return nil
 	}
-	reading := &sliceReading{}
+	reading := &sliceReading{now: coordinator.now}
 	coordinator.slicedInput.start(request.Contract.Slot.QueryGroup, coordinator.now(), slotPeriod(ctx, request))
-	// A query cooldown's probe asks only whether the Query Group can be read
-	// again: read whole, one request a query, not in the slices a Query
-	// Group read before holds - each of those is one more request the
-	// cooldown is there to stop, and a target that is missing is missing in
-	// every slice of it. Read past its limit, it is split as any read whole.
-	if request.QueryCooldownProbe {
-		return reading
-	}
 	last := coordinator.slicedInput.lastInput(request.Contract.Slot.QueryGroup)
-	limit := coordinator.wholeSliceLimit(last.consumers)
 	reading.unknownSize = last.series == 0 && last.bytes == 0
 	reading.deepeningBefore = last.timeoutDeepening
 	reading.deferred = last.deferred
 	dimensions := last.dimensions
 	if len(dimensions) == 0 {
+		return reading
+	}
+	// A query cooldown's probe asks only whether the Query Group can be read
+	// again: read whole, one request a query, not in the slices a memory
+	// counts - each of those is one more request the cooldown is there to
+	// stop, and a backend slow as a whole has every Query Group count some.
+	// One whose slices were cut for their time (a shape cut by prefix), by a
+	// read that had others answered, is too large to read whole, and is
+	// asked for a slice of it first (askNoMore). So is one a probe has read
+	// whole and heard time out: its retry and the probes after ask for a
+	// slice, until a Slot of it completes.
+	wholeFirst := request.QueryCooldownProbe && !last.wholeUnanswered
+	if wholeFirst && !last.shape.ByPrefix() {
 		return reading
 	}
 	// As many slices as the last read's input over a slice's limit with
@@ -1664,6 +1803,18 @@ func (coordinator *SlotExecutionCoordinator) sliceReadingFor(ctx context.Context
 		reading.asked = max(last.slices, 1)
 		return reading
 	}
+	if wholeFirst {
+		// Its shape did not hold: read whole.
+		return reading
+	}
+	coordinator.startInSlices(ctx, request, last, reading)
+	return reading
+}
+
+// startInSlices starts a read in the slices its Query Group's memory counts,
+// cut from the root: whole, its tree none, when it counts one.
+func (coordinator *SlotExecutionCoordinator) startInSlices(ctx context.Context, request execution.SlotExecutionRequest, last slicedReading, reading *sliceReading) {
+	dimensions, limit := last.dimensions, coordinator.wholeSliceLimit(last.consumers)
 	leaves := max(slicesBySeries(last.series), slicesByTime(last.timedOutMillis), last.slices)
 	if limit < ^uint64(0) && last.bytes > 0 {
 		leaves = max(leaves, int((last.bytes+limit-1)/limit))
@@ -1700,19 +1851,18 @@ func (coordinator *SlotExecutionCoordinator) sliceReadingFor(ctx context.Context
 	reading.plannedSliceMillis = last.timedOutMillis / uint64(max(leaves, 1))
 	reading.asked = max(leaves, 1)
 	if leaves <= 1 {
-		return reading
+		return
 	}
 	tree, err := inputslice.NewCut(dimensions, min(leaves, inputslice.MaxLeaves-3), on)
 	if err != nil {
 		reading.listed = nil
-		return reading
+		return
 	}
 	reading.tree, reading.dimensions, reading.cutFrom = tree, dimensions, from
 	// Cut by its listed values: each starting slice holding few of them, the
 	// first read before any value's bytes are known (015 C2 section 4.10).
 	reading.refineListed(coordinator.sliceReadWidth(1))
 	reading.noteStarting(tree)
-	return reading
 }
 
 // noteStarting keeps the leaves a read starts in from its memory.
@@ -1842,6 +1992,167 @@ func (reading *sliceReading) noteDegradedTimeout(slice *sliceRead) {
 		reading.degraded = make(map[string]bool)
 	}
 	reading.degraded[slice.leaf.Slice.Digest()] = true
+}
+
+// askNoMore has a cooldown's probe ask no more of its slices once one was not
+// answered before any delivered a series: the slices left complete on what
+// that one came back with, asked of no one, and the probe ends unanswered for
+// one slow request a query, as one read whole does. A slice that delivered
+// series says the Query Group can be read, and the probe reads on; one that
+// holds none is answered at once by a backend that answers nothing else, and
+// says nothing. On the stream judging its reads.
+//
+// Cut short by what a whole read timed out before it left of the window, a
+// slice was not given the time to answer: the probe fails, and its retry asks
+// for it again with a window of its own.
+func (stream *streamedExecution) askNoMore(completion execution.QueryExecutionCompletion, cutShort bool) {
+	reading := stream.slices
+	if cutShort && reading.wholeHeard && stream.request.Operation == execution.OperationNormal {
+		return
+	}
+	if !stream.request.QueryCooldownProbe || reading.tree == nil || reading.rest.Load() != nil || !unansweredCompletion(completion) {
+		return
+	}
+	if !stream.probeDelivered() {
+		reading.rest.Store(&completion)
+	}
+}
+
+// probeDelivered is whether a slice this Slot read delivered series: what a
+// cooldown's probe reads its slices one at a time for, none ahead, until one
+// does.
+func (stream *streamedExecution) probeDelivered() bool {
+	stream.slices.treeMu.Lock()
+	defer stream.slices.treeMu.Unlock()
+	return stream.slices.delivered > 0
+}
+
+// completesOutOfTime is whether a slice that ran out of time completes the
+// Slot without it rather than fail it: on its last attempt - the first failed
+// and this is its retry - so a backend slow as a whole costs a round two
+// attempts, completes it unanswered and is counted by the query cooldown,
+// which counts the rounds completed (scheduler recordQueryAvailability).
+// Failed, the round was asked again until its replay age ended, over every
+// round due meanwhile, and counted by nothing.
+func (stream *streamedExecution) completesOutOfTime() bool {
+	return stream.readInSlices() && stream.request.Operation != execution.OperationNormal && stream.request.AttemptNo > 1
+}
+
+// attemptGoesOn is whether the window of a retry, a replay or a probe begins
+// again as completion comes back: a slice answered with series, none before it
+// out of time. A Query Group its backend answers slice by slice, over longer
+// than a window, is read to its end; ended at one window it would leave the
+// same slices, the last in order, unread every round.
+func (stream *streamedExecution) attemptGoesOn(completion execution.QueryExecutionCompletion, timedOut bool) bool {
+	stream.slices.outOfTime = stream.slices.outOfTime || timedOut
+	return stream.request.Operation != execution.OperationNormal && !stream.slices.outOfTime && deliveredSeries(completion)
+}
+
+// askAgainOutOfTime lets go what a slice that ran out of the last attempt's
+// window read and asks for it once more: past the window it is asked of no
+// one and completes as out of budget (execution.QueryExecutionRequest.
+// AttemptStartedAt), with the slices left after it.
+func (stream *streamedExecution) askAgainOutOfTime(leaf inputslice.Leaf) bool {
+	reading := stream.slices
+	if !stream.completesOutOfTime() || reading.askedAgain[leaf.ID] {
+		return false
+	}
+	if reading.askedAgain == nil {
+		reading.askedAgain = map[int]bool{}
+	}
+	reading.askedAgain[leaf.ID] = true
+	stream.abandonSlice()
+	return true
+}
+
+// deliveredSeries is whether a query of completion delivered a series.
+func deliveredSeries(completion execution.QueryExecutionCompletion) bool {
+	return slices.ContainsFunc(completion.PhysicalQueries, func(query execution.PhysicalQueryCompletion) bool { return query.Delivery.Series > 0 })
+}
+
+// notAskedCompletion is whether completion is of a read asked of no one: its
+// attempt's window had passed (EXECUTION_BUDGET_EXHAUSTED).
+func notAskedCompletion(completion execution.QueryExecutionCompletion) bool {
+	return unansweredCompletion(completion) &&
+		!slices.ContainsFunc(completion.PhysicalQueries, func(query execution.PhysicalQueryCompletion) bool { return len(query.RouteFacts.Attempts) > 0 }) &&
+		slices.ContainsFunc(completion.CompletionBindings, func(binding execution.NamedInputBinding) bool {
+			return binding.ReasonCode == execution.ReasonCode(contract.ReasonExecutionBudgetExhausted)
+		})
+}
+
+// cutShortCompletion is whether a query of completion was still out when its
+// deadline ended it: its time is at least what the read takes.
+func cutShortCompletion(completion execution.QueryExecutionCompletion) bool {
+	return slices.ContainsFunc(completion.PhysicalQueries, func(query execution.PhysicalQueryCompletion) bool {
+		return query.Completeness == execution.CompletenessUnavailable &&
+			slices.ContainsFunc(query.RouteFacts.Attempts, func(attempt execution.RouteAttemptFact) bool {
+				return attempt.Request != nil && attempt.Request.TimeoutSource == observability.QueryTimeoutSourceDeadlinePassed
+			})
+	})
+}
+
+// probeInSlices has a cooldown's probe whose read of the whole Query Group the
+// provider timed out go on in slices, in the same Slot: a Query Group too
+// large to read whole times out so however well the provider is, and a probe
+// that ends there keeps it in the cooldown for good - after a restart above
+// all, when nothing here remembers that it is read in slices. One of its size
+// known, and small, is timed out by a backend slow as a whole: it ends here.
+// The first slice says which it is (askNoMore).
+func (coordinator *SlotExecutionCoordinator) probeInSlices(ctx context.Context, stream *streamedExecution, whole execution.QueryExecutionCompletion, took uint64) bool {
+	reading := stream.slices
+	if !stream.request.QueryCooldownProbe || stream.cooldownHeld() || reading == nil || reading.tree != nil || reading.unsliceable {
+		return false
+	}
+	dimensions, err := stream.sliceDimensions()
+	if err != nil || len(dimensions) == 0 {
+		return false
+	}
+	last := coordinator.slicedInput.lastInput(stream.request.Contract.Slot.QueryGroup)
+	if !reading.unknownSize && last.timedOutMillis == 0 && last.slices < 2 {
+		return false
+	}
+	last.dimensions, last.timedOutMillis = dimensions, max(last.timedOutMillis, took)
+	if coordinator.startInSlices(ctx, stream.request, last, reading); reading.tree == nil {
+		return false
+	}
+	stream.abandonSlice()
+	stream.hearLetGo(whole)
+	reading.wholeHeard = true
+	return true
+}
+
+// hearLetGo counts what a read the provider timed out says of the backend,
+// the read let go for its slices to be read in its place: they answer for
+// themselves, and where none delivers a series, this is why.
+func (stream *streamedExecution) hearLetGo(completion execution.QueryExecutionCompletion) {
+	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
+	stream.addShared(func() {
+		stream.queryEvidence.observeSlices(false)
+		// An input of its other than the primary is read again with the
+		// slices: whether the round is judged without it is theirs to say.
+		dependency := stream.queryEvidence.dependencyMayAnswer
+		defer func() { stream.queryEvidence.dependencyMayAnswer = dependency }()
+		for _, binding := range completion.CompletionBindings {
+			if item, ok := physical[binding.Provenance.PhysicalQuery]; ok {
+				stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
+			}
+		}
+	})
+}
+
+// askSlice reads a slice of the Slot, or the whole of it, on this stream; one
+// the Slot asks no more (askNoMore) completes on what the ones it asked came
+// back with.
+func (stream *streamedExecution) askSlice(ctx context.Context, request execution.QueryExecutionRequest, leaf inputslice.Leaf) (execution.QueryExecutionCompletion, error) {
+	if stream.slicing() {
+		if rest := stream.slices.rest.Load(); rest != nil {
+			return *rest, stream.Begin(ctx, stream.header)
+		}
+	}
+	stream.slices.noteAsked(leaf)
+	completion, err := stream.coordinator.ports.Query.Execute(ctx, request, stream)
+	stream.slices.noteBack(leaf, completion, err)
+	return completion, err
 }
 
 // splitSlice lets the slice being read go and splits it, the children read
@@ -2025,10 +2336,29 @@ func (reading *sliceReading) noteSliceCompletion(completion execution.QueryExecu
 	}
 }
 
+// foundEmpty is whether the Slot's slices, every one answered whole, held no
+// series, for a Query Group none is known of, and it can be read whole: that
+// takes no longer than they did together. No series alone does not say so - an
+// aggregation past its threshold delivers none of the millions it reads (015 C2
+// section 4.1). A slice answered in part says nothing of what it left out, and
+// is short as one not answered is.
+func (reading *sliceReading) foundEmpty() bool {
+	return reading.unknownSize && reading.seriesRead == 0 && reading.read == 0 && reading.shortSlices == 0 &&
+		slicesByTime(reading.queryMillis) <= 1
+}
+
 // everySliceTargetMissing is whether every slice the Slot read completed
 // with its target missing.
 func (reading *sliceReading) everySliceTargetMissing() bool {
 	return reading.readSlices > 0 && reading.targetMissingSlices == reading.readSlices
+}
+
+// unansweredCompletion is whether no physical query of completion was
+// answered: each UNAVAILABLE, whatever for.
+func unansweredCompletion(completion execution.QueryExecutionCompletion) bool {
+	return len(completion.PhysicalQueries) > 0 && !slices.ContainsFunc(completion.PhysicalQueries, func(query execution.PhysicalQueryCompletion) bool {
+		return query.Completeness != execution.CompletenessUnavailable
+	})
 }
 
 // targetMissingCompletion is whether the provider answered every physical
@@ -2124,6 +2454,20 @@ func (coordinator *SlotExecutionCoordinator) rememberSlotInput(request execution
 		// refused one, the Query Group would split the same slice the same
 		// way every Slot and never come out of it.
 		keep := reading.keptOnFailure || reading.timeoutSplit && reading.tree != nil && reading.tree.ByPrefix()
+		if reading.tree != nil {
+			// Read in slices, it is asked in slices again, however it ended:
+			// the time it was cut for stands until a Slot completes. Dropped
+			// here, the next is read whole, times out, is cut the same way
+			// and runs out of its window the same way, for good.
+			remembered.timedOutMillis = before.timedOutMillis
+			remembered.wholeUnanswered = before.wholeUnanswered || reading.wholeHeard
+			if reading.wholeHeard {
+				remembered.timedOutMillis = max(remembered.timedOutMillis, 2*sliceQueryTargetMillis)
+			}
+			if !keep && !stream.cooldownHeld() {
+				coordinator.shapeCutShort(reading, before, current, sliceable == nil, &remembered)
+			}
+		}
 		if keep {
 			remembered.shape, remembered.shapeQuickRounds = coordinator.shapeOnFailure(reading), 0
 			// What its nodes carried goes on with the shape kept, and a split
@@ -2171,6 +2515,11 @@ func (coordinator *SlotExecutionCoordinator) rememberSlotInput(request execution
 			remembered.timeoutDeepening = before.timeoutDeepening + 1
 		}
 		switch {
+		case reading.tree != nil && reading.foundEmpty():
+			// The time it was cut for was its backend's, and is over: it is read
+			// whole next rather than a slice fewer a round.
+			slices, remembered.slices = 1, 1
+			reading.shape.merged = reading.shape.started
 		case reading.tree != nil && reading.tree.Switched():
 			// A tree cut by prefix a slice of which was let go for its size:
 			// its shape dropped, the next Slot cut from the end of the values
@@ -2236,6 +2585,30 @@ func (stream *streamedExecution) slicesRead() uint64 {
 		return 1
 	}
 	return uint64(stream.slices.index)
+}
+
+// slicesShort is the slices of the Slot a query of answered short of whole.
+func (stream *streamedExecution) slicesShort() uint64 {
+	if !stream.readInSlices() {
+		return 0
+	}
+	return stream.slices.shortSlices
+}
+
+// everySliceLanded fails a Slot about to complete with a slice of its tree
+// not read: together its slices are its input, so one left out is series
+// nothing says were not judged. A slice read short is said, by its completion
+// (slicesShort); this is one no read answered for at all.
+func (stream *streamedExecution) everySliceLanded() error {
+	if !stream.readInSlices() {
+		return nil
+	}
+	stream.slices.treeMu.Lock()
+	defer stream.slices.treeMu.Unlock()
+	if left := len(stream.slices.tree.Pending()); left > 0 {
+		return fmt.Errorf("alarmd worker: %d of the Slot's input slices left unread", left)
+	}
+	return nil
 }
 
 func (stream *streamedExecution) slicesDiscarded() uint64 {
@@ -2397,6 +2770,7 @@ type sliceAttemptError struct {
 }
 
 func (err *sliceAttemptError) Error() string { return err.err.Error() }
+
 func (err *sliceAttemptError) Unwrap() error { return err.err }
 
 // SliceAttemptOf is what a failed attempt of a Slot read in slices read, when

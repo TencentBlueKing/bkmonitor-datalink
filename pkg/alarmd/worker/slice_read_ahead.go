@@ -176,10 +176,12 @@ func (stream *streamedExecution) startSliceReadAhead(ctx context.Context, reques
 	stream.aheads = append(stream.aheads, ahead)
 	// Begun as the read before ended: the Slot's own read is not in flight.
 	stream.handRead(0, true)
-	query := stream.coordinator.ports.Query
+	query, slices := stream.coordinator.ports.Query, stream.slices
 	go func() {
 		defer close(ahead.done)
+		slices.noteAsked(leaf)
 		completion, err := query.Execute(readCtx, request, ahead)
+		slices.noteBack(leaf, completion, err)
 		ahead.mu.Lock()
 		ahead.completion, ahead.err = completion, err
 		ahead.contextEnded = readCtx.Err() != nil
@@ -228,6 +230,7 @@ func (ahead *sliceReadAhead) Begin(ctx context.Context, header execution.Interna
 }
 
 func (ahead *sliceReadAhead) ResolvedTargets() execution.TargetMemberships { return ahead.targets }
+
 func (ahead *sliceReadAhead) ResolvedScopeGroups() execution.ScopeGroupMemberships {
 	return ahead.groups
 }

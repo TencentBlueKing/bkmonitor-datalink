@@ -35,8 +35,8 @@ func TestTheRealtimeRuntimesHoldingsAreLinesOfTheirGroups(t *testing.T) {
 		seen = append(seen, o)
 	})}
 	since := time.UnixMilli(1_788_000_000_000)
-	refusal := errors.New("fixture: cluster not configured")
-	lines.waiting(realtimeruntime.Waiting{QueryGroup: "g1", Step: realtimeruntime.StepReader, Attempts: 4, Since: since})
+	refusal, unopened := errors.New("fixture: cluster not configured"), errors.New("fixture: reader not opened")
+	lines.waiting(realtimeruntime.Waiting{QueryGroup: "g1", Step: realtimeruntime.StepReader, Attempts: 4, Since: since, Err: unopened})
 	lines.held(realtimeruntime.HeldLine{QueryGroup: "g1", Cluster: "inner", Topic: "t1", Plans: 2, UncommittedFrom: since,
 		RegisterWait: 30 * time.Millisecond})
 	lines.refused(realtimeruntime.Refused{QueryGroup: "g2", Err: refusal, Detail: realtimeperiod.RealtimeClusterUnconfiguredDetail})
@@ -59,7 +59,7 @@ func TestTheRealtimeRuntimesHoldingsAreLinesOfTheirGroups(t *testing.T) {
 	}
 	mu.Unlock()
 	want := []line{
-		{observability.StageRealtimeHoldWaiting, observability.ResultRetrying, observability.ReasonRealtimeReaderUnopened, "g1", nil,
+		{observability.StageRealtimeHoldWaiting, observability.ResultRetrying, observability.ReasonRealtimeReaderUnopened, "g1", unopened,
 			observability.RealtimeHoldingFacts{Step: realtimeruntime.StepReader, Attempts: 4, SinceUnixMilli: since.UnixMilli()}},
 		{observability.StageRealtimeHeld, observability.ResultSuccess, "", "g1", nil, observability.RealtimeHoldingFacts{Cluster: "inner",
 			Topic: "t1", Plans: 2, UncommittedFromUnixMilli: since.UnixMilli(), RegisterWaitMS: 30}},
@@ -189,7 +189,7 @@ func TestAGroupLetGoOfIsForgottenByItsPeriodLines(t *testing.T) {
 	}
 	closed.observe(partial(60))
 	closed.observe(partial(120))
-	realtime := &phaseTwoRealtime{router: &phaseTwoRealtimeRouter{}, periodLines: closed}
+	realtime := &phaseTwoRealtime{router: &phaseTwoRealtimeRouter{}, periods: &realtimeperiod.Source{}, periodLines: closed}
 	realtime.forget("g1")
 	closed.mu.Lock()
 	_, kept := closed.inRow["g1"]

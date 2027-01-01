@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package uq
 
 import (
@@ -44,12 +53,15 @@ type seriesDecoder struct {
 	// buffer for its next value; nil for an answer read a frame at a time,
 	// whose frames are bounded where they are read.
 	window *valueWindow
+	// earlier splits the answer of a query asked from earlier for its missed
+	// rounds; nil for one asked for its own range.
+	earlier *earlierSplit
 }
 
 func (client *Client) newSeriesDecoder(attempt queryIdentity, sink execution.ProviderSeriesSink, scanned *DiagnosticScan) *seriesDecoder {
 	return &seriesDecoder{client: client, attempt: attempt, sink: sink, scanned: scanned,
 		ref: providerResultRef(attempt), cut: newTermsCutCounter(attempt.Spec), decodeStarted: client.now(),
-		named: newNamedOutputDecoding(attempt)}
+		named: newNamedOutputDecoding(attempt), earlier: client.newEarlierSplit(attempt)}
 }
 
 func (session *seriesDecoder) accept(ctx context.Context, series responseSeries, encodedBytes uint64) error {
@@ -75,6 +87,18 @@ func (session *seriesDecoder) accept(ctx context.Context, series responseSeries,
 		return ErrTotalRecordsExceeded
 	}
 	session.totalRecords += uint64(len(series.Values))
+	if session.attempt.Part != nil {
+		// Handed on once every part is in; until then it counts as what the
+		// answer came with.
+		session.delivery.Series, session.delivery.Records = session.totalSeries, session.totalRecords
+		return session.attempt.Part.take(ctx, series, encodedBytes)
+	}
+	if session.earlier != nil {
+		var own bool
+		if encodedBytes, own = session.earlier.take(ctx, session, &series, encodedBytes); !own {
+			return nil
+		}
+	}
 	session.pending = append(session.pending, normalizing{series: series, encodedBytes: encodedBytes})
 	if session.framed {
 		return nil
@@ -89,6 +113,7 @@ func (session *seriesDecoder) accept(ctx context.Context, series responseSeries,
 // the same way. The first error one meets ends the answer's deliveries: the
 // series after it are not handed on.
 func (session *seriesDecoder) handOn(ctx context.Context) error {
+	session.earlier.handOn(ctx)
 	if session.failed != nil || len(session.pending) == 0 {
 		return session.failed
 	}
@@ -163,7 +188,17 @@ func (session *seriesDecoder) limitCompletion(completion *execution.ProviderComp
 // its status carried one, on the attempt for the client to keep with the
 // request it answered (statusExcerpt).
 func (session *seriesDecoder) finish(ctx context.Context, status *responseStatus, isPartial *bool, resultTableIDs []string) (execution.ProviderCompletion, error) {
+	if part := session.attempt.Part; part != nil {
+		part.status, part.partial, part.tables, part.receivedAt = status, isPartial, resultTableIDs, session.receivedAt
+	}
 	completion, err := session.complete(ctx, status, isPartial, resultTableIDs)
+	if err == nil && session.earlier != nil {
+		if session.earlier.cut(session.totalSeries) {
+			return session.client.responseContractUnavailable(session.attempt, execution.ReasonCode(contract.ReasonQueryUnavailable),
+				execution.ResponseRouteDetail(execution.ResponseFailureLimitEarlierGroups), completion.DataState, completion.Delivery, resultTableIDs, completion.Stats), nil
+		}
+		session.earlier.complete(ctx, status, isPartial, resultTableIDs)
+	}
 	if excerpt := statusExcerpt(status); err == nil && excerpt != "" {
 		for index := range completion.RouteFacts.Attempts {
 			completion.RouteFacts.Attempts[index].Request = &execution.RequestFacts{Excerpt: excerpt}

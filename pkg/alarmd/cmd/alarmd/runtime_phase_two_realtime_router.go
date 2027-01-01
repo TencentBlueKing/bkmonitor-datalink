@@ -21,8 +21,8 @@ import (
 )
 
 // phaseTwoRealtimeRouter is the worker's query port read by provider (016 B6 section 7b): a realtime Slot's read by
-// the period source, every other's - supplements of a realtime one among them, which the period source refuses - by
-// the polled access source as before. Which a Slot is is its Query Group's frozen facts': a realtime group's provider
+// the period source, and its missed rounds and their supplements too (016 B17), every other's by the polled access
+// source as before. Which a Slot is is its Query Group's frozen facts': a realtime group's provider
 // is in its query revision, so the router resolves a group's Plan once a revision, not once a read.
 type phaseTwoRealtimeRouter struct {
 	polled  execution.QueryExecutionSource
@@ -64,11 +64,29 @@ func (router *phaseTwoRealtimeRouter) Execute(ctx context.Context, request execu
 	if err != nil || !realtime {
 		return router.polled.Execute(ctx, request, consumer)
 	}
+	if request.Operation == execution.OperationSupplement {
+		// A round before the one being read, judged on what was read of it: nothing of the group is held for it.
+		return router.periods.Execute(ctx, request, consumer)
+	}
 	router.hold(ctx, request.Contract.Slot.QueryGroup)
 	if router.contracts != nil {
 		router.contracts(ctx, request.Contract)
 	}
 	return router.periods.Execute(ctx, request, consumer)
+}
+
+// ReadMissedRounds asks for the missed rounds of the round asking by its provider: a realtime group's periods again, or
+// a polled one's queries.
+func (router *phaseTwoRealtimeRouter) ReadMissedRounds(ctx context.Context, request execution.MissedReadRequest) execution.MissedRead {
+	source := router.polled
+	if realtime, err := router.realtime(ctx, request.Contract); err == nil && realtime {
+		source = router.periods
+	}
+	reader, ok := source.(execution.MissedRoundReader)
+	if !ok {
+		return execution.MissedRead{}
+	}
+	return reader.ReadMissedRounds(ctx, request)
 }
 
 // realtime says the group's Slots of contractRef's query revision read realtime input: as kept for the revision, or

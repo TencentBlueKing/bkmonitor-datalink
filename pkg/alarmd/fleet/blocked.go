@@ -95,6 +95,10 @@ const (
 	// DependencyControlSource: the strategy source the catalogue is
 	// refreshed from.
 	DependencyControlSource Dependency = "CONTROL_SOURCE"
+	// DependencyCMDBCache: the CMDB caches the platform writes and targets
+	// are resolved on - hosts, topology, dynamic groups. The connection
+	// answering says nothing of it: what is down is what is written there.
+	DependencyCMDBCache Dependency = "CMDB_CACHE"
 	// DependencyKafka: the output.
 	DependencyKafka Dependency = "KAFKA"
 	// DependencyNone: this deployment's own decision -- a budget, a deadline
@@ -152,7 +156,7 @@ const (
 // Closed lists, for the page's completeness tests.
 var (
 	Stages       = []Stage{StageConfig, StageSchedule, StageQuery, StageEvaluate, StageCommit, StageUnlocated}
-	Dependencies = []Dependency{DependencyRedis, DependencyQueryBackend, DependencyControlSource, DependencyKafka, DependencyNone, DependencyUnlocated}
+	Dependencies = []Dependency{DependencyRedis, DependencyQueryBackend, DependencyControlSource, DependencyCMDBCache, DependencyKafka, DependencyNone, DependencyUnlocated}
 	Classes      = []Class{ClassTimeout, ClassUnavailable, ClassRefused, ClassCapacity, ClassContract, ClassConfig, ClassRetention, ClassUnlocated}
 	Effects      = []Effect{EffectDelayed, EffectRetrying, EffectSkipped, EffectUnconfirmed, EffectMemoryLost}
 )
@@ -226,6 +230,8 @@ var failureFacets = map[string]facets{
 	"INPUT_SLICE_VALUE_CONCENTRATED": {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_LEAVES_EXHAUSTED":   {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_QUERY_TOO_LONG":     {StageEvaluate, ClassCapacity, DependencyNone},
+	// The strategy's shape, read where the worker met it: a raw read's two series of one identity (016 B12 section 8).
+	"UNAGGREGATED_IDENTITY_NOT_UNIQUE": {StageEvaluate, ClassConfig, DependencyNone},
 	// A supplement planned a query its kept read did not hold: the query
 	// stage, as this deployment's own contract between plan and read.
 	"SUPPLEMENT_KEPT_READ_ABSENT": {StageQuery, ClassContract, DependencyNone},
@@ -242,7 +248,7 @@ var failureFacets = map[string]facets{
 	"OUTPUT_ACK_UNKNOWN":            {StageCommit, ClassUnavailable, DependencyKafka},
 	"SNAPSHOT_UNAVAILABLE":          {StageConfig, ClassUnavailable, ""},
 	"TARGET_RESOLUTION_INCOMPLETE":  {StageQuery, ClassConfig, DependencyNone},
-	"TARGET_RESOLUTION_UNAVAILABLE": {StageQuery, ClassUnavailable, DependencyNone},
+	"TARGET_RESOLUTION_UNAVAILABLE": {StageQuery, ClassUnavailable, DependencyCMDBCache},
 	"SNAPSHOT_RETRY_PENDING":        {StageConfig, ClassUnavailable, ""},
 	"ACTIVATION_READ_FAILED":        {StageConfig, ClassUnavailable, ""},
 	// The store answered and the activation record was not in it: the

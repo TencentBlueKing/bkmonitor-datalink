@@ -151,6 +151,18 @@ func TestAWholeRefusalAndABrokerFailureAreAsBefore(t *testing.T) {
 	if err := broker.WriteBatch(context.Background(), events); !isRetryableDependency(err) {
 		t.Fatalf("a broker failure = %v, want a dependency failure sent again", err)
 	}
+	// The other partition took its message: one event of the two is unwritten.
+	var counted interface{ OutputEventsUnwritten() int }
+	if err := broker.WriteBatch(context.Background(), events); !errors.As(err, &counted) || counted.OutputEventsUnwritten() != 1 {
+		t.Fatalf("a broker failure of one partition = %v, want one event counted unwritten", err)
+	}
+	// A batch of one message is sent by itself and its failure is no list.
+	alone := newTriggerEventSinkForTest(t, &fakeSyncProducer{send: func(*sarama.ProducerMessage) (int32, int64, error) {
+		return 0, 0, sarama.ErrNotLeaderForPartition
+	}}, &fakeCloser{})
+	if err := alone.WriteBatch(context.Background(), events[:1]); !errors.As(err, &counted) || counted.OutputEventsUnwritten() != 1 {
+		t.Fatalf("a broker failure of one message = %v, want one event counted unwritten", err)
+	}
 }
 
 // A failure the producer names that is not a message of the batch, or no

@@ -26,6 +26,20 @@ type QueryTruncationFacts struct {
 // the label set of the counter.
 var TruncationSources = []string{"custom/event", "bk_log_search/log", "bk_monitor/log", "bk_log_search/time_series"}
 
+// QueryPartsFacts is one physical query read in parts, for the log line: how
+// many it was to be read in and how many were answered, the most read at once
+// and those read again, the part not answered, and whether that one was refused
+// with the query in as many parts as one is read in.
+type QueryPartsFacts struct {
+	Digest     string `json:"query"`
+	Of         int    `json:"of"`
+	Read       int    `json:"read"`
+	SideBySide int    `json:"side_by_side"`
+	Again      int    `json:"again,omitempty"`
+	NotRead    string `json:"not_read,omitempty"`
+	AtMost     bool   `json:"at_most,omitempty"`
+}
+
 func normalizeQueryTruncation(facts []QueryTruncationFacts) []QueryTruncationFacts {
 	var kept []QueryTruncationFacts
 	for _, item := range facts {

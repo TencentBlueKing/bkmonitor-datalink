@@ -113,6 +113,17 @@ func (client *hashClient) Get(_ context.Context, _ string) *redis.StringCmd {
 	return redis.NewStringResult("", redis.Nil)
 }
 
+func (client *hashClient) Exists(_ context.Context, keys ...string) *redis.IntCmd {
+	held := int64(0)
+	for _, key := range keys {
+		client.noteScan("EXISTS " + key)
+		if len(client.hashes[key]) > 0 {
+			held++
+		}
+	}
+	return redis.NewIntResult(held, nil)
+}
+
 // HKeys serves the field names of a hash, which is how the topology cache
 // is read: the node set and nothing else.
 func (client *hashClient) HKeys(_ context.Context, key string) *redis.StringSliceCmd {

@@ -38,7 +38,9 @@ type handoffClock struct {
 	mu                       sync.Mutex
 	at                       time.Time
 	readerBegun, readerEnded int
-	slotCalls                int
+	// readerMoved is the reader's wait advanceWaiting moved the clock in last.
+	readerMoved int
+	slotCalls   int
 	// unknown is every caller in readSharedFrames or decodeShared the clock
 	// does not know - none but the version frame's time, in readSharedFrames
 	// itself, is expected - named so a change of their shape says so.
@@ -99,10 +101,19 @@ func (clock *handoffClock) settled(t *testing.T) {
 	}
 }
 
-func (clock *handoffClock) readerWaiting() bool {
+// advanceWaiting moves the clock by, in a wait of the reader's begun, not
+// ended and not moved in before, and says whether there was one. Seen and
+// moved in one hold of the lock: the wait for the frame just taken may end
+// between the two, and count nothing.
+func (clock *handoffClock) advanceWaiting(by time.Duration) bool {
 	clock.mu.Lock()
 	defer clock.mu.Unlock()
-	return clock.readerBegun > clock.readerEnded
+	if clock.readerBegun == clock.readerEnded || clock.readerBegun == clock.readerMoved {
+		return false
+	}
+	clock.readerMoved = clock.readerBegun
+	clock.at = clock.at.Add(by)
+	return true
 }
 
 func (clock *handoffClock) advance(by time.Duration) {
@@ -125,8 +136,7 @@ type holdingSink struct {
 func (sink *holdingSink) ConsumeProviderSeries(context.Context, execution.ProviderSeriesBatch) error {
 	sink.taken++
 	if sink.taken <= sink.holds {
-		testwait.Until(sink.t, "the reader waiting to hand on a frame", sink.clock.readerWaiting)
-		sink.clock.advance(sink.step)
+		testwait.Until(sink.t, "the reader waiting to hand on a frame", func() bool { return sink.clock.advanceWaiting(sink.step) })
 	}
 	return nil
 }

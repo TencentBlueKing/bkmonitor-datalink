@@ -225,18 +225,50 @@ func TestSlotExecutionCoordinatorIsolatesReadinessInvalidConsumerOnSharedPhysica
 	}
 }
 
+// answeredInPartWithNothing has the completion say its query came back in
+// part, and nothing of it did.
+func answeredInPartWithNothing(completion *execution.QueryExecutionCompletion) {
+	completion.PhysicalQueries[0].Completeness = execution.CompletenessPartial
+	for index := range completion.CompletionBindings {
+		binding := &completion.CompletionBindings[index]
+		binding.Completeness = execution.CompletenessPartial
+		binding.Disposition = execution.AccessDegraded
+		binding.ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
+	}
+}
+
+// Nothing came of an answer in part: the round is completed as answered in
+// part, with nothing written, and the marker one not answered left is cleared
+// as by an answer with nothing in it. Left, it would keep an alert whose series
+// is gone open for as long as the storage answers so.
+func TestSlotExecutionCoordinatorCompletesPartialEmptyAndClearsTheMarker(t *testing.T) {
+	plans, requirements := baseDuePlanAndRequirements()
+	fixture, request := newCompletionOnlyFixture(t, plans, requirements, answeredInPartWithNothing)
+	result, err := fixture.coordinator.Execute(context.Background(), request)
+	if err != nil || !result.Completed || result.Result != observability.ResultDegraded ||
+		result.ReasonCode != execution.ReasonCode(contract.ReasonQueryPartial) {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	if fixture.ports.eventCount != 0 || fixture.ports.stateApplyCalls != 0 {
+		t.Fatalf("events %d, State writes %d; want none", fixture.ports.eventCount, fixture.ports.stateApplyCalls)
+	}
+	if mutations := fixture.ports.gapMutations; len(mutations) != 1 || len(mutations[0].Scopes) != 1 || mutations[0].Scopes[0].Kind != execution.GapClear {
+		t.Fatalf("gap mutations %+v, want the marker found cleared", mutations)
+	}
+	completion := fixture.ports.lastProgress.Completion
+	if completion.Kind != execution.CompletionPartialGap || completion.Primary == nil ||
+		completion.Primary.Completeness != execution.CompletenessPartial {
+		t.Fatalf("Progress=%+v", fixture.ports.lastProgress)
+	}
+}
+
+// Of a Plan judged on whole answers only the gap is marked before Progress, as
+// for one whose query was not answered.
 func TestSlotExecutionCoordinatorCompletesPartialEmptyAfterPlanGap(t *testing.T) {
 	plans, requirements := baseDuePlanAndRequirements()
+	plans[0].CompiledPlan = wholeAnswersOnlyPlan(t)
 	reason := execution.ReasonCode(contract.ReasonQueryPartial)
-	fixture, request := newCompletionOnlyFixture(t, plans, requirements, func(completion *execution.QueryExecutionCompletion) {
-		completion.PhysicalQueries[0].Completeness = execution.CompletenessPartial
-		for index := range completion.CompletionBindings {
-			binding := &completion.CompletionBindings[index]
-			binding.Completeness = execution.CompletenessPartial
-			binding.Disposition = execution.AccessDegraded
-			binding.ReasonCode = reason
-		}
-	})
+	fixture, request := newCompletionOnlyFixture(t, plans, requirements, answeredInPartWithNothing)
 
 	result, err := fixture.coordinator.Execute(context.Background(), request)
 	if err != nil || !result.Completed || result.Result != observability.ResultDegraded || result.ReasonCode != reason {

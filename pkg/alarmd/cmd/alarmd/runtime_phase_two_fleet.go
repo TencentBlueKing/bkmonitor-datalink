@@ -194,12 +194,20 @@ type fleetPublisher struct {
 	// before their data was complete, by object. Nil on a process that runs
 	// no lookback, and the snapshot then carries no such line.
 	readEarly func() map[string]fleet.ReadEarlyFacts
-	readHolds func() map[string]fleet.ReadHoldFacts
+	// historyStore is where the store of settled points is for each owned
+	// object whose history the storage refuses (017); nil without one.
+	historyStore func() map[string]fleet.HistoryStoreFacts
+	// queryParts is how each query group's query read in parts is; nil for none.
+	queryParts func() map[string]fleet.QueryPartsFacts
+	readHolds  func() map[string]fleet.ReadHoldFacts
 	// holdOf is a Query Group's read hold as the lookback's group page knows
 	// it, for the overdue episodes; nil without read holds, and an episode's
 	// hold is then unknown. onOverdue hears an episode begin (began) and end.
 	holdOf    func(string) (int64, bool)
 	onOverdue func(episode fleet.OverdueEpisode, began bool)
+	// onTargetTransitions hears, at every publish, the strategies whose
+	// targets stopped or started being answered since the last.
+	onTargetTransitions func([]fleet.TargetTransition)
 	// onRestoreUnread hears an object whose record the restore read did not
 	// get, by why (restoreUnreadReason).
 	onRestoreUnread func(reason string)
@@ -439,6 +447,9 @@ func (publisher *fleetPublisher) restoreOwned(ctx context.Context, owned []execu
 
 func (publisher *fleetPublisher) publishOnce(ctx context.Context) {
 	snapshot := publisher.snapshot(ctx)
+	if publisher.onTargetTransitions != nil && publisher.tracker != nil {
+		publisher.onTargetTransitions(publisher.tracker.TakeTargetTransitions())
+	}
 	// The outcome is reported either way, including success. Reporting only
 	// failures would leave the observer unable to tell recovery from silence,
 	// and silence is exactly what a broken publisher produces.
@@ -870,6 +881,18 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 			snapshot.GapSkips[queryGroup] = skip
 		}
 	}
+	// Where alarmd's own store of settled points is, on each row whose
+	// history the storage refused.
+	if publisher.historyStore != nil {
+		held := publisher.historyStore()
+		fleet.AttachHistoryStore(snapshot.Anomalies, held)
+		fleet.AttachHistoryStore(snapshot.Demoted, held)
+	}
+	if publisher.queryParts != nil {
+		read := publisher.queryParts()
+		fleet.AttachQueryParts(snapshot.Anomalies, read)
+		fleet.AttachQueryParts(snapshot.Demoted, read)
+	}
 	// And the objects whose data stopped: rounds completing, nothing coming
 	// back. In no column, and on the data side's line.
 	snapshot.NoData = publisher.tracker.NoData()
@@ -891,6 +914,11 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 		// age: rounds completing whole, later than their time_delay says,
 		// and the time_delay that would need no hold for the owner to set.
 		snapshot.ReadHeld = publisher.tracker.ReadHeld(snapshot.ReadHolds)
+	}
+	if publisher.tracker != nil {
+		snapshot.TargetsUnresolved = publisher.tracker.TargetsUnresolved()
+		snapshot.OutputUnwritten = publisher.tracker.OutputUnwritten()
+		snapshot.PublishesStandard = publisher.tracker.PublishesStandard()
 	}
 	snapshot.OverdueEpisodes = append([]fleet.OverdueEpisode(nil), publisher.overdueEpisodes...)
 	// Which strategies evaluate on the objects this replica holds, for its

@@ -10,6 +10,7 @@
 package realtimeruntime_test
 
 import (
+	"errors"
 	"reflect"
 	"sort"
 	"sync"
@@ -86,6 +87,25 @@ func TestAPointCarriesItsMessagesTimestampIntoItsPeriod(t *testing.T) {
 	}
 }
 
+// A row an hour ahead of its message, which says nothing of how far its partition is read, is a point of the period its
+// event time falls in all the same: filed there, for that period's Slot to judge.
+func TestARowAheadOfItsMessageIsFiledInItsOwnPeriod(t *testing.T) {
+	r := newRig(t, 0)
+	r.cmdb.learn("h1", host{})
+	r.set("g1", next, delay, facts(t, input("t1"), nil), cpu)
+	r.runtime.Held("g1", 1)
+	r.heldOnce("g1")
+	r.readerOf("t1").deliverCreated(time.Unix(start+20, 0), row("cpu_usage", 10, start+10, labels("h1")),
+		row("cpu_usage", 95, start+3600+10, labels("h1")))
+	if got, want := r.snapshot(&r.points), []string{"accepted", "accepted"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("points = %v, want both filed, %v", got, want)
+	}
+	input, held := r.buckets.Take("g1", start+3600)
+	if records := input.Records[planOf("1001")]; !held || len(records) != 1 || records[0].Point.Value != 95 {
+		t.Fatalf("the period an hour on (held %v) reads %+v, want the one point ahead", held, records)
+	}
+}
+
 // A group whose Progress, or then the Plan its next Slot would freeze, cannot be read is not held yet: each try counted
 // by the step it waits at, a line saying where it is stuck at the first, second, fourth and eighth try of a step, each
 // from when that step was first tried; it is held once both are read (cell 9).
@@ -103,13 +123,15 @@ func TestAGroupNotHeldYetSaysWhereItWaits(t *testing.T) {
 	if got := r.snapshot(&r.holds); !reflect.DeepEqual(got, want) {
 		t.Fatalf("holds = %v, want %v", got, want)
 	}
+	// Each line with what refused its try, as the fixture's reads fail.
+	progress, plans := errors.New("fixture: Progress unread"), errors.New("fixture: Plans unread")
 	wantWaiting := []realtimeruntime.Waiting{
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 1, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 2, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 4, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 8, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 1, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 2, Since: now},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 1, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 2, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 4, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 8, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 1, Since: now, Err: plans},
+		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 2, Since: now, Err: plans},
 	}
 	r.mu.Lock()
 	waiting, attempts := append([]realtimeruntime.Waiting(nil), r.waiting...), append([]int(nil), r.attempts...)

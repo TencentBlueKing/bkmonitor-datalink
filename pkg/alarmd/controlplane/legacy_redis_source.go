@@ -1,3 +1,12 @@
+// Tencent is pleased to support the open source community by making
+// 蓝鲸智云 - 监控平台 (BlueKing - Monitor) available.
+// Copyright (C) 2026 Tencent. All rights reserved.
+// Licensed under the MIT License (the "License"); you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://opensource.org/licenses/MIT
+// Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+// an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
 package controlplane
 
 import (
@@ -62,6 +71,7 @@ type LegacyRedisStrategySource struct {
 	lastUpdatedKey          string
 	publicationSemanticsKey string
 	departedStrategiesKey   string
+	strategyRefreshedAtKey  string
 }
 
 // publicationSemantics is the writer's statement under
@@ -90,6 +100,7 @@ func NewLegacyRedisStrategySource(client redis.Cmdable, cachePrefix string) (*Le
 		lastUpdatedKey:          cachePrefix + ".last_updated",
 		publicationSemanticsKey: cachePrefix + ".publication_semantics",
 		departedStrategiesKey:   cachePrefix + ".departed_strategies",
+		strategyRefreshedAtKey:  cachePrefix + ".strategy_refreshed_at",
 	}, nil
 }
 
@@ -417,6 +428,12 @@ type DepartedMark struct {
 	State      string
 	Revision   int64
 	DepartedAt time.Time
+	// ChangedAt is when the change the mark records - the disable or the
+	// delete - was saved, on the writer's database clock (changed_at, whole
+	// seconds): what the removal orders the mark against the version of the
+	// strategy last listed with (departedMarkEndsGrace). Zero when the mark
+	// does not say, and then it ends no grace.
+	ChangedAt time.Time
 }
 
 // MaxDepartedMarks bounds one read of the marks: a writer holding more is
@@ -444,8 +461,8 @@ func (source *LegacyRedisStrategySource) DepartedMarksKey() string {
 
 // DepartedMarks reads every mark, by strategy id, and how many fields did
 // not decode under the contract (version 1, a canonical strategy id, a
-// known state, a non-negative record_revision, a positive departed_at and a
-// tenant): those are skipped and counted, not guessed. No key is no marks,
+// known state, a non-negative record_revision, a positive departed_at, a
+// tenant, and a positive changed_at when there is one): those are skipped and counted, not guessed. No key is no marks,
 // which is what a writer that does not keep them leaves. A failed read is an
 // error, and the caller decides on no marks.
 func (source *LegacyRedisStrategySource) DepartedMarks(ctx context.Context) (map[string]DepartedMark, int, error) {
@@ -510,12 +527,93 @@ func (source *LegacyRedisStrategySource) DepartedMark(ctx context.Context, id st
 	return mark, true, nil
 }
 
+// departedMarkHMGetChunk bounds one HMGET of DepartedMarksOf, for the same
+// reason legacyStrategyMGetChunk bounds an MGET: a writer that lost
+// thousands of strategies at once is asked in pieces, not in one reply.
+const departedMarkHMGetChunk = 500
+
+type legacyRedisHashFieldsReader interface {
+	HMGet(context.Context, string, ...string) *redis.SliceCmd
+}
+
+// DepartedMarksOf reads the marks of the given strategies and of no other:
+// one HMGET of their fields per departedMarkHMGetChunk ids, and no command at
+// all for no ids. It returns the marks found, by id, and the ids whose field
+// holds a value that does not decode under the contract (decodeDepartedMark):
+// those are no mark, and said so rather than guessed. An id without a field
+// is in neither. A failed read is an error, and the caller decides on no
+// marks; a reply that does not answer field for field is one.
+// StrategyRefreshedAt reads <prefix>.strategy_refreshed_at: the integer
+// second the writer's latest completed incremental round began. The cache
+// manager writes it at the end of every round that completes - one that found
+// nothing saved included - and in no round that gave up or failed; it is not
+// the change signal, which only a round that found changes moves. Zero when
+// it is absent or not a positive integer: a writer that leaves none says
+// nothing of a round completed after a mark, and every mark waits. A read
+// that fails returns its error.
+func (source *LegacyRedisStrategySource) StrategyRefreshedAt(ctx context.Context) (int64, error) {
+	if source == nil || source.client == nil {
+		return 0, errors.New("alarmd controlplane: legacy Redis strategy source is required")
+	}
+	payload, err := source.client.Get(ctx, source.strategyRefreshedAtKey).Result()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("alarmd controlplane: read legacy strategy round completion: %w", err)
+	}
+	seconds, parseErr := strconv.ParseInt(strings.TrimSpace(payload), 10, 64)
+	if parseErr != nil || seconds <= 0 {
+		return 0, nil
+	}
+	return seconds, nil
+}
+
+func (source *LegacyRedisStrategySource) DepartedMarksOf(ctx context.Context, ids []string) (map[string]DepartedMark, []string, error) {
+	if source == nil || source.client == nil {
+		return nil, nil, errors.New("alarmd controlplane: legacy Redis strategy source is required")
+	}
+	marks := map[string]DepartedMark{}
+	if len(ids) == 0 {
+		return marks, nil, nil
+	}
+	reader, ok := source.client.(legacyRedisHashFieldsReader)
+	if !ok {
+		return nil, nil, ErrDepartedMarksUnsupported
+	}
+	var invalid []string
+	for start := 0; start < len(ids); start += departedMarkHMGetChunk {
+		chunk := ids[start:min(start+departedMarkHMGetChunk, len(ids))]
+		values, err := reader.HMGet(ctx, source.departedStrategiesKey, chunk...).Result()
+		if err != nil {
+			return nil, nil, fmt.Errorf("alarmd controlplane: read departed strategy marks: %w", err)
+		}
+		if len(values) != len(chunk) {
+			return nil, nil, fmt.Errorf("alarmd controlplane: read departed strategy marks: %d values for %d fields", len(values), len(chunk))
+		}
+		for offset, value := range values {
+			if value == nil {
+				continue
+			}
+			text, isText := value.(string)
+			mark, decoded := decodeDepartedMark(chunk[offset], text)
+			if !isText || !decoded {
+				invalid = append(invalid, chunk[offset])
+				continue
+			}
+			marks[chunk[offset]] = mark
+		}
+	}
+	return marks, invalid, nil
+}
+
 func decodeDepartedMark(id, value string) (DepartedMark, bool) {
 	if !CanonicalStrategyID(id) {
 		return DepartedMark{}, false
 	}
 	var payload struct {
 		TenantID   *string `json:"bk_tenant_id"`
+		ChangedAt  *int64  `json:"changed_at"`
 		DepartedAt *int64  `json:"departed_at"`
 		Revision   *int64  `json:"record_revision"`
 		State      *string `json:"state"`
@@ -524,11 +622,16 @@ func decodeDepartedMark(id, value string) (DepartedMark, bool) {
 	decoder := json.NewDecoder(strings.NewReader(value))
 	if decoder.Decode(&payload) != nil || payload.Version == nil || *payload.Version != 1 || payload.State == nil ||
 		(*payload.State != "disabled" && *payload.State != "deleted") || payload.Revision == nil || *payload.Revision < 0 ||
-		payload.DepartedAt == nil || *payload.DepartedAt <= 0 || payload.TenantID == nil || *payload.TenantID == "" {
+		payload.DepartedAt == nil || *payload.DepartedAt <= 0 || payload.TenantID == nil || *payload.TenantID == "" ||
+		(payload.ChangedAt != nil && *payload.ChangedAt <= 0) {
 		return DepartedMark{}, false
 	}
-	return DepartedMark{TenantID: *payload.TenantID, State: *payload.State, Revision: *payload.Revision,
-		DepartedAt: time.Unix(*payload.DepartedAt, 0).UTC()}, true
+	mark := DepartedMark{TenantID: *payload.TenantID, State: *payload.State, Revision: *payload.Revision,
+		DepartedAt: time.Unix(*payload.DepartedAt, 0).UTC()}
+	if payload.ChangedAt != nil {
+		mark.ChangedAt = time.Unix(*payload.ChangedAt, 0).UTC()
+	}
+	return mark, true
 }
 
 // missingIdentityFieldPath names the identity field or fields a document did

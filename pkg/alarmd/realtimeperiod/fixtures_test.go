@@ -68,10 +68,28 @@ func realtimePlanOf(t *testing.T, strategyID, metric string, conditions [][]cont
 		Item: contract.RealtimeItemKey{StrategyID: id, ItemID: 1, QueryMD5: "q" + strategyID}, Metric: metric, Conditions: conditions})
 }
 
+// realtimeScopedPlanOf is realtimePlanOf read under a space filter (016 B15).
+func realtimeScopedPlanOf(t *testing.T, strategyID, metric string, scope [][]contract.RealtimeConditionV2) *strategy.CompiledPlan {
+	t.Helper()
+	id, err := strconv.ParseInt(strategyID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return thresholdPlanReading(t, strategyID, nil, fatalAt, warningAt, 1, &contract.RealtimeItemV2{
+		Item: contract.RealtimeItemKey{StrategyID: id, ItemID: 1, QueryMD5: "q" + strategyID}, Metric: metric, Scope: scope})
+}
+
 // thresholdPlanReading is thresholdPlanOf frozen with realtime as its
 // realtime part, none for nil.
 func thresholdPlanReading(t *testing.T, strategyID string, noData *contract.NoDataConfigV1, fatal, warning string, required int,
 	realtime *contract.RealtimeItemV2) *strategy.CompiledPlan {
+	t.Helper()
+	return thresholdPlanSignalled(t, strategyID, noData, fatal, warning, required, realtime, "")
+}
+
+// thresholdPlanSignalled is thresholdPlanReading of the signal type signal.
+func thresholdPlanSignalled(t *testing.T, strategyID string, noData *contract.NoDataConfigV1, fatal, warning string, required int,
+	realtime *contract.RealtimeItemV2, signal string) *strategy.CompiledPlan {
 	t.Helper()
 	strategyRef := contract.StrategyRefV2{TenantID: "tenant", StrategyID: strategyID, Revision: "r1"}
 	projection := contract.InputProjectionV2{
@@ -87,6 +105,7 @@ func thresholdPlanReading(t *testing.T, strategyID string, noData *contract.NoDa
 				AggregationInterval: 60, EvaluationInterval: 60, LatenessTolerance: 120},
 			InputProjection: projection, Levels: levels,
 		}, NoData: noData, Realtime: realtime}
+	plan.SignalType = signal
 	compiler, err := strategy.NewCompiler(strategy.NewDefaultAlgorithmCompilerRegistry(), strategy.Limits{
 		MaxPlanBytes: 1 << 20, MaxLevelsPerPlan: 32, MaxAlgorithmsPerLevel: 32, MaxGroupsPerAlgorithm: 64,
 		MaxConditionsPerAlgorithm: 256, MaxASTNodesPerLevel: 4096, MaxRequiredHistoryPoints: 4096,
@@ -149,7 +168,13 @@ func heldPlan(t *testing.T, strategyID, metric string) realtimeperiod.HeldPlan {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return realtimeperiod.HeldPlan{Identity: planOf(strategyID), Revision: "r1", Metric: metric, Levels: 2,
+	// Held by its held revision, as the worker holds a Plan (realtimeruntime heldPlans): a Slot's read compares the
+	// Plan it froze with it (TakeFor).
+	revision, err := realtimeperiod.HeldRevision(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return realtimeperiod.HeldPlan{Identity: planOf(strategyID), Revision: revision, Metric: metric, Levels: 2,
 		Judge: realtimeperiod.DetectJudge{Evaluator: evaluator, Prepared: prepared}, Compiled: compiled, Facts: realtimeFacts(t)}
 }
 

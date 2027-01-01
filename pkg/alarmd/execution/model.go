@@ -29,10 +29,15 @@ import (
 )
 
 type QueryGroupIdentity string
+
 type SnapshotRevision string
+
 type QueryRevision string
+
 type ScheduleRevision string
+
 type PlanScheduleRevision string
+
 type StateGeneration string
 
 // ObjectDigest names one Query Group execution object by its content, and
@@ -41,14 +46,23 @@ type StateGeneration string
 // edit that only moves the OutputContextDigest changes how events are
 // rendered, not what is evaluated.
 type ObjectDigest string
+
 type OutputContextDigest string
+
 type StateApplyEpoch uint64
+
 type EvaluationTime int64
+
 type DuePlanSetDigest string
+
 type RequirementID string
+
 type DatasetName string
+
 type SeriesIdentityDigest string
+
 type SlotIdentityDigest string
+
 type MutationDigest string
 
 type SlotIdentity struct {
@@ -160,6 +174,7 @@ func (operation Operation) Validate() error {
 }
 
 type Result = observability.Result
+
 type ReasonCode = observability.ReasonCode
 
 func ValidateResultReason(result Result, reason ReasonCode) error {
@@ -231,7 +246,21 @@ type SlotExecutionRequest struct {
 	// read: it is read whole, one request a query, never in the slices its
 	// memory holds.
 	QueryCooldownProbe bool
-	Operation          Operation
+	// AskAgain is a non-identity scheduler fact, like ShareExceeded: an
+	// attempt at this Slot ended for a reason a later read may answer
+	// (TransientFailure), or with its events not written, the output away
+	// (SlotExecutionResult.OutputAway), or this Slot was due while one before
+	// it was held so. Given up, it is a round to ask for again
+	// (MissedRounds).
+	AskAgain bool
+	// OutputMayBeAway is another: an attempt at this Slot or at one before it
+	// ended with its events not written, the output away, and no Slot
+	// completed by its query since - or none did at all on this process, which
+	// then does not know. The round is not judged past a missed one for a
+	// reason the next attempt need not meet: the missed round's events are
+	// not written either, and those of a series that is past it never are.
+	OutputMayBeAway bool
+	Operation       Operation
 	// ReplayDistance and ReplayAgeMillis are a replay's distance and its age
 	// past its deadline as the scheduler judged them (SlotRecoveryFacts),
 	// non-identity facts like ReplayExpired, zero for any other operation. A
@@ -269,9 +298,15 @@ type SlotExecutionRequest struct {
 	// 6.1); nil where the request was built without it, and then the Slot
 	// reads them itself. Never validated, digested or sent.
 	SourcesConsumed *PlansConsumed `json:"-"`
+	// Reask is the missed rounds to ask for again with this one; nil when
+	// the record has none, or this round sends no query.
+	Reask *Reask `json:"-"`
 }
 
 func (request SlotExecutionRequest) Validate() error {
+	if err := request.Reask.Validate(request.Contract); err != nil {
+		return err
+	}
 	if err := request.Contract.Validate(); err != nil {
 		return err
 	}
@@ -357,9 +392,11 @@ func (request SlotExecutionRequest) UnfinishedProjection() UnfinishedSlotProject
 }
 
 type QueryExecutionRequest struct {
-	Contract  FrozenExecutionContractRef
-	Operation Operation
-	AttemptNo uint32
+	// ReaskCount counts scheduled supplements still to be judged.
+	ReaskCount int
+	Contract   FrozenExecutionContractRef
+	Operation  Operation
+	AttemptNo  uint32
 	// ReplayDistance and ReplayAgeMillis are the Slot's, a replay's distance
 	// and age past its deadline (SlotExecutionRequest): the read of a replay
 	// short of time is timed as its group's first read (ReplayShortOfTime).
@@ -374,6 +411,14 @@ type QueryExecutionRequest struct {
 	// before it, not the schedule (the readiness of a Slot is its first
 	// read's).
 	FollowingRead bool
+	// AttemptStartedAt is when the window of the attempt a FollowingRead is
+	// of began, for an attempt whose window is counted from its own start - a
+	// retry, a replay or a probe. Its reads share one window, as long as one
+	// read of the whole Query Group has, begun again by each slice answered
+	// with series until one runs out of time: a backend that answers is read
+	// to the end, one that does not costs one window. Zero, a read's window
+	// is its own.
+	AttemptStartedAt time.Time
 }
 
 type followingSlotKey struct{}
@@ -693,6 +738,10 @@ type NamedInputBinding struct {
 	// binding that is not unavailable, and on one from a producer that does
 	// not say, whose reason is taken as it is.
 	UnavailableAttribution UnavailableAttribution
+	// AnsweredInPart says the storage answered this primary only in part and
+	// the Plan judges the part (JudgedInPart): FULL and available to what
+	// reads it, PARTIAL to what says how the round was answered.
+	AnsweredInPart bool
 }
 
 type InputProvenance struct {
@@ -1469,6 +1518,11 @@ type EvaluationRequest struct {
 	// OpenAlerts is the consumer's open alert set the recovery gate asks. The worker passes it on every request; nil is a caller with no
 	// gate and is counted as such, see OpenAlertGateCounts.NotConfigured.
 	OpenAlerts contract.OpenAlertSet
+	// AbsenceHeld is the fingerprints of the alerts the Plan's no-data end index holds a stale close's entry of, as the
+	// Slot read it. A series of one of them is said to the index every round it reports, whatever alarmd's record of
+	// its open episodes says (OpenEpisodeWord): the record saves work and may miss an episode, and a round that skipped
+	// a reporting series would leave the entry its alert's absence is timed from standing. Nil where it holds none.
+	AbsenceHeld map[string]struct{}
 }
 
 type StateMutation struct {
@@ -2234,6 +2288,13 @@ type HistoryCoverage struct {
 	// data's.
 	Unusable       uint32
 	UnusableReason string
+	// UnreadInputs is how many of Unusable had an input of the round that was
+	// not read - the week back of a year-on-year strategy timed out - and
+	// UnreadReasons every reason they were not. Counted apart from the first
+	// reason, which one record of another kind can take: a hundred series, the
+	// first's value missing, would file ninety-nine unread inputs under it.
+	UnreadInputs  uint32
+	UnreadReasons contract.InputFailures
 	// Windows names the worst of the short windows: which series and Level,
 	// how full, and which positions are empty -- the minutes the counts
 	// above add up and lose. Worst shortfall first, at most
@@ -2469,6 +2530,10 @@ func (coverage *HistoryCoverage) ObserveUnusable(reason string) {
 	if coverage.UnusableReason == "" {
 		coverage.UnusableReason = reason
 	}
+	if unread := contract.InputFailureOf(reason); unread != 0 {
+		coverage.UnreadInputs++
+		coverage.UnreadReasons |= unread
+	}
 }
 
 // Observe folds one Level summary in. Zero required points means the window
@@ -2534,6 +2599,8 @@ func (coverage *HistoryCoverage) Merge(other HistoryCoverage) {
 	if coverage.UnusableReason == "" {
 		coverage.UnusableReason = other.UnusableReason
 	}
+	coverage.UnreadInputs += other.UnreadInputs
+	coverage.UnreadReasons |= other.UnreadReasons
 	if other.Short > 0 && other.WorstRequired-other.WorstValid > coverage.WorstRequired-coverage.WorstValid {
 		coverage.WorstValid, coverage.WorstRequired = other.WorstValid, other.WorstRequired
 	}
@@ -3729,7 +3796,11 @@ func derivePrimaryInputFact(input InternalExecution, plan *PlanIdentity) (Primar
 		}
 		found = true
 		anyData = anyData || binding.DataState == DataStateData
-		switch binding.Completeness {
+		completeness := binding.Completeness
+		if binding.AnsweredInPart {
+			completeness = CompletenessPartial
+		}
+		switch completeness {
 		case CompletenessUnavailable:
 			fact.Completeness = CompletenessUnavailable
 		case CompletenessPartial:
@@ -4317,9 +4388,17 @@ type ProgressCommitRequest struct {
 	// ContentScope is declared to the fence of this write; see
 	// SlotExecutionRequest.ContentScope.
 	ContentScope string
+	// Missed is what the round does to the record's missed rounds beside
+	// what its primary says (MovedMissedRounds).
+	Missed MissedRoundsMove
 }
 
 func (request ProgressCommitRequest) Validate() error {
+	if request.Missed.Summary != nil {
+		if err := request.Missed.Summary.Validate(); err != nil {
+			return err
+		}
+	}
 	if request.Identity.QueryGroup == "" {
 		return errors.New("alarmd execution: complete Progress identity is required")
 	}
@@ -4521,6 +4600,15 @@ type ScheduleProgress struct {
 	// it rejects it): after either, a Plan reads its sources again where its
 	// own records are gone or older than them, as before it consumed them.
 	SourcesConsumed []PlanSourcesFrom `json:",omitempty"`
+	// Missed is the rounds whose data a later round is still to ask for
+	// again, nil when there are none (MissedRounds), and LastReask how the
+	// last of them ended. A build without the fields ignores them and
+	// writes the record back without them, which is no missed round. A range
+	// record leaves both out, its decoder before them rejecting a field it
+	// does not know; the process that began the range puts Missed back when
+	// it commits it (progress.Store).
+	Missed    *MissedRounds `json:"missed,omitempty"`
+	LastReask *ReaskSummary `json:"last_reask,omitempty"`
 }
 
 // LastCompletionSummary is one committed round, as the commit already knew it.
@@ -4631,6 +4719,10 @@ func (projection UnfinishedSlotProjection) Equal(other UnfinishedSlotProjection)
 }
 
 type ProgressBeginRequest struct {
+	// Settled covers the oldest supplements already written while this
+	// Slot waits for other pieces. Remaining is the unprocessed suffix.
+	Settled    *ReaskSummary
+	Remaining  *MissedRounds
 	Identity   ProgressIdentity
 	OwnerFence OwnerFence
 	Projection UnfinishedSlotProjection
@@ -4749,6 +4841,16 @@ func (progress ScheduleProgress) Validate() error {
 	}
 	if progress.LastFullSlot < 0 || progress.LastFullSlot >= progress.NextSlot {
 		return errors.New("alarmd execution: invalid last FULL Slot")
+	}
+	if progress.Missed != nil {
+		if err := progress.Missed.validateBefore(progress.NextSlot); err != nil {
+			return err
+		}
+	}
+	if progress.LastReask != nil {
+		if err := progress.LastReask.Validate(); err != nil {
+			return err
+		}
 	}
 	if progress.LastCompletionKind != "" && !validCompletionKind(progress.LastCompletionKind) {
 		return errors.New("alarmd execution: invalid last completion kind")
@@ -4931,6 +5033,10 @@ type SlotExecutionResult struct {
 	Result         Result
 	ReasonCode     ReasonCode
 	SourceRetry    bool
+	// OutputAway is, for an attempt to be made again, that events of it were
+	// not written and the output as a whole is why, not one topic or one
+	// format of it - whatever ReasonCode says, the first Plan's that waits.
+	OutputAway bool
 	// QueryFreeCause is the cause of a query-free finalization this call
 	// wrote down -- GAP_SKIPPED or SNAPSHOT_UNAVAILABLE, one Slot or a range
 	// -- and empty on every other result, a range an earlier attempt already
@@ -5122,6 +5228,10 @@ type SlotBudgetUsage struct {
 	// they streamed.
 	InputSlices          uint64
 	InputSlicesDiscarded uint64
+	// InputSlicesShort is those of InputSlices a query of answered short of
+	// whole - timed out, not asked for want of time, or partial: the Slot
+	// completes degraded, what they did not read not judged.
+	InputSlicesShort uint64
 	// FirstSeenJudged, FirstSeenRanBefore and FirstSeenSlicedRead are the
 	// Plans that could be first-seen - new to their activation, without a
 	// marker - the Slot judged first-seen, found to have run, and warmed up
@@ -5337,6 +5447,10 @@ type SlotBudgetUsage struct {
 // activation changed under it both name a missing primary input by it.
 func PrimaryBindingAttribution(bindings []NamedInputBinding, completeness Completeness) (ReasonCode, CompletionScope) {
 	for _, binding := range bindings {
+		if binding.Role == InputRolePrimary && binding.AnsweredInPart && completeness == CompletenessPartial {
+			return ReasonAnsweredInPart, CompletionScope{Plan: binding.Consumer.Plan, HasPlan: true,
+				LevelID: binding.Consumer.LevelID, HasLevel: binding.Consumer.HasLevel, PhysicalQuery: binding.Provenance.PhysicalQuery}
+		}
 		if binding.Role == InputRolePrimary && binding.Completeness == completeness {
 			return AttributedReason(binding.ReasonCode, binding.UnavailableAttribution), CompletionScope{Plan: binding.Consumer.Plan, HasPlan: true,
 				LevelID: binding.Consumer.LevelID, HasLevel: binding.Consumer.HasLevel, PhysicalQuery: binding.Provenance.PhysicalQuery}

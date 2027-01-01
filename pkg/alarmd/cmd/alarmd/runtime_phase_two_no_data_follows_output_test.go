@@ -73,6 +73,21 @@ type followsSink struct {
 	// write's context, as an acknowledgement already on its way does not.
 	gate    chan struct{}
 	entered chan struct{}
+	// ackLost is which batch from now on is written with its acknowledgement
+	// lost, the next one 1; none when zero. ackDown says the broker is not
+	// reached instead, for it and those after it: none is written (loseAck).
+	ackLost int
+	ackDown bool
+}
+
+// loseAck has the batch-th batch from now on written and its acknowledgement
+// lost: what reads the output has its events, and its writer does not know.
+// Zero loses none. With down the broker is not reached from that batch on, and
+// nothing of them is written.
+func (sink *followsSink) loseAck(batch int, down bool) {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	sink.ackLost, sink.ackDown = batch, down
 }
 
 // holdWrites holds every WriteBatch from now on until gate is closed,
@@ -149,7 +164,15 @@ func (sink *followsSink) WriteBatch(_ context.Context, events []contract.Trigger
 		}
 		return &enginekafka.OutputPartiallyRejectedError{Rejected: refused}
 	}
+	if sink.ackDown && sink.ackLost == 1 {
+		return &retryablePhaseTwoEventError{err: errors.New("broker not reached")}
+	}
 	sink.written = append(sink.written, events...)
+	if sink.ackLost > 0 {
+		if sink.ackLost--; sink.ackLost == 0 {
+			return &retryablePhaseTwoEventError{err: errors.New("broker ACK lost")}
+		}
+	}
 	return nil
 }
 

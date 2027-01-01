@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -176,6 +177,68 @@ func TestANoDataAlertOpensAndRecoversOnTheOrdinaryPath(t *testing.T) {
 		t.Fatalf("a round in which the group reported produced %v, want one %s",
 			got, contract.TriggerEventRecovery)
 	}
+}
+
+// A group's alert is open for three absent periods, the period after them has
+// no point, and the group is absent now. Absent since before that period, it
+// was not judged there: the period is not one the group reported in, and does
+// not end the alert. Absent only since now, or reporting, it is.
+func TestAPeriodAnAbsenceWasNotJudgedInDoesNotEndIt(t *testing.T) {
+	plan := noDataCompiled(t, 3)
+	for name, test := range map[string]struct {
+		value   int
+		periods string
+		want    []string
+	}{
+		"absent since before it": {1, "5", []string{}},
+		"absent since now":       {1, "1", []string{contract.TriggerEventRecovery}},
+		"reporting":              {0, "0", []string{contract.TriggerEventRecovery}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var view execution.RuntimeStateView
+			var history []execution.StateHistoryPoint
+			round := func(at int64, value int, periods string) []string {
+				request := noDataRequestFixtureAt(t, plan, value, at)
+				request.Header.DuePlans[0].ScheduleSpec.EvaluationIntervalSeconds = 60
+				request.Inputs[0].Inputs[0].Dataset, request.Inputs[0].Inputs[0].View = absentFor(t, request.Inputs[0].Inputs[0], periods)
+				if len(history) > 0 {
+					view.Identity = request.State.Items[0].Identity
+					request.State.Items[0] = view
+				}
+				result, err := newEvaluator(t).Evaluate(context.Background(), request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				view = openedStateFrom(t, result, request.State.Items[0])
+				history = append(history, view.History...)
+				view.History = append([]execution.StateHistoryPoint(nil), history...)
+				return noDataEventKinds(result)
+			}
+			for index, at := range []int64{1000, 1060, 1120} {
+				round(at, 1, strconv.Itoa(index+1))
+			}
+			if got := round(1240, test.value, test.periods); !slices.Equal(got, test.want) {
+				t.Errorf("sent %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// absentFor is the input's one record with the periods its group has been
+// absent for, as the worker carries them.
+func absentFor(t *testing.T, input execution.NamedInputBinding, periods string) (*execution.Dataset, *execution.DatasetView) {
+	t.Helper()
+	record, _ := input.View.Record(0)
+	values := record.Values()
+	values[contract.NoDataPeriodFactField] = json.RawMessage(periods)
+	dataset := execution.NewDataset([]contract.CanonicalRecordV2{{RecordID: record.RecordID(), SourceTime: record.SourceTime(), BusinessID: "2",
+		DimensionIdentity: contract.DimensionIdentityV2{Digest: record.DimensionIdentityDigest()}, Values: values,
+		Dimensions: record.Dimensions(), ReceivedTime: record.SourceTime()}})
+	view, err := execution.NewDatasetView(dataset, []uint32{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dataset, view
 }
 
 // noDataEventKinds is every event kind the one Plan result carries.

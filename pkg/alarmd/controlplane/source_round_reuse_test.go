@@ -140,9 +140,9 @@ func TestARoundBuildsWhenWhatItStoodOnMoved(t *testing.T) {
 		harness.edit("1002", 1, `"agg_dimension":["host"]`, `"agg_dimension":[]`)
 		channel := controlplane.RealtimeChannelKey{Tenant: "tenant-a", ResultTable: "system.cpu"}
 		if err := harness.reconciler.ConfigureRealtimeInput(func(context.Context) controlplane.RealtimeInput {
-			return controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: true, Known: true},
+			return routed(controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Admitted: true, Known: true},
 				Channels: map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel{channel: {Key: channel, Topic: "inner_system_cpu",
-					KafkaCluster: "kafka-inner", SchemaVersion: 1, SourceKind: "plugin_flat", Phase: "Ok"}}}
+					KafkaCluster: "kafka-inner", SchemaVersion: 1, SourceKind: "plugin_flat", Phase: "Ok"}}})
 		}); err != nil {
 			t.Fatal(err)
 		}

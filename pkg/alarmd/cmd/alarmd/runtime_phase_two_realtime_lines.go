@@ -43,7 +43,7 @@ func (lines realtimeLines) write(queryGroup execution.QueryGroupIdentity, stage 
 
 // waiting writes where a group not held yet waits.
 func (lines realtimeLines) waiting(line realtimeruntime.Waiting) {
-	lines.write(line.QueryGroup, observability.StageRealtimeHoldWaiting, observability.ResultRetrying, realtimeWaitingReason(line.Step), nil,
+	lines.write(line.QueryGroup, observability.StageRealtimeHoldWaiting, observability.ResultRetrying, realtimeWaitingReason(line.Step), line.Err,
 		observability.RealtimeHoldingFacts{Step: line.Step, Attempts: line.Attempts, SinceUnixMilli: line.Since.UnixMilli()})
 }
 
@@ -174,8 +174,8 @@ const earlyFailureLineEvery = time.Minute
 
 // realtimeEarlyFailureLines counts each early point the writer counted judge_failed or refused_no_lease by its cause
 // (alarmd_realtime_early_failures_total) and writes a line of it: the first of a result and cause in a minute, the
-// rest of that minute counted on the next line written for it (016 B5 section 9.5). The writer is one goroutine; the
-// lock is for a reader of the lines in a test.
+// rest of that minute counted on the next line written for it (016 B5 section 9.5). The writer calls it from the
+// goroutines that write a batch's groups side by side (section 10), which the lock is for.
 type realtimeEarlyFailureLines struct {
 	lines realtimeLines
 	now   func() time.Time

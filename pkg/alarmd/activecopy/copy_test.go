@@ -40,6 +40,8 @@ type fakeSearch struct {
 	queries []map[string]any
 	tenants []string
 	errs    []error
+	// during runs once, while a search is at the link: after it was answered there, before the copy has the answer.
+	during func()
 }
 
 func newFakeSearch(t *testing.T) *fakeSearch {
@@ -105,6 +107,10 @@ func (f *fakeSearch) Search(_ context.Context, tenant string, query json.RawMess
 		if alert, ok := f.active[value]; ok && alert.TenantID == tenant {
 			page.Items = append(page.Items, alert)
 		}
+	}
+	if during := f.during; during != nil {
+		f.during = nil
+		during()
 	}
 	return page, nil
 }
@@ -415,24 +421,39 @@ func TestAnItemOfAnotherStrategyOrSourceIsNotAHit(t *testing.T) {
 	}
 }
 
-func TestAStrategyTrackedAgainAfterAGapStartsFromNothing(t *testing.T) {
+// Another owner may have ended or opened the alerts of a strategy back after the gap: a miss is let go of, and a hit
+// answers the one question that has the link asked again.
+func TestAStrategyTrackedAgainAfterAGapAsksTheLinkAgain(t *testing.T) {
 	link := newFakeSearch(t)
 	link.open("t", "1", fp(1))
 	clk := &clock{at: time.Unix(1_800_000_000, 0)}
 	c := newCopy(t, link, clk)
 	key := StrategyKey{TenantID: "t", StrategyID: "1"}
-	c.Track(key)
+	c.Track(time.Minute, key)
+	for ask := 0; ask < 2; ask++ {
+		c.Contains("t", "1", fp(1))
+		c.Holds("t", "1", fp(2))
+		c.Pass(context.Background())
+		clk.at = clk.at.Add(MissMinAge)
+	}
+	if held, judged := c.Holds("t", "1", fp(2)); held || !judged || !c.Contains("t", "1", fp(1)) {
+		t.Fatalf("inside the gap: the one not open held %t judged %t, or the open one held back", held, judged)
+	}
+	// Away past the gap, the other owner ends one alert and opens the other.
+	delete(link.active, fp(1))
+	link.open("t", "1", fp(2))
+	clk.at = clk.at.Add(untrackedGap + time.Second)
+	c.Track(time.Minute, key)
+	if _, judged := c.Holds("t", "1", fp(2)); judged {
+		t.Fatal("judged by a miss of before the gap")
+	}
 	c.Contains("t", "1", fp(1))
 	c.Pass(context.Background())
-	clk.at = clk.at.Add(untrackedGap / 2)
-	c.Track(key)
-	if !c.Contains("t", "1", fp(1)) {
-		t.Fatal("dropped inside the gap")
+	if held, judged := c.Holds("t", "1", fp(2)); !held || !judged {
+		t.Fatalf("after the link was asked again: held %t judged %t, want the alert opened meanwhile", held, judged)
 	}
-	clk.at = clk.at.Add(untrackedGap + time.Second)
-	c.Track(key)
 	if c.Contains("t", "1", fp(1)) {
-		t.Fatal("kept across a gap another owner may have changed")
+		t.Fatal("passed a second time for an alert that ended meanwhile")
 	}
 }
 
@@ -513,6 +534,21 @@ func TestAcknowledgedReturnsWhatChangesTheEpisodeRecord(t *testing.T) {
 	}
 	if changed := c.Acknowledged([]contract.TriggerEventV1{event(contract.TriggerEventAbnormal, 1)}); len(changed) != 1 {
 		t.Fatalf("an ABNORMAL after the RECOVERY changed %v", changed)
+	}
+	// A close for its series' absence ends the alert at every Level, so
+	// what the copy knows of its Levels does not matter: fp(3), never sent,
+	// and fp(2), a search hit the copy then holds no more.
+	link.active = map[string]linkdmanage.Alert{}
+	for _, n := range []int{3, 2} {
+		gone := event(contract.TriggerEventRecovery, n)
+		gone.LevelResults = []contract.LevelResultV1{{LevelID: 5, Result: contract.LevelResultRecovery}}
+		gone.LevelResults[0].DecisionWindow.Recovery.EndedBy = contract.RecoveryEndedBySeriesAbsent
+		if changed := c.Acknowledged([]contract.TriggerEventV1{gone}); len(changed) != 1 || changed[0].DedupeMD5 != fp(n) {
+			t.Fatalf("fp(%d)'s close for its series' absence changed %v, want it", n, changed)
+		}
+		if held, _ := c.Holds("t", "1", fp(n)); held {
+			t.Fatalf("the copy holds fp(%d) after its close", n)
+		}
 	}
 }
 
@@ -608,14 +644,14 @@ func TestAStrategyBackAfterTheGapOpensItsEpisodesAnewThoughAPassRan(t *testing.T
 			ref := &contract.StrategySnapshotRef{TenantID: "t", StrategyID: 1, Revision: 1}
 			abnormal := contract.TriggerEventV1{TenantID: "t", DedupeMD5: fp(1), StrategyRef: ref, EventKind: contract.TriggerEventAbnormal}
 			abnormal.PlanRef.StrategyID = "1"
-			c.Track(key)
+			c.Track(time.Minute, key)
 			if changed := c.Acknowledged([]contract.TriggerEventV1{abnormal}); len(changed) != 1 {
 				t.Fatalf("the first ABNORMAL changed %v", changed)
 			}
 			clk.at = clk.at.Add(test.away)
 			// The pass of the absence: the strategy is not tracked while it runs.
 			c.Pass(context.Background())
-			c.Track(key)
+			c.Track(time.Minute, key)
 			changed := c.Acknowledged([]contract.TriggerEventV1{abnormal})
 			if got := len(changed) == 1; got != test.reopens {
 				t.Fatalf("the ABNORMAL on return changed %v, want a new episode %t", changed, test.reopens)
@@ -745,4 +781,43 @@ func TestTheMissesOfAStrategyLetGoOfAreAskedAgain(t *testing.T) {
 	if none.ForgetMisses([]string{"1"}) != 0 {
 		t.Fatal("no copy let go of misses")
 	}
+}
+
+func TestPriorChecks(t *testing.T) {
+	link := newFakeSearch(t)
+	clk := &clock{at: time.Unix(1_800_000_000, 0)}
+	c := newCopy(t, link, clk)
+	ctx := context.Background()
+	var ids []string
+	for i := 0; i < 501; i++ {
+		id := fp(i)
+		ids = append(ids, id)
+		link.open("t", "21", id)
+		a := link.active[id]
+		a.BeginAt, _ = json.Marshal(clk.at)
+		link.active[id] = a
+	}
+	delete(link.active, ids[20])
+	link.open("t", "22", ids[40])
+	if got := c.PriorOpenings(ctx, "t", "21", ids); len(got) != 499 || got[ids[20]] != 0 || got[ids[40]] != 0 || got[ids[500]] != clk.at.Unix() || len(link.queries) != 2 {
+		t.Fatalf("reads=%d hits=%d", len(link.queries), len(got))
+	}
+	if open, known := c.Known("t", "21", ids[500]); open || known {
+		t.Fatal("batch result leaked")
+	}
+	link.errs = []error{errors.New("service unavailable"), errors.New("still unavailable")}
+	if got := c.PriorOpenings(ctx, "t", "21", ids[:1]); len(got) != 0 {
+		t.Fatal("assumed active on failure")
+	}
+	for i := 0; i < RequestsPerPass; i++ {
+		c.PriorOpenings(ctx, "t", "21", ids[:1])
+	}
+	if len(link.queries) != RequestsPerPass {
+		t.Fatal(len(link.queries))
+	}
+	clk.at = clk.at.Add(PassInterval)
+	if len(c.PriorOpenings(ctx, "t", "21", ids[:1])) != 1 {
+		t.Fatal("stuck after limit")
+	}
+	t.Logf("501 keys, 2 calls, 499 eligible. At limit %d requests, next interval resumes", RequestsPerPass)
 }

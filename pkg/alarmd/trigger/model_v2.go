@@ -262,6 +262,11 @@ type EvaluationRequestV2 struct {
 	// recover, so a round that recovers nothing costs nothing. Nil holds
 	// nothing.
 	HoldRecovery func(levelID uint32) (reason string, held bool)
+	// NotJudgedFrom and NotJudgedThrough are the source times, both included
+	// and zero for none, where a position without a point is of a round that did
+	// not judge the group, not known to be absent. It is not a quiet minute but
+	// one that may have crossed, settled or not.
+	NotJudgedFrom, NotJudgedThrough int64
 	// ZeroCountIsNoObservation says this record's value, when it is a count
 	// of zero, is no observation: an event count, or a log count with no
 	// grouping. Such a round does not end an alert - its Level is NORMAL on

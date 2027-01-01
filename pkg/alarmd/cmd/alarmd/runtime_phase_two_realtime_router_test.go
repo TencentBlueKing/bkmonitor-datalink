@@ -19,6 +19,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 )
 
@@ -274,7 +275,12 @@ func TestTheEarlyJudgeIsShownASlotsContractOnceBoundAndOfItsLifecycle(t *testing
 func TestARealtimeGroupLetGoOfIsForgottenByItsEarlyJudge(t *testing.T) {
 	rig := newRouterRig(t)
 	rig.plans.realtime["q-realtime"] = true
-	realtime := &phaseTwoRealtime{router: rig.router}
+	periods, err := realtimeperiod.NewSource(realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{}), realtimeperiod.SourceConfig{
+		Plans: rig.plans, Progress: struct{ realtimeperiod.TopicProgress }{}, Channels: struct{ realtimeperiod.ChannelStates }{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	realtime := &phaseTwoRealtime{router: rig.router, periods: periods}
 	judge := &shownContracts{}
 	realtimeBound(realtime, "realtime-group", 7, judge)
 	rig.read(t, "realtime-group", "q-realtime", execution.OperationNormal)

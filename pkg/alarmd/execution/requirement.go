@@ -249,6 +249,19 @@ type DataRequirement struct {
 	// where the requirement is bound, never part of its identity or its
 	// frozen template.
 	UnfilteredWitness bool `json:"-"`
+	// UnaggregatedIdentity is the identity, sorted, of a primary that reads
+	// its source's raw series while naming its series by fields of its own
+	// (execution.UnaggregatedIdentity): a REAL_TIME item, or one of no
+	// agg_method, grouped by agg_dimension. A read that meets two raw series
+	// of one identity is refused UNAGGREGATED_IDENTITY_NOT_UNIQUE at its
+	// completion, the identities and series it met counted, rather than
+	// STREAMED_NAMED_INPUT_DUPLICATE at the second (016 B12 section 8); one
+	// whose identities are each one series is judged as ever. On a primary
+	// only. Observation only, like UnfilledCounts: derived from the query
+	// each time, never part of the requirement's identity, its query's
+	// revision, its Query Group's identity or the due Plan set digest, so an
+	// item that works today keeps every one of them.
+	UnaggregatedIdentity []string `json:"-"`
 }
 
 func (requirement DataRequirement) Validate(plans map[PlanIdentity]DuePlan) error {

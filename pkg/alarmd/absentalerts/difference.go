@@ -32,17 +32,23 @@
 // strategies on error is the writer's to fix.
 //
 // A strategy the writer marked as departed (Round.Marks: disabled or deleted,
-// with the revision it left at, <prefix>.departed_strategies) takes
-// the fast path instead: it is closed on the round after the one that first
-// read it absent under that same mark, without the reads the implicit path
-// waits for. One round between is what lets a strategy disabled and enabled
-// again within it come back before anything closes: enabling it removes the
-// mark and raises its revision. The mark's revision is the strategy record's
-// (record_revision, which enabling and disabling move), not the
-// executed content's that a Plan carries (strategy_revision): the two are
-// not compared. What is compared is the mark against itself - the same state
-// and revision on both rounds, and again just before the close is sent. The
-// two paths are counted apart (Decision.Path).
+// with the revision it left at, <prefix>.departed_strategies) takes the fast
+// path instead: it is decided on the round that reads it absent under the
+// mark, without the reads the implicit path waits for. The implicit path
+// waits because an absence alone does not say why a strategy left the list;
+// the mark is the writer saying why, read from the writer this round, against
+// a snapshot no older than Bounds.MaxSnapshotAge. So the term guard does not
+// hold it back either: that guard keeps one observation from confirming an
+// absence twice, which the mark does not need, and a new term decides a
+// marked strategy on its first round. A strategy disabled and enabled again
+// before its close is sent is not closed: just before the send the caller
+// reads the strategy's mark again and looks at the latest snapshot, and
+// enabling removes the mark, raises its revision and lists the strategy
+// again. The mark's revision is the strategy record's (record_revision,
+// which enabling and disabling move), not the executed content's that a Plan
+// carries (strategy_revision): the two are not compared. What is compared is
+// the mark against itself - the one the round decided under and the one read
+// just before the close. The two paths are counted apart (Decision.Path).
 //
 // A strategy the cache lists and alarmd's publication refused stands with
 // the absent ones when the refusal is for a capability this build lacks and
@@ -115,11 +121,6 @@ type Absence struct {
 	// TermObservation the observation the first of them read.
 	TermReads       int
 	TermObservation string
-	// Mark is the writer's departure mark the last of them read with it,
-	// zero for none, and MarkReads how many consecutive rounds read that
-	// same mark (state and revision).
-	Mark      Mark
-	MarkReads int
 }
 
 // Mark is the writer's statement that a strategy left: disabled or deleted,
@@ -143,8 +144,8 @@ const (
 	// PathImplicit: missing from the snapshot with no mark, Bounds.MinReads
 	// rounds under two observations.
 	PathImplicit = "implicit"
-	// PathDeparted: missing under the writer's mark, the round after the one
-	// that first read it so.
+	// PathDeparted: missing under the writer's mark, decided on the round
+	// that reads it so.
 	PathDeparted = "departed"
 )
 
@@ -274,6 +275,17 @@ const (
 	RefusalWriterUnstated = "writer_unstated"
 )
 
+// The triggers a round runs on: the loop's ticker, or a wake - the source's
+// word that the writer took a strategy out - on which the fast path alone
+// runs (Departed). Rounds are counted by both, apart.
+const (
+	TriggerTimer = "timer"
+	TriggerWake  = "wake"
+)
+
+// Triggers is the closed list of round triggers.
+var Triggers = []string{TriggerTimer, TriggerWake}
+
 // Refusals is the closed list of whole-round refusals.
 var Refusals = []string{RefusalNone, RefusalLinkUnavailable, RefusalSnapshotUnusable, RefusalSnapshotEmpty,
 	RefusalSnapshotStale, RefusalWriterUnstated}
@@ -300,14 +312,9 @@ const (
 	// its set. Counted per strategy and per round, and never folded into "it
 	// has no alerts".
 	OutcomeIndexUnreadable = "index_unreadable"
-	// OutcomeDepartedCloseDecided: missing under the writer's mark on two
-	// consecutive rounds, the same state and revision, both of this term,
-	// and within this round's bound. The fast path's close_decided.
+	// OutcomeDepartedCloseDecided: missing under the writer's mark this
+	// round, and within this round's bound. The fast path's close_decided.
 	OutcomeDepartedCloseDecided = "departed_close_decided"
-	// OutcomeDepartedWaiting: missing under the writer's mark, on the first
-	// round that read that mark (or the first of this term). The next round
-	// decides it unless the strategy came back.
-	OutcomeDepartedWaiting = "departed_waiting"
 )
 
 // The outcomes of carrying a decision out. They are counted in different
@@ -399,7 +406,7 @@ const (
 
 // Outcomes is the closed list, for the metric that reports every cell.
 var Outcomes = []string{OutcomeCloseDecided, OutcomeWithinGrace, OutcomeUnconfirmed,
-	OutcomeDeferred, OutcomeIndexUnreadable, OutcomeDepartedCloseDecided, OutcomeDepartedWaiting,
+	OutcomeDeferred, OutcomeIndexUnreadable, OutcomeDepartedCloseDecided,
 	OutcomeIdentityUnknown, OutcomeRevisionUnknown, OutcomeBusinessUnknown,
 	OutcomeEvidenceUnavailable, OutcomeEvidenceTruncated, OutcomeCloseSent, OutcomeSendFailed,
 	OutcomeNotLeader, OutcomeMemoryFull, OutcomeProducerForeign, OutcomeProducerUnknown,
@@ -423,7 +430,6 @@ type Counts struct {
 	Deferred     int
 	// The fast path's, counted apart from the implicit path's above.
 	DepartedCloseDecided int
-	DepartedWaiting      int
 	// MarkForeign is the candidates whose mark names another tenant: not
 	// believed, so the implicit path decides them, and counted as an
 	// invalid mark.
@@ -549,9 +555,6 @@ func Compute(round Round, bounds Bounds) Result {
 		}
 		full := bounds.MaxCloseStrategies > 0 && len(result.Close) >= bounds.MaxCloseStrategies
 		switch {
-		case decision.Path == PathDeparted && (!tracked || absence.Mark != mark || absence.MarkReads < 2 || absence.TermReads < 2):
-			decision.Outcome = OutcomeDepartedWaiting
-			result.Counts.DepartedWaiting++
 		case decision.Path == PathImplicit && (!tracked || absence.Reads < bounds.MinReads || absence.TermReads < 2):
 			decision.Outcome = OutcomeWithinGrace
 			result.Counts.WithinGrace++
@@ -571,6 +574,55 @@ func Compute(round Round, bounds Bounds) Result {
 			result.Close = append(result.Close, Absent{Key: key, Identity: round.Identities[key], AbsentSince: absence.Since,
 				Refused: decision.Refused, Path: PathImplicit})
 			result.Counts.CloseDecided++
+		}
+		result.Decisions[at] = decision
+	}
+	return result
+}
+
+// Departed is the fast path alone, for a round run early on the writer's word
+// (the source took a strategy out on its mark): the candidates under a mark,
+// decided as Compute decides them, within the same bound and in the same
+// walk. No candidate without a mark is decided, counted or read here, so a
+// round run early adds nothing to the implicit path's reads, which stay the
+// timed rounds' own, spread over their interval as the grace means them to
+// be; and Counts.Candidates is the marked candidates only. A refused strategy
+// the snapshot still lists is the implicit path's, as in Compute. It reads
+// nothing and writes nothing.
+func Departed(round Round, bounds Bounds) Result {
+	candidates, counts, refusal := Candidates(round, bounds)
+	if refusal != RefusalNone {
+		return Result{Counts: counts, Refusal: refusal}
+	}
+	var listed map[string]struct{}
+	if len(round.Refused) > 0 {
+		listed = strategyIDs(round.SnapshotStrategies)
+	}
+	marked := make([]Key, 0)
+	for _, key := range candidates {
+		if _, present := listed[key.StrategyID]; present {
+			continue
+		}
+		if _, ok := markFor(round, key); ok {
+			marked = append(marked, key)
+		}
+	}
+	counts.Candidates = len(marked)
+	result := Result{Counts: counts, Refusal: RefusalNone, Decisions: make([]Decision, len(marked))}
+	start := rotation(marked, round.After)
+	for step := range marked {
+		at := (start + step) % len(marked)
+		key := marked[at]
+		mark, _ := markFor(round, key)
+		decision := Decision{Key: key, Path: PathDeparted, AbsentSince: round.FirstAbsent[key].Since}
+		if bounds.MaxCloseStrategies > 0 && len(result.Close) >= bounds.MaxCloseStrategies {
+			decision.Outcome = OutcomeDeferred
+			result.Counts.Deferred++
+		} else {
+			decision.Outcome = OutcomeDepartedCloseDecided
+			result.Close = append(result.Close, Absent{Key: key, Identity: round.Identities[key], AbsentSince: decision.AbsentSince,
+				Path: PathDeparted, Mark: mark})
+			result.Counts.DepartedCloseDecided++
 		}
 		result.Decisions[at] = decision
 	}

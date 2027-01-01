@@ -43,6 +43,33 @@ import (
 // answers, and an answer past it drops it.
 const queryCooldownRunTimesKept = 8
 
+// queryCooldownShortestCutMillis is the shortest failure read as a backend's
+// own limit on a query. The limits there are, as shipped: 30 s for a
+// VictoriaMetrics, SQL, Elasticsearch or InfluxDB query in the query service
+// and for a query in VictoriaMetrics itself, 60 s for a PromQL one, 300 s in
+// the data platform's query engine. What gives up sooner is not a query
+// running into a limit: a gateway's error in milliseconds, a connection to
+// the query service after 5 s, its TLS handshake after 10 s. A backend set to
+// cut sooner than this costs re-entries, not rounds.
+const queryCooldownShortestCutMillis = 15_000
+
+// isBackendCut reports whether a failure after elapsed shows where the
+// backend cuts this query: slower than every answer kept, long enough to be a
+// limit, and no more than twice the longest answer. A query that comes back
+// in milliseconds and fails after thirty seconds did not run into the limit
+// by taking a little longer than usual; the storage behind it hung. Read as a
+// cut, an outage held the Query Group for up to queryCooldownRunTimesKept
+// answers after the backend was back, and rounds went unjudged meanwhile.
+//
+// With no answer kept there is nothing to tell the two apart, and it is no
+// cut, as it always was: that is a query that never answered under this
+// revision. Failures push no answer out, and the record carries the answers
+// over a restart and a change of owner.
+func isBackendCut(elapsed int64, runTimes []int64) bool {
+	longest := longestRun(runTimes)
+	return elapsed >= queryCooldownShortestCutMillis && elapsed > longest && elapsed <= 2*longest
+}
+
 // A backend that cuts a query at its own limit answers unavailable after
 // that limit, and a query that usually comes back just under it is let out
 // of the pool by a probe that came back at 29.9 s against a cut at 30.0 s,
@@ -108,12 +135,13 @@ func (runner *Runner) noteRunFacts(slot FrozenSlot, operation execution.Operatio
 	case execution.QueryAvailabilityUnavailable:
 		// The backend's own refusal, not alarmd's deadline, and slower than
 		// any answer: where the backend stopped waiting. A failure that came
-		// back quicker than an answer is an error, not a cut.
+		// back quicker than an answer, sooner than any backend's limit, or long
+		// after any answer is an error or an outage, not a cut.
 		// A refusal counts as the cut the same way: a storage that gives up on
 		// a query too large for it answers with a client error.
 		if (result.QueryUnavailableReason != execution.ReasonCode(contract.ReasonQueryUnavailable) &&
 			result.QueryUnavailableReason != execution.ReasonCode(contract.ReasonQueryRejected)) ||
-			len(memory.runTimes) == 0 || elapsed <= longestRun(memory.runTimes) {
+			!isBackendCut(elapsed, memory.runTimes) {
 			return false
 		}
 		if memory.ceiling == 0 || elapsed < memory.ceiling {
@@ -122,6 +150,17 @@ func (runner *Runner) noteRunFacts(slot FrozenSlot, operation execution.Operatio
 		return true
 	}
 	return false
+}
+
+// noteRunParts drops what is kept of how long the query takes once it is read
+// in other parts than it was then, or whole again: it says nothing of the reads
+// from now on, and a probe is not held to it.
+func (runner *Runner) noteRunParts(result execution.SlotExecutionResult) {
+	clock, memory := result.PrimaryQueryClock, &runner.cooldownMemory
+	if clock == nil || clock.Parts == memory.runParts {
+		return
+	}
+	memory.runParts, memory.runTimes, memory.ceiling = clock.Parts, nil, 0
 }
 
 // queryCooldownLetsOut decides an answered deciding probe against the

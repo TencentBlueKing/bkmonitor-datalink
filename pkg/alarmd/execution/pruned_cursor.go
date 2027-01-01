@@ -35,6 +35,9 @@ type ProgressSkipResult struct {
 	// one a committed skip discarded with the pruned span. Zero when there
 	// was none.
 	InFlightSlot EvaluationTime
+	// Missed is the missed rounds a committed skip dropped from the record:
+	// their contracts went with the span. Nil when there were none.
+	Missed *MissedRounds
 }
 
 // ProgressSkipPrunedRequest moves a Progress cursor that points into a part

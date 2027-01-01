@@ -109,11 +109,11 @@ func lookbackRespec(ownership *lookbackOwnership, planned func() func(context.Co
 		if bundle == nil {
 			return lookback.RestoredPlan{}, errors.New("lookback respec: no bundle")
 		}
-		lifecycle, owned := bundle.enterOwnedWork(queryGroup)
+		lifecycle, owned := bundle.enterOwnedWork(queryGroup, workSupplement)
 		if !owned {
 			return lookback.RestoredPlan{}, errors.New("lookback respec: Query Group not owned")
 		}
-		defer bundle.exitOwnedWork(lifecycle)
+		defer bundle.exitOwnedWork(lifecycle, workSupplement)
 		planner, supported := lifecycle.runner.(supplementPlanner)
 		plan := planned()
 		if !supported || plan == nil {
@@ -148,11 +148,11 @@ func (ownership *lookbackOwnership) supplementRunner(queryGroup execution.QueryG
 	if bundle == nil {
 		return nil, nil, false
 	}
-	lifecycle, owned := bundle.enterOwnedWork(queryGroup)
+	lifecycle, owned := bundle.enterOwnedWork(queryGroup, workSupplement)
 	if !owned {
 		return nil, nil, false
 	}
-	done = func() { bundle.exitOwnedWork(lifecycle) }
+	done = func() { bundle.exitOwnedWork(lifecycle, workSupplement) }
 	runner, supported := lifecycle.runner.(supplementRunner)
 	if !supported {
 		done()
@@ -177,7 +177,7 @@ func lookbackSupplement(
 	wait func(context.Context, time.Duration) error,
 ) func(context.Context, lookback.SupplementJob) lookback.SupplementOutcome {
 	return func(ctx context.Context, job lookback.SupplementJob) lookback.SupplementOutcome {
-		ctx = scheduler.WithSupplementGuard(access.WithKeptRead(ctx, job.Read), job.Guard)
+		ctx = scheduler.WithSupplementGuard(execution.WithKeptRead(ctx, job.Read), job.Guard)
 		scope := execution.SupplementScope{Series: job.Series, All: job.All}
 		for retried := false; ; retried = true {
 			// Counted per attempt, not across the wait between them: a
@@ -314,11 +314,11 @@ func lookbackOptions(
 // granted only from a permit nobody is waiting for, and yielded the moment a
 // formal query has to wait for one.
 // freeQueryPermits is how many of the process's query permits are free now:
-// the budget less every permit held, the lookback's included.
+// the budget less every permit held, the lookback's and missed reads' included.
 func freeQueryPermits(flights *scheduler.FlightCoordinator) func() int {
 	return func() int {
 		occupancy := flights.QueryPermitOccupancy()
-		held := occupancy.LookbackInflight
+		held := occupancy.LookbackInflight + occupancy.MissedInflight
 		for _, count := range occupancy.Inflight {
 			held += count
 		}
@@ -588,6 +588,18 @@ func newRuntimeLiveReserve(flights *scheduler.FlightCoordinator, recorder *metri
 	flights.SetLiveReserve(live)
 	recorder.SetLiveReserveSource(live.Reserve)
 	return live
+}
+
+// missedReadPermit is the process's query budget as a read of missed rounds
+// takes of it: behind every query and re-read, for a part of it only.
+func missedReadPermit(flights *scheduler.FlightCoordinator) access.MissedReadPermit {
+	return func(ctx context.Context, until time.Time) (func(), error) {
+		permit, err := flights.AcquireMissedReadPermit(ctx, until)
+		if err != nil {
+			return nil, err
+		}
+		return permit.Release, nil
+	}
 }
 
 // slotSourceLiveReserve is the measured post-query tail a slot source judges

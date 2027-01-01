@@ -9,13 +9,19 @@
 
 // Package realtimeoracle checks alarmd's in-process judgement of a realtime
 // item's conditions (admission.RealtimeConditions) against the series
-// VictoriaMetrics selects for the same conditions on the queried path,
-// judged by Prometheus' label matchers (016 section 5.2): the operators
-// alarmd's metric dialect compiles them to, the selector unify-query's
-// VMString renders, as MetricsQL parses it. The expectation comes from the
-// compiler and the renderer called as the queried path calls them, not from
-// a table or a loop written beside the judgement: a change of either fails
-// the comparison at once. It compares VictoriaMetrics alone: InfluxQL
+// VictoriaMetrics selects for the same conditions on the queried path, judged
+// by Prometheus' label matchers (016 section 5.2): the operators alarmd's
+// metric dialect compiles them to, the selector unify-query's VMString renders,
+// as MetricsQL parses it, and each regular expression in it as the computing
+// platform's PromQL service rewrites it by whether it starts with ^ and whether
+// it ends with $ before VictoriaMetrics reads it. The operators and the
+// selector come from the compiler and the renderer called as the queried path
+// calls them, not from a table or a loop written beside the judgement: a change
+// of either fails the comparison at once. The anchor rewrite is the one the
+// judgement itself reads expressions by (contract.RealtimeConditionV2.Pattern),
+// called on what unify-query rendered rather than copied, so the rule itself is
+// pinned by a table whose wants are written from it: one series each anchor
+// case selects and one it does not. It compares VictoriaMetrics alone: InfluxQL
 // matches an expression anywhere in a value, not the whole of it.
 //
 // It is a module of its own so that alarmd's module does not take

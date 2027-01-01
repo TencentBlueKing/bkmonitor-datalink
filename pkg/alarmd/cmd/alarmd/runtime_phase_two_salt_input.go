@@ -44,13 +44,25 @@ type saltSeen struct {
 	reported time.Time
 }
 
+// ofReady is the salt input of each round over the workers ready names, at now. The registry not read is as no worker
+// ready: the switchovers are read either way, and turning a table's salt off, which waits for its groups to leave it,
+// does not wait for the registry.
+func (salt *saltInputs) ofReady(ready func(context.Context) ([]ownership.WorkerRegistration, bool), now func() time.Time,
+) func(context.Context, map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
+	return func(ctx context.Context, channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
+		workers, _ := ready(ctx)
+		return salt.input(ctx, workers, channels, now())
+	}
+}
+
 // input is the salt input of a round at now, over the ready workers and the channels the round read: unknown without
 // switchovers to read. A worker's counts are compared with its last; a worker started since - a count lower - is
 // judged by its counts since it started. A round in which a worker read a row without a salt marks the topic unsalted
 // and sets its since to zero; one in which rows were read and every one carried a salt clears the mark and starts its
 // since where it was zero. A topic no worker reports for a round keeps what was seen of it, up to the soft hold. The
 // workers agree on the topic's partitions where every one that has listed them - a worker yet to refresh reports none -
-// lists the same.
+// lists the same. With no worker ready there is none to fail a soft condition, and none is dated as failing: a group
+// split by salt is kept so however long that lasts.
 func (salt *saltInputs) input(ctx context.Context, workers []ownership.WorkerRegistration,
 	channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel, now time.Time) controlplane.RealtimeSaltInput {
 	if salt == nil || salt.windows == nil {
@@ -142,8 +154,8 @@ func (salt *saltInputs) input(ctx context.Context, workers []ownership.WorkerReg
 		}
 		// The soft conditions (016 section 4): every ready worker declaring salt-pieces.v1, the P agreed, every row
 		// salted long enough. Failing, since when in a row.
-		if len(input.Unaware) > 0 || read.Partitions <= 0 || read.SaltedSince.IsZero() ||
-			now.Sub(read.SaltedSince) < controlplane.RealtimeSaltedFor {
+		if len(workers) > 0 && (len(input.Unaware) > 0 || read.Partitions <= 0 || read.SaltedSince.IsZero() ||
+			now.Sub(read.SaltedSince) < controlplane.RealtimeSaltedFor) {
 			from, was := salt.softFailing[table]
 			if !was {
 				from = now

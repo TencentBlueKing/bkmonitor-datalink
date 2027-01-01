@@ -104,23 +104,8 @@ type brokerClient interface {
 // list is read with.
 type saramaBrokerClient struct{ topic string }
 
-func (saramaBrokerClient) open(addr string, config *sarama.Config) (*sarama.Broker, error) {
-	broker := sarama.NewBroker(addr)
-	if err := broker.Open(config); err != nil {
-		return nil, err
-	}
-	if connected, err := broker.Connected(); err != nil || !connected {
-		_ = broker.Close()
-		if err == nil {
-			err = errors.New("not connected")
-		}
-		return nil, err
-	}
-	return broker, nil
-}
-
 func (client saramaBrokerClient) Brokers(bootstrap string, config *sarama.Config) ([]clusterBroker, error) {
-	broker, err := client.open(bootstrap, config)
+	broker, err := openBroker(bootstrap, config)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +117,7 @@ func (client saramaBrokerClient) Brokers(bootstrap string, config *sarama.Config
 	// topic this producer writes.
 	metadata, err := broker.GetMetadata(&sarama.MetadataRequest{Topics: []string{client.topic}})
 	if err != nil {
-		return nil, err
+		return nil, noAnswer(config, err)
 	}
 	listed := make([]clusterBroker, 0, len(metadata.Brokers))
 	for _, member := range metadata.Brokers {
@@ -144,13 +129,14 @@ func (client saramaBrokerClient) Brokers(bootstrap string, config *sarama.Config
 	return listed, nil
 }
 
-func (client saramaBrokerClient) ApiVersions(addr string, config *sarama.Config) (*sarama.ApiVersionsResponse, error) {
-	broker, err := client.open(addr, config)
+func (saramaBrokerClient) ApiVersions(addr string, config *sarama.Config) (*sarama.ApiVersionsResponse, error) {
+	broker, err := openBroker(addr, config)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = broker.Close() }()
-	return broker.ApiVersions(&sarama.ApiVersionsRequest{})
+	response, err := broker.ApiVersions(&sarama.ApiVersionsRequest{})
+	return response, noAnswer(config, err)
 }
 
 // NegotiateProtocol asks the cluster which brokers it has and each of them

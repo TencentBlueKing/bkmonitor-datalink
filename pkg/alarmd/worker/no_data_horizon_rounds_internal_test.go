@@ -257,6 +257,7 @@ func withLabel(labels map[string]string, name, value string) map[string]string {
 func TestASupplementReadsAnAbsenceTheHorizonStoppedAsRecorded(t *testing.T) {
 	due := noDataWiredPlan(t)
 	stream := noDataWiredStream(t, due, &emptyNoDataStore{})
+	stream.supplement = newSupplementRun(execution.SupplementScope{All: true})
 	at := int64(stream.header.Contract.Slot.EvaluationTime)
 	host := map[string]string{"bk_target_ip": "192.0.2.32", "bk_target_cloud_id": "0"}
 	group, tracked := nodata.Project(host, []string{"bk_target_ip", "bk_target_cloud_id"})

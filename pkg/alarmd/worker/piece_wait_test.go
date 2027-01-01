@@ -108,7 +108,7 @@ func TestAnEarlyJudgmentOfAPieceWhoseSourceHasNotSettledWritesNothing(t *testing
 		pieceWaitCase(t, fixture{ports: r.ports}, from, from-60)
 		r.now = time.Unix(int64(from)+30, 0)
 	})
-	verdict, err := rig.judge.JudgeEarly(context.Background(), rig.request())
+	verdict, err := judgeOne(rig.judge, rig.request())
 	if err != nil {
 		t.Fatal(err)
 	}

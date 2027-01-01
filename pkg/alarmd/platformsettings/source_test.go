@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/redistest"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 )
@@ -69,10 +70,12 @@ func TestRedisSourceReadsPlatformDomainSettings(t *testing.T) {
 		root + "{system}:base_config.domains.strategy.bkdata_cmdb_level_tables": `["system.cpu_summary"]`,
 		diskKey: `["tmpfs"]`,
 		root + "{tenant-a}:base_config.metadata.host_disable_monitor_states": `["other-tenant"]`,
+		root + "{system}:base_config.domains.kac.i18n.default_language":      `"en"`,
 	})
 	want := Settings{HostDisableMonitorStates: []string{"maintenance"}, IsAccessBKData: true,
 		BKDataCMDBLevelTables: []string{"system.cpu_summary"}, FileSystemTypeIgnore: []string{"tmpfs"},
-		NoDataTrackingHorizonSeconds: DefaultNoDataTrackingHorizonSeconds, NoDataTrackingHorizonSource: HorizonSourceDefault}
+		NoDataTrackingHorizonSeconds: DefaultNoDataTrackingHorizonSeconds, NoDataTrackingHorizonSource: HorizonSourceDefault,
+		DefaultLanguage: i18n.English}
 	if got := cache.Current(); !reflect.DeepEqual(got, want) || cache.Stats().Mode != ModeAuthoritative {
 		t.Fatalf("published settings = %+v (%s), want %+v", got, cache.Stats().Mode, want)
 	}
@@ -189,10 +192,13 @@ type tearingHook struct {
 func (*tearingHook) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
 	return ctx, nil
 }
+
 func (*tearingHook) AfterProcess(context.Context, redis.Cmder) error { return nil }
+
 func (*tearingHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
 	return ctx, nil
 }
+
 func (hook *tearingHook) AfterProcessPipeline(_ context.Context, cmds []redis.Cmder) error {
 	names := make([]string, 0, len(cmds))
 	for _, cmd := range cmds {

@@ -473,14 +473,21 @@ type blockingExecutor struct {
 }
 
 type readinessDeferredExecutor struct {
+	piece    bool
 	readyAt  time.Time
 	deferred bool
 	calls    int
 }
 
-type readinessDeferredTestError struct{ readyAt time.Time }
+type readinessDeferredTestError struct {
+	readyAt time.Time
+	piece   bool
+}
 
-func (err readinessDeferredTestError) Error() string               { return "readiness deferred" }
+func (err readinessDeferredTestError) WaitingOnPiece() bool { return err.piece }
+
+func (err readinessDeferredTestError) Error() string { return "readiness deferred" }
+
 func (err readinessDeferredTestError) ReadinessReadyAt() time.Time { return err.readyAt }
 
 func (executor *readinessDeferredExecutor) Execute(
@@ -489,7 +496,7 @@ func (executor *readinessDeferredExecutor) Execute(
 ) (execution.SlotExecutionResult, error) {
 	executor.calls++
 	if executor.deferred || executor.calls == 1 {
-		return execution.SlotExecutionResult{}, fmt.Errorf("wrapped executor result: %w", readinessDeferredTestError{readyAt: executor.readyAt})
+		return execution.SlotExecutionResult{}, fmt.Errorf("wrapped executor result: %w", readinessDeferredTestError{readyAt: executor.readyAt, piece: executor.piece})
 	}
 	return execution.SlotExecutionResult{Completed: true}, nil
 }
@@ -566,5 +573,31 @@ func TestRunnerNextDeadlineFollowsTheHeldSlotThenTheSchedule(t *testing.T) {
 	}
 	if got, want := runner.NextDeadline(), time.Unix(current.Unix()+50, 0); !got.Equal(want) {
 		t.Fatalf("NextDeadline() while not due = %s, want %s", got, want)
+	}
+}
+
+func TestOnlyAWaitForAnotherPieceCarriesTheExpiredSlot(t *testing.T) {
+	now := time.UnixMilli(1_700_000_000_000)
+	for _, piece := range []bool{false, true} {
+		slot := frozenSlot("query-group-1")
+		executor := &readinessDeferredExecutor{readyAt: now.Add(time.Second), piece: piece}
+		runner, err := NewRunner("query-group-1", &fakeSession{fence: slot.Dispatch.OwnerFence}, &fakeSlotSource{slot: slot}, executor, NewFlightCoordinator(), func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, attempted, err := runner.RunOne(context.Background()); err != nil || !attempted {
+			t.Fatalf("defer %v %v", attempted, err)
+		}
+		if runner.attempt != nil || runner.asksAgain(slot) {
+			t.Fatal("held read treated as a failure")
+		}
+		slot.Recovery.Disposition = ReplayExpired
+		if runner.asksAgain(slot) != piece {
+			t.Fatalf("piece hold=%v, held until %v", piece, runner.heldUntil)
+		}
+		slot.Contract.Slot.EvaluationTime += 60
+		if runner.asksAgain(slot) {
+			t.Fatal("held the later Slot too")
+		}
 	}
 }

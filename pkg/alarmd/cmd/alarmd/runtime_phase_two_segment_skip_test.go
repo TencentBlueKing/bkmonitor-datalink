@@ -162,6 +162,21 @@ func TestTheLeaderSetsTheSegmentSkipWordOnlyForAFleetThatDeclaresIt(t *testing.T
 		t.Fatalf("round 3 = %+v with %d publications, want nothing restated", facts, store.published-before)
 	}
 
+	// No replica is ready: there is none to hold the word for, and it stays on
+	// the records for the one that comes next.
+	fleet := store.workers
+	store.workers, before = nil, store.published
+	if err := production.PublishAssignments(context.Background(), groups, at.Add(7*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if words := segmentSkipWords(store, groups); !reflect.DeepEqual(words, []uint64{viewEpoch, viewEpoch}) || store.published != before {
+		t.Fatalf("no replica ready: words %v with %d publications, want both left as they were", words, store.published-before)
+	}
+	if facts := lastSegmentSkip(t, observations); !facts.Asked || facts.Held != "" || facts.Ready != 0 || facts.Withdrawn != 0 {
+		t.Fatalf("no replica ready = %+v, want nothing held and nothing withdrawn", facts)
+	}
+	store.workers = fleet
+
 	// A replica of a build without the contract joins: the word is taken
 	// back from every record.
 	store.workers = append(store.workers, segmentSkipWorker("worker-4", false, now))

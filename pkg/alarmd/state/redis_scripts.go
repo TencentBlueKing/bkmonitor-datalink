@@ -24,4 +24,5 @@ var (
 	_ = redisscript.Register("state_discard_staged_hash", discardStagedHashScript)
 	_ = redisscript.Register("state_segment_write", segmentWriteScript)
 	_ = redisscript.Register("state_segment_renew", segmentRenewScript)
+	_ = redisscript.Register("state_select_alerts", selectAlertsScript)
 )

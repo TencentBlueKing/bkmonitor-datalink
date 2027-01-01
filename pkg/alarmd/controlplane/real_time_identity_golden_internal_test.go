@@ -16,6 +16,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 )
 
 // shapeIdentityGoldenShapes are one-item strategies of the shapes a change to how a REAL_TIME item is identified must
@@ -63,13 +65,16 @@ var shapeIdentityGolden = map[string][2]string{
 	// Moved once, by identifying the item by all its labels but those it leaves out: its dimensions dynamic and the
 	// labels it excludes in its dataset contract, so its Query Group and its generation are new and no State of the
 	// series it collapsed into one is read again.
-	"REAL_TIME": {"3d17b5d73c44ba4d10e8238a592aa468ef4bdbcdc1acf3a5edcc436dc0fd2821",
-		"6c7ebd16ab48cdc457355c7004e15ca8d9ffd67e5a2505ae0dd17e22b96f08cc"},
+	// Moved again by leaving __bk_db__ out with the labels VictoriaMetrics' storage adds: the queried and the in-process
+	// read of one series are one identity, and the item warms up once under its new group and generation.
+	"REAL_TIME": {"c148988d7c3063a9ebce7ec7da7ff5f27e0c533055614a198c0d6a31627fc336",
+		"8e71fc2c928ecf0752ad5fb1b844f1300531a5f6f24bf44ad0b23876b9c7bf7e"},
 	// Moved once, as the REAL_TIME item of no agg_dimension was: grouped by the target identity alone, a host model's
 	// plugin item is identified by all its labels too, and no State of the series it collapsed into one - its target's
 	// disks - is read again (016 B11).
-	"REAL_TIME target identity": {"d4efba50d91d0525aaffa151bb4261009797ca18a9c5dd8eb29e89f9584f9093",
-		"6c7ebd16ab48cdc457355c7004e15ca8d9ffd67e5a2505ae0dd17e22b96f08cc"},
+	// Moved again with it, by the same list.
+	"REAL_TIME target identity": {"236263ce4609ac09e8c600e33066eb0ccebacb120ea670b4243248a31b33b598",
+		"8e71fc2c928ecf0752ad5fb1b844f1300531a5f6f24bf44ad0b23876b9c7bf7e"},
 }
 
 // Each shape's Query Group and state generation are where they were pinned: a change to how one shape is identified
@@ -143,11 +148,55 @@ func TestARealTimeItemOfNoGroupingIsIdentifiedByAllItsLabels(t *testing.T) {
 		perLabelSet := shape.name == "REAL_TIME" || shape.name == "REAL_TIME target identity"
 		wantDynamic, wantExcluded := perLabelSet || shape.name == "PromQL", []string(nil)
 		if perLabelSet {
-			wantExcluded = []string{"__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
+			wantExcluded = []string{"__bk_db__", "__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
 		}
 		if dataset.DynamicDimensions != wantDynamic || !slices.Equal(dataset.DynamicDimensionsExclude, wantExcluded) {
 			t.Errorf("%s: dynamic %t excluding %v, want %t excluding %v", shape.name, dataset.DynamicDimensions,
 				dataset.DynamicDimensionsExclude, wantDynamic, wantExcluded)
+		}
+	}
+}
+
+// A REAL_TIME item identified by all its labels is one series whichever way its data is read: queried, the
+// computing platform's VictoriaMetrics answers each series with the labels its storage adds - __name__,
+// result_table_id, and its database as __bk_db__, beside result_table_id - and read in process, a row is projected to
+// its cleaned labels, which have none of them. Each such label left out, the
+// two derive one identity: an alert does not reopen under another as the item moves between its reads.
+func TestARealTimeItemsSeriesIsOneIdentityQueriedOrReadInProcess(t *testing.T) {
+	compiler, err := NewLegacyPrimaryQueryCompiler("uq-primary-v1", "Asia/Shanghai", LegacyQueryRuntimeFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, shape := range shapeIdentityGoldenShapes {
+		if shape.name != "REAL_TIME" && shape.name != "REAL_TIME target identity" {
+			continue
+		}
+		var configs []json.RawMessage
+		if err := json.Unmarshal([]byte("["+shape.queryConfigs+"]"), &configs); err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprint(101 + index)
+		facts, err := compiler.CompilePrimaryQuery(context.Background(), PrimaryQuerySource{
+			Identity: SourceIdentity{TenantID: "tenant-a", BusinessID: "2", SpaceScope: "bkcc__2"}, StrategyID: id, ItemID: "1",
+			QueryMD5: "query-" + id, Expression: shape.expression, QueryConfigs: configs})
+		if err != nil {
+			t.Fatalf("%s: %v", shape.name, err)
+		}
+		cleaned := map[string]json.RawMessage{"ip": json.RawMessage(`"192.0.2.1"`), "disk_name": json.RawMessage(`"/data"`)}
+		queried := map[string]json.RawMessage{"ip": json.RawMessage(`"192.0.2.1"`), "disk_name": json.RawMessage(`"/data"`),
+			"__name__": json.RawMessage(`"usage_value"`), "result_table_id": json.RawMessage(`"system.cpu"`),
+			"__bk_db__": json.RawMessage(`"default"`), "bk_supplier_id": json.RawMessage(`"0"`)}
+		inProcess, err := execution.DeriveSeriesIdentity(facts, cleaned)
+		if err != nil {
+			t.Fatal(err)
+		}
+		polled, err := execution.DeriveSeriesIdentity(facts, queried)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if polled.Encoding.Digest != inProcess.Encoding.Digest {
+			t.Errorf("%s: queried, its series is %v; read in process, %v - two identities of one series", shape.name,
+				polled.Fields, inProcess.Fields)
 		}
 	}
 }

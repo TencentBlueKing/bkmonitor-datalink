@@ -12,6 +12,7 @@ package fleet
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -97,7 +98,7 @@ func viewStanding() *StrategyStanding {
 				{Group: 0, Field: "HOST", Method: "EQ", Keys: 3}, {Group: 0, Field: "TOPO_NODE", Method: "NEQ", Keys: 1}}}},
 			NoData: &StrategyNoDataConfig{Continuous: 5, Level: 2},
 			Levels: []StrategyLevelConfig{
-				{LevelID: 1, Connector: "and", Algorithms: []StrategyAlgorithmInfo{{Type: "Threshold"}, {Type: "SimpleRingRatio"}}, Recovery: viewRecovery(`{"enabled":true,"consecutive_windows":5}`)},
+				{LevelID: 1, Connector: "and", Algorithms: []StrategyAlgorithmInfo{{Type: "Threshold"}, {Type: "SimpleRingRatio"}}, Trigger: StrategyTypedPlanConfig{WindowSize: &one}, Recovery: viewRecovery(`{"enabled":true,"consecutive_windows":5}`)},
 				{LevelID: 3, Algorithms: []StrategyAlgorithmInfo{{Type: "Threshold"}}, Recovery: viewRecovery(`{"enabled":false,"consecutive_windows":0}`)},
 			},
 			DataUnit: "percent", DataUnitBasis: controlplane.DataUnitBasisQueryUnit,
@@ -118,7 +119,7 @@ func TestExpectedDetectionIsTheFrozenConfigInWords(t *testing.T) {
 		Comparison: []string{"按指标单位 percent 比较，表达式没有声明单位，取查询的单位；阈值没选单位时按最小单位",
 			"提醒的阈值单位 Gi 和数据单位 percent 不是同一类，按没选单位处理，阈值按最小阶读"},
 		Algorithms: []string{"致命：静态阈值 且 简易环比", "提醒：静态阈值"},
-		Recovery:   []string{"致命：连续 5 个周期不满足触发条件时恢复告警（约 5 分钟）", "提醒：不自动恢复"},
+		Recovery:   []string{"致命：连续 5 个周期不满足触发条件时恢复告警（约 5 分钟）；序列不再上报满 30 分钟关闭告警", "提醒：不自动恢复"},
 		NoData:     "连续 5 个周期无数据时告警（预警）", Target: "包含 3 个主机，排除 1 个拓扑节点",
 		EffectiveTime: "只在配置的生效时段内检测",
 	}}}
@@ -150,11 +151,11 @@ func TestExpectedDetectionSaysEachLevelsRecovery(t *testing.T) {
 	trigger := typedPlanConfigOf(contract.TypedPlanV1{Type: "N_OF_M", Version: 1,
 		Config: json.RawMessage(`{"window_size":5,"required_anomalies":2,"step_seconds":60}`)})
 	for config, want := range map[string]string{
-		`{"enabled":true,"consecutive_windows":3}`:                                                 "预警：连续 3 个周期不满足触发条件时恢复告警（约 3 分钟）",
-		`{"enabled":true,"consecutive_windows":3,"end":"close"}`:                                   "预警：连续 3 个周期不满足触发条件时关闭告警（约 3 分钟）",
+		`{"enabled":true,"consecutive_windows":3}`:                                                 "预警：连续 3 个周期不满足触发条件时恢复告警（约 3 分钟）；序列不再上报满 30 分钟关闭告警",
+		`{"enabled":true,"consecutive_windows":3,"end":"close"}`:                                   "预警：连续 3 个周期不满足触发条件时关闭告警（约 3 分钟）；序列不再上报满 30 分钟关闭告警",
 		`{"enabled":true,"consecutive_windows":3,"missing_data":"evaluate_as_zero"}`:               "预警：连续 3 个周期不满足触发条件时恢复告警（约 3 分钟）；无数据满 9 个周期（约 9 分钟）也结束",
 		`{"enabled":true,"consecutive_windows":3,"end":"close","missing_data":"evaluate_as_zero"}`: "预警：连续 3 个周期不满足触发条件时关闭告警（约 3 分钟）；无数据满 9 个周期（约 9 分钟）也结束",
-		`{"enabled":false,"consecutive_windows":0}`:                                                "预警：不自动恢复",
+		`{"enabled":false,"consecutive_windows":0}`:                                                "预警：不自动恢复；序列不再上报满 30 分钟关闭告警",
 		`{"consecutive_windows":3}`:                                                                "预警：未知",
 		`{"enabled":true,"consecutive_windows":3,"end":"archive"}`:                                 "预警：未知",
 		`{"enabled":true,"consecutive_windows":3,"missing_data":"skip"}`:                           "预警：未知",
@@ -173,11 +174,11 @@ func TestExpectedDetectionSaysEachLevelsRecovery(t *testing.T) {
 	// recovers, and without -nodata the words say a quiet group stays open
 	// and name the setter that would end it. Off stays off.
 	for config, want := range map[string]string{
-		`{"enabled":true,"consecutive_windows":3}`:                                                 "预警：安静不恢复：只在来了大于 0、不满足触发的计数时恢复告警，且此前连续 3 个周期不满足触发条件（约 3 分钟）；可配 recovery-nodata",
-		`{"enabled":true,"consecutive_windows":3,"end":"close"}`:                                   "预警：安静不关闭：只在来了大于 0、不满足触发的计数时关闭告警，且此前连续 3 个周期不满足触发条件（约 3 分钟）；可配 close-nodata",
+		`{"enabled":true,"consecutive_windows":3}`:                                                 "预警：安静不恢复：只在来了大于 0、不满足触发的计数时恢复告警，且此前连续 3 个周期不满足触发条件（约 3 分钟）；可配 recovery-nodata；序列不再上报满 30 分钟关闭告警",
+		`{"enabled":true,"consecutive_windows":3,"end":"close"}`:                                   "预警：安静不关闭：只在来了大于 0、不满足触发的计数时关闭告警，且此前连续 3 个周期不满足触发条件（约 3 分钟）；可配 close-nodata；序列不再上报满 30 分钟关闭告警",
 		`{"enabled":true,"consecutive_windows":3,"missing_data":"evaluate_as_zero"}`:               "预警：只在来了大于 0、不满足触发的计数时恢复告警，且此前连续 3 个周期不满足触发条件（约 3 分钟）；无数据满 9 个周期（约 9 分钟）也结束",
 		`{"enabled":true,"consecutive_windows":3,"end":"close","missing_data":"evaluate_as_zero"}`: "预警：只在来了大于 0、不满足触发的计数时关闭告警，且此前连续 3 个周期不满足触发条件（约 3 分钟）；无数据满 9 个周期（约 9 分钟）也结束",
-		`{"enabled":false,"consecutive_windows":0}`:                                                "预警：不自动恢复",
+		`{"enabled":false,"consecutive_windows":0}`:                                                "预警：不自动恢复；序列不再上报满 30 分钟关闭告警",
 		`{"consecutive_windows":3}`:                                                                "预警：未知",
 	} {
 		plan := StrategyPlanConfig{Schedule: StrategyScheduleConfig{IntervalSeconds: 60}, Target: StrategyTargetConfig{Kind: TargetKindNone},
@@ -271,7 +272,13 @@ func TestExpectedDetectionHasAWordForEveryKnownKind(t *testing.T) {
 // The drawer carries words and counts only: no query text, table, plan,
 // revision, query group or replica, and decodes strictly into its type.
 //
-// One exemption, and only one: a paused strategy's request targets name the
+// Two exemptions, and only two. Why a realtime item is read polled carries what
+// alarmd noted of it, which names the table, the Kafka cluster or the workers
+// it is about, or quotes the expression, dimension, field or condition it does
+// not support: that is what tells one item's reason from another's. So the
+// value of detail inside realtime_polled is exempt, and nothing else there.
+//
+// And a paused strategy's request targets name the
 // table, field and space its query asked for, which is what the drawer is
 // for - the fixture's table, system.cpu_summary, is itself on the forbidden
 // list below. So the values of table_id, field_name and space_uid inside
@@ -290,7 +297,9 @@ func TestStrategyViewCarriesNoDeveloperCoordinates(t *testing.T) {
 	index := buildBoard("c1", time.Unix(10_000, 0), "digest-1", universe, func(id string) DiagnosisRow { return rows[id] }, nil, due, census, nil,
 		pauseReading{coverage: InstanceCoverage{Counted: 2, Expected: 2}})
 	actual, _ := index.view("1", DiagnosisSummaryFreshFor)
-	view := ComposeStrategyView(actual, viewStanding())
+	standing := viewStanding()
+	standing.Dispositions = append(standing.Dispositions, StrategyDisposition{Disposition: dispositionConfigNoted, Reason: "REALTIME_CHANNEL_ABSENT", Detail: "system.cpu_summary"})
+	view := ComposeStrategyView(actual, standing)
 	encoded, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
@@ -312,12 +321,22 @@ func TestStrategyViewCarriesNoDeveloperCoordinates(t *testing.T) {
 	if err := json.Unmarshal(encoded, &tree); err != nil {
 		t.Fatal(err)
 	}
-	exempted := 0
+	exempted, details := 0, 0
 	var redact func(node any) any
 	redact = func(node any) any {
 		switch value := node.(type) {
 		case map[string]any:
 			for key, child := range value {
+				if key == "realtime_polled" {
+					polled, _ := child.([]any)
+					for _, raw := range polled {
+						item, _ := raw.(map[string]any)
+						if item["detail"] == "system.cpu_summary" {
+							details++
+						}
+						delete(item, "detail")
+					}
+				}
 				if key != "request_targets" {
 					value[key] = redact(child)
 					continue
@@ -368,6 +387,9 @@ func TestStrategyViewCarriesNoDeveloperCoordinates(t *testing.T) {
 	redacted, err := json.Marshal(redact(tree))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if details != 1 {
+		t.Fatalf("%d polled reasons carry their detail, want the one", details)
 	}
 	if exempted != 2 {
 		t.Fatalf("exempted %d request targets, want the row's and the object's", exempted)
@@ -422,6 +444,33 @@ func TestTheStrategyViewIsReadFromTheBoardsComputation(t *testing.T) {
 		rig.handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/diagnose?"+query, nil))
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s: status %d, want refused", query, w.Code)
+		}
+	}
+}
+
+// The close of an alert whose series is gone is said with the span this strategy's windows and period make (016 B16;
+// strategy.StaleCloseSpanSeconds): a log's (T + R) periods, five minutes at least; a day-long period's five days; not
+// for an event strategy, which absence does not close.
+func TestExpectedDetectionSaysWhenAGoneSeriesAlertIsClosed(t *testing.T) {
+	trigger := func(step int) StrategyTypedPlanConfig {
+		return typedPlanConfigOf(contract.TypedPlanV1{Type: "N_OF_M", Version: 1,
+			Config: json.RawMessage(fmt.Sprintf(`{"window_size":5,"required_anomalies":2,"step_seconds":%d}`, step))})
+	}
+	for name, test := range map[string]struct {
+		semantics []string
+		interval  int64
+		want      string
+	}{
+		"a log":                 {[]string{"bk_log_search/log"}, 60, "预警：连续 3 个周期不满足触发条件时恢复告警（约 3 分钟）；序列不再上报满 8 分钟关闭告警"},
+		"a day-long period":     {[]string{"bk_monitor/time_series"}, 86400, "预警：连续 3 个周期不满足触发条件时恢复告警（约 4320 分钟）；序列不再上报满 5 天关闭告警"},
+		"an event":              {[]string{"custom/event"}, 60, "预警：连续 3 个周期不满足触发条件时恢复告警（约 3 分钟）"},
+		"a metric beside a log": {[]string{"bk_monitor/time_series", "bk_log_search/log"}, 60, "预警：连续 3 个周期不满足触发条件时恢复告警（约 3 分钟）"},
+	} {
+		plan := StrategyPlanConfig{Schedule: StrategyScheduleConfig{IntervalSeconds: test.interval}, Query: StrategyQueryConfig{SourceSemantics: test.semantics},
+			Target: StrategyTargetConfig{Kind: TargetKindNone}, Levels: []StrategyLevelConfig{{LevelID: 2, Algorithms: []StrategyAlgorithmInfo{{Type: "Threshold"}},
+				Trigger: trigger(int(test.interval)), Recovery: viewRecovery(`{"enabled":true,"consecutive_windows":3}`)}}}
+		if item := expectedItemOf(plan); !reflect.DeepEqual(item.Recovery, []string{test.want}) {
+			t.Errorf("%s: recovery %q, want %q", name, item.Recovery, test.want)
 		}
 	}
 }

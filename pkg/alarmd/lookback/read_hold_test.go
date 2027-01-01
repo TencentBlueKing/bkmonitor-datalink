@@ -415,7 +415,17 @@ func TestTheEarlierReadStartsAsEarlyAsTheGroupsReadsTake(t *testing.T) {
 	if trial := slowState.prepared; trial == nil || !trial.at.Equal(trial.readyAt.Add(-8*time.Second)) {
 		t.Fatalf("slow group: trial %+v, want it to start 8 s before its readiness", trial)
 	}
-	if got := slow.engine.rereadTimeout("qg"); got != 8*time.Second {
+	if got := slow.engine.rereadTimeout("qg", execution.QueryPlanFacts{}); got != 8*time.Second {
 		t.Fatalf("the trial's read budget is the same bound: %v", got)
+	}
+	// A query read in parts since is given what those take, whatever its first
+	// reads took before.
+	slow.engine.options.LeastForLater = func(facts execution.QueryPlanFacts) time.Duration {
+		return map[execution.QueryRevision]time.Duration{"parts": 2 * time.Minute}[facts.QueryRevision]
+	}
+	for revision, want := range map[execution.QueryRevision]time.Duration{"parts": 2 * time.Minute, "whole": 8 * time.Second} {
+		if got := slow.engine.rereadTimeout("qg", execution.QueryPlanFacts{QueryRevision: revision}); got != want {
+			t.Errorf("a reread of the query read in %s is given %v, want %v", revision, got, want)
+		}
 	}
 }

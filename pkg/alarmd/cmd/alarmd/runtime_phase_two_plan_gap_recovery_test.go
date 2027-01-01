@@ -180,36 +180,43 @@ func TestProductionPhaseTwoPlanGapMarkerRecoversUnderEveryReasonAndScheduleRevis
 	}
 }
 
-// A marker is not cleared while the data is genuinely incomplete: the UQ answer
-// is partial on every current Slot, so the PRIMARY input never becomes FULL and
-// the Query Group keeps its guard instead of reaching FULL.
-func TestProductionPhaseTwoPlanGapMarkerSurvivesPartialData(t *testing.T) {
-	fixture := newCutoverStalledFixture(t, func(cfg *config.Config) {
-	})
-	ctx := context.Background()
-	requiredFullSlots := fixture.requiredFullSlots(ctx)
-	// Every query answered after the backlog is drained is partial.
-	fixture.uqPartial = func(int64) bool { return true }
+// A storage that answers every round in part clears a marker as one answering
+// whole does (021 section 2): it may never answer whole, and a marker that waited
+// for it would keep the strategy from ever recovering. For a strategy no answer in
+// part is judged for, nothing was judged, and the marker stays.
+func TestProductionPhaseTwoPlanGapMarkerUnderAnswersInPart(t *testing.T) {
+	for name, whole := range map[string]bool{"judged on what came": false, "whole answers only": true} {
+		t.Run(name, func(t *testing.T) {
+			previous := cutoverStallWholeAnswers
+			cutoverStallWholeAnswers = whole
+			t.Cleanup(func() { cutoverStallWholeAnswers = previous })
+			fixture := newCutoverStalledFixture(t, func(*config.Config) {})
+			ctx := context.Background()
+			requiredFullSlots := fixture.requiredFullSlots(ctx)
+			// Every query answered after the backlog is drained is partial.
+			fixture.uqPartial = func(int64) bool { return true }
 
-	drive := fixture.driveRecovery(ctx, driveOptions{
-		rewriteReason: contract.ReasonExecutionBudgetExhausted, rewriteSuperseded: true,
-		maxCurrentDataSlots: requiredFullSlots + 3,
-	})
-	t.Logf("partial data: current data Slots %d (RequiredFullSlots=%d); completions:\n  %s",
-		drive.currentDataSlots, requiredFullSlots, strings.Join(drive.path, "\n  "))
-	if drive.firstCurrentFull != 0 {
-		t.Fatalf("a Slot whose PRIMARY input was PARTIAL completed FULL at attempt %d", drive.firstCurrentFull)
-	}
-	if drive.currentDataSlots == 0 {
-		t.Fatal("no current data Slot was executed, so the guard was never exercised")
-	}
-	envelope, found := fixture.readPlanGapMarker(ctx)
-	if !found {
-		t.Fatal("the Plan gap marker was removed although the data stayed PARTIAL")
-	}
-	scopes, _ := envelope["scopes"].([]any)
-	if len(scopes) == 0 {
-		t.Fatalf("the Plan gap marker was cleared although the data stayed PARTIAL: %#v", envelope)
+			drive := fixture.driveRecovery(ctx, driveOptions{
+				rewriteReason: contract.ReasonExecutionBudgetExhausted, rewriteSuperseded: true,
+				maxCurrentDataSlots: requiredFullSlots + 3,
+			})
+			t.Logf("partial data: current data Slots %d (RequiredFullSlots=%d); completions:\n  %s",
+				drive.currentDataSlots, requiredFullSlots, strings.Join(drive.path, "\n  "))
+			if drive.firstCurrentFull != 0 {
+				t.Fatalf("a Slot whose PRIMARY input was PARTIAL completed FULL at attempt %d", drive.firstCurrentFull)
+			}
+			if drive.rewrites == 0 || drive.currentDataSlots == 0 {
+				t.Fatalf("the marker was written %d times and met by %d current data Slots: the guard was never exercised", drive.rewrites, drive.currentDataSlots)
+			}
+			var scopes []any
+			envelope, found := fixture.readPlanGapMarker(ctx)
+			if found {
+				scopes, _ = envelope["scopes"].([]any)
+			}
+			if kept := len(scopes) != 0; kept != whole {
+				t.Fatalf("the marker holds active scopes: %t, want %t: %#v", kept, whole, envelope)
+			}
+		})
 	}
 }
 

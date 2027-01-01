@@ -49,12 +49,16 @@ func (runtime *productionPhaseTwoOwnership) reconcileSegmentSkip(
 	facts := observability.SegmentSkipFacts{Asked: asked}
 	if asked {
 		facts.Ready, facts.Unaware = gate.Ready, gate.Unaware
-		if !gate.Admitted {
+		if gate.Asked() && !gate.Admitted {
 			facts.Held = ownership.SegmentSkipHeld
 		}
 	}
-	want := asked && gate.Admitted
 	noDataGate := ownership.SegmentSkipNoDataAdmission(workers)
+	if asked && !gate.Asked() {
+		facts.Changed = runtime.segmentSkipGateChanged(authority.Fence.OwnerEpoch, facts, noDataGate)
+		return facts, nil
+	}
+	want := asked && gate.Admitted
 	wantNoData := want && noDataGate.Admitted
 	var wanted, wantedNoData uint64
 	if want {

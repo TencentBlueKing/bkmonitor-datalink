@@ -46,6 +46,9 @@ type memorySegments struct {
 	// keys renewed, the page answered not renewed.
 	failPage func(segment.PlanKey, int) bool
 	renewals int
+	// clockStill answers every renewal as a server does whose clock does not
+	// move within a script: renewed, its run not measured.
+	clockStill bool
 	// departed is the members each Plan's last write renewed as departed;
 	// departedGone, when set, answers every one of them already gone.
 	departed     map[segment.PlanKey][]execution.SeriesIdentityDigest
@@ -100,7 +103,11 @@ func (store *memorySegments) RenewSegments(_ context.Context, request segment.Re
 			}
 			renewed.Renewed[position] = true
 			// One script a page here, at a run time of its own.
-			renewed.Elapsed = append(renewed.Elapsed, time.Duration(len(page.Members)+1)*time.Microsecond)
+			if store.clockStill {
+				renewed.Unmeasured++
+			} else {
+				renewed.Elapsed = append(renewed.Elapsed, time.Duration(len(page.Members)+1)*time.Microsecond)
+			}
 			if store.expiry == nil {
 				continue
 			}

@@ -68,6 +68,16 @@ func noDataPreflightPlanTargeted(
 	target *contract.TargetPlanV1,
 ) *strategy.CompiledPlan {
 	t.Helper()
+	return noDataPreflightPlanRealtime(t, ref, noData, identity, target, nil)
+}
+
+// noDataPreflightPlanRealtime is noDataPreflightPlanTargeted with a realtime part: a realtime item's Plan, its space
+// filter with it.
+func noDataPreflightPlanRealtime(
+	t *testing.T, ref contract.StrategyRefV2, noData *contract.NoDataConfigV1, identity *contract.MonitorOutputIdentity,
+	target *contract.TargetPlanV1, realtime *contract.RealtimeItemV2,
+) *strategy.CompiledPlan {
+	t.Helper()
 	strategyID := ref.StrategyID
 	compiler, err := strategy.NewCompiler(strategy.NewDefaultAlgorithmCompilerRegistry(), strategy.Limits{
 		MaxPlanBytes: 64 << 10, MaxLevelsPerPlan: 16, MaxAlgorithmsPerLevel: 8, MaxGroupsPerAlgorithm: 16,
@@ -85,7 +95,7 @@ func noDataPreflightPlanTargeted(
 	}
 	plan := contract.EvaluationPlanV2{
 		PlanID: strategyID, StrategyRef: ref, InputProjection: projection, NoData: noData, OutputIdentity: identity,
-		TargetPlan: target,
+		TargetPlan: target, Realtime: realtime,
 		StrategyIR: contract.StrategyIRV2{
 			Schema: contract.Schema{Name: contract.StrategyIRSchemaV2, Major: 2}, StrategyRef: ref,
 			InputProjection: projection,

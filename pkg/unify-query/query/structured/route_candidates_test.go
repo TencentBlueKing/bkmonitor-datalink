@@ -120,7 +120,7 @@ func TestRouteCandidatesKeyedBySpaceFieldAndSwitches(t *testing.T) {
 	require.NoError(t, router.Add(ctx, ir.ResultTableDetailKey, ownTable, &ir.ResultTableDetail{
 		TableId: ownTable, StorageId: 15, StorageType: metadata.VictoriaMetricsStorageType,
 		MeasurementType: redis.BkSplitMeasurement, BcsClusterID: "test-cluster-a",
-		Fields: []string{applicationRoutingMetric, "apm_other_only_metric"}, Labels: map[string]string{ApmApplicationName: "other", "scene": "apm"},
+		Fields: []string{applicationRoutingMetric, "apm_other_only_metric"}, Labels: map[string]ir.LabelValue{ApmApplicationName: {Scalar: "other"}, "scene": {Scalar: "apm"}},
 	}))
 	other := ir.Space{
 		"application.beta": &ir.SpaceResultTable{TableId: "application.beta"},
@@ -193,7 +193,7 @@ func TestRouteCandidatesLastForTheirRequest(t *testing.T) {
 	require.NoError(t, router.Add(ctx, ir.ResultTableDetailKey, added, &ir.ResultTableDetail{
 		TableId: added, StorageId: 14, StorageType: metadata.VictoriaMetricsStorageType,
 		MeasurementType: redis.BkSplitMeasurement, BcsClusterID: "test-cluster-a",
-		Fields: applicationRoutingFields, Labels: map[string]string{ApmApplicationName: "delta", "scene": "apm"},
+		Fields: applicationRoutingFields, Labels: map[string]ir.LabelValue{ApmApplicationName: {Scalar: "delta"}, "scene": {Scalar: "apm"}},
 	}))
 	space := router.GetSpace(ctx, applicationRoutingSpace)
 	grown := ir.Space{added: &ir.SpaceResultTable{TableId: added}}

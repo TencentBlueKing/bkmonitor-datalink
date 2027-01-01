@@ -159,7 +159,7 @@ type ResultTableDetail struct {
 	TagsKey               []string                 `json:"tags_key"`
 	DataId                int64                    `json:"bk_data_id"`
 	SourceType            string                   `json:"source_type"`
-	Labels                map[string]string        `json:"labels"` // 表标签，用于 __bk_query_label_selector_* / table_id_conditions 路由过滤
+	Labels                map[string]LabelValue    `json:"labels"` // 表标签，用于 __bk_query_label_selector_* / table_id_conditions 路由过滤
 	// SaltSwitchovers 是这张表的全部盐值切换区间，按 From 升序；只有开过盐的 VM 指标表才带，其余表没有这个字段。
 	SaltSwitchovers []SaltSwitchover `json:"salt_switchovers,omitempty"`
 	Options         struct {

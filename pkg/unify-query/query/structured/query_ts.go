@@ -266,6 +266,35 @@ func (q *QueryTs) ToQueryReference(ctx context.Context) (metadata.QueryReference
 	return plan.Queries, err
 }
 
+// labelSelections 仅合并同名的标签选表分支。按下标关联，同一引用内显式指定的表仍独立上报缺表。
+func (q *QueryTs) labelSelections() map[int]*tableSelection {
+	if len(q.QueryList) < 2 {
+		return nil
+	}
+	first := make(map[string]int)
+	var selections map[int]*tableSelection
+	for i, item := range q.QueryList {
+		ref := item.ReferenceName
+		if strings.TrimSpace(ref) == "" || item.TableID != "" || len(item.TableIDConditions) == 0 || item.DataSource == BkData || len(q.TsDBMap[ref]) > 0 {
+			continue
+		}
+		start, seen := first[ref]
+		if !seen {
+			first[ref] = i
+			continue
+		}
+		if selections == nil {
+			selections = make(map[int]*tableSelection)
+		}
+		if selections[start] == nil {
+			selections[start] = &tableSelection{}
+		}
+		selections[start].lastIndex = i
+		selections[i] = selections[start]
+	}
+	return selections
+}
+
 // toQueryPlan 继承请求参数，汇总各逻辑查询的执行列表、历史路由和规划统计。
 func (q *QueryTs) toQueryPlan(ctx context.Context, mode queryMode) (QueryPlan, error) {
 	// 优先解析 queryTs 里面的时间元素
@@ -346,7 +375,8 @@ func (q *QueryTs) toQueryPlan(ctx context.Context, mode queryMode) (QueryPlan, e
 	}
 
 	// VM 直查以整个表达式执行，只有所有引用都能使用同一类后端时才切换。
-	routes, err := q.planRollups(ctx, mode)
+	selections := q.labelSelections()
+	routes, err := q.planRollups(ctx, mode, selections)
 	if err != nil {
 		return QueryPlan{}, err
 	}
@@ -357,13 +387,14 @@ func (q *QueryTs) toQueryPlan(ctx context.Context, mode queryMode) (QueryPlan, e
 		} else if tables := q.TsDBMap[query.ReferenceName]; len(tables) > 0 {
 			plan.sources = tables
 		}
+		plan.selection = selections[index]
 		query.rollup = plan.target
 		metricPlan, err := query.toQueryMetricPlan(ctx, q.SpaceUid, plan, mode)
 		if err != nil {
 			return QueryPlan{}, err
 		}
-		if _, ok := queryReference[query.ReferenceName]; !ok {
-			queryReference[query.ReferenceName] = make([]*metadata.QueryMetric, 0)
+		if sel := plan.selection; sel != nil && index == sel.lastIndex && !sel.matched && sel.miss.message != "" {
+			sel.miss.report(ctx, q.SpaceUid)
 		}
 
 		queryReference[query.ReferenceName] = append(queryReference[query.ReferenceName], metricPlan.queries)
@@ -1020,12 +1051,15 @@ func (q *Query) toQueryMetricPlan(ctx context.Context, spaceUid string, route ro
 			aggregates[0].Field = q.FieldName
 		}
 	} else if tsDBs == nil {
-		tsDBs, err = q.resolveMetricTables(ctx, spaceUid, allConditions)
+		tsDBs, err = q.resolveMetricTables(ctx, spaceUid, allConditions, route.selection)
 		if err != nil {
 			return queryMetricPlan{}, err
 		}
 	}
 
+	if route.selection != nil && len(tsDBs) > 0 {
+		route.selection.matched = true
+	}
 	queryMetric.QueryList = make([]*metadata.Query, 0, len(tsDBs))
 
 	span.Set("tsdb-num", len(tsDBs))

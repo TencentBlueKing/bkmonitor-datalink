@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metadata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/unify-query/query/promql"
+	routerInfluxdb "github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils/router/influxdb"
 )
 
 const (
@@ -479,60 +481,60 @@ func resultTableLabelValueMatchesAny(values []string, val string) bool {
 	return false
 }
 
-// matchResultTableLabelField 单条表标签 AND 条件。stillAnd 为 true 表示本条已满足，可继续同组下一 field；false 表示本 OR 组失败。err 为正则编译等错误。
-func matchResultTableLabelField(field ConditionField, labels map[string]string) (stillAnd bool, err error) {
-	val, ok := labels[field.DimensionName]
-	switch field.Operator {
-	case ConditionEqual: // eq：缺 label 与 PromQL = 一致，不满足
-		if !ok || !resultTableLabelValueMatchesAny(field.Value, val) {
-			return false, nil
-		}
-		return true, nil
-	case ConditionNotEqual: // ne：缺 label 与 PromQL != 一致，视为满足
-		if !ok {
-			return true, nil
-		}
-		if resultTableLabelValueMatchesAny(field.Value, val) {
-			return false, nil
-		}
-		return true, nil
-	case ConditionRegEqual: // req
-		if !ok {
-			return false, nil
+// 同一 AND 组内，同一维度的条件必须有共同的候选值。只在本组记录淘汰项，不改写路由缓存。
+func matchResultTableLabelField(field ConditionField, label routerInfluxdb.LabelValue, present bool, excluded []bool) (bool, error) {
+	negative := field.Operator == ConditionNotEqual || field.Operator == ConditionNotRegEqual
+	if !present || (label.Values != nil && len(label.Values) == 0) {
+		return negative, nil
+	}
+	values := label.Values
+	if values == nil {
+		values = []string{label.Scalar}
+	}
+	// 正则合法性由 ValidateTableIDConditions 统一校验。单值命中即停止，多值复用已编译的前缀。
+	var patterns []*regexp.Regexp
+	anyMatch := false
+	for i, value := range values {
+		if excluded != nil && excluded[i] {
+			continue
 		}
 		matched := false
-		for _, v := range field.Value {
-			reExp, compileErr := regexp.Compile(v)
-			if compileErr != nil {
-				return false, compileErr
+		switch field.Operator {
+		case ConditionEqual, ConditionNotEqual:
+			matched = resultTableLabelValueMatchesAny(field.Value, value)
+		case ConditionRegEqual, ConditionNotRegEqual:
+			for j, pattern := range field.Value {
+				var re *regexp.Regexp
+				if j < len(patterns) {
+					re = patterns[j]
+				} else {
+					var err error
+					re, err = regexp.Compile(pattern)
+					if err != nil {
+						return false, err
+					}
+					if len(values) > 1 {
+						patterns = append(patterns, re)
+					}
+				}
+				if re.MatchString(value) {
+					matched = true
+					break
+				}
 			}
-			if reExp.Match([]byte(val)) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		default:
 			return false, nil
 		}
-		return true, nil
-	case ConditionNotRegEqual: // nreq：缺 label 与 PromQL !~ 一致，视为满足
-		if !ok {
-			return true, nil
-		}
-		for _, v := range field.Value {
-			reExp, compileErr := regexp.Compile(v)
-			if compileErr != nil {
-				return false, compileErr
+		if matched != negative {
+			if excluded == nil {
+				return true, nil
 			}
-			if reExp.Match([]byte(val)) {
-				return false, nil
-			}
+			anyMatch = true
+		} else if excluded != nil {
+			excluded[i] = true
 		}
-		return true, nil
-	default:
-		// 表标签匹配仅支持 eq/ne/req/nreq，其他 op 视为不满足
-		return false, nil
 	}
+	return anyMatch, nil
 }
 
 // ValidateTableIDConditions 在按结果表 Labels 选表之前校验表标签条件，畸形输入具名报错（400），不再静默选错表；
@@ -594,13 +596,38 @@ func checkTableIDConditions(conditions AllConditions) (string, error) {
 
 // MatchResultTableLabels 表标签匹配：AllConditions 形态，多组 OR（任一组内全部条件满足即通过）；空或 nil 视为不过滤（返回 true）。
 func (c AllConditions) MatchResultTableLabels(labels map[string]string) (bool, error) {
+	return c.matchLabelGroups(func(key string) (routerInfluxdb.LabelValue, bool) {
+		v, ok := labels[key]
+		return routerInfluxdb.LabelValue{Scalar: v}, ok
+	})
+}
+
+func (c AllConditions) matchTableLabels(labels map[string]routerInfluxdb.LabelValue) (bool, error) {
+	return c.matchLabelGroups(func(key string) (routerInfluxdb.LabelValue, bool) {
+		v, ok := labels[key]
+		return v, ok
+	})
+}
+
+func (c AllConditions) matchLabelGroups(lookup func(string) (routerInfluxdb.LabelValue, bool)) (bool, error) {
 	if len(c) == 0 {
 		return true, nil
 	}
 	for _, group := range c { //外层：OR 组
 		andOk := true
-		for _, field := range group { // 内层：AND 条件
-			stillAnd, err := matchResultTableLabelField(field, labels)
+		var excluded map[string][]bool
+		for i, field := range group { // 内层：AND 条件
+			label, present := lookup(field.DimensionName)
+			// 仅同一维度还有后续条件时，才需要记录已淘汰的候选值。
+			if len(label.Values) > 1 && excluded[field.DimensionName] == nil && slices.ContainsFunc(group[i+1:], func(next ConditionField) bool {
+				return next.DimensionName == field.DimensionName
+			}) {
+				if excluded == nil {
+					excluded = make(map[string][]bool)
+				}
+				excluded[field.DimensionName] = make([]bool, len(label.Values))
+			}
+			stillAnd, err := matchResultTableLabelField(field, label, present, excluded[field.DimensionName])
 			if err != nil {
 				return false, err
 			}

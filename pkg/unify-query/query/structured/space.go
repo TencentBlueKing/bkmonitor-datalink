@@ -124,7 +124,7 @@ func mayMatchApplication(rt *routerInfluxdb.ResultTableDetail, metricName string
 	default:
 		return true, nil
 	}
-	applicationName := rt.Labels[ApmApplicationName]
+	applicationName := rt.Labels[ApmApplicationName].Scalar
 	if applicationName == "" {
 		return true, nil
 	}
@@ -140,11 +140,7 @@ func (s *SpaceFilter) NewTsDBs(spaceTable *routerInfluxdb.SpaceResultTable, fiel
 	}
 	// 仅在全空间候选路径下传入非空 tableIDConditions（见 DataList）；此处按结果表 Labels 过滤。
 	if len(tableIDConditions) > 0 {
-		labels := rtDetail.Labels
-		if labels == nil {
-			labels = make(map[string]string)
-		}
-		ok, err := tableIDConditions.MatchResultTableLabels(labels)
+		ok, err := tableIDConditions.matchTableLabels(rtDetail.Labels)
 		if err != nil {
 			return nil, err
 		}
@@ -337,15 +333,15 @@ func (s *SpaceFilter) GetSpaceRtIDs() []string {
 
 func (s *SpaceFilter) DataList(opt *TsDBOption) ([]*query.TsDBV2, error) {
 	var routerMessage string
-
 	defer func() {
-		if routerMessage != "" {
-			metric.SpaceRouterNotExistInc(s.ctx, opt.SpaceUid, string(opt.TableID), opt.FieldName, metadata.SpaceTableIDFieldIsNotExists)
-			metadata.NewMessage(
-				metadata.MsgQueryRouter,
-				"%s",
-				routerMessage,
-			).Status(s.ctx, metadata.SpaceTableIDFieldIsNotExists)
+		if routerMessage == "" {
+			return
+		}
+		miss := tableRouteMiss{table: string(opt.TableID), field: opt.FieldName, message: routerMessage}
+		if opt.selection == nil {
+			miss.report(s.ctx, opt.SpaceUid)
+		} else if opt.selection.miss.message == "" {
+			opt.selection.miss = miss
 		}
 	}()
 
@@ -465,7 +461,7 @@ func (s *SpaceFilter) DataList(opt *TsDBOption) ([]*query.TsDBV2, error) {
 		}
 		if !anyLabelMatched {
 			if rt := s.router.GetResultTable(s.ctx, tID, false); rt != nil {
-				if tableIDCondsForFilter.MatchesResultTableLabels(rt.Labels) {
+				if matched, _ := tableIDCondsForFilter.matchTableLabels(rt.Labels); matched {
 					anyLabelMatched = true
 				}
 			}
@@ -491,7 +487,24 @@ func (s *SpaceFilter) DataList(opt *TsDBOption) ([]*query.TsDBV2, error) {
 	return tsDBs, nil
 }
 
+type tableRouteMiss struct {
+	table, field, message string
+}
+
+func (m tableRouteMiss) report(ctx context.Context, space string) {
+	metric.SpaceRouterNotExistInc(ctx, space, m.table, m.field, metadata.SpaceTableIDFieldIsNotExists)
+	metadata.NewMessage(metadata.MsgQueryRouter, "%s", m.message).Status(ctx, metadata.SpaceTableIDFieldIsNotExists)
+}
+
+// 同一引用的分支共享选表结果。只有全部未命中时才上报第一条未命中原因。
+type tableSelection struct {
+	lastIndex int
+	matched   bool
+	miss      tableRouteMiss
+}
+
 type TsDBOption struct {
+	selection   *tableSelection
 	SpaceUid    string
 	IsSkipSpace bool
 	IsSkipField bool

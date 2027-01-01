@@ -386,7 +386,7 @@ func TestDetailWithSaltSwitchoversReadByTheVersionBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail.Fields = []string{"usage"}
-	detail.Labels = map[string]string{"scene": "k8s"}
+	detail.Labels = map[string]LabelValue{"scene": {Scalar: "k8s"}}
 	data, err := detail.MarshalMsg(nil)
 	if err != nil {
 		t.Fatal(err)

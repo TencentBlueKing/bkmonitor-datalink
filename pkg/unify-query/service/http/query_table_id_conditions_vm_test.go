@@ -79,7 +79,7 @@ func setupTableConditionsVM(t *testing.T) {
 			StorageId: 2, StorageName: "storage-a", TableId: table.id, VmRt: table.vmRT,
 			StorageType: metadata.VictoriaMetricsStorageType, Fields: []string{"flow"},
 			MeasurementType: "bk_split_measurement", DataLabel: "APM",
-			Labels: map[string]string{structured.ApmApplicationName: table.application},
+			Labels: map[string]ir.LabelValue{structured.ApmApplicationName: {Scalar: table.application}},
 		}))
 		space[table.id] = &ir.SpaceResultTable{TableId: table.id}
 	}

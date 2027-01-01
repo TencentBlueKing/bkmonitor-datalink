@@ -147,7 +147,7 @@ func queryExemplar(ctx context.Context, query *structured.QueryTs) (any, error) 
 	}
 	defer closeTablesCh()
 
-	_, err = query.ToQueryReference(ctx)
+	refs, err := query.ToQueryReference(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -157,12 +157,12 @@ func queryExemplar(ctx context.Context, query *structured.QueryTs) (any, error) 
 	}
 
 	qp := metadata.GetQueryParams(ctx)
+	// 规划结果在每个引用内按输入顺序追加，逐支匹配 FieldList，避免再次选表和重复上报。
+	next := make(map[string]int)
 	for _, qList := range query.QueryList {
-		tsDBs := query.TsDBMap[qList.ReferenceName]
-		queryMetric, err := qList.ToQueryMetric(ctx, query.SpaceUid, tsDBs)
-		if err != nil {
-			return nil, err
-		}
+		ref := qList.ReferenceName
+		queryMetric := refs[ref][next[ref]]
+		next[ref]++
 		for _, qry := range queryMetric.QueryList {
 
 			instance := prometheus.GetTsDbInstance(ctx, qry)
@@ -173,6 +173,10 @@ func queryExemplar(ctx context.Context, query *structured.QueryTs) (any, error) 
 						metadata.MsgQueryTs,
 						"查询失败",
 					).Error(ctx, err)
+					continue
+				}
+				// 不支持 Exemplar 的默认存储实现返回 (nil, nil)。
+				if res == nil {
 					continue
 				}
 				if res.Err != "" {

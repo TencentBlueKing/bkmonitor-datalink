@@ -624,8 +624,8 @@ func (i *Instance) vmQuery(
 		return err
 	}
 	if metadata.GetQueryFlags(ctx).VMDirectQuery {
-		tenant := bkapi.QueryHeadersForUser(user, nil)[metadata.TenantIDHeader]
-		req, reason := prepareDirect(ctx, sql, tenant, user.Key)
+		// VM 快照按原始租户索引，租户头转换只用于 BKBase 请求。
+		req, reason := prepareDirect(ctx, sql, user.TenantID, user.Key)
 		if req != nil {
 			span.Set("vm-backend", "direct")
 			if resp, ok := data.(*VmResponse); ok {

@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<configuration>
+  <property>
+    <name>fs.cosn.credentials.provider</name>
+    <value>org.apache.hadoop.fs.auth.EnvironmentVariableCredentialProvider</value>
+  </property>
+  <property>
+    <name>fs.cosn.bucket.region</name>
+    <value>@@COS_REGION@@</value>
+  </property>
+  <property>
+    <name>fs.cosn.impl</name>
+    <value>org.apache.hadoop.fs.CosFileSystem</value>
+  </property>
+  <property>
+    <name>fs.AbstractFileSystem.cosn.impl</name>
+    <value>org.apache.hadoop.fs.CosN</value>
+  </property>
+  <property>
+    <name>fs.cosn.useHttps</name>
+    <value>true</value>
+  </property>
+</configuration>

@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: jobmanager
+spec:
+  tolerations:
+    - operator: Exists
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app: bk-monitor-datalink-rum-precompute-ha
+                component: jobmanager
+                type: flink-native-kubernetes
+  initContainers:
+    - name: jar-loader
+      image: @@APP_IMAGE@@
+      command: ["cp", "/opt/app/app.jar", "/jar-shared/app.jar"]
+      volumeMounts:
+        - name: jar-shared
+          mountPath: /jar-shared
+  containers:
+    - name: flink-main-container
+      env:
+        - name: HADOOP_CONF_DIR
+          value: /etc/hadoop/conf
+      envFrom:
+        - configMapRef:
+            name: bk-monitor-datalink-rum-precompute-cos-credentials
+            optional: true
+      volumeMounts:
+        - name: jar-shared
+          mountPath: /jar-shared
+        - name: bk-monitor-datalink-rum-precompute-config
+          mountPath: /etc/rum-config
+          readOnly: true
+        - name: hadoop-conf
+          mountPath: /etc/hadoop/conf
+          readOnly: true
+  volumes:
+    - name: jar-shared
+      emptyDir: {}
+    - name: bk-monitor-datalink-rum-precompute-config
+      configMap:
+        name: bk-monitor-datalink-rum-precompute-config
+    - name: hadoop-conf
+      configMap:
+        name: bk-monitor-datalink-rum-precompute-storage-client

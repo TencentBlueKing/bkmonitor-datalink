@@ -1,0 +1,21 @@
+{
+    "kafka.bootstrap.servers": "localhost:29092",
+    "kafka.topic": "rum-events",
+    "kafka.startup.mode": "earliest",
+    "sink.type": "es",
+    "sink.es.hosts": "http://localhost:9200",
+    "sink.vm.url": "http://localhost:8428/api/v1/write",
+    "sink.vm.token": "",
+    "sink.vm.result-table-id": "2_rum_metrics",
+    "watermark.out-of-orderness.seconds": "15",
+    "sink.vm.batch.max-size": "2000",
+    "sink.vm.batch.max-bytes": "1048576",
+    "sink.vm.batch.flush-interval-ms": "500",
+    "sink.vm.timeout-ms": "15000",
+    "sink.vm.max-retries": "3",
+    "sink.vm.retry-delay-ms": "500",
+    "sink.vm.max-retry-delay-ms": "10000",
+    "late.sink.type": "kafka",
+    "late.kafka.topic": "rum-events-late",
+    "parallelism": "1"
+}
